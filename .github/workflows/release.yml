@@ -444,7 +444,8 @@ jobs:
           python3 source/tools/verify-x86-mini.py public-assets --require-storage \
             --release-record public-assets/build-record.json
           # x86 纯 Shell 发行册：原盘结构（EFI/内核机器、bin/bsh、清单行、版本戳）按同源本地检查器复核。
-          python3 source/tools/local_editions.py --identify "public-assets/berryos-${TAG#v}-core-x86_64.img"
+          python3 source/tools/local_editions.py --identify "public-assets/berryos-${TAG#v}-core-x86_64.img" \
+            --commit "$GITHUB_SHA"
           python3 -B source/tools/attach_draft.py public-assets --tag "$TAG" \
             --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --draft-id "$rid"
           echo "草稿附件核验完成：$TAG；仍未公开。" >> "$GITHUB_STEP_SUMMARY"
