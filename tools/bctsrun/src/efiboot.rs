@@ -172,8 +172,9 @@ fn first_boot_banner(log: &str) -> Option<&str> {
     log.lines().find(|l| l.contains("BerryOS boot"))
 }
 
-/// banner 形态正则（bcts-run.sh :731-733 逐字）：
-/// `BerryOS boot [0-9]+\.[0-9]+\.[0-9]+ \([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\)`
+/// banner 形态正则（= tools/markers.sh 的 BANNER_FORM_RE，bcts-run.sh 镜像腿
+/// 消费同一变量；`-beta.N` 为 1.0 前的唯一发行形，N 正整数、无前导零）：
+/// `BerryOS boot [0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)? \([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\)`
 ///
 /// 手写镜像（零 regex）：grep -Eq 无锚——模式起点可在行内任意位置（但模式
 /// 以字面 `BerryOS boot ` 开头，候选起点即该串各出现处）。三段数字（无前导
@@ -207,6 +208,18 @@ fn banner_shape_at(rest: &str) -> bool {
                 return false;
             }
             i += 1;
+        }
+    }
+    // 可选 `-beta.N`（版本管理标准 §3：1.0 前唯一发行形；N 正整数、无前导零、
+    // 不带尾巴——与 tools/markers.sh 的 BANNER_FORM_RE 同形）。
+    if rest[i..].starts_with("-beta.") {
+        i += "-beta.".len();
+        let digits = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits || b[digits] == b'0' {
+            return false;
         }
     }
     if i >= b.len() || b[i] != b' ' {

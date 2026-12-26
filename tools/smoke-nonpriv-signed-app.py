@@ -75,6 +75,13 @@ def source_contract(preloads: str, svcmgr: str, manifest: str, signed_smoke: str
     tail = svcmgr[spawn_pos:]
     require("product_locked()" in tail and "ECO_SIG_REFUSED" in tail,
             "APP_SPAWN lacks product-locked refusal anchor")
+    # The P3 guard binds the trust anchor as exactly 32 bytes of raw key: a 31/33
+    # byte etc/trust-pk is not an anchor (tree_probe::signed_env pins `(pk, 32)`),
+    # and berry-verify would otherwise read across the archive entry boundary.
+    guard_pos = svcmgr.find("fn p3_sig_guard(")
+    require(guard_pos >= 0, "p3_sig_guard source anchor missing")
+    require('let Some((pk_off, 32)) = cpio_find(H_ROOTFS, b"etc/trust-pk")' in svcmgr[guard_pos:],
+            "p3_sig_guard must require the 32-byte trust anchor")
     require("product-locked" in signed_smoke,
             "existing signed smoke must retain policy leg")
     for marker in ("SIG_OK_MARK", "SIG_BAD_MARK", "SIG_REFUSED_MARK"):
@@ -237,6 +244,12 @@ def self_test() -> int:
         ("decoy-anchors", preloads,
          "// if !apps[i].content_ok -> p3_sig_guard( -> if tree_probe::product_locked() && !sig_ok -> app_launch(\n"
          + svcmgr.replace("p3_sig_guard(", "p3_sig_guard_removed(", 1), manifest, smoke_signed),
+        # The trust anchor length binding reverted to the old "any length" form: a
+        # 31/33-byte etc/trust-pk would be handed to berry-verify as a key.
+        ("trust-pk-length", preloads,
+         svcmgr.replace("let Some((pk_off, 32)) = cpio_find(H_ROOTFS, b\"etc/trust-pk\")",
+                        "let Some((pk_off, _pk_len)) = cpio_find(H_ROOTFS, b\"etc/trust-pk\")", 1),
+         manifest, smoke_signed),
     ]
     passed = 0
     for name, *mut in mutations:
