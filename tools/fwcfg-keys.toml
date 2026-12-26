@@ -287,15 +287,9 @@ polarity = "在位且恰 1 字节 ASCII 1 才算礼物（否则打 DEBUG gift re
 [[keys]]
 name = "build-type"
 kind = "string"
-<<<<<<< HEAD
-injectors = ["tools/smoke-syscall-trace.py（TCG 直靴）"]
-consumer = "kernel/src/syscall/trace.rs install（与 debug-gift 双门）"
-polarity = "精确 eng/userdebug 才过门；user、缺席、畸形均关闭。"
-=======
-injectors = ["tools/smoke-rsp-target.py（gift_userdebug 腿 string=userdebug、gift_user 腿 string=user；gift_no_build/no_gift 腿缺席）"]
-consumer = "kernel/src/debug_target.rs init（调试礼物双门之二：eng/userdebug 过门；user/缺席/超长打 DEBUG gift refused build=… 后零入口）"
-polarity = "只在 debug-gift 在位的靴里读取（至多 16 字节）；单独在位零行为。"
->>>>>>> origin/main
+injectors = ["tools/smoke-syscall-trace.py（TCG 直靴）", "tools/smoke-rsp-target.py（gift_userdebug 腿 string=userdebug、gift_user 腿 string=user；gift_no_build/no_gift 腿缺席）"]
+consumer = "kernel/src/syscall/trace.rs install 与 kernel/src/debug_target.rs init（两消费者同一双门：eng/userdebug 过门；user/缺席/超长关闭并打 refused 行）"
+polarity = "只在 debug-gift 在位的靴里读取（至多 16 字节）；精确 eng/userdebug 才过门；user、缺席、畸形均关闭；单独在位零行为。"
 
 [[keys]]
 name = "reload-selftest"
