@@ -1,4 +1,8 @@
-# Local declaration fingerprints only. Not the four-repository release lock.
+# Local L1 declaration fingerprints only: raw bytes of the board table and of this product
+# recipe. Not the four-source release.lock.toml, not a boot or device record. When either
+# declaration changes, re-review and re-pin its digest by hand (BSP §5.2); gates never
+# auto-refresh it. Lock-admission gate: boards/qcom-sdm660-r11s/RECOVERY.md and
+# tools/test-r11s-admission.py (synthetic fixtures only; no R11s lock is fabricated in-tree).
 schema = 1
 scope = "local-declarations"
 claim_level = "L1_ASSEMBLABLE"
@@ -7,4 +11,4 @@ product = "berryos-r11s-phone"
 arch = "aarch64"
 form = "phone"
 board_sha256 = "a2f709cef957161bd88a7bc7d9e22e8790870a401f0e5491052bd5939d6e3c73"
-product_sha256 = "ed230f0b78f920bd06c5ec6b29420918be3ee30eadb403fce761a9d6eefa2726"
+product_sha256 = "1afb9c00c5053d20c8ed96ed1fb1866b321b410774abc39ed4cbbedb22e8ba04"

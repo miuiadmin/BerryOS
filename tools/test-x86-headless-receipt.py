@@ -64,9 +64,9 @@ CLOCK = {"uptime": ["up 0s", "up 1s"], "sleep_wall_s": 1.0, "date_iso": "2026-12
          "host_utc_window": [1798225480.0, 1798225500.0]}
 
 
-def trace(sym, *, live_order=None, child_in_rejected=False, run_line=88, new_session=True,
+def trace(sym, *, live_order=None, child_in_rejected=False, run_line=92, new_session=True,
           pipe_gaps=True, drains=True, profile=True):
-    """Parent landmarks for the 88 run_line calls (87 dialogue commands + the
+    """Parent landmarks for the 92 run_line calls (91 dialogue commands + the
     startup profile line). Every spawn is a capturing
     spawn (the product shell has no direct stub): live windows open at #3
     sysinfo, #5 true, #7 false, #9 seq, #11 seq, #18 true (Tab), #19 sysinfo
@@ -97,7 +97,7 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=88, new_ses
     # ... sy<TAB> (#19), builtins #20-32 (clock; archive view with ramfs_list/read transfers) ...
     pcs += [wait, line, capture, *stubs("sysinfo"), read]
     # 16 builtins before the pipe block; the command-drift probe shortens only this run.
-    for k in range(16 - (88 - run_line)):
+    for k in range(16 - (92 - run_line)):
         pcs += [wait, line, ram_list, ram_read] if k == 6 else [wait, line]
     # ... pipes #33-35 ...
     for first, second in zip(S["RUN_ORDER"][7:13:2], S["RUN_ORDER"][8:13:2]):
@@ -134,9 +134,10 @@ def trace(sym, *, live_order=None, child_in_rejected=False, run_line=88, new_ses
     pcs += [wait, line, capture, *stubs("seq"), read, ram_write]
     for _ in range(15):
         pcs += [wait, line]
-    # mkdir bin / mkdir /a/b, then #72-79 the data-disk builtins (blkinfo, blkrd 0,
-    # blkwr 7, blkrd 7, two out-of-range probes, two usage errors): plain parent lines.
-    for _ in range(2 + 8):
+    # mkdir bin / mkdir /a/b, then the 12 data-disk commands (blkinfo, blkrd 0,
+    # blkwr 7, blkrd 7, two out-of-range probes, two usage errors, fatls,
+    # fatread seed, fatwrite, fatread result): plain parent lines.
+    for _ in range(2 + 12):
         pcs += [wait, line]
     pcs += [wait, line, leave]
     if new_session:
@@ -189,6 +190,9 @@ class ReceiptTest(unittest.TestCase):
             "disk": lambda d: (d / "receipt.json").write_text(json.dumps(
                 {**json.loads((d / "receipt.json").read_text()),
                  "disk": {**json.loads((d / "receipt.json").read_text())["disk"], "sha256_after": "0" * 64}})),
+            "fat": lambda d: (d / "receipt.json").write_text(json.dumps(
+                {**json.loads((d / "receipt.json").read_text()),
+                 "fat": {**json.loads((d / "receipt.json").read_text())["fat"], "write_file": "BAD.TXT"}})),
             "extra": lambda d: (d / "extra.txt").write_text("x"),
         }
         for label, mutate in cases.items():
@@ -209,7 +213,7 @@ class ReceiptTest(unittest.TestCase):
     def test_exec_session_trace_validator(self):
         sym = symbols()
         ok = S["check_exec_session_path"](B, sym, trace(sym))
-        self.assertEqual(ok["run_line"], 88)
+        self.assertEqual(ok["run_line"], 92)
         self.assertEqual(ok["spawn_windows"], 25)
         self.assertEqual(ok["windows"], [["sysinfo", 5], ["true", 5], ["false", 5], ["seq", 5], ["seq", 5],
                                          ["true", 5], ["sysinfo", 5], ["seq", 5], ["wc", 5], ["sysinfo", 5],
@@ -233,7 +237,7 @@ class ReceiptTest(unittest.TestCase):
             "start not first": trace(sym, live_order=[sym["sysinfo___berry_x86_channel_recv"], sym["sysinfo__start"],
                                                        sym["sysinfo___berry_x86_channel_send"], sym["sysinfo___berry_x86_process_exit"]]),
             "child in rejected window": trace(sym, child_in_rejected=True),
-            "command drift": trace(sym, run_line=87),
+            "command drift": trace(sym, run_line=91),
             "profile line after a wait": trace(sym, profile=False),
             "undrained window": trace(sym, drains=False),
             "no new session": trace(sym, new_session=False),
@@ -310,28 +314,22 @@ class ReceiptTest(unittest.TestCase):
                     S["check_archive"](record, ident)
 
     def test_disk_record_is_bound_to_the_dialogue(self):
-        """virtio-blk data disk: the host-seeded pattern, the guest's one-sector
-        write and the refusal texts are part of the byte-exact dialogue; the
-        receipt's disk hash is the offline-recomputable image after the session."""
+        """Raw blk legs remain byte-exact and FAT16 file legs bind the host hash."""
         text = S["expected_dialogue"](B, ["0123abcd", "89abcdef"], identity(), CLOCK, ARCHIVE)
-        self.assertIn(b"bsh> blkinfo\nvda: 2048 sectors x 512 B\nbsh> blkrd 0\n"
-                      b"00000000  48 4f 53 54 50 41 54 54 45 52 4e 30 30 30 31 0a  |HOSTPATTERN0001.|\n"
-                      b"00000010  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|\nbsh> "
-                      b"blkwr 7 BERRYBLK1\nbsh> blkrd 7\n"
-                      b"00000000  42 45 52 52 59 42 4c 4b 31 00 00 00 00 00 00 00  |BERRYBLK1.......|\n"
-                      b"00000010  00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  |................|\nbsh> "
-                      b"blkrd 2048\nbsh: blkrd: 2048: out of range\nbsh> blkwr 2048 x\n"
-                      b"bsh: blkwr: 2048: out of range\nbsh> blkwr 5 a b\n"
-                      b"usage: blkinfo | blkrd <lba> | blkwr <lba> <text>\nbsh> blkinfo x\n"
-                      b"usage: blkinfo | blkrd <lba> | blkwr <lba> <text>\nbsh> ", text)
+        self.assertIn(b"bsh> blkinfo\nvda: 16400 sectors x 512 B\nbsh> blkrd 0\n", text)
+        self.assertIn(b"blkwr 7 BERRYBLK1\nbsh> blkrd 7\n", text)
+        self.assertIn(b"fatls\nHOSTPAT.TXT\nbsh> fatread HOSTPAT.TXT\nHOSTPATTERN0001\n", text)
+        self.assertIn(b"fatwrite GUEST.TXT BERRYFAT16\nbsh> fatread GUEST.TXT\nBERRYFAT16bsh> ", text)
         final = S["data_image_final"]()
-        self.assertEqual(len(final), 2048 * 512)
+        self.assertEqual(len(final), 16400 * 512)
         self.assertEqual(final[:16], b"HOSTPATTERN0001\n")
         self.assertEqual(final[7 * 512:7 * 512 + 16], b"BERRYBLK1" + bytes(7))
-        self.assertEqual(set(final[16:7 * 512]) | set(final[8 * 512:]), {0}, "nothing else may be written")
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
-        self.assertEqual(r["disk"], {"sectors": 2048, "write_lba": 7, "text": "BERRYBLK1",
+        self.assertEqual(r["disk"], {"sectors": 16400, "write_lba": 7, "text": "BERRYBLK1",
                                      "sha256_after": hashlib.sha256(final).hexdigest()})
+        self.assertEqual(r["fat"], {"volume_lba": 16, "seed_file": "HOSTPAT.TXT",
+                                     "seed_text": "HOSTPATTERN0001\n", "write_file": "GUEST.TXT",
+                                     "write_text": "BERRYFAT16", "sha256_after": hashlib.sha256(final).hexdigest()})
 
     def test_identity_is_bound_to_the_dialogue(self):
         ident = identity()
@@ -357,7 +355,7 @@ class ReceiptTest(unittest.TestCase):
     def test_expected_dialogue_matches_fixture_log(self):
         r = json.loads((self.ev / "receipt.json").read_text(encoding="utf-8"))
         self.assertEqual(hashlib.sha256(LOG).hexdigest(), r["log"])
-        self.assertEqual(r["schema"], "berry.x86-headless-product.v15")
+        self.assertEqual(r["schema"], "berry.x86-headless-product.v16")
         self.assertEqual(B["body"](LOG), S["expected_dialogue"](B, r["tokens"], r["identity"], r["clock"], r["archive"]))
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
