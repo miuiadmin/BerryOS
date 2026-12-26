@@ -109,7 +109,8 @@ def main():
 
 def check(log, public_mode):
     data = log.read_bytes().replace(b'\r', b'')
-    for token in [public_mode, b'FSGIFT public fork denied; same-name public note ready\n',
+    for token in [b'FSGIFT public cross-ipc=ST_BAD\n', public_mode,
+                  b'FSGIFT public fork denied; same-name public note ready\n',
                   b'FSGIFT blank=4096 write=denied dup=denied map=denied\n',
                   b'FSGIFT private fork denied\n',
                   b'FSGIFT private storage roundtrip ok\n', b'APP ok n=10\n']:
