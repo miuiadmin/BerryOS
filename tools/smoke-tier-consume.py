@@ -5,8 +5,11 @@ After ``just build build-boot build-user-server-headless`` and the host mkimage
 build, ``--output out/logs/tier-consume`` emits both server variants and boots
 them with the same EFI/pflash topology as smoke-form-projection. Alternatively
 replay both logs with --headless-serial and --desktop-serial. --diagnostics adds
-isolated test images for the S0 park path and a real op=8 -> op=10 round trip;
-neither image supplies evidence for the two unmodified server variants.
+isolated test images for the S0 park path, a real op=8 -> op=10 round trip, and
+a disposable ``gfxdemo`` PANELARB workload that stays in the normal
+SUBMIT/CALLBACK/RELEASE path for at least 60 seconds. The workload trace is
+checked for a receipt cap of 60 Hz and no completion cadence above that cap.
+Neither image supplies evidence for the two unmodified server variants.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from cpio_filter import add_entries, parse_entries_typed  # noqa: E402
+from mkcpio import build_archive_with_modes  # noqa: E402
 from mkvars import write_store  # noqa: E402
 
 FORM = runpy.run_path(str(TOOLS / "smoke-form-projection.py"))
@@ -43,11 +47,105 @@ ECO_RE = re.compile(
 )
 SERVICE_MARKERS = ("gui-wmd: up", "FBSERVE ok", "gui-inputd: up")
 PRESSURE_RE = re.compile(r"TIERPRESS op=8 gen=(\d+) thermal=(\d+) effects=(\d+) projected=(\d+)\b")
+PANELARB_FRAME_RE = re.compile(
+    r"PANELARB workload frame=(\d+) target=(\d+) done=(\d+)\b"
+)
+PANELARB_COMPLETE_RE = re.compile(
+    r"PANELARB workload complete frames=(\d+) elapsed_ns=(\d+)\b"
+)
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def parse_panelarb_workload(text: str, *, cap_hz: int) -> dict[str, int]:
+    """Validate the long-running gfxdemo cadence evidence.
+
+    Completion timestamps are guest monotonic values.  A 10% tolerance absorbs
+    the QEMU wake-up tail while still rejecting a source cadence above the
+    receipt's projected cap.
+    """
+    rows = [tuple(map(int, match.groups())) for match in PANELARB_FRAME_RE.finditer(text)]
+    done = [row[2] for row in rows]
+    require(cap_hz > 0, "PANELARB workload needs a positive receipt cap")
+    require(rows, "missing PANELARB workload frame rows")
+    require([row[0] for row in rows] == list(range(len(rows))), "PANELARB frame sequence has gaps")
+    # The present contract assigns a frame to the greatest panel grid point
+    # not later than its target, so `done` may legitimately precede `target` by
+    # one grid period.  Cadence is judged from successive completion stamps.
+    require(all(target > 0 and finish > 0 for _, target, finish in rows),
+            "PANELARB workload has invalid target/completion timestamps")
+    intervals = [b - a for a, b in zip(done, done[1:])]
+    floor = (1_000_000_000 // cap_hz) * 9 // 10
+    require(all(interval >= floor for interval in intervals),
+            f"PANELARB cadence exceeded cap={cap_hz}Hz: min={min(intervals or [0])}ns floor={floor}ns")
+    complete = PANELARB_COMPLETE_RE.findall(text)
+    require(len(complete) == 1, "missing/duplicate PANELARB workload completion")
+    frame_count, elapsed_ns = map(int, complete[0])
+    require(frame_count == len(rows), f"PANELARB completion count {frame_count} != {len(rows)}")
+    require(elapsed_ns >= 60 * 1_000_000_000,
+            f"PANELARB workload ran only {elapsed_ns}ns")
+    return {
+        "cap_hz": cap_hz,
+        "frames": frame_count,
+        "elapsed_ns": elapsed_ns,
+        "min_interval_ns": min(intervals or [0]),
+    }
+
+
+def replace_archive_entry(blob: bytes, name: bytes, replacement: Path, upsert: bool = False) -> bytes:
+    """Replace one existing cpio entry while preserving its mode and order.
+
+    ``upsert`` (soak leg only) inserts the disposable workload after the last
+    ``bin/`` entry when the desktop variant ships without ``bin/gfxdemo``; the
+    entry keeps the executable mode the full GUI product uses.
+    """
+    items = parse_entries_typed(blob)
+    found = False
+    out: list[tuple[bytes, bytes, int]] = []
+    payload = replacement.read_bytes()
+    for entry_name, data, mode in items:
+        if entry_name == name:
+            out.append((entry_name, payload, mode))
+            found = True
+        else:
+            out.append((entry_name, data, mode))
+    if not found and upsert and name.startswith(b"bin/"):
+        last_bin = max((i for i, (n, _, _) in enumerate(out) if n.startswith(b"bin/")), default=-1)
+        out.insert(last_bin + 1, (name, payload, 0o755))
+        found = True
+    require(found, f"missing cpio entry {name!r}")
+    return build_archive_with_modes(out)
+
+
+def build_panelarb_gfxdemo(work: Path) -> Path:
+    """Build only the disposable 60-second gfxdemo workload binary."""
+    target = "aarch64-unknown-linux-musl"
+    flags = [
+        "-C", f"linker={ROOT / 'tools' / 'berry-ld'}",
+        "-C", "linker-flavor=ld.lld",
+        "-C", "link-arg=-zmax-page-size=4096",
+    ]
+    env = dict(
+        os.environ,
+        CARGO_TARGET_DIR=str(work / "target"),
+        CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
+    )
+    subprocess.run(
+        [
+            "cargo", "build", "--locked", "--release", "--target", target,
+            "--features", "panelarb-soak",
+            "--manifest-path", str(ROOT / "user/bins/gfxdemo/Cargo.toml"),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
+    binary = work / "target" / target / "release" / "gfxdemo"
+    require(binary.is_file(), f"missing panelarb workload binary: {binary}")
+    return binary
 
 
 def effects_from_receipt(*, screen: int, gpu: int, effects: int) -> dict[str, int]:
@@ -126,6 +224,22 @@ def host_self_test() -> int:
         except AssertionError:
             continue
         failures.append("accepted corrupt pressure evidence")
+
+    workload = "".join(
+        f"PANELARB workload frame={i} target={i * 16_666_667 + 1} done={i * 16_666_667 + 1}\n"
+        for i in range(4)
+    ) + "PANELARB workload complete frames=4 elapsed_ns=60000000000\n"
+    parse_panelarb_workload(workload, cap_hz=60)
+    for broken in (
+        workload.replace("frame=2", "frame=3", 1),
+        workload.replace("done=33333335", "done=20000000", 1),
+        workload.replace("elapsed_ns=60000000000", "elapsed_ns=59999999999", 1),
+    ):
+        try:
+            parse_panelarb_workload(broken, cap_hz=60)
+        except AssertionError:
+            continue
+        failures.append("accepted corrupt PANELARB workload evidence")
 
     if failures:
         for failure in failures:
@@ -279,12 +393,22 @@ def main() -> int:
     parser.add_argument("--headless-serial", type=Path)
     parser.add_argument("--efi", action="store_true", help="compatibility alias; EFI is the default boot path")
     parser.add_argument("--diagnostics", action="store_true", help="also run isolated park and pressure probes")
+    parser.add_argument(
+        "--panelarb-workload",
+        action="store_true",
+        help="replace gfxdemo in a disposable EFI image with the 60s PANELARB workload",
+    )
     parser.add_argument("--qemu", default=os.environ.get("QEMU", "qemu-system-aarch64"))
     parser.add_argument("--code", type=Path, default=Path(os.environ.get(
         "AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd")))
     parser.add_argument("--expected", type=str, help="cpu,mem,gpu,effects,refresh,fps,freeze,deep_idle")
     parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args()
+    # The existing diagnostics leg is the canonical acceptance command; keep
+    # the long workload in that same EFI/pflash run while retaining an explicit
+    # flag for replay/debugging.
+    if args.diagnostics:
+        args.panelarb_workload = True
     if args.self_test:
         return host_self_test()
     if args.output is None:
@@ -307,20 +431,34 @@ def main() -> int:
     args.kernel = args.kernel or (Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "cargo-target"))
                                   / "aarch64-unknown-none/debug/berry-kernel")
     archives = {}
+    soak_tmp = tempfile.TemporaryDirectory(dir=args.output) if args.panelarb_workload else None
+    soak_binary: Path | None = None
     for leg, variant, log, cpio in (
         ("headless", "server-headless", args.headless_serial, args.headless_rootfs),
         ("desktop", "server-with-desktop", args.desktop_serial or args.serial, args.desktop_rootfs or args.rootfs),
     ):
         desktop = leg == "desktop"
+        text: str | None = None
+        if desktop and expected is None:
+            expected = EFI_EXPECTED
         if log is None or args.diagnostics:
             archives[leg] = cpio or FORM["_emit_variant"](variant, args.output)[1]
+        if desktop and args.panelarb_workload and (log is None or args.diagnostics):
+            require(soak_tmp is not None, "PANELARB workload temp directory missing")
+            if soak_binary is None:
+                soak_binary = build_panelarb_gfxdemo(Path(soak_tmp.name))
+            soaked = Path(soak_tmp.name) / "desktop-panelarb.cpio"
+            soaked.write_bytes(
+                replace_archive_entry(archives[leg].read_bytes(), b"bin/gfxdemo", soak_binary, upsert=True)
+            )
+            archives[leg] = soaked
         if log is None:
             log = args.output / f"{leg}-serial.log"
             # Wait past preload, not just to the gate or the third policy line.
             markers = (*SERVICE_MARKERS, "WMSUB ok", "LAUNCH ok") if desktop else (GATE, "CBOX ok n=")
+            if desktop and args.panelarb_workload:
+                markers = (*markers, "PANELARB workload complete")
             text = boot(args, archives[leg], log, desktop=desktop, markers=markers)
-            if desktop and expected is None:
-                expected = EFI_EXPECTED
             FORM["verify_boot"](text.encode(), variant)
             result = parse_evidence(text, expect_gui=desktop, expected=expected)
             source = {"source": "efi", "rootfs_sha256": FORM["sha256_path"](archives[leg]),
@@ -328,6 +466,11 @@ def main() -> int:
         else:
             result = parse_serial(log, expect_gui=desktop, expected=expected)
             source = {"source": "serial"}
+        if desktop and args.panelarb_workload:
+            workload_text = text if text is not None else serial_text(log)
+            cap_hz = min(expected[4], expected[5]) if expected is not None else 60
+            require(cap_hz == 60, f"PANELARB workload requires receipt cap 60Hz, got {cap_hz}")
+            result["panelarb"] = parse_panelarb_workload(workload_text, cap_hz=cap_hz)
         receipt[leg] = {**source, **result, "log_sha256": FORM["sha256_path"](log)}
         print(f"PASS {leg}: {result}", flush=True)
     if args.diagnostics:

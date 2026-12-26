@@ -538,6 +538,7 @@ fn arb_src_label(s: gp::arbiter::Src) -> &'static str {
         gp::arbiter::Src::Dim => "dim",
         gp::arbiter::Src::Platform => "platform",
         gp::arbiter::Src::Fallback => "fallback",
+        gp::arbiter::Src::TierCap => "tier-cap",
         gp::arbiter::Src::Lfc => "lfc",
     }
 }
@@ -833,7 +834,20 @@ impl<'a> Srv<'a> {
             (refresh, fps) => refresh.min(fps),
         };
         let hz = clamp_refresh_hz(panel_hz, receipt_cap);
-        let arb = gp::arbiter::Arbiter::new(&cfg, hz);
+        let mut arb = gp::arbiter::Arbiter::new(&cfg, hz);
+        // Seed the arbiter with the same receipt generation used for the boot
+        // panel rate.  Subsequent generations are picked up from the existing
+        // serve-loop tick; no new transport or wake source is introduced.
+        if let Some(update) = arb.apply_tier_projection(
+            tier.receipt.gen,
+            tier.max_refresh_hz,
+            tier.target_fps_cap,
+            0,
+        ) {
+            if update.cap_hz != 0 && update.source_hz > update.cap_hz {
+                println!("eco: panelarb cap={} src={}", update.cap_hz, update.source_hz);
+            }
+        }
         // 带缓存每槽行数由分配到的长度反推（lib `band_cache_bytes` = w × 行帽 × 4 × 槽数）。
         let band_rows = band_cache.as_ref().map_or(0, |c| c.len() / (w * BAND_SLOTS));
         let mut srv = Srv {
@@ -964,6 +978,10 @@ impl<'a> Srv<'a> {
     ///（虚拟钟墙钟无关，追赶会引墙钟依赖破 T2 回放）。armed∧parked∧在途
     /// 帧三空后撤点（零唤醒不变量回位——P2 在途帧须拍驱动）。
     fn tick_vsync(&mut self) {
+        // Existing serve-loop budget: consume a new TierReceipt generation
+        // before processing this frame. No extra waiter or polling loop is
+        // introduced, and duplicate generations are ignored by the arbiter.
+        self.refresh_tier_projection();
         if self.panel.per_frame() {
             self.p6_rescan();
             return;
@@ -1415,6 +1433,44 @@ impl<'a> Srv<'a> {
         match d {
             gp::arbiter::Decision::Stay => {}
             gp::arbiter::Decision::Switch { hz, src } => {
+                if src == gp::arbiter::Src::TierCap {
+                    let old = self.panel.hz();
+                    let now = now_ns();
+                    if self.panel.force_refresh(hz, now).is_none() {
+                        eprintln!("guifbd: panelarb cap switch rejected hz={hz}");
+                        self.arb.on_switch_rejected(old);
+                    } else if old != hz {
+                        if !self.panel.per_frame()
+                            && (self.vb_scheduled
+                                || self.vb_armed
+                                || self.vb_parked
+                                || self.pending.is_some())
+                        {
+                            // The old schedule may be an earlier high-rate
+                            // point; re-arm from now so no frame is submitted
+                            // above the newly projected cap.
+                            self.vb_next_ns = now.saturating_add(self.panel.period_ns());
+                            self.vb_scheduled = true;
+                        }
+                        if hz < old {
+                            // A frame queued against the old high-rate grid
+                            // must not slip through before one new-cap period
+                            // has elapsed.  This is the one-frame pressure
+                            // boundary: keep a far-future target, but move an
+                            // imminent latch to the first legal cap point.
+                            if let Some(pending) = self.pending.as_mut() {
+                                pending.latch_ns = pending
+                                    .latch_ns
+                                    .max(now.saturating_add(self.panel.period_ns()));
+                            }
+                        }
+                        // The required `eco:` line is emitted by the
+                        // generation refresh; keep normal switch evidence for
+                        // cadence correlation.
+                        println!("PANELARB sw hz={} src={}", hz, arb_src_label(src));
+                    }
+                    return;
+                }
                 // 请求与面板现行档相同又被受理：那是软面板撤回在途的那次切档，面板不动。
                 let cancel = self.panel.hz() == hz;
                 if self.panel.request_refresh(hz).is_none() {
@@ -1470,6 +1526,31 @@ impl<'a> Srv<'a> {
                 self.arb_exec(d);
             }
         }
+    }
+
+    /// Re-read the projected TierReceipt once per existing serve-loop budget.
+    /// The generation gate makes duplicate reads cheap, while a new pressure
+    /// generation updates the arbiter before this loop's frame tick.  No extra
+    /// channel, waiter, or polling loop is introduced.
+    fn refresh_tier_projection(&mut self) {
+        let Some(next) = read_tier_projection(self_proc_h()) else { return };
+        if next.receipt.gen <= self.tier.receipt.gen {
+            return;
+        }
+        let now = now_ns();
+        let Some(update) = self.arb.apply_tier_projection(
+            next.receipt.gen,
+            next.max_refresh_hz,
+            next.target_fps_cap,
+            now,
+        ) else {
+            return;
+        };
+        if update.cap_hz != 0 && update.source_hz > update.cap_hz {
+            println!("eco: panelarb cap={} src={}", update.cap_hz, update.source_hz);
+        }
+        self.tier = next;
+        self.arb_exec(update.decision);
     }
 
     /// present 域轮询（一路至多一条：严格串行 RPC；返回是否处理过消息）。

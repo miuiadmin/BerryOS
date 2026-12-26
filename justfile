@@ -365,8 +365,18 @@ build-user:
     cp -R bins/appdemo/views userbins/app-stage/APPDEMO/
     cp bins/appquiet/manifest.toml userbins/app-stage/APPQUIET/
     cp cargo-target/aarch64-unknown-linux-musl/release/appquiet userbins/app-stage/APPQUIET/bin/
-    "$MKAPP" userbins/app/APPDEMO.bap userbins/app-stage/APPDEMO
-    "$MKAPP" userbins/app/APPQUIET.bap userbins/app-stage/APPQUIET
+    # 分面取真实工程（含 Cargo 改名与 target 依赖），不凭 staging 的 ID 或 [ui] 猜。
+    pack_app() {
+        surface=$(python3 -B "$ROOT/tools/gui_guard.py" --surface "bins/$1") || return 1
+        set -- "userbins/app/$2.bap" "userbins/app-stage/$2"
+        case "$surface" in
+            sdk) "$MKAPP" --sdk-surface "$@" ;;
+            legacy) "$MKAPP" "$@" ;;
+            *) echo "mkapp: unknown surface: $surface" >&2; return 1 ;;
+        esac
+    }
+    pack_app appdemo APPDEMO
+    pack_app appquiet APPQUIET
     # app-2 刀2：APPTOMB 迁 libc 路（docs/app-2实施设计草案-v1.0.md §4
     # 换链——musl target + berry-libc shim + berry-ld 剥 musl crt 同
     # stdhello 链；none target 全量 build 行不再产出〔user/ members 已摘
@@ -381,7 +391,7 @@ build-user:
     mkdir -p userbins/app-stage/APPTOMB/bin
     cp bins/apptomb/manifest.toml userbins/app-stage/APPTOMB/
     cp cargo-target/aarch64-unknown-linux-musl/release/apptomb userbins/app-stage/APPTOMB/bin/
-    "$MKAPP" userbins/app/APPTOMB.bap userbins/app-stage/APPTOMB
+    pack_app apptomb APPTOMB
     # 波 4 先行批（W4-RECON §5.4 改动点 1）+ 刀 A SETTINGS 接线：七应用
     # crate 接线——appstub 秒退壳退役，APPTOMB :315-327 食谱（musl +
     # berry-ld 绝对路径 RUSTFLAGS → staging → mkapp 五道门禁）。资产单源
@@ -418,7 +428,7 @@ build-user:
         else
             cp -R "bins/appstub/apps/$id/views" "userbins/app-stage/$id/"
         fi
-        "$MKAPP" "userbins/app/$id.bap" "userbins/app-stage/$id"
+        pack_app "$c" "$id"
     done
     # svcmgr 内嵌特权预装包的 SHA-256，故先完成打包，再构建监管器。
     # 摘要取自本次 mkapp 的输出，不从运行时根卷或包内校验表导入。
@@ -872,6 +882,7 @@ test-host: check-contributor-links
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
+    python3 -B tools/test-mkapp-syscall-gate.py --self-test
     python3 -B tools/test-locked-policy.py --self-test
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
@@ -2078,6 +2089,8 @@ test-host: check-contributor-links
     # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
     # python3 -B tools/smoke-x86-shell-view.py --code … --vars … --output …（需 QEMU）。
     python3 tools/smoke-x86-shell-view.py --selftest
+    # 方向 12.6：Parallels x86 无头实证工具的 host 突变自检；真实 VM 腿由验收命令显式运行。
+    python3 -B tools/parallels-boot.py --self-test
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前

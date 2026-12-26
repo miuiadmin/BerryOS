@@ -24,8 +24,10 @@ mkdir -p "$OUT/stage/bin" "$OUT/stage/views"
 cp "$APP/manifest.toml" "$OUT/stage/"
 cp "$APP/views/main.bui" "$OUT/stage/views/"
 cp "$OUT/target/aarch64-unknown-linux-musl/release/{slug}" "$OUT/stage/bin/"
-python3 "$ROOT/tools/mkapp.py" "$OUT/{app_id}.bap" "$OUT/stage"
-python3 "$ROOT/tools/mkapp.py" --check "$OUT/{app_id}.bap"
+HOST=$(rustc --print host-tuple)
+CARGO_TARGET_DIR="$OUT/target" cargo build --offline --locked --target "$HOST" --manifest-path "$ROOT/tools/mkapp/Cargo.toml"
+"$OUT/target/$HOST/debug/mkapp" --sdk-surface "$OUT/{app_id}.bap" "$OUT/stage"
+"$OUT/target/$HOST/debug/mkapp" --check "$OUT/{app_id}.bap"
 ```
 
 `mkapp --check` 与打包都可离线运行，并保证包内只有一个 `{app_id}.bap` 载荷。完整性检查不等于签名或安装；GUI 窗口、输入和文件等能力由 `svcmgr` 另行授予，脚手架本身只声明 `[ui]`，不会隐式增权。

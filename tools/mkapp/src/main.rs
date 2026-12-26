@@ -117,14 +117,15 @@ fn main() -> ExitCode {
             Err(e) => emit_reject(&e),
         };
     }
-    // 产链形态：恰两位、首参非旗标（Python `len(args)==2 and
-    // not args[0].startswith("-")` 同判）。
+    // 构建配方传入 gui_guard 的 SDK 分面；没有放宽旗标。
+    let force_sdk = args.first().is_some_and(|s| s == "--sdk-surface");
+    let args = &args[usize::from(force_sdk)..];
     if args.len() == 2 && !args[0].starts_with('-') {
         if verify_key.is_some() {
             eprintln!("mkapp: --verify-key 只配 --check 形态");
             return ExitCode::from(2);
         }
-        return match mkapp::build::build(&args[0], &args[1]) {
+        return match mkapp::build::build_with_sdk_surface(&args[0], &args[1], force_sdk) {
             Ok(sum) => {
                 println!("{}", sum.line());
                 if let Some(sk) = &sign_key {
@@ -142,7 +143,7 @@ fn main() -> ExitCode {
             Err(e) => emit_reject(&e),
         };
     }
-    eprintln!("mkapp: 用法：mkapp <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> [--gui] | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
+    eprintln!("mkapp: 用法：mkapp [--sdk-surface] <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> [--gui] | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
     ExitCode::from(2)
 }
 
