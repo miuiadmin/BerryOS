@@ -3,6 +3,7 @@ pub mod bshrc;
 pub mod commands;
 pub mod control;
 pub mod crashlog;
+pub mod crash_receipt;
 pub mod device;
 pub mod display;
 pub mod doctor;

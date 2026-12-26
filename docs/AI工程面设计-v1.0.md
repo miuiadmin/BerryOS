@@ -53,7 +53,7 @@ AI 最怕的是过时文档——我们的答案是**文档即生成物**：
 同输入同输出是 AI 迭代回路的地基（噪声反馈 = 学习失效）：
 
 - **确定性标记**：smoke 的整条纪律谱系（「标记不得建立在竞速上」/ 状态谓词 / 回声歧义消除 / 金丝雀三验）就是给机器阅卷立的规——40 标记四跑全绿 = 可机判的对错。
-- **崩溃报告**：异常 dump（寄存器 / EC / FAR / SP）+ 遥测环已是机器可读雏形；hexyl 栈溢出破案（下行栈静默扎进映像 RW 页腐化 .bss，死状 casa UNDEFINED 与死因南辕北辙；修法加保护页后栈穿才成干净 D-abort，dump SP/FAR 直指映像上方保护页）就是 AI 读 dump 能干的活的人肉预演——当时 dump 不直指死因、需跨步推理，恰是「AI 读 dump 破案」的有力例证。欠结构化格式（优化议程 2.2 杀手锏）。
+- **崩溃报告（receipt v1 已落，host-only）**：`berry crash-receipt --json` 将现有 x86 `EXC dump`、AArch64 `=== EXCEPTION`/exnsite、CBOX.LOG 与 104B DSTP 适配为单行 `berry.crash-receipt.v1`；寄存器、EC/vector、FAR/CR2、SP、原始 SHA-256、提交号与架构均在统一字段。CBOX 每条记录独立出件（不聚成一个 crash），DSTP 保持 `debug-stop` kind；AArch64 mapping 仅记在场 exnsite 快照且 `complete=false`，x86/缺席为 `NOT_COLLECTED`，缺少 ELF 时 `symbols.status=NOT_PROVEN`。这把 hexyl 栈溢出破案的人肉预演变为可离线复核输入，仍不声称完整页表走查或符号化。
 - **syscall 踪迹**：sys-tag 过滤踪迹（A-2 排障三轮实绩，一次性仪表未入库）≈ strace 等价物思路，常驻面化随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期全类别含 syscall + 过滤谓词——雏形的自然归宿）。
 
 ## 3. 工位一：驱动工坊（AI 开发驱动）
@@ -82,7 +82,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 |---|---|---|
 | ① 靶面覆盖表 | **缺——本文最大增量**。berry-libc 符号面（189 符号审计）+ ABI 单源合并成机器可读**三态表**：真实现 / 桩 / 缺失，附已知雷注记 | 生成脚本 + `--check` 机器守卫（`mkfat --check-fixture` 同款纪律：改 shim 忘重产 = FAIL）。poll 桩曾致 std 静默 abort（d-1c 实踩）——桩与真实现的边界对 AI（和人）不可见，就是没有这张表的代价 |
 | ② 构建 + 运行回路 | 已有：`just build-user` → rootfs.cpio → smoke 四跑 | cargo generate 移植模板（优化议程 2.1）= hexyl 知识沉淀：musl target + shim + CRT0_SEED + 栈页参数化 + 基准对拍验收 |
-| ③ 崩溃报告 AI 可读 | 雏形：dump 寄存器 / EC / FAR / SP | 结构化格式 + 映射布局快照（优化议程 2.2 杀手锏）——「报错直接喂 AI 可定位」 |
+| ③ 崩溃报告 AI 可读 | `berry.crash-receipt.v1` 已落：x86/AArch64/CBOX/DSTP 适配与离线 verifier | `mapping.status=COLLECTED|NOT_COLLECTED` 且永不声称 complete；`symbols.status=resolved|NOT_PROVEN` 只受 `--elf-dir` 真实工件驱动——「报错直接喂 AI 可定位」但边界可机检 |
 | ④ syscall 踪迹 | 无留存实物——A-2 排障一次性 sys-tag 仪表（三轮定位，代码未入库） | 常驻面化（strace 等价物）——随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期，见 §2.3） |
 
 流水线：上游 repo → 覆盖表查缺口（缺什么桩一目了然）→ 交叉编译 → QEMU 跑 → 读标记 / dump / 踪迹 → AI 改（补 shim / 调栈页 / 加桩）→ 迭代到绿 → 入 rootfs / 打 .bap。**上游逐字未动**（hexyl 纪律）——适配全在 shim 与配置侧。
@@ -99,7 +99,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 时点 | 内容 | 验收 |
 |---|---|---|
 | v1（历史基线） | SDK 与确定性考场资产盘点；一次性踪迹仪表未留存 | 当前语义夹具与可机验入口见 §6.1 |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（随 2.4『POSIX 库收口』窗口）、dump 结构化（议程 2.2）、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | dump 结构化挂议程 2.2、移植模板挂议程 2.1 原行验收；导出面随 `DEVMGR ok` 顺带产出、靶面覆盖表 + `--check` 随 2.4 收口窗口新增（守卫挂 just test-host，非 smoke 标记）；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
+| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（随 2.4『POSIX 库收口』窗口）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall 踪迹常驻面化（随可观测性 v2 trace 服务） | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --selftest`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出、靶面覆盖表 + `--check` 随 2.4 收口窗口新增（守卫挂 just test-host，非 smoke 标记）；踪迹挂可观测性 v2；**本文不新立 smoke 标记** |
 | v3+ | 工位应用本体（驱动工坊 / 移植工位）——**实验轨道，不进承诺**（落形前置另含最小 TCP/IP 栈或宿主中转 / 本地模型形态，见 §3 出网对账） | kill criteria：确定性考场反复不过且无人进料补强 → 工位永久停「辅助位」（人可用 AI，验收照旧），不立项系统集成 |
 
 ### 6.1 可组合的 AI 测试流程
