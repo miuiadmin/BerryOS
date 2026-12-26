@@ -14,6 +14,7 @@ pub mod admission;
 pub mod apptail;
 pub mod block_probe;
 pub mod dpgyield;
+pub mod desktop_control;
 pub mod fontgift;
 pub mod fs_gifts;
 pub mod fs_watch;
