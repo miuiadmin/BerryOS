@@ -6,35 +6,44 @@ import json
 from pathlib import Path
 import runpy
 
-from release_assets import EDITIONS, public_names
+from release_assets import editions_for, public_names
 from local_editions import inspect
 
 TOOLS = Path(__file__).resolve().parent
 VERIFY = runpy.run_path(str(TOOLS / 'verify-release-set.py'))['verify']
 
 
+def disk_plan(tag):
+    """One row per public variant, keyed by variant: two editions share the
+    `core` name across architectures (ARM64 shell, x86_64 pure Shell), so an
+    edition-only key would silently drop one of them."""
+    plan = {}
+    for variant, (_, edition, arch, _) in editions_for(tag).items():
+        files, sums = public_names(variant, tag[1:] if tag.startswith('v') else tag)
+        plan[variant] = dict(edition=edition, arch=arch, file=next(n for n in files.values() if n.endswith('.img')), sums=sums)
+    return plan
+
+
 def build(folder, tag, commit, run_id, screenshot=None):
     receipt = VERIFY(folder, tag, commit, run_id)
     data = {}
-    for key, (_, edition, arch, _) in EDITIONS.items():
-        files, sums = public_names(key, tag[1:])
-        image = next(n for n in files.values() if n.endswith('.img'))
-        inspect(folder / image, key, tag[1:])
-        data[edition] = dict(arch=arch, file=image, sums=sums,
-                             bytes=(folder / image).stat().st_size, sha=receipt['images'][image])
+    for variant, row in disk_plan(tag).items():
+        image = row['file']
+        inspect(folder / image, variant, tag[1:])
+        data[variant] = dict(row, bytes=(folder / image).stat().st_size, sha=receipt['images'][image])
     logo = (TOOLS / 'berry/web/berry-logo.svg').read_bytes()
     preview = ''
     if screenshot is None:
         reference = TOOLS / 'download-preview/desktop.png'
         proof = json.loads(reference.with_name('receipt.json').read_text())
-        if proof['raw_sha256'] == data['desktop']['sha']:
+        if proof['raw_sha256'] == data['full']['sha']:
             screenshot = reference
     if screenshot:
         png = screenshot.read_bytes()
         proof = json.loads(screenshot.with_name('receipt.json').read_text())
         import hashlib
         if (not png.startswith(b'\x89PNG\r\n\x1a\n') or len(png) > 2_000_000
-                or proof['raw_sha256'] != data['desktop']['sha']
+                or proof['raw_sha256'] != data['full']['sha']
                 or proof['screenshots'][screenshot.name] != hashlib.sha256(png).hexdigest()):
             raise ValueError('screenshot does not match the tested Desktop disk')
         preview = 'data:image/png;base64,' + base64.b64encode(png).decode()
