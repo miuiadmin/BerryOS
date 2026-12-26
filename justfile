@@ -2237,6 +2237,8 @@ test-host: check-contributor-links
     python3 tools/release_lock.py --selftest
     python3 tools/check-board-evidence.py --self-test
     python3 tools/check-source-topology.py --self-test
+    python3 -B tools/check-vendor-bridge.py --self-test
+    python3 -B tools/check-vendor-bridge.py
     # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
