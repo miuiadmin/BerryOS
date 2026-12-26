@@ -30,6 +30,8 @@ x86-guest-pipe = ["berry-sys/x86-guest-pipe"]
 # x86 RAM 文件（`>`/`>>`/cat/rm 的无 fs 档）：启用 berry-sys/x86-guest-ramfs 的
 # RAMFS_LIST/READ/WRITE/REMOVE 桩；产品内核须同时开 bsh-ramfs。
 x86-guest-ramfs = ["berry-sys/x86-guest-ramfs"]
+# x86 数据盘（virtio-blk）：`blkinfo`/`blkrd`/`blkwr` 内建（BLK_INFO/BLK_RW 桩：单扇区读写）；产品内核须同时开 bsh-blk。
+x86-guest-blk = ["berry-sys/x86-guest-blk"]
 # `date` 内建随 x86-guest-clock（CLOCK_DATE 桩：CMOS RTC 的 UTC 民用时）。
 # x86 环境消息（processargs v1.1 消息二）：启用 berry-sys/x86-guest-env 的 ENV_LOAD 桩；
 # 产品内核须同时开 bsh-env。

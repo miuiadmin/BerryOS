@@ -59,3 +59,9 @@ pub const PROCESS_ENV_LOAD: u32 = TAG | 0x5F;
 // year<<40 | month<<32 | day<<24 | hour<<16 | minute<<8 | second (one u64).
 #[allow(dead_code)] // only the clock-enabled guest links this stub
 pub const CLOCK_DATE: u32 = TAG | 0x60;
+// virtio-blk data disk (one 512-byte sector per call): BLK_INFO writes the sector
+// count (u64); BLK_RW reads (op 0) or writes (op 1) one LBA into/from the parent window.
+#[allow(dead_code)] // only the blk-enabled guest links these stubs
+pub const BLK_INFO: u32 = TAG | 0x62;
+#[allow(dead_code)]
+pub const BLK_RW: u32 = TAG | 0x63;

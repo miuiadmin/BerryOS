@@ -37,6 +37,9 @@ arch/aarch64/src/uart.rs::RX_NOTIFY	arch
 arch/aarch64/src/uart.rs::RX_RING	arch
 arch/aarch64/src/uart.rs::UART1_NOTIFY	arch
 arch/aarch64/src/uart.rs::UART1_RING	arch
+arch/x86_64/src/bsh_blk.rs::REQ_HEADER	arch
+arch/x86_64/src/bsh_blk.rs::REQ_STATUS	arch
+arch/x86_64/src/bsh_blk.rs::RING	arch
 arch/x86_64/src/bsh_start.rs::ARCHIVE_ENTRIES	arch
 arch/x86_64/src/bsh_start.rs::CAPTURE_BUF	arch
 arch/x86_64/src/bsh_start.rs::CHILD_SPECS	arch
@@ -72,6 +75,8 @@ arch/x86_64/src/main.rs::EFI_PROBE_BSS	boot
 arch/x86_64/src/main.rs::EFI_PROBE_DATA	boot
 arch/x86_64/src/main.rs::IDT	boot
 arch/x86_64/src/main.rs::MAIN_CTX	boot
+arch/x86_64/src/main.rs::MMIO_PD	boot
+arch/x86_64/src/main.rs::MMIO_PDPT	boot
 arch/x86_64/src/main.rs::STACK_A	boot
 arch/x86_64/src/main.rs::STACK_B	boot
 arch/x86_64/src/main.rs::TSS	boot

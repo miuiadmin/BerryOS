@@ -230,7 +230,11 @@ def interact(vm, out, qmp, screen=None):
             vm.stdin.flush()
 
 
-def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False, memory_mib=256):
+def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest=interact, validate=check_path, sata=False, memory_mib=256,
+        data_disk=None):
+    """Cold boot `disk` once. `data_disk` (a writable raw image owned by the caller)
+    attaches as the second disk, virtio-blk modern-only (1af4:1042), so the guest's
+    single-sector writes survive QEMU for host-side verification."""
     var, trace = work / 'vars.fd', work / 'exec.log'
     shutil.copyfile(variables, var)
     ranges = ','.join(f'{va:#x}..{va:#x}' for va in symbols.values())
@@ -242,6 +246,9 @@ def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest
            '-drive', f'if=pflash,format=raw,file={drive(var)}',
            '-drive', f'if=none,id=os,format=raw,snapshot=on,file={drive(disk)}',
            '-d', 'exec,nochain', '-dfilter', ranges, '-D', str(trace)]
+    if data_disk is not None:
+        cmd += ['-drive', f'if=none,id=data,format=raw,file={drive(data_disk)}',
+                '-device', 'virtio-blk-pci,drive=data,disable-legacy=on']
     if sata:
         if not window:
             raise ValueError('SATA gate needs GOP')
