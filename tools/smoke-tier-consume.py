@@ -95,8 +95,13 @@ def parse_panelarb_workload(text: str, *, cap_hz: int) -> dict[str, int]:
     }
 
 
-def replace_archive_entry(blob: bytes, name: bytes, replacement: Path) -> bytes:
-    """Replace one existing cpio entry while preserving its mode and order."""
+def replace_archive_entry(blob: bytes, name: bytes, replacement: Path, upsert: bool = False) -> bytes:
+    """Replace one existing cpio entry while preserving its mode and order.
+
+    ``upsert`` (soak leg only) inserts the disposable workload after the last
+    ``bin/`` entry when the desktop variant ships without ``bin/gfxdemo``; the
+    entry keeps the executable mode the full GUI product uses.
+    """
     items = parse_entries_typed(blob)
     found = False
     out: list[tuple[bytes, bytes, int]] = []
@@ -107,6 +112,10 @@ def replace_archive_entry(blob: bytes, name: bytes, replacement: Path) -> bytes:
             found = True
         else:
             out.append((entry_name, data, mode))
+    if not found and upsert and name.startswith(b"bin/"):
+        last_bin = max((i for i, (n, _, _) in enumerate(out) if n.startswith(b"bin/")), default=-1)
+        out.insert(last_bin + 1, (name, payload, 0o755))
+        found = True
     require(found, f"missing cpio entry {name!r}")
     return build_archive_with_modes(out)
 
@@ -440,7 +449,7 @@ def main() -> int:
                 soak_binary = build_panelarb_gfxdemo(Path(soak_tmp.name))
             soaked = Path(soak_tmp.name) / "desktop-panelarb.cpio"
             soaked.write_bytes(
-                replace_archive_entry(archives[leg].read_bytes(), b"bin/gfxdemo", soak_binary)
+                replace_archive_entry(archives[leg].read_bytes(), b"bin/gfxdemo", soak_binary, upsert=True)
             )
             archives[leg] = soaked
         if log is None:
