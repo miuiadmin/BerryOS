@@ -47,6 +47,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Linux 托管 runner 预装 Homebrew；hosted-ci-setup.sh 每 job 都从瓶重新装
+      # qemu/just（实测 ~2–3.5 分钟/次）。缓存 Linuxbrew 前缀：命中后 setup 的
+      # `brew install` 只是 already-installed 快路径；键按本 job 装机集分档，
+      # restore-keys 允许跨档复用（缺的 formula 由 setup 补装）。
+      - name: 缓存 Linuxbrew 前缀（QEMU / just）
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /home/linuxbrew/.linuxbrew
+          key: linuxbrew-Linux-v1-qemu-just
+          restore-keys: |
+            linuxbrew-Linux-v1-
+
       - name: 安装 QEMU >= 10 与 just
         run: bash tools/hosted-ci-setup.sh
 
@@ -95,39 +107,50 @@ jobs:
       - name: 构建（内核 + 用户态产物链）
         run: just build
 
-      - name: ARM64 application filesystem grants (stock and restricted request)
-        run: python3 -B tools/smoke-app-grants.py --output out/logs/app-grants
-
-      - name: ARM64 private application storage and reduced VMO rights
-        run: python3 -B tools/smoke-private-gifts.py --output out/logs/private-gifts
-
-      - name: ARM64 sandboxed appdata persistence and shared volatile tmp
-        run: python3 -B tools/smoke-tree-layout.py --output out/logs/tree-layout
-
-      - name: ARM64 six-end tier distribution receipt loop
-        run: python3 -B tools/smoke-tier-loop.py --output out/logs/tier-loop
-
-      - name: ARM64 reload policy selftest (gate absent and present)
-        run: python3 -B tools/smoke-reload-selftest.py --output out/logs/reload
-
-      - name: ARM64 serial debug probe and disconnect recovery
-        run: python3 -B tools/smoke-debug.py --output out/logs/debug-stub
-
-      - name: ARM64 form assembly and heap-peak invariant
+      - name: 并行冒烟前置构建（watch 用户态与 EFI 引导件）
         run: |
           just build-user-watch
-          python3 -B tools/smoke-forms.py --output out/logs/forms
+          just build-boot
 
-      - name: ARM64 admission signature chain truth (signed and tampered)
-        # 验签守卫真值面：现场构造带签 rootfs（.sig 伴生 + etc/trust-pk）
-        # → `eco: app APPDEMO sig ok` 恰一；信封尾字节翻转 → `sig bad`。
-        # dev 档宽容装载（§2 裁决 4/5）由 deferral 行钉板。
-        run: python3 -B tools/smoke-signed-app.py --output out/logs/signed-app
-
-      - name: ARM64 admission product-locked refusal (bad signature does not spawn)
-        # 同一 smoke 构造链，策略件切到 product-locked：正签仍装载，篡改信封输出
-        # sig-refused 且 APPDEMO 不进入 APP 批；默认 dev 腿保持上一项 sig bad 宽容。
-        run: python3 -B tools/smoke-signed-app.py --policy product-locked --output out/logs/signed-app-locked
+      # 十一路 ARM64 客机冒烟彼此独立：只读同一份构建产物，各写唯一
+      # out/logs/<name>（脚本内部临时目录均 tempfile 前缀、串口走 stdio 且
+      # -net none，不占固定端口）。逐个串行时占 ARM64 墙钟一半以上；3 路并发
+      # 把这一截压到约 1/3。任一路红：xargs 非零退出 + 失败日志逐行回放。
+      - name: ARM64 独立冒烟并行批（3 路 QEMU TCG）
+        run: |
+          set -uo pipefail
+          mkdir -p out/logs/parallel
+          cat > /tmp/arm64-smoke-jobs.txt <<'EOF'
+          smoke-app-grants.py --output out/logs/app-grants
+          smoke-private-gifts.py --output out/logs/private-gifts
+          smoke-tree-layout.py --output out/logs/tree-layout
+          smoke-tier-loop.py --output out/logs/tier-loop
+          smoke-reload-selftest.py --output out/logs/reload
+          smoke-debug.py --output out/logs/debug-stub
+          smoke-forms.py --output out/logs/forms
+          smoke-signed-app.py --output out/logs/signed-app
+          smoke-signed-app.py --policy product-locked --output out/logs/signed-app-locked
+          smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
+          smoke-fsmgr-exit.py --output out/logs/fsmgr-exit
+          EOF
+          run_one() {
+            local spec="$1" slug log rc
+            local -a argv
+            slug="$(printf '%s' "$spec" | tr ' /' '__' | cut -c1-90)"
+            log="out/logs/parallel/${slug}.log"
+            echo "::group::ARM64 smoke ${spec}"
+            read -r -a argv <<< "$spec"
+            python3 -B "tools/${argv[0]}" "${argv[@]:1}" >"$log" 2>&1
+            rc=$?
+            tail -c 200000 "$log" || true
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::ARM64 smoke failed (rc=$rc): ${spec}"
+            fi
+            return "$rc"
+          }
+          export -f run_one
+          xargs -d '\n' -P 3 -n 1 bash -c 'run_one "$0"' < /tmp/arm64-smoke-jobs.txt
 
       - name: Host contract for non-privileged payload admission order
         # APPQUIET 是非特权目标：dev 允许 sig bad 后继续，product-locked
@@ -136,12 +159,6 @@ jobs:
         run: |
           python3 -B tools/smoke-nonpriv-signed-app.py --self-test
           python3 -B tools/smoke-nonpriv-signed-app.py
-
-      - name: ARM64 API v1 generated SDK application cold boot
-        run: python3 -B tools/smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
-
-      - name: ARM64 fsmgr termination and continued bsh input
-        run: python3 -B tools/smoke-fsmgr-exit.py --output out/logs/fsmgr-exit
 
       - name: ARM64 boot 冒烟（QEMU virt，32 标记）
         env:
@@ -189,7 +206,6 @@ jobs:
       - name: ARM64 EFI frame feedback and UClamp expiry
         run: |
           python3 -B tools/smoke-frame-link.py --self-test
-          just build-boot
           python3 -B tools/smoke-frame-link.py
 
       - name: 构建 release（链接守卫）
@@ -213,6 +229,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 缓存 Linuxbrew 前缀（QEMU / just）
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /home/linuxbrew/.linuxbrew
+          key: linuxbrew-Linux-v1-qemu-just
+          restore-keys: |
+            linuxbrew-Linux-v1-
 
       - name: 安装 QEMU >= 10 与 just
         run: bash tools/hosted-ci-setup.sh
@@ -404,6 +428,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 缓存 Linuxbrew 前缀（cargo-deny）
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /home/linuxbrew/.linuxbrew
+          key: linuxbrew-Linux-v1-cargo-deny
+          restore-keys: |
+            linuxbrew-Linux-v1-
 
       - name: 安装 cargo-deny
         run: bash tools/hosted-ci-setup.sh --cargo-deny
