@@ -4,4 +4,4 @@
 
 svcmgr 原有命令输出 scratch 窗保持既有预算（HEXYL、版本回执与 ps 输出不收窄）；新增 UserDebug gift 仅使用调用栈上的小型请求/句柄数组，不引入常驻 dump 表。`python3 -B tools/check-svcmgr-budget.py --elf user/cargo-target/aarch64-unknown-none/release/svcmgr --flat kernel/src/userbins/svcmgr.bin` 报告 `.bss_headroom=2048B`（硬门槛 ≥2048B），flat 镜像仍为 `212992B` 上限；`handle_table_enum=NOT_PROVEN(sim)` 已折入既有 NOT_PROVEN scope 行，避免新增输出缓冲。svcmgr host lib `93/93` 通过；runtime-isolation self-test 与 ARM64/QEMU leg 通过。
 
-本轮无新增 syscall，UserDebug gift 仍只在非生产且 `etc/runtime-isolation` 哨兵存在时建立；desktop/reload/warm 路径未接线。 
+本轮无新增 syscall，UserDebug gift 仍只在非生产且 `etc/runtime-isolation` 哨兵存在时建立；desktop/reload/warm 路径未接线。
