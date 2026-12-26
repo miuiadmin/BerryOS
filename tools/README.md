@@ -196,8 +196,9 @@ python3 -B tools/check-desktop-residue.py --self-test
 `berry_sdk::*` 条目与 `user/berry-sdk/src/lib.rs` 根级再导出做双向 100%
 对账（缺席=missing、多出=stale、模块/kind 漂移=红）：此前 L4 门面零台账（171
 项全是 `berry_ui::sdk::*`），而应用真依赖面就是 berry-sdk（mkapp 脚手架
-与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项 `stable`
-（切片 7.3，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布），
+与 SDK 白名单所指）。L4 面两档：无头 core（app/storage）首批 5 项与 time 第二批 4 项 `stable`
+（切片 7.3/7.4，只动源码 API 级——不声称 L0/L1 ABI 冻结、不等同 crates.io 发布；
+time 仅包装既有 berry-libc clock 族，不增加 syscall/wire），
 GUI runtime 与 lifecycle 在账本 `[retention]` 显式保留 experimental；owner=berry-sdk、
 spec 钉 `user/berry-sdk/README.md`——与 berry-ui 面共用账本、各按各的词表执法
 （`sdk_ledger.py --check` 同时校验双面防串面错账）。`--check` 同时跑升档门：
