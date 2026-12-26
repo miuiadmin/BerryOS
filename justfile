@@ -864,6 +864,8 @@ test-host: check-contributor-links
     # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
     python3 -B tools/release_notes.py --self-test
     python3 -B tools/release_notes.py --check-all
+    python3 -B tools/release_assets.py --self-test
+    python3 -B tools/test-release-data-disk.py --self-test
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
@@ -3805,12 +3807,8 @@ verify-product-image product:
 # 先以 imgledger 三件复核盘 ↔ 清单与 (size+17MiB) 几何，再按 smoke-bsh-input 的
 # QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，raw snapshot，USB 盘，-vga none，
 # 串口 stdio）冷启动一次：READY 对话 → echo 随机挑战回显 → exit 7 退场尾 + 执行
-# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v15 + console.log 落
-# out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
-# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
-# 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 8 步与
-# 随机挑战；88 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
-# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v16 + console.log 落
+# 轨迹钉板；两盘前后恒等。第三参数可指定发行束数据盘，只挂可写副本，缺件即失败。
+# 回执 berry.x86-headless-product.v16 + console.log 落
 # out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
 # .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
 # 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 12 步（8 条裸扇区
@@ -3840,7 +3838,7 @@ e2e-x86-headless ovmf_code ovmf_vars:
       print("e2e-x86-headless: PASS", lines)
       PY
 
-smoke-x86-headless-product ovmf_code ovmf_vars:
+smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":
     #!/bin/sh
     set -e
     td="$PWD/cargo-target/x86-headless"
@@ -3858,7 +3856,8 @@ smoke-x86-headless-product ovmf_code ovmf_vars:
         "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
         "$td/x86_64-unknown-linux-musl/release/seq.map" \
         "$td/x86_64-unknown-linux-musl/release/wc.map" \
-        "$td/x86_64-unknown-linux-musl/release/printenv.map"
+        "$td/x86_64-unknown-linux-musl/release/printenv.map" \
+        --data-disk {{quote(data_disk)}}
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build
