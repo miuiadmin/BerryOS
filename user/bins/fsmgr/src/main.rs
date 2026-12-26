@@ -63,13 +63,13 @@ use berry_sys::{
     CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
 };
 use berry_fsproto::{
-    encode_reply_dir, encode_reply_get, encode_reply_list, encode_reply_stat, encode_reply_status,
+    encode_reply_dir, encode_reply_get, encode_reply_stat, encode_reply_status,
     encode_reply_wr, hdr_txid, parse_request, DirPage, Req, DIR_PAGE_MAX, DIR_PAGE_MAX_CNT,
     PATH_DEPTH_MAX, PATH_MAX, ST_BAD, ST_EXISTS, ST_FULL, ST_NOENT, ST_OK, TYPE_DIR,
 };
 use berry_fstree::{ReadDirRes, ReadRes, StatRes, Tree};
 
-use dispatch::{readdir_reply, root_overlay_count};
+use dispatch::{public_reserved, readdir_reply, Root};
 use fat::{Fat, FatStat, FatStatfs, GetRes};
 
 // 链接种子（stdhello/bsh 同款）：rlib/LTO 按需保留——无引用则 berry-libc
@@ -151,7 +151,6 @@ fn rewrite_sandbox_path<'a>(
     Some(&out[..total])
 }
 
-/// 懒建 `/DATA/<APP_ID>` RAM 目录（不触及 FAT，不与用户根路径混用）。
 /// 沙箱面在卷上的保留命名空间：RAM 形 `DATA\0<APP_ID>[\0<rel>]` 映射为
 /// `SBX\0<APP_ID>[\0<rel>]`（首段换名，其余原样）。公面夹具可在卷上种
 /// 同名公面文件（DATA\0<APP_ID>\0<NAME>），私有面若按 RAM 形回落即会
@@ -172,6 +171,7 @@ fn fat_scoped<'a>(scoped: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
     Some(&out[..total])
 }
 
+/// 预建 `/DATA/<APP_ID>` RAM 根。它与卷上对应目录合并，而不遮住卷上子项。
 fn ensure_appdata_dir(tree: &mut Tree, app_id: &[u8]) -> u8 {
     // At the shared directory limit mkdir can return ST_FULL even for an
     // existing directory. Reopening an existing identity needs no new slots.
@@ -473,7 +473,7 @@ fn main() {
             | Req::Mkdir { path }
             | Req::Unlink { path }
             | Req::Readdir { path, .. }
-            | Req::Stat { path } => path == b"SBX" || path.starts_with(b"SBX\0"),
+            | Req::Stat { path } => public_reserved(path),
             Req::List | Req::Statfs | Req::ForkSandbox { .. } => false,
             },
             None => false,
@@ -556,18 +556,9 @@ fn main() {
                 // 目录不是读面（类型冲突，协议头 v2 注）。
                 ReadRes::IsDir => encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap()),
             },
-            Some(Req::List) => {
-                // 名列暂存走独立 scratch（msg 的借用跨整个 match 存活）；
-                // FAT 未影子名续列（LIST_MAX 同帽——影子源 = 根名全表**含
-                // 目录**，overlay 上层遮下层：RAM 目录名同影子 FAT 同名项）。
-                let mut names = [0u8; 256];
-                let n = tree.list_root(&mut names);
-                let n = match fat.as_ref() {
-                    Some(f) => f.append_names(&tree.root_names(), &mut names, n, b' '),
-                    None => n,
-                };
-                encode_reply_list(&mut rep, txid, &names[..n]).unwrap_or_else(|| trap())
-            }
+            Some(req @ (Req::List | Req::Stat { path: b"" })) => Root::Public(fat.as_ref()).reply(
+                &tree, &mut rep, txid, req, DirPage::new(&mut page_names, &mut page_ty),
+            ),
             // v2 五 op（C-0 刀 2 服务面接树 / 刀 3 FAT 子目录读面）：
             // LOOKUP/STAT 的 RAM Miss 回落 FAT——单段 8.3 面（内存镜像）+
             // 多段子目录链（刀 3，盘上子项表）；READDIR 的 RAM Miss 回落 FAT
@@ -628,36 +619,21 @@ fn main() {
                 &mut page_names,
                 &mut page_ty,
             ),
-            Some(Req::Stat { path: name }) => {
-                // 根（空 wire，C-1 刀 5 立法）：(TYPE_DIR, overlay 全景项数)
-                // ——size 口径与子目录 STAT 同义（子项数），项数与 READDIR
-                // 根分页同源同序（RAM 根 + FAT 未影子名 + staging 尾项；
-                // 2026-11-29 分页刀起是真项数，不再是截断 blob 的段数）。
-                // fstree resolve 把空 wire 当名查 → 根恒 Noent，故根语义在
-                // 分派层执法。
-                if name.is_empty() {
-                    encode_reply_stat(&mut rep, txid, TYPE_DIR, root_overlay_count(&tree, fat.as_ref()))
-                        .unwrap_or_else(|| trap())
-                } else {
-                    match tree.stat(name) {
-                        StatRes::Ok(ty, size) => {
-                            encode_reply_stat(&mut rep, txid, ty, size).unwrap_or_else(|| trap())
-                        }
-                        // FAT 回落面：文件 (TYPE_FILE, size) / 目录 (TYPE_DIR, 0)
-                        // （刀 3 起含子目录链；毒化/链断诚实 ST_BAD）。
-                        StatRes::Noent => match fat.as_mut().map(|f| f.stat(name)) {
-                            Some(FatStat::Ok(ty, sz)) => {
-                                encode_reply_stat(&mut rep, txid, ty, sz).unwrap_or_else(|| trap())
-                            }
-                            Some(FatStat::Bad) => {
-                                encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
-                            }
-                            _ => encode_reply_status(&mut rep, txid, berry_fsproto::ST_NOENT)
-                                .unwrap_or_else(|| trap()),
-                        },
-                    }
+            Some(Req::Stat { path: name }) => match tree.stat(name) {
+                StatRes::Ok(ty, size) => {
+                    encode_reply_stat(&mut rep, txid, ty, size).unwrap_or_else(|| trap())
                 }
-            }
+                // 非根 FAT 回落：文件 (TYPE_FILE, size) / 目录 (TYPE_DIR, 0)。
+                StatRes::Noent => match fat.as_mut().map(|f| f.stat(name)) {
+                    Some(FatStat::Ok(ty, sz)) => {
+                        encode_reply_stat(&mut rep, txid, ty, sz).unwrap_or_else(|| trap())
+                    }
+                    Some(FatStat::Bad) => {
+                        encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
+                    }
+                    _ => encode_reply_status(&mut rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
+                },
+            },
             // C-2 刀 2：STATFS——卷级几何/空闲真值（df/statfs 面，无路径
             // 参）。无卷（盘缺席/未挂/init 降级 RAM-only）→ ST_NOENT（fat
             // 族无盘语义同款）；RPC 失败/毒化/畸形计数 → ST_BAD（服务不死
@@ -684,8 +660,8 @@ fn main() {
     }
 }
 
-/// 处理 `$appdata` 沙箱通道的单条请求：全路径强行冠以 `DATA\0<APP_ID>` 且仅操作内存树 `tree`，
-/// 绝不暴露全局根、`/etc/mtab`、FAT 卷或其他应用数据。
+/// 处理 `$appdata` 沙箱通道的单条请求：私有 RAM 根与卷上 SBX 根均由端点限定，
+/// 共享易失的 `tmp` 另走 RAM。根列举不暴露物理前缀、全局根或其他应用数据。
 fn serve_sandbox_msg(
     tree: &mut Tree,
     fat: &mut Option<Fat>,
@@ -817,13 +793,16 @@ fn serve_sandbox_msg(
             }
             None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
         },
-        Some(Req::List) => {
-            let mut names = [0u8; 256];
-            let n = match rewrite_sandbox_path(app_id, b"", &mut path_buf) {
-                Some(scoped) => tree.list_dir(scoped, &mut names),
-                None => 0,
-            };
-            encode_reply_list(rep, txid, &names[..n]).unwrap_or_else(|| trap())
+        // 必须在重写之前识别空路径；派生时已建好的 RAM 根不应挡住 GET 可读的卷上文件。
+        Some(req @ (Req::List | Req::Readdir { path: b"", .. } | Req::Stat { path: b"" })) => {
+            let paths = rewrite_sandbox_path(app_id, b"", &mut path_buf)
+                .and_then(|ram| fat_scoped(ram, &mut fat_buf).map(|volume| (ram, volume)));
+            if let Some((ram, volume)) = paths {
+                let root = Root::Private { ram, volume, fat: fat.as_mut() };
+                root.reply(tree, rep, txid, req, DirPage::new(page_names, page_ty))
+            } else {
+                encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
+            }
         }
         Some(Req::Lookup { path }) => match rewrite_sandbox_path(app_id, path, &mut path_buf) {
             Some(scoped) => {
@@ -902,19 +881,21 @@ fn serve_sandbox_msg(
                                 encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap())
                             }
                         }
-                    } else {
-                        let fscope = fat_scoped(scoped, &mut fat_buf);
+                    } else if let Some(fscope) = fat_scoped(scoped, &mut fat_buf) {
                         readdir_reply(
                             tree,
                             fat,
                             rep,
                             txid,
                             scoped,
-                            fscope.unwrap_or(scoped),
+                            fscope,
                             start as usize,
                             page_names,
                             page_ty,
                         )
+                    } else {
+                        // 私有路径映射失败时，绝不拿 RAM 的 DATA 前缀去查公共卷。
+                        encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
                     }
                 }
                 None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),

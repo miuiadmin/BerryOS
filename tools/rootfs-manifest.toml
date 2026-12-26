@@ -62,10 +62,12 @@ version = 1
 "bin/berry-verify" = "cargo-target/aarch64-unknown-none/release/berry-verify"
 "bin/berryctl" = "cargo-target/aarch64-unknown-linux-musl/release/berryctl"
 "bin/bsh" = "cargo-target/aarch64-unknown-linux-musl/release/bsh"
-# devmgr v1（驱动子系统研究报告 §4.2 交付 1.1 最小先行版）：MMIO 槽枚举
-# + 驱动匹配 + 服务状态报告。svcmgr 拉起链零触碰（cpio_find 点名制不识
-# 即零扰动——v1 由授窗拉起者/后续接线刀消费）；bsh 手跑无 MMIO 窗不适用
-# （窗契约 = vprobe 同款 SpawnSpec::mmio_vmo 授能）。
+# devmgr v2（驱动子系统研究报告 §4.2）：真实板由 bootstrap gift 的只读 runtime
+# DTB VMO 驱动枚举与 ResourcePlan，坏 DTB/MMIO 重叠硬拒；仅显式 qemu-virt
+# 保留编译期 virtio-mmio 槽扫描回退。当前只落观察计划（MMIO/IRQ/SMMU/
+# BridgeCage/slot/缺席政策），grant=OBSERVATION_ONLY；Interrupt/SMMU 原语与
+# svcmgr bootstrap gift wiring 留后续片，svcmgr 拉起链本片不改。
+# bsh 手跑无 MMIO/DTB gift 不适用（窗契约 = vprobe 同款 SpawnSpec::mmio_vmo 授能）。
 "bin/devmgr" = "cargo-target/aarch64-unknown-linux-musl/release/devmgr"
 "bin/dpgx" = "cargo-target/aarch64-unknown-linux-musl/release/dpgx"
 "bin/fail" = "cargo-target/aarch64-unknown-linux-musl/release/fail"
