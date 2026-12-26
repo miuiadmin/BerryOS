@@ -257,6 +257,7 @@ mod tests {
         let mut s = AppReloadSession::new(b"APPDEMO").unwrap();
         let mut req = [0u8; 256];
         let _n = s.prepare(BUI, true, true, &mut req).unwrap();
+        let mut ack = [0u8; 64];
         let an = encode_app_reload_ack(
             &mut ack,
             &AppReloadAck {
