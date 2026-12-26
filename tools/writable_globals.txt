@@ -90,6 +90,9 @@ arch/x86_64/src/main.rs::pml4	boot
 arch/x86_64/src/main.rs::sys_user_rsp	arch
 arch/x86_64/src/main.rs::sysret_main_rsp	boot
 arch/x86_64/src/mini_data.rs::STORE	arch
+arch/x86_64/src/x86_trace.rs::PENDING	telemetry
+arch/x86_64/src/x86_trace.rs::REMAINING	telemetry
+arch/x86_64/src/x86_trace.rs::RING	telemetry
 kernel/src/aspace.rs::ASIDS	page-table
 kernel/src/debug_target.rs::BREAKPOINTS	other
 kernel/src/debug_target.rs::SESSION	other
