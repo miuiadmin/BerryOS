@@ -30,6 +30,7 @@ pub mod lifecycle {
 pub mod ui {
     pub use berry_ui::sdk::*;
 }
+pub mod time;
 
 pub use app::{AppContext, CRT0_ANCHOR};
 #[cfg(feature = "ui")]
@@ -39,6 +40,7 @@ pub use gui::session::{Gui, GuiError, VoteHint};
 #[cfg(feature = "ui")]
 pub use metrics::{SafeInsets, ShellKind, SizeClass, WindowMetrics};
 pub use storage::{FsErr, Storage, StorageErr};
+pub use time::{elapsed_ns, monotonic, uptime_ns, Instant};
 #[cfg(feature = "ui")]
 pub use window::{
     checked_framebuffer_stride_bytes, clamp_rect_to_bounds, framebuffer_stride_bytes, AppWindow,

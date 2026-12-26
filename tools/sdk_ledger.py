@@ -13,7 +13,7 @@ The machine-readable truth is tools/sdk_api.toml. This script:
    spec/stability/since from the per-module table), ledger names the facade no longer
    exports are dropped. Existing entries keep their fields. `--sync` never changes a
    retained entry's stability level, its `[item.evidence]`, or the top-level `[retention]`
-   table (slice 7.3: promotion is an explicit ledger edit gated by
+   table (slices 7.3/7.4: promotion is an explicit ledger edit gated by
    `sdk_facade_ledger.py --promotion-check`).
 
 The facade is the compiled module `user/berry-ui/src/sdk.rs` (2026-12-03: it used to be an
@@ -46,7 +46,7 @@ SDK = ROOT / "user/berry-ui/src/sdk.rs"
 # 但校验全账本：两个前缀各按各的词表/属主执法，防串面错账。
 UI_PREFIX = "berry_ui::sdk::"
 SDK_PREFIX = "berry_sdk::"
-SDK_MODULES = {"app", "gui", "metrics", "storage", "window", "lifecycle"}
+SDK_MODULES = {"app", "gui", "metrics", "storage", "window", "lifecycle", "time"}
 LIFECYCLE_CFG = 'target_env = "musl"'
 # 切片 7.3：L4 面只认两档。stable 的证据/保留 experimental 规则单源在
 # tools/sdk_facade_ledger.py（--check 与 --promotion-check 执法），这里只钉词表。

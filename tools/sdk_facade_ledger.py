@@ -13,8 +13,9 @@ berry-sdk 是应用实际依赖的 L4 门面（mkapp 脚手架/SDK 白名单所�
 此前零台账：171 项账目全部是 `berry_ui::sdk::*`，`berry_sdk::` 前缀计数
 为 0——任一公开名漂移（改名/摘除/新增）无门禁感知。本面钉死它。
 
-稳定性（切片 7.3 起）：L4 面分两档——无头 core（app/storage）首批 5 项升
-`stable`，只动源码 API 级：不声称 L0/L1 ABI 冻结、不等同 crates.io 发布；后续
+稳定性（切片 7.3/7.4 起）：L4 面分两档——无头 core（app/storage）首批 5 项与
+time 第二批 4 项升 `stable`，只动源码 API 级：不声称 L0/L1 ABI 冻结、不等同
+crates.io 发布；后续
 breaking 须 successor + migration 说明并保留 N=3 窗口。GUI runtime
 （gui/metrics/window）与 lifecycle 显式保留 `experimental`（账本 [retention]）。
 `stable` 条目须四件证据齐全：spec + [item.evidence] 的 host_test /
@@ -53,7 +54,7 @@ BERRY_LIBC_LIFECYCLE = ROOT / "user/berry-libc/src/lifecycle.rs"
 SPEC = "user/berry-sdk/README.md"
 
 PREFIX = "berry_sdk::"
-MODULES = {"app", "gui", "metrics", "storage", "window"}
+MODULES = {"app", "gui", "metrics", "storage", "window", "time"}
 LIFECYCLE_MODULE = "lifecycle"
 LIFECYCLE_CFG = 'target_env = "musl"'
 SINCE = "api1"
@@ -61,9 +62,9 @@ EXPERIMENTAL = "experimental"
 STABLE = "stable"
 # L4 面只认两档：frozen/deprecated 不适用（只动源码 API 级，不冻结不废弃）。
 L4_STABILITY = (EXPERIMENTAL, STABLE)
-# 7.3 首批 headless core：无头应用关闭默认特性即可用的模块。其余模块（GUI runtime
+# 7.3/7.4 headless core：无头应用关闭默认特性即可用的模块。其余模块（GUI runtime
 # 与 lifecycle）在账本 [retention].modules 显式保留 experimental，且须与实况恰等。
-HEADLESS_CORE_MODULES = frozenset({"app", "storage"})
+HEADLESS_CORE_MODULES = frozenset({"app", "storage", "time"})
 RETENTION_MODULES = frozenset(MODULES | {LIFECYCLE_MODULE}) - HEADLESS_CORE_MODULES
 # stable 条目的四件证据：spec 之外还须 [item.evidence] 三件齐全。
 EVIDENCE_FIELDS = ("host_test", "target_compile", "qemu_receipt")

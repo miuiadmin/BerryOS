@@ -2639,3 +2639,73 @@ stability = "experimental"
 spec = "user/berry-sdk/README.md"
 cfg = "target_env = \"musl\""
 breaking = []
+
+# 7.4 第二批 headless core：time 只读门面复用 host std::time::Instant 与
+# berry-libc 既有 CLOCK_MONOTONIC 族，不增加 syscall/wire；稳定性仍受四件证据门。
+[[item]]
+id = "berry_sdk::Instant"
+kind = "type"
+module = "time"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "stable"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::instant_elapsed_is_monotonic（user/berry-sdk/src/time.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/fixtures/x86-headless-product/receipt.json：schema=berry.x86-headless-product.v16，clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。"
+
+[[item]]
+id = "berry_sdk::elapsed_ns"
+kind = "fn"
+module = "time"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "stable"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::instant_elapsed_is_monotonic（free elapsed_ns wrapper；user/berry-sdk/src/time.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。"
+
+[[item]]
+id = "berry_sdk::monotonic"
+kind = "fn"
+module = "time"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "stable"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::clock_functions_are_monotonic（free monotonic wrapper；user/berry-sdk/src/time.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。"
+
+[[item]]
+id = "berry_sdk::uptime_ns"
+kind = "fn"
+module = "time"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "stable"
+spec = "user/berry-sdk/README.md"
+breaking = []
+
+[item.evidence]
+host_test = "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：time::tests::clock_functions_are_monotonic（free uptime_ns wrapper；user/berry-sdk/src/time.rs）"
+target_compile = "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+qemu_receipt = "tools/fixtures/x86-headless-product/receipt.json：clock.uptime=[\"up 0s\",\"up 1s\"]、clock.sleep_wall_s=0.99；tools/smoke-x86-headless-product.py 的 uptime→sleep 1→uptime 时钟步。该回执证明既有 berry-libc clock 族，SDK time 仅作纯门面包装。"

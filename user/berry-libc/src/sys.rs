@@ -32,7 +32,8 @@ pub struct Timespec {
 // `CLOCK_MONOTONIC`=0 是内核侧编号（仅作 berry_clock_read 实参）——两轨
 // 勿混（REALTIME=0 与 berry MONOTONIC=0 数值撞位，分诊表按 Linux 值收参）。
 const CLOCK_REALTIME: c_int = 0;
-const CLOCK_MONOTONIC_LINUX: c_int = 1;
+/// Linux/musl clock id consumed by the SDK's monotonic time facade.
+pub const CLOCK_MONOTONIC_LINUX: c_int = 1;
 const CLOCK_MONOTONIC_RAW: c_int = 4;
 const CLOCK_REALTIME_COARSE: c_int = 5;
 const CLOCK_MONOTONIC_COARSE: c_int = 6;
