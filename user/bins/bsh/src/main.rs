@@ -5211,7 +5211,7 @@ fn run_output(
     //；uu 家族文件参数面（cat <f>/grep <f>/df …）自此真可达）。fs 缺席
     // = 裸形态降级（无 fsmgr 不死 shell——零漂移面）。
     let mut gift_buf = [0 as Handle; 2];
-    let gifts = command_gifts(&mut gift_buf, name, args.first().copied());
+    let gifts = command_gifts(&mut gift_buf, name, args);
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     let spec = SpawnSpec {
         name: full.as_bytes(),
@@ -9570,7 +9570,7 @@ fn pipe_capture(
     // 一个 fs 消费段」的结构化落法——gifts 只骑首段，fs 缺席 = 裸形态
     // 降级零漂移）。fail-fast 已过 = 名字全命中，dup 失败不影响 spawn 面。
     let mut gift_buf = [0 as Handle; 2];
-    let gifts = command_gifts(&mut gift_buf, segs[0].name, segs[0].args.first().copied());
+    let gifts = command_gifts(&mut gift_buf, segs[0].name, segs[0].args);
     // pipes[i] = 段 i 与段 i+1 之间的通道对（(写端, 读端)）。
     let mut children: Vec<ChildHandles> = Vec::with_capacity(segs.len());
     for (i, (full, (data_off, data_len))) in found.iter().enumerate() {
@@ -10325,8 +10325,16 @@ fn boot_snapshot() -> Option<String> {
 
 // Only the explicit query gets this one-shot frame, never the rootfs/fs gifts
 // or a writable service endpoint. Do not consult the command's export set.
-fn command_gifts<'a>(buf: &'a mut [Handle; 2], name: &str, sub: Option<&str>) -> Option<&'a [Handle]> {
-    if name == "berryctl" && sub == Some("ready") {
+fn command_gifts<'a>(buf: &'a mut [Handle; 2], name: &str, args: &[&str]) -> Option<&'a [Handle]> {
+    if name == "berryctl" && matches!(args, ["trace", "--syscalls", "--dump", _]) {
+        // Only this exact foreground command may request the one-shot gift.
+        // Some(empty) preserves self_proc on denial, never falls back to FS.
+        let n = args[3].parse::<usize>().unwrap_or(0);
+        let granted = (1..=berry_sys::SYSCALL_TRACE_MAX_CALLS).contains(&n)
+            && berry_sys::berry_syscall_trace_gift(berry_libc::io::self_proc_h(), &mut buf[0]) == 0;
+        return Some(&buf[..usize::from(granted)]);
+    }
+    if name == "berryctl" && args.first() == Some(&"ready") {
         let snapshot = boot_snapshot()?;
         let (tx, rx) = channel_pair_try()?;
         let st = berry_channel_send(tx, snapshot.as_ptr(), snapshot.len(), std::ptr::null(), 0);

@@ -2098,6 +2098,28 @@ pub extern "C" fn berry_cprng_draw(buf: *mut u8, len: usize) -> Status {
     unsafe { sys(nr::CPRNG_DRAW, buf as usize, len, 0, 0, 0, 0) }
 }
 
+pub use berry_telface::syscall_trace::SYSCALL_TRACE_MAX_CALLS;
+use berry_telface::syscall_trace::{SYSCALL_TRACE_ENABLE, SYSCALL_TRACE_GIFT, SYSCALL_TRACE_READ};
+
+/// 0x83 op=12: NULL/0 queries the retained event count. Otherwise copy a
+/// complete v1 receipt, oldest first, returning bytes written (non-consuming).
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_read(auth: Handle, out: *mut u8, len: usize) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_READ as usize, out as usize, len, 0, 0) }
+}
+
+/// 0x83 op=13: a privileged launcher can issue one transfer-only debug Event per armed boot.
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_gift(auth: Handle, out: *mut Handle) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_GIFT as usize, out as usize, 0, 0, 0) }
+}
+
+/// 0x83 op=14: consume the Event, tracing only this thread for `calls` returning SVCs.
+#[no_mangle]
+pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: usize) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
+}
+
 // —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试
 //    只用 core）。跑法 `cargo test --manifest-path user/berry-sys/Cargo.toml
 //    --target <宿主三元组>`——须显式 host target（仓内 `.cargo/config.toml`

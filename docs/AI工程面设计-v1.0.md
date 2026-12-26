@@ -54,7 +54,7 @@ AI 最怕的是过时文档——我们的答案是**文档即生成物**：
 
 - **确定性标记**：smoke 的整条纪律谱系（「标记不得建立在竞速上」/ 状态谓词 / 回声歧义消除 / 金丝雀三验）就是给机器阅卷立的规——40 标记四跑全绿 = 可机判的对错。
 - **崩溃报告**：异常 dump（寄存器 / EC / FAR / SP）+ 遥测环已是机器可读雏形；hexyl 栈溢出破案（下行栈静默扎进映像 RW 页腐化 .bss，死状 casa UNDEFINED 与死因南辕北辙；修法加保护页后栈穿才成干净 D-abort，dump SP/FAR 直指映像上方保护页）就是 AI 读 dump 能干的活的人肉预演——当时 dump 不直指死因、需跨步推理，恰是「AI 读 dump 破案」的有力例证。欠结构化格式（优化议程 2.2 杀手锏）。
-- **syscall 踪迹**：`berry-telface` 已落 add-only `syscall_trace` codec（固定 96B record、bounded receipt、seq/dropped/seq_gap、redacted hash 与 fail-closed verifier），宿主 `berryctl trace --syscalls --json RECEIPT` 解析 `berry.syscall-trace.v1`；`trace=off` 产零事件。内核 producer/ring 与 QEMU `-icount` 腿仍是后续件，不把本片 host 证据写成客机常驻能力。
+- **syscall 踪迹**：UserDebug/Eng + 显式 debug-gift 才注册内核派发钩子；`berryctl trace --syscalls --dump N` 消费 bsh 转交的一次性 Event，记录本线程 N 次探针调用。BSS 独立 64 槽环只取调用号/类、不透明任务与进程键、白名单标量和返回/计时，地址槽固定脱敏、不取用户缓冲；满环覆盖，显式 `dropped`/`seq_gap`。`0x83` op=12 只读导出 `berry.syscall-trace.v1`，宿主 `berry syscall-trace --json RECEIPT` 复用 `berryctl` / `berry-telface` 全帧验证器；生产靴无入口。
 - **崩溃报告（receipt v1 已落，host-only）**：`berry crash-receipt --json` 将现有 x86 `EXC dump`、AArch64 `=== EXCEPTION`/exnsite、CBOX.LOG 与 104B DSTP 适配为单行 `berry.crash-receipt.v1`；寄存器、EC/vector、FAR/CR2、SP、原始 SHA-256、提交号与架构均在统一字段。CBOX 每条记录独立出件（不聚成一个 crash），DSTP 保持 `debug-stop` kind；AArch64 mapping 仅记在场 exnsite 快照且 `complete=false`，x86/缺席为 `NOT_COLLECTED`，缺少 ELF 时 `symbols.status=NOT_PROVEN`。这把 hexyl 栈溢出破案的人肉预演变为可离线复核输入，仍不声称完整页表走查或符号化。
 - **断点与单步（RSP 调试靶 v1，2026-12-26 QEMU TCG 实证）**：内核 `debug_target.rs` 仅在 fw_cfg `opt/berry/debug-gift`（恰 1 字节 `1`）与 `opt/berry/build-type`∈{eng,userdebug} 双门下注册 EL0 调试异常回调并装配一个调试靶用户任务（入口 attach BRK，内核公布选定的断点地址）；production（无 gift）零入口、零 `DEBUG` 标记。v1 = 软件 BRK（`BRK #0xF000`，经靶自己的 code VMO 直映射落字）+ 单步（PSTATE.SS，`MDSCR_EL1.SS` 跨步前按需开、步到即关，跨步期间帧屏蔽 IRQ 封住调度窗口）；只截获调试靶进程自己的帧（TTBR0、ASID 与 code 区三重身份，RSP 线程号 = 靶进程 ASID 并经 `DEBUG target … asid=` 行公布，其他 EL0 任务的同立即数 BRK 仍走原杀链）；停点/继续/单步走 UART0 既有调试通道上的裸 RSP 帧（ktest 的 debug-stub 服务器不变），停止现场只取活 TrapFrame——104B DSTP 不变、`g` 给全 x0..x30/sp/pc/cpsr、人类行 `DEBUG stop pc/sp/x0..x30`，不伪造。唯一客户端 `berry rsp --unix … --breakpoint … --steps N --json`（回执 `berry.rsp-host-session.v1`）；`tools/smoke-rsp-target.py` 四腿：gift+userdebug 全链（命中 pc/sp/寄存器、N 步 pc 单调、移除后继续启动）、gift+user 拒、gift 无 build-type 拒、无 gift 零标记且 BRK 请求被拒。硬件断点/观察点仅 trapface decode，真板与 VMware/VirtualBox 均 `NOT_PROVEN`；调试靶未钉核、UART0 无 TX 锁（SMP 下他核日志可插入帧内，仅 `-smp 1` 实证），坏校验和/断连恢复只在 host 状态机层实证；调试寄存器被 EL2 陷阱的 hypervisor 上 gift 靴会被拒门。
 - **syscall 踪迹**：sys-tag 过滤踪迹（A-2 排障三轮实绩，一次性仪表未入库）≈ strace 等价物思路，常驻面化随可观测性 v2 trace 服务（`可观测性设计-v1.3.md` 已排期全类别含 syscall + 过滤谓词——雏形的自然归宿）。
@@ -117,7 +117,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 时点 | 内容 | 验收 |
 |---|---|---|
 | v1（历史基线） | SDK 与确定性考场资产盘点；一次性踪迹仪表未留存 | 当前语义夹具与可机验入口见 §6.1 |
-| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall trace codec/receipt/parser（已落；kernel ring 挂可观测性 v2） | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --self-test`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；codec 验收 `cargo test -p berry-telface`、`test-syscall-trace.py --self-test`、`berryctl` host parser；靶表守卫挂 `just test-host`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出；kernel ring/traced/QEMU 仍是后续件；**本文不新立 G0–G5 smoke 标记** |
+| v2 | 底座件五件：devmgr 未认领池导出面（随 `DEVMGR ok`）、靶面覆盖表 + `--check`（已落地，见 §4）、**dump 结构化（`berry.crash-receipt.v1` 已落 host-only）**、移植模板（议程 2.1）、syscall trace codec/receipt/parser 与内核环 | receipt 走 `cargo test --test crash_receipt` + `tools/test-crash-receipt.py --self-test`；AArch64 mapping 只记在场 exnsite、x86/缺席 `NOT_COLLECTED`、缺 ELF `NOT_PROVEN`；codec 验收 `cargo test -p berry-telface`、`test-syscall-trace.py --self-test`、`berryctl` host parser；靶表守卫挂 `just test-host`；移植模板挂议程 2.1 原行验收，导出面随 `DEVMGR ok` 顺带产出；内核环走 `tools/smoke-syscall-trace.py`（QEMU `-icount`）；**本文不新立 G0–G5 smoke 标记** |
 | v3+ | 工位应用本体（驱动工坊 / 移植工位）——**实验轨道，不进承诺**（落形前置另含最小 TCP/IP 栈或宿主中转 / 本地模型形态，见 §3 出网对账） | kill criteria：确定性考场反复不过且无人进料补强 → 工位永久停「辅助位」（人可用 AI，验收照旧），不立项系统集成 |
 
 ### 6.1 可组合的 AI 测试流程
@@ -149,7 +149,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 - `应用模型设计-v1.0.md` §8：运行时 Agent 面（对偶）；零特权纪律共用。
 - `优化议程-v1.0.md`：②③ 的 AI 消费者面（2.1 / 2.2 / 3.1 / 3.2 显式化），不新开主线。
 - `测试策略-v1.0.md`：确定性考场纪律的出处（AI 测试友好化的产品面）。
-- `可观测性设计-v1.3.md`：砖④ 的 syscall trace host codec/receipt/parser 已落（`berry.syscall-trace.v1`、独立于调度 ring）；kernel bounded ring、traced 落盘与过滤谓词服务仍归 v2 trace 窗口；§2.3 遥测环 / dump 本就是其资产域。
+- `可观测性设计-v1.3.md`：砖④ 的 syscall trace 内核环与 host codec/receipt/parser 已落（`berry.syscall-trace.v1`、独立于调度 ring）；traced 落盘与过滤谓词服务仍归 v2 trace 窗口；§2.3 遥测环 / dump 本就是其资产域。
 - `兼容子系统设计-v1.0.md`：T1 原生重编译的规模化形态 ≈ 移植工位的服务化（远期互指，互不依赖）。
 
 ## GUI 冒烟：已呈现帧的语义回执

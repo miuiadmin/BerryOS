@@ -17,6 +17,12 @@ pub const SYSCALL_TRACE_RECORD_SIZE: usize = 96;
 /// Default bounded ring capacity.  Generic test rings may use a smaller
 /// capacity; the receipt still carries the capacity it was produced with.
 pub const SYSCALL_TRACE_CAPACITY: usize = 64;
+/// Independent 0x83 operations. A grant arms only its consumer's own thread.
+pub const SYSCALL_TRACE_READ: u64 = 12;
+pub const SYSCALL_TRACE_GIFT: u64 = 13;
+pub const SYSCALL_TRACE_ENABLE: u64 = 14;
+/// Bound the lifetime of a grant even if its owner never asks for a dump.
+pub const SYSCALL_TRACE_MAX_CALLS: usize = 4096;
 /// The only v1 predicate.  Future predicates must use a new schema version.
 pub const SYSCALL_TRACE_PREDICATE_ALL: u64 = 0x4a6f_6e5f_616c_6c31;
 
@@ -380,7 +386,8 @@ impl<const CAP: usize> SyscallTraceRing<CAP> {
         self.push(record)
     }
 
-    fn at(&self, index: usize) -> Option<SyscallTraceRecordV1> {
+    /// Oldest first, in the same order as the wire receipt.
+    pub fn at(&self, index: usize) -> Option<SyscallTraceRecordV1> {
         if index >= self.len || CAP == 0 {
             return None;
         }
@@ -399,9 +406,9 @@ impl<const CAP: usize> SyscallTraceRing<CAP> {
         SYSCALL_TRACE_RECEIPT_HDR + CAP * SYSCALL_TRACE_RECORD_SIZE
     }
 
-    /// Encode the complete receipt into the caller's buffer.  The returned
-    /// length is exact; bytes after it are never touched.
-    pub fn encode_receipt(&self, out: &mut [u8]) -> Result<usize, SyscallTraceDecodeError> {
+    /// Encode only the header, returning the size of the complete receipt.
+    /// Kernel copy-out can then stream `at(i)` without a second ring-sized buffer.
+    pub fn encode_header(&self, out: &mut [u8]) -> Result<usize, SyscallTraceDecodeError> {
         let count = if self.enabled { self.len } else { 0 };
         let required = SYSCALL_TRACE_RECEIPT_HDR
             .checked_add(
@@ -410,7 +417,7 @@ impl<const CAP: usize> SyscallTraceRing<CAP> {
                     .ok_or(SyscallTraceDecodeError::BadLength)?,
             )
             .ok_or(SyscallTraceDecodeError::BadLength)?;
-        if out.len() < required || CAP == 0 || CAP > u16::MAX as usize {
+        if out.len() < SYSCALL_TRACE_RECEIPT_HDR || CAP == 0 || CAP > u16::MAX as usize {
             return Err(SyscallTraceDecodeError::BadLength);
         }
         let first_seq = if count == 0 {
@@ -440,8 +447,20 @@ impl<const CAP: usize> SyscallTraceRing<CAP> {
             flags,
         };
         receipt_header_write(&header, out);
+        Ok(required)
+    }
+
+    /// Encode the complete receipt into the caller's buffer.  The returned
+    /// length is exact; bytes after it are never touched.
+    pub fn encode_receipt(&self, out: &mut [u8]) -> Result<usize, SyscallTraceDecodeError> {
+        let mut header = [0; SYSCALL_TRACE_RECEIPT_HDR];
+        let required = self.encode_header(&mut header)?;
+        if out.len() < required {
+            return Err(SyscallTraceDecodeError::BadLength);
+        }
+        out[..SYSCALL_TRACE_RECEIPT_HDR].copy_from_slice(&header);
         let mut cur = SYSCALL_TRACE_RECEIPT_HDR;
-        for i in 0..count {
+        for i in 0..self.events() {
             let record = self.at(i).ok_or(SyscallTraceDecodeError::BadRecord)?;
             syscall_trace_record_write(&record, &mut out[cur..cur + SYSCALL_TRACE_RECORD_SIZE]);
             cur += SYSCALL_TRACE_RECORD_SIZE;
