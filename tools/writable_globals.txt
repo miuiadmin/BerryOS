@@ -7,6 +7,7 @@ arch/aarch64/src/fwcfg.rs::RAMFB_CFG	arch
 arch/aarch64/src/kern_lock.rs::PREEMPT_ENVELOPE	scheduler
 arch/aarch64/src/kern_lock.rs::SVC_WINDOW	scheduler
 arch/aarch64/src/lib.rs::CBOX_HOOK	arch
+arch/aarch64/src/lib.rs::DEBUG_TRAP	arch
 arch/aarch64/src/lib.rs::DEMAND_FAULT_PROBE	arch
 arch/aarch64/src/lib.rs::DEMAND_FAULT_PROBE_EL0	arch
 arch/aarch64/src/lib.rs::FAULT_SITE_PROBE	arch
@@ -89,6 +90,8 @@ arch/x86_64/src/main.rs::sys_user_rsp	arch
 arch/x86_64/src/main.rs::sysret_main_rsp	boot
 arch/x86_64/src/mini_data.rs::STORE	arch
 kernel/src/aspace.rs::ASIDS	page-table
+kernel/src/debug_target.rs::BREAKPOINTS	other
+kernel/src/debug_target.rs::SESSION	other
 kernel/src/dpg.rs::SUPPLY_BUF	other
 kernel/src/handle.rs::ORPHANS	other
 kernel/src/handle.rs::ORPHAN_CHAIN	other

@@ -123,6 +123,31 @@ pub struct InputArgs {
     pub json: bool,
 }
 
+/// Arguments for the host-side RSP session command.
+///
+/// The endpoint is deliberately represented as a string at the command
+/// boundary. `rsp` owns the small URI parser so the same session code can be
+/// exercised by TCP, Unix sockets, serial placeholders, and its in-memory
+/// self-test without leaking transport details into the CLI parser.
+pub struct RspArgs {
+    pub endpoint: Option<String>,
+    pub unix: Option<PathBuf>,
+    pub tcp: Option<String>,
+    pub serial: Option<PathBuf>,
+    pub self_test: bool,
+    pub breakpoint: Option<u64>,
+    pub steps: usize,
+    pub expect_pc: Option<u64>,
+    pub timeout: Duration,
+    pub stop_cue: String,
+    pub json: bool,
+}
+
+/// Run a host RSP session or its no-QEMU self-test.
+pub fn rsp(args: RspArgs) -> Result<()> {
+    crate::rsp::run(args)
+}
+
 pub fn version(as_json: bool) {
     if as_json {
         println!("{}", json!({"v":1,"t":"version","version":env!("CARGO_PKG_VERSION")}));
