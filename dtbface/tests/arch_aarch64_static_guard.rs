@@ -1,5 +1,8 @@
 //! Stage 1 guard: architecture code must not grow SDM660/marketing-model
 //! physical constants.  Runtime bases belong to the DTB/SoC layers.
+//!
+//! Host-run from the pure-FDT crate (berry-hal-aarch64 itself cannot build on
+//! the host: boot asm / linker script are target-only), wired via test-host.
 
 #[test]
 fn aarch64_sources_have_no_sdm660_addresses() {
@@ -14,13 +17,13 @@ fn aarch64_sources_have_no_sdm660_addresses() {
         "R11s",
     ];
     let sources = [
-        include_str!("../src/boot.rs"),
-        include_str!("../src/gic.rs"),
-        include_str!("../src/lib.rs"),
-        include_str!("../src/mmu.rs"),
-        include_str!("../src/timer.rs"),
-        include_str!("../src/uart.rs"),
-        include_str!("../src/early_fdt.rs"),
+        include_str!("../../arch/aarch64/src/boot.rs"),
+        include_str!("../../arch/aarch64/src/gic.rs"),
+        include_str!("../../arch/aarch64/src/lib.rs"),
+        include_str!("../../arch/aarch64/src/mmu.rs"),
+        include_str!("../../arch/aarch64/src/timer.rs"),
+        include_str!("../../arch/aarch64/src/uart.rs"),
+        include_str!("../../arch/aarch64/src/early_fdt.rs"),
     ];
     for source in sources {
         for needle in FORBIDDEN {
