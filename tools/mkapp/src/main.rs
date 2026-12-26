@@ -24,7 +24,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(code as u8);
             }
             None => {
-                eprintln!("mkapp: 用法：mkapp --json <out.bap> <app-dir> | mkapp --json --check <bap> | mkapp --json --new <dir> --id <ID>（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
+                eprintln!("mkapp: 用法：mkapp --json <out.bap> <app-dir> | mkapp --json --check <bap> | mkapp --json --new <dir> --id <ID> [--gui]（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
                 return ExitCode::from(2);
             }
         }
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         }
         // Python selftest = 纯门禁自检面（零依赖纪律不破——签名面不进
         // selftest）；Rust bin 无 selftest，指回 oracle。
-        eprintln!("mkapp: 用法：mkapp <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（--selftest 走 python3 tools/mkapp.py——CLI oracle 面保留）");
+        eprintln!("mkapp: 用法：mkapp <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> [--gui] | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（--selftest 走 python3 tools/mkapp.py——CLI oracle 面保留）");
         return ExitCode::from(2);
     }
     // --check 恰一参（Python `args == ["--check", x]` 同判）
@@ -90,14 +90,26 @@ fn main() -> ExitCode {
             Err(e) => emit_reject(&e),
         };
     }
-    // --new 恰四参形（Python `len(args)==4 and args[0]=="--new" and
-    // args[2]=="--id"` 同判）。
+    // --new 恰四参形，或带尾部 --gui 的五参形（与 Python 同判）。
+    if args.len() == 5 && args[0] == "--new" && args[2] == "--id" && args[4] == "--gui" {
+        if sign_key.is_some() || verify_key.is_some() {
+            eprintln!("mkapp: --new 不收签名面旗标");
+            return ExitCode::from(2);
+        }
+        return match mkapp::new::do_new(&args[1], &args[3], true) {
+            Ok(sum) => {
+                println!("{}", sum.line());
+                ExitCode::from(0)
+            }
+            Err(e) => emit_reject(&e),
+        };
+    }
     if args.len() == 4 && args[0] == "--new" && args[2] == "--id" {
         if sign_key.is_some() || verify_key.is_some() {
             eprintln!("mkapp: --new 不收签名面旗标");
             return ExitCode::from(2);
         }
-        return match mkapp::new::do_new(&args[1], &args[3]) {
+        return match mkapp::new::do_new(&args[1], &args[3], false) {
             Ok(sum) => {
                 println!("{}", sum.line());
                 ExitCode::from(0)
@@ -130,7 +142,7 @@ fn main() -> ExitCode {
             Err(e) => emit_reject(&e),
         };
     }
-    eprintln!("mkapp: 用法：mkapp <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
+    eprintln!("mkapp: 用法：mkapp <out.bap> <app-dir> | mkapp --check <bap> | mkapp --new <dir> --id <ID> [--gui] | mkapp --sign-key <sk> <out.bap> <app-dir> | mkapp --verify-key <pk> --check <bap>（其余形态走 python3 tools/mkapp.py——CLI oracle 面保留）");
     ExitCode::from(2)
 }
 
