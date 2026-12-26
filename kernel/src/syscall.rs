@@ -4560,6 +4560,10 @@ const _: () = assert!(core::mem::size_of::<RuntimePressureAbi>() == 16);
 /// 装载因子 ≤50% 上界）。policy 侧 build 时自会截尾，但那是**内核侧写者的宽容
 /// 面**——用户态超限在此提前诚实拒收（-E2BIG），不做静默截断。
 pub(crate) const POLICY_TBL_MAX: usize = 128;
+/// Add-only policy-bind read operations.  Existing op=10 remains frozen;
+/// CAPS_READ is a new op=11 and never renumbers old operations.
+pub(crate) const POLICY_OP_TIER_RECEIPT: u64 = 10;
+pub(crate) const POLICY_OP_CAPS_READ: u64 = 11;
 
 /// 空条目（`entries` 栈数组 const 初始化基底）。
 const PE_ZERO: berry_sched::policy::Entry = berry_sched::policy::Entry {
@@ -4678,7 +4682,12 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
             .as_process()
             .map_or(false, |p| p.can_grant_policy)
     };
-    if !allowed {
+    // Read-only capability/receipt surfaces need the caller's Process MANAGE
+    // handle for object scoping, but do not require the policy-grant bit: an
+    // ordinary shell operator may inspect the immutable boot snapshot without
+    // gaining any policy mutation authority.  Existing mutating operations
+    // retain the can_grant_policy gate.
+    if !allowed && op != POLICY_OP_TIER_RECEIPT && op != POLICY_OP_CAPS_READ {
         return ERR_ACCESS_DENIED as i64;
     }
     if rsv != 0 {
@@ -4690,11 +4699,13 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
     // Wave 2CG/2CH：op=7（IntentProfile 表换装）与 op=8（运行期压力
     // 换装）**不吃 AI advisor 门**——前者是平台档位面、后者是设备情况
     // 面（热/电/唤醒洪泛），都不是 AI 策略注入；资格仍由上方 auth
-    // MANAGE 门把守。Wave 2CL：op=10（TIER_RECEIPT 六端回执读回）
-    // 同 op=2 只读面，不受门。
+    // MANAGE 门把守。Wave 2CL：op=10（TIER_RECEIPT 六端回执读回）与
+    // Slice 2.1 op=11（CAPS_READ 原始 28B 快照）均为只读面，不受门。
     // `tier_init` 前静态门恒 `true`（ktest 纯函数面零漂移）；`sched::init`
     // 后按平台 CPU 分级落位。
-    if op != 2 && op != 7 && op != 8 && op != 10 && !berry_sched::tier::ai_advisor_enabled() {
+    if op != 2 && op != 7 && op != 8 && op != 10 && op != 11
+        && !berry_sched::tier::ai_advisor_enabled()
+    {
         return ERR_ACCESS_DENIED as i64;
     }
     let el1 = caller_is_el1(tf);
@@ -4831,7 +4842,7 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
         // 资格仍由上方 auth MANAGE 门把守（同 op=2 STATUS 纪律——
         // 持 Process MANAGE 权的监控/服务面读回，对象不消费）。
         // copy 失败 → -EFAULT 透传。
-        10 => {
+        POLICY_OP_TIER_RECEIPT => {
             if p2 != 0 || p3 != 0 {
                 return ERR_INVALID_ARG as i64;
             }
@@ -4842,6 +4853,25 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
                 core::slice::from_raw_parts(
                     &receipt as *const berry_sched::TierReceipt as *const u8,
                     core::mem::size_of::<berry_sched::TierReceipt>(),
+                )
+            };
+            if let Err(e) = copy_to_user(el1, p1, raw) {
+                return e as i64;
+            }
+            0
+        }
+        // op=11（CAPS_READ，Slice 2.1）：p1 = `*HardwareCaps`（28B）出参，
+        // p2/p3 保留 0。只读返回 collector 在 sched 中冻结的完整快照；不
+        // 重探测、不读 BoardDesc、不改变任何策略状态。
+        POLICY_OP_CAPS_READ => {
+            if p2 != 0 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let caps = berry_sched::tier::hardware_caps();
+            let raw = unsafe {
+                core::slice::from_raw_parts(
+                    &caps as *const berry_sched::HardwareCaps as *const u8,
+                    core::mem::size_of::<berry_sched::HardwareCaps>(),
                 )
             };
             if let Err(e) = copy_to_user(el1, p1, raw) {

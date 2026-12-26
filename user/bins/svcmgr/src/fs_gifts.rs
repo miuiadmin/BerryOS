@@ -9,11 +9,11 @@ trait Ops {
     fn commit(&mut self, h: Handle, offset: u64, size: u64) -> Status;
     fn duplicate(&mut self, h: Handle, rights: Rights, out: &mut Handle) -> Status;
     fn close(&mut self, h: Handle) -> Status;
-    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<Handle>;
+    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<(Handle, u32)>;
 }
 
 struct Kernel<F>(F);
-impl<F: FnMut(Handle, &[u8]) -> Option<Handle>> Ops for Kernel<F> {
+impl<F: FnMut(Handle, &[u8]) -> Option<(Handle, u32)>> Ops for Kernel<F> {
     fn create(&mut self, size: u64, options: u32, out: &mut Handle) -> Status {
         berry_sys::berry_vmo_create(size, options, out)
     }
@@ -26,19 +26,19 @@ impl<F: FnMut(Handle, &[u8]) -> Option<Handle>> Ops for Kernel<F> {
     fn close(&mut self, h: Handle) -> Status {
         berry_sys::berry_handle_close(h)
     }
-    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<Handle> {
+    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<(Handle, u32)> {
         (self.0)(fs, id)
     }
 }
 
-type Gifts = Result<Option<[Handle; 2]>, &'static [u8]>;
+pub type Gifts = Result<Option<([Handle; 2], u32)>, &'static [u8]>;
 
 pub fn prepare(
     grant: FsGrant,
     rootfs: Handle,
     fs: Handle,
     id: &[u8],
-    fork: impl FnMut(Handle, &[u8]) -> Option<Handle>,
+    fork: impl FnMut(Handle, &[u8]) -> Option<(Handle, u32)>,
 ) -> Gifts {
     assemble(&mut Kernel(fork), grant, rootfs, fs, id)
 }
@@ -64,8 +64,11 @@ fn assemble(ops: &mut impl Ops, grant: FsGrant, rootfs: Handle, fs: Handle, id: 
                 && vmo != 0;
             let closed = source != 0 && ops.close(source) == 0;
             if ready && closed {
-                if let Some(h) = ops.fork(fs, id).filter(|&h| h != 0) {
-                    return Ok(Some([vmo, h]));
+                if let Some((h, fork_txid)) = ops
+                    .fork(fs, id)
+                    .filter(|&(h, fork_txid)| h != 0 && fork_txid != 0)
+                {
+                    return Ok(Some(([vmo, h], fork_txid)));
                 }
             }
             b"fs sb"
@@ -78,7 +81,7 @@ fn assemble(ops: &mut impl Ops, grant: FsGrant, rootfs: Handle, fs: Handle, id: 
                 && ops.duplicate(fs, rights, &mut endpoint) == 0
                 && endpoint != 0
             {
-                return Ok(Some([vmo, endpoint]));
+                return Ok(Some(([vmo, endpoint], 0)));
             }
             b"fs dup"
         }

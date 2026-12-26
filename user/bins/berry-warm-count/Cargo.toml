@@ -1,0 +1,21 @@
+[package]
+name = "berry-warm-count"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Opt-in static counter and restart client for the isolated warm restart smoke"
+
+[workspace]
+
+[dependencies]
+berry-libc = { path = "../../berry-libc" }
+berry-lifecycle = { path = "../../berry-lifecycle" }
+berry-svcctl = { path = "../../berry-svcctl" }
+berry-sys = { path = "../../berry-sys" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

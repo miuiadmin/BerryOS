@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """smoke-x86-headless-product.py —— x86_64 server-headless 产品盘 OVMF 串口 bsh> boot-smoke。
 
-证据腿定位（2026-12-24/25，方向 12）：`just image-product x86-headless` 产出的 GPT/FAT32 raw
+证据腿定位（2026-12-26，方向 12.4）：`just image-product x86-headless` 产出的 GPT/FAT32 raw
 产品盘（/EFI/BOOT/BOOTX64.EFI + /KERNEL.ELF + /ROOTFS.CPI，ROOTFS.CPI = .berryver + bin/bsh
-+ 清单命令 bin/true|false|sysinfo|seq（user/bins/xcoreutils）+ etc/x86-exec.manifest）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
-raw snapshot，USB 盘，-vga none，串口 stdio）冷启动一次：
++ 清单命令 bin/true|false|sysinfo|seq|wc|printenv）在 QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，
+raw snapshot，USB 盘，-vga none，串口 stdio）冷启动一次；旁挂 image-product 同批产出的 FAT16 数据盘
+（LBA0..15 裸扇区前缀 + LBA16 FAT16 卷）并在退出后做主机文件字节回读：
 
   READY 对话 → `uname`（内建：`BerryOS x86_64 <semver>`，须与盘内 .berryver 同源）→
   `sysinfo`（清单命令，第二用户窗：os/machine/board/form 四行，身份编译期烘焙）→
@@ -50,8 +51,9 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files, image_mismatches  # noqa: E402
 from mkapp import _cpio_entries_typed  # noqa: E402
+import mkfat  # noqa: E402
 
-SCHEMA = "berry.x86-headless-product.v15"
+SCHEMA = "berry.x86-headless-product.v16"
 LOG, RECORD = "console.log", "receipt.json"
 TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage "
             "snapshot=on virtio-blk-pci(data, writable, modern-only) -vga none -serial stdio "
@@ -89,12 +91,17 @@ BERRYVER_RE = rb"((?:[0-9a-f]{7,40}(?:-dirty)?|nogit)\|level [0-9]+\|v[0-9A-Za-z
 MANIFEST_RE = rb"cat etc/x86-exec\.manifest\n((?:(?:true|false|sysinfo|seq|wc|printenv) [0-9]+ (?:[0-9a-f]+ ){3}[0-9a-f]+\n){6})"
 CAT_NOT_FOUND = b"bsh: cat: nosuch: not found\n"
 LS_NOT_FOUND = b"bsh: ls: nosuch: not found\n"
-# 数据盘（内核 bsh-blk：virtio-blk 1.0 modern 单扇区 BLK_INFO/BLK_RW）：第二张可写 raw 盘，
-# 1 MiB = 2048 扇区；宿主预置 LBA 0 = HOSTPATTERN0001\n，会话里 blkwr 写 LBA 7 = BERRYBLK1，
-# QEMU 退出后宿主读盘核对：全盘字节 = 预置 ⊕ 写入（逐字节可离线复算）。
-DATA_SECTORS, DATA_WRITE_LBA = 2048, 7
-DATA_PATTERN, DATA_TEXT = b"HOSTPATTERN0001\n", b"BERRYBLK1"
+# 数据盘（内核 bsh-blk：virtio-blk 1.0 modern 单扇区 BLK_INFO/BLK_RW）：第二张可写盘
+# 保留 LBA 0..15 的 #380 裸扇区前缀，FAT16 卷从 LBA 16 开始；mkfat 还在
+# 根目录种 HOSTPAT.TXT。原始 blkrd/blkwr 对话保持，追加 fatls/fatread/fatwrite
+# 与宿主 FAT16 文件读回证据。
+DATA_SECTORS, DATA_WRITE_LBA = mkfat.DATA_DISK_SECTORS, 7
+DATA_PATTERN, DATA_TEXT = mkfat.DATA_HOST_PATTERN, b"BERRYBLK1"
+FAT_VOLUME_LBA = mkfat.DATA_DISK_HIDDEN
+FAT_SEED_NAME, FAT_SEED_TEXT = "HOSTPAT.TXT", mkfat.DATA_HOST_PATTERN
+FAT_WRITE_NAME, FAT_WRITE_TEXT = "GUEST.TXT", b"BERRYFAT16"
 USAGE_BLK = b"usage: blkinfo | blkrd <lba> | blkwr <lba> <text>\n"
+USAGE_FAT = b"usage: fatls | fatread <8.3> | fatwrite <8.3> <text>\n"
 # RAM 目录档：未知目录 → not found（目录存在 = RAM 目录条目或归档条目前缀）。
 CD_TMP_NOT_FOUND = b"bsh: cd: /tmp: not found\n"
 # RAM 文件（内核 bsh-ramfs：RAMFS_WRITE/READ/LIST/REMOVE，扁平、关机即失、不遮蔽归档）。
@@ -192,18 +199,34 @@ def hexdump_c(data: bytes) -> bytes:
     return out
 
 
+def data_image_seed() -> bytes:
+    """Deterministic mkfat FAT16 image used by image-product and smoke."""
+    return bytes(mkfat.build_data_disk()[0])
+
+
 def data_image_final() -> bytes:
-    """The data disk as the host must find it after the session: the pattern in
-    sector 0, the written text in sector 7, zeros everywhere else."""
-    image = bytearray(DATA_SECTORS * 512)
-    image[:len(DATA_PATTERN)] = DATA_PATTERN
-    at = DATA_WRITE_LBA * 512
-    image[at:at + len(DATA_TEXT)] = DATA_TEXT
+    """The host disk after raw BLK write plus one FAT16 file write."""
+    image = bytearray(data_image_seed())
+    raw = DATA_WRITE_LBA * 512
+    image[raw:raw + 512] = bytes(512)
+    image[raw:raw + len(DATA_TEXT)] = DATA_TEXT
+    # FAT16 geometry is shared with mkfat.build_data_disk: volume @16, FAT x2
+    # @1/17, root @33, data @34, SPC=4.  GUEST.TXT takes cluster 3.
+    volume = FAT_VOLUME_LBA * 512
+    for fat_lba in (1, 17):
+        off = volume + fat_lba * 512 + 3 * 2
+        image[off:off + 2] = (0xFFFF).to_bytes(2, "little")
+    root_entry = mkfat.dir_entry(b"GUEST   TXT", 0x20, 3, len(FAT_WRITE_TEXT))
+    root = volume + 33 * 512 + 2 * 32
+    image[root:root + 32] = root_entry
+    payload = volume + (34 + (3 - 2) * 4) * 512
+    image[payload:payload + 2048] = bytes(2048)
+    image[payload:payload + len(FAT_WRITE_TEXT)] = FAT_WRITE_TEXT
     return bytes(image)
 
 
 def disk_lines() -> bytes:
-    """blkinfo · blkrd 0（预置模式）· blkwr 7 · blkrd 7 · 越界两条 · usage 两条。"""
+    """Raw-sector legs followed by deterministic FAT16 file legs."""
     dump = lambda blob: hexdump_c((blob + bytes(512))[:32])
     return (b"blkinfo\n" + f"vda: {DATA_SECTORS} sectors x 512 B\n".encode() + PROMPT
             + b"blkrd 0\n" + dump(DATA_PATTERN) + PROMPT
@@ -212,7 +235,11 @@ def disk_lines() -> bytes:
             + f"blkrd {DATA_SECTORS}\n".encode() + f"bsh: blkrd: {DATA_SECTORS}: out of range\n".encode() + PROMPT
             + f"blkwr {DATA_SECTORS} x\n".encode() + f"bsh: blkwr: {DATA_SECTORS}: out of range\n".encode() + PROMPT
             + b"blkwr 5 a b\n" + USAGE_BLK + PROMPT
-            + b"blkinfo x\n" + USAGE_BLK + PROMPT)
+            + b"blkinfo x\n" + USAGE_BLK + PROMPT
+            + b"fatls\nHOSTPAT.TXT\n" + PROMPT
+            + b"fatread HOSTPAT.TXT\n" + FAT_SEED_TEXT + PROMPT
+            + b"fatwrite GUEST.TXT BERRYFAT16\n" + PROMPT
+            + b"fatread GUEST.TXT\n" + FAT_WRITE_TEXT + PROMPT)
 
 
 def archive_lines(archive) -> bytes:
@@ -423,7 +450,12 @@ def interact_exec_session(B, vm, out, qmp, identity):
             (f"blkrd {DATA_SECTORS}".encode(), f"blkrd {DATA_SECTORS}\nbsh: blkrd: {DATA_SECTORS}: out of range\n".encode() + PROMPT, None),
             (f"blkwr {DATA_SECTORS} x".encode(), f"blkwr {DATA_SECTORS} x\nbsh: blkwr: {DATA_SECTORS}: out of range\n".encode() + PROMPT, None),
             (b"blkwr 5 a b", b"blkwr 5 a b\n" + USAGE_BLK + PROMPT, None),
-            (b"blkinfo x", b"blkinfo x\n" + USAGE_BLK + PROMPT, None)]
+            (b"blkinfo x", b"blkinfo x\n" + USAGE_BLK + PROMPT, None),
+            # FAT16 file legs over the same single-sector BLK_RW (user-side driver).
+            (b"fatls", b"fatls\nHOSTPAT.TXT\n" + PROMPT, None),
+            (b"fatread HOSTPAT.TXT", b"fatread HOSTPAT.TXT\n" + FAT_SEED_TEXT + PROMPT, None),
+            (b"fatwrite GUEST.TXT BERRYFAT16", b"fatwrite GUEST.TXT BERRYFAT16\n" + PROMPT, None),
+            (b"fatread GUEST.TXT", b"fatread GUEST.TXT\n" + FAT_WRITE_TEXT + PROMPT, None)]
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
@@ -547,7 +579,7 @@ def check_exec_session_path(B, symbols, pcs):
     parent = [pc for pc in first if pc not in spawns and pc not in every and pc != wait and pc not in transfer]
     if (first[:2] != [entry, interactive] or first[-2:] != [line, leave]
             or [pc for pc in parent if pc != line] != [entry, interactive, leave]
-            or parent.count(line) != 88):  # +8: the data-disk builtins (blkinfo/blkrd/blkwr)
+            or parent.count(line) != 92):  # +4: the FAT16 file commands after the 8 raw blk legs
         odd = [pc for pc in parent if pc != line]
         raise ValueError(f"parent bookends or command count drift: lines={parent.count(line)} odd={[hex(pc) for pc in odd[:12]]}")
     # The startup profile (etc/profile.bsh) runs through run_line once before
@@ -716,9 +748,11 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         data = Path(tmp) / "data.img"
-        seeded = bytearray(DATA_SECTORS * 512)
-        seeded[:len(DATA_PATTERN)] = DATA_PATTERN
-        data.write_bytes(seeded)
+        seed_path = image.parents[2] / f"{image.parents[0].name}-data.img"
+        if seed_path.is_file():
+            data.write_bytes(seed_path.read_bytes())
+        else:
+            data.write_bytes(data_image_seed())
         tokens, pcs = B["boot"](Path(tmp), code, variables, image, out / LOG, symbols, False,
                                 drive_guest=drive, data_disk=data,
                                 validate=lambda sym, trace: check_exec_session_path(B, sym, trace))
@@ -746,6 +780,10 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
         "topology": TOPOLOGY, "tokens": tokens, "executed": counts,
         "disk": {"sectors": DATA_SECTORS, "write_lba": DATA_WRITE_LBA, "text": DATA_TEXT.decode("ascii"),
                  "sha256_after": hashlib.sha256(written).hexdigest()},
+        "fat": {"volume_lba": FAT_VOLUME_LBA, "seed_file": FAT_SEED_NAME,
+                "seed_text": FAT_SEED_TEXT.decode("ascii"), "write_file": FAT_WRITE_NAME,
+                "write_text": FAT_WRITE_TEXT.decode("ascii"),
+                "sha256_after": hashlib.sha256(written).hexdigest()},
         "log": hashlib.sha256(B["read_record"](out / LOG)).hexdigest(),
         "evidence": "boot-smoke", "formal_support_level": "L1_ASSEMBLABLE",
         "not_proven": list(NOT_PROVEN),
@@ -792,6 +830,13 @@ def verify(out: Path, commit: str, image: Path | None = None) -> dict:
             or disk["text"] != DATA_TEXT.decode("ascii")
             or disk["sha256_after"] != hashlib.sha256(data_image_final()).hexdigest()):
         raise ValueError("data disk receipt drift")
+    fat = r.get("fat")
+    if (not isinstance(fat, dict) or set(fat) != {"volume_lba", "seed_file", "seed_text", "write_file", "write_text", "sha256_after"}
+            or fat["volume_lba"] != FAT_VOLUME_LBA or fat["seed_file"] != FAT_SEED_NAME
+            or fat["seed_text"] != FAT_SEED_TEXT.decode("ascii") or fat["write_file"] != FAT_WRITE_NAME
+            or fat["write_text"] != FAT_WRITE_TEXT.decode("ascii")
+            or fat["sha256_after"] != hashlib.sha256(data_image_final()).hexdigest()):
+        raise ValueError("FAT16 receipt drift")
     if B["body"](log) != expected_dialogue(B, tokens, identity, clocks, archive):
         raise ValueError("serial dialogue drift")
     if image is not None:

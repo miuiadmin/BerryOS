@@ -5,7 +5,7 @@
   "summary": {
     "syscalls": 73,
     "wire_protos": 7,
-    "wire_ops": 84,
+    "wire_ops": 85,
     "sdk_items": 215,
     "sdk_stable": 111,
     "sdk_experimental": 104,
@@ -651,6 +651,11 @@
           "op": 11,
           "name": "OP_FORK_SANDBOX",
           "stability": "frozen"
+        },
+        {
+          "op": 12,
+          "name": "OP_RELEASE_SANDBOX",
+          "stability": "experimental"
         }
       ]
     },

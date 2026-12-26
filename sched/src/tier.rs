@@ -8,12 +8,8 @@
 //! C-State 提前回本）从同一分级单源落位。
 //!
 //! 语义：
-//! - **静态基线**：`HardwareCaps`（CPU 面：在线核数 + 最快核归一化算力 +
-//!   性能域对称位；其余维度暂取保守零值——`G0None` GPU / `P0MainsServer`
-//!   供电 / 无屏 / 无壳 / 0 MiB RAM / 0 mWh 电池。真机板级描述与
-//!   `berry-power`/`berry-thermal` 的运行期压力注入是后续刀的接线面，
-//!   本刀只立「CPU 分级 → timer slack 两档 + EAS 拓扑门 + AI advisor 门」
-//!   的第一滴水）；
+//! - **静态基线**：`HardwareCaps`（启动期 collector 组装的 28B 全快照；缺席维度
+//!   向下收敛——无屏/GPU 时为 G0/S0/E0；板级 expected metadata 不进入策略分支）；
 //! - **策略投影**：`berry_tierface::derive_policies(profile, nominal)` 的
 //!   `SchedPolicy.timer_slack_utility_us / timer_slack_bg_us`（µs 域）→
 //!   本模块静态存（ns 域）；`SchedPolicy.eas_hetero_enabled` 与
@@ -42,7 +38,7 @@
 use berry_hal_aarch64 as hal;
 use berry_tierface::{HardwareCaps, RuntimePressure, SchedPolicy, TierProfile, TierReceipt};
 use crate::spin::TypedSpinLock;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 /// 平台分级 utility slack（ns；0 = 未 init——消费面回落 iprofile 表值）。
 static TIER_SLACK_UTILITY_NS: AtomicU64 = AtomicU64::new(0);
@@ -50,12 +46,21 @@ static TIER_SLACK_UTILITY_NS: AtomicU64 = AtomicU64::new(0);
 static TIER_SLACK_BACKGROUND_NS: AtomicU64 = AtomicU64::new(0);
 /// 平台分级调度时间片频率（Hz；0 = 未 init——ktest 纯函数面零漂移）。
 static TIER_SLICE_HZ: AtomicU16 = AtomicU16::new(0);
-/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照（CPU 面全原子，供
-/// [`apply_runtime_pressure`] 重算）。
+/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照（全 28B 字段逐项原子化，
+/// 供 [`apply_runtime_pressure`] 重算与 CAPS_READ 只读 ABI）。
 static TIER_CAPS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TIER_CAPS_NR_CPUS: AtomicU16 = AtomicU16::new(0);
 static TIER_CAPS_MAX_CPU_CAPACITY: AtomicU16 = AtomicU16::new(0);
 static TIER_CAPS_IS_SYMMETRIC_DOMAINS: AtomicBool = AtomicBool::new(true);
+static TIER_CAPS_GPU_KIND: AtomicU8 = AtomicU8::new(0);
+static TIER_CAPS_POWER_KIND: AtomicU8 = AtomicU8::new(0);
+static TIER_CAPS_HAS_DISPLAY: AtomicBool = AtomicBool::new(false);
+static TIER_CAPS_SHELL_KIND: AtomicU8 = AtomicU8::new(0);
+static TIER_CAPS_RAM_MIB: AtomicU32 = AtomicU32::new(0);
+static TIER_CAPS_PRIMARY_WIDTH_VP: AtomicU32 = AtomicU32::new(0);
+static TIER_CAPS_BATTERY_ENERGY_MWH: AtomicU32 = AtomicU32::new(0);
+static TIER_CAPS_PANEL_MAX_HZ: AtomicU16 = AtomicU16::new(0);
+static TIER_CAPS_PANEL_FREE_RANGE: AtomicBool = AtomicBool::new(false);
 /// EAS 异构拓扑门（Linux 同律：对称拓扑无能量收益——`place()` 消费）。
 /// 缺省 `true` = 未 init（ktest 纯函数面零漂移）；`init` 后按
 /// `SchedPolicy.eas_hetero_enabled` 落位。
@@ -360,15 +365,22 @@ fn slack_ns_of_policy(p: &SchedPolicy) -> (u64, u64) {
     )
 }
 
-/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照落原子
-///（CPU 面三域——`nr_cpus` / `max_cpu_capacity` / `is_symmetric_domains`；
-/// 其余维度保守零值——见模块头）。此后运行期压力换装不再重复走 HAL/EM
-/// 只读探测（`set_runtime_pressure` 的热路径面）。
+/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照落原子（28B 全字段）；此后
+/// 运行期压力换装不再重复走 HAL/EM 只读探测（`set_runtime_pressure` 的热路径面）。
 #[inline]
 fn record_runtime_caps(caps: &HardwareCaps) {
     TIER_CAPS_NR_CPUS.store(caps.nr_cpus, Ordering::Release);
     TIER_CAPS_MAX_CPU_CAPACITY.store(caps.max_cpu_capacity, Ordering::Release);
     TIER_CAPS_IS_SYMMETRIC_DOMAINS.store(caps.is_symmetric_domains, Ordering::Release);
+    TIER_CAPS_GPU_KIND.store(caps.gpu_kind as u8, Ordering::Release);
+    TIER_CAPS_POWER_KIND.store(caps.power_kind as u8, Ordering::Release);
+    TIER_CAPS_HAS_DISPLAY.store(caps.has_display, Ordering::Release);
+    TIER_CAPS_SHELL_KIND.store(caps.shell_kind, Ordering::Release);
+    TIER_CAPS_RAM_MIB.store(caps.ram_mib, Ordering::Release);
+    TIER_CAPS_PRIMARY_WIDTH_VP.store(caps.primary_width_vp, Ordering::Release);
+    TIER_CAPS_BATTERY_ENERGY_MWH.store(caps.battery_energy_mwh, Ordering::Release);
+    TIER_CAPS_PANEL_MAX_HZ.store(caps.panel_max_hz, Ordering::Release);
+    TIER_CAPS_PANEL_FREE_RANGE.store(caps.panel_free_range, Ordering::Release);
     TIER_CAPS_INITIALIZED.store(true, Ordering::Release);
 }
 
@@ -382,12 +394,50 @@ fn recorded_runtime_caps() -> Option<HardwareCaps> {
     caps.nr_cpus = TIER_CAPS_NR_CPUS.load(Ordering::Acquire);
     caps.max_cpu_capacity = TIER_CAPS_MAX_CPU_CAPACITY.load(Ordering::Acquire);
     caps.is_symmetric_domains = TIER_CAPS_IS_SYMMETRIC_DOMAINS.load(Ordering::Acquire);
+    caps.gpu_kind = match TIER_CAPS_GPU_KIND.load(Ordering::Acquire) {
+        1 => berry_tierface::GpuTier::G1SwRaster,
+        2 => berry_tierface::GpuTier::G2EntryGpu,
+        3 => berry_tierface::GpuTier::G3MidGpu,
+        4 => berry_tierface::GpuTier::G4FlagshipGpu,
+        _ => berry_tierface::GpuTier::G0None,
+    };
+    caps.power_kind = match TIER_CAPS_POWER_KIND.load(Ordering::Acquire) {
+        1 => berry_tierface::PowerTier::P1MicroBattery,
+        2 => berry_tierface::PowerTier::P2MobileBattery,
+        3 => berry_tierface::PowerTier::P3LargeBattery,
+        _ => berry_tierface::PowerTier::P0MainsServer,
+    };
+    caps.has_display = TIER_CAPS_HAS_DISPLAY.load(Ordering::Acquire);
+    caps.shell_kind = TIER_CAPS_SHELL_KIND.load(Ordering::Acquire);
+    caps.ram_mib = TIER_CAPS_RAM_MIB.load(Ordering::Acquire);
+    caps.primary_width_vp = TIER_CAPS_PRIMARY_WIDTH_VP.load(Ordering::Acquire);
+    caps.battery_energy_mwh = TIER_CAPS_BATTERY_ENERGY_MWH.load(Ordering::Acquire);
+    caps.panel_max_hz = TIER_CAPS_PANEL_MAX_HZ.load(Ordering::Acquire);
+    caps.panel_free_range = TIER_CAPS_PANEL_FREE_RANGE.load(Ordering::Acquire);
     Some(caps)
 }
 
-/// 运行期 `HardwareCaps` 快照（CPU 面；其余维度保守零值——见模块头）。
+/// Read the immutable boot collector snapshot for the CAPS_READ ABI.
+/// Before scheduler initialization this returns the conservative zeroed
+/// snapshot, never a partially initialized mix of fields.
+pub fn hardware_caps() -> HardwareCaps {
+    recorded_runtime_caps().unwrap_or_else(HardwareCaps::zeroed)
+}
+
+/// Seed the immutable boot collector snapshot before a scheduler projection.
+/// This is intentionally separate from policy application so early kernel
+/// probes can publish one shared caps value and `init_with_caps` can consume it
+/// without a second hardware read.
+pub fn set_hardware_caps(caps: &HardwareCaps) {
+    record_runtime_caps(caps);
+}
+
+/// 运行期 `HardwareCaps` 快照：未接 collector 时从 HAL/EM 构造 CPU 字段；已接
+/// collector 时保留 GPU/电源/屏幕/RAM 等事实，仅在 SMP 复位时刷新 CPU 拓扑。
 fn hardware_caps_from_runtime() -> HardwareCaps {
-    let mut caps = HardwareCaps::zeroed();
+    // Preserve the collector's non-CPU fields across the post-SMP refresh;
+    // only online CPU topology is re-read from HAL after secondary bring-up.
+    let mut caps = recorded_runtime_caps().unwrap_or_else(HardwareCaps::zeroed);
     let nr = hal::smp::nr_cpus();
     caps.nr_cpus = nr as u16;
     let mut max_cap: u32 = 0;
@@ -407,7 +457,14 @@ fn hardware_caps_from_runtime() -> HardwareCaps {
 /// `SchedPolicy` → 全部静态存（含 `slice_hz`）。
 pub fn init() {
     let caps = hardware_caps_from_runtime();
-    record_runtime_caps(&caps);
+    init_with_caps(&caps);
+}
+
+/// Initialize tierface from a complete boot collector snapshot.  The legacy
+/// [`init`] entry remains for early callers and fills the CPU-only fallback.
+pub fn init_with_caps(caps: &HardwareCaps) {
+    let caps = *caps;
+    set_hardware_caps(&caps);
     let pressure = runtime_pressure();
     let policy = sched_policy_with_pressure(&caps, &pressure);
     apply_policy(&policy);

@@ -14,7 +14,7 @@
       发布后复核：几何（aarch64 legacy MBR = plan size + 16MiB keymeta；x86_64 GPT =
       size + 17MiB，按 plan platform.arch 分流）→ 盘内条目 ↔ 清单
       （imgledger.image_mismatches）→ 以同一 product.toml 重跑 berry_assemble --emit 与
-      cpio_filter 重建期望 INITRD（空参数即原档）→ 清单 ↔ 现场源件。源件已变更
+      --inject-product 重建期望 INITRD（形态戳与合同必备）→ 清单 ↔ 现场源件。源件已变更
       （内核/EFI/hello/rootfs/参数）即判陈旧，不自动重建、不触碰裸 just image 独占的
       out/berryos.img。
 
@@ -182,22 +182,19 @@ def _run(argv: list[str]) -> None:
         raise LedgerError(f"{' '.join(argv[:2])} 退出 {run.returncode}")
 
 
-def derive_initrd(product_toml: Path, rootfs: Path, scratch: Path) -> tuple[Path, bool]:
-    """重建 mkimage 实际吃进的 INITRD：空参数 → 原档；有参数 → 原档 + 注入件。
+def derive_initrd(product_toml: Path, rootfs: Path, scratch: Path, plan: Path) -> tuple[Path, bool]:
+    """重建 mkimage 实际吃进的 INITRD：原档 + 形态戳、探测合同及可选参数。
 
-    返回 (路径, 是否注入)。序列化与编码都走现役单源（berry_assemble --emit、
-    cpio_filter），本工具不自造字节。
+    返回 (路径, 是否注入参数)。与 image-product 共用装配器，不自造字节。
     """
     emit = scratch / "emit"
     _run([sys.executable, "-B", _script("berry_assemble.py"), "--emit",
           str(product_toml), "--out-dir", str(emit)])
     params = emit / PARAMS_ENTRY
-    if not params.is_file():
-        return rootfs, False
     out = scratch / "initrd.cpio"
-    _run([sys.executable, "-B", _script("cpio_filter.py"), str(rootfs), str(out),
-          "--add", f"{PARAMS_ENTRY}={params}"])
-    return out, True
+    _run([sys.executable, "-B", _script("berry_assemble.py"), "--inject-product",
+          str(plan), str(emit), str(rootfs), str(out)])
+    return out, params.is_file()
 
 
 def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | None, kernel: Path,
@@ -271,7 +268,7 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
         return 1
     with tempfile.TemporaryDirectory(prefix="verify-product-image.") as tmp:
         try:
-            initrd, injected = derive_initrd(product_toml, rootfs, Path(tmp))
+            initrd, injected = derive_initrd(product_toml, rootfs, Path(tmp), plan_path)
         except LedgerError as error:
             print(f"verify-product-image: 期望 INITRD 重建失败：{error}")
             return 1
@@ -281,7 +278,7 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
             "/KERNEL.ELF": kernel,
             "/INITRD.BIN": initrd,
         })
-        initrd_desc = f"{rootfs}+{PARAMS_ENTRY}" if injected else str(rootfs)
+        initrd_desc = f"{rootfs}+etc/product-form+etc/product-contract" + (f"+{PARAMS_ENTRY}" if injected else "")
     if bad:
         print(f"verify-product-image: 清单 ↔ 现场源件不符（盘已陈旧，源件变更后请重新 just image-product {product}）")
         for line in bad:

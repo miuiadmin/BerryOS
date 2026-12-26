@@ -1095,7 +1095,7 @@ const H_SIM_RX: Handle = 0x0001_0005;
 const H_SIM_ACK: Handle = 0x0001_0006;
 
 /// cpio 步进窗：头 110B + 名（mkcpio 名 ≤ 56B 绰绰有余，盖不住 = 诚实拒）。
-/// （ELF_WIN/PUMP_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
+/// （ELF_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
 static mut STEP_WIN: [u8; 512] = [0; 512];
 /// hexyl 终验收齐窗：子 stdout 全量（基准 2156B + 版本漂移余量）。
 static mut HEX_WIN: [u8; 4096] = [0; 4096];
@@ -1162,6 +1162,20 @@ static FS_A: AtomicU32 = AtomicU32::new(0);
 
 /// Only this supervisor holds the client. Never a source of application gifts.
 static FS_CONTROL: AtomicU32 = AtomicU32::new(0);
+
+/// Supervisor-local nonzero request sequence for fsmgr sandbox forks/releases.
+/// The value is a routing key only; generation checks use the original fork
+/// request number carried in RELEASE_SANDBOX's body.
+static FS_SANDBOX_TXID: AtomicU32 = AtomicU32::new(0);
+
+fn next_fs_sandbox_txid() -> u32 {
+    let mut txid = FS_SANDBOX_TXID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if txid == 0 {
+        FS_SANDBOX_TXID.store(1, Ordering::Relaxed);
+        txid = 1;
+    }
+    txid
+}
 
 
 /// 监督子柄（裁决四-d）：launcher spawn Ok 留存（`reap` 全链柄集），
@@ -1318,15 +1332,14 @@ static mut APP_CHILDREN: [Option<AppSpawnTail>; APP_SPAWN_LIVE_MAX] =
     [const { None }; APP_SPAWN_LIVE_MAX];
 
 /// cbox 刀 2（`.agents/plans/cbox/design.md`）：黑匣子排液/账本静态缓冲。
-/// CBOX_IN = 账本现容读入；CBOX_OUT = 合并产物（写盘 + 读回对拍源）；
-/// CBOX_DRAIN = syscall 0x42 快照落点。CBOX_BOOT = 本 boot 账本 id
+/// CBOX_IN = 账本现容读入，也顺序复用为 syscall 0x42 快照落点；
+/// CBOX_OUT = 合并产物（写盘 + 读回对拍源）。CBOX_BOOT = 本 boot 账本 id
 /// （battery 首落时 [`cbox::boot_pick`] 内容匹配定终身，死亡面续用——同
 /// boot 幂等组的锚）；CBOX_SEQ = 已见最大 seq（`cbox rec` eco 面的新 seq
 /// 门——重复监督死循环不刷屏）。SAFETY: 同 LAUNCHER_CHILD 单线程独占
 /// （battery/death 面顺序不交叠，serve 无并行插入面）。
 static mut CBOX_IN: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
 static mut CBOX_OUT: [u8; cbox::LEDGER_MAX] = [0; cbox::LEDGER_MAX];
-static mut CBOX_DRAIN: [u8; cbox::DRAIN_MAX] = [0; cbox::DRAIN_MAX];
 static mut CBOX_BOOT: u32 = 0;
 static mut CBOX_SEQ: u32 = 0;
 
@@ -2618,7 +2631,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             Ok(berry_loader::StepOutcome::Entry(s)) => {
                 let (name, data_off, data_len, next) = (s.name, s.data_off, s.data_len, s.next_off);
                 // 名字从步进窗借引用：下一轮 cpio_step 前用完（spawn 内的
-                // env 发送即消费点，之后只碰 ELF_WIN/PUMP_WIN）。
+                // env 发送即消费点，之后只碰共享 IO 窗）。
                 if name == "bin/hello" {
                     match spawn_rootfs_elf(
                         H_ROOTFS,
@@ -3182,6 +3195,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 2156B——rootfs 相第 8 标记）；prompt/交互为化妆面。此刻拉起 =
     // app 批已收口（下方 Ok 面关 fs_a_h；「bsh 恢复 fs_a 队列唯一读者」
     // 是当年的理由，应答私有化后只是历史）。
+    // Snapshot before handing stdin to bsh: the shell itself has not yet
+    // acknowledged serial management. Never infer that from its ELF.
+    let mut snapshot = [0u8; 230];
+    let ready = product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), &mut snapshot);
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
         // rootfs_h()——bsh fs_gifts/net_gifts 再 dup 铸孙辈 gift（uu/fat/
@@ -3241,6 +3258,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             &gifts[..1]
         };
         let bsh_args: &[&[u8]] = if desktop_fault_diag() { &[b"--no-selftest"] } else { &[] };
+        let mut boot_env: [&[u8]; 2] = [&[]; 2];
+        let count = prod_form() as usize;
+        if prod_form() { boot_env[0] = fontgift::prod_form_lines()[0]; }
+        boot_env[count] = &snapshot[..ready];
         if spawn_rootfs_elf(
             H_ROOTFS,
             &SpawnSpec {
@@ -3265,7 +3286,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 // 跳过 boot 自验链直进交互循环（同 `--no-selftest` 机理）。自验链 spawning
                 // 几十个测试子进程、约 45 条串口标记，与启动器装字库抢 CPU；ktest 形照旧
                 // 全链（导空片 = 消息流逐字节零漂）。
-                env: if prod_form() { fontgift::prod_form_lines() } else { &[] },
+                env: &boot_env[..count + (ready != 0) as usize],
                 boot_role: false,
             },
         )
@@ -4331,7 +4352,8 @@ fn desktop_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handl
 // 链启停）。常态（无哨兵）：通道不建、wait 位不排、零新行零漂移。
 //
 // strand 裁决（#231 已钉 v1 接受域）：稳态 stop 后旧端点 strand、客户端
-// 自愈——沿用既定文档表述。
+// 自愈——沿用既定文档表述。该 boot/desktop 控制窗口与 `$appdata` 租约
+// 生命周期无关；后者由 app_reap_tail 经 FS_CONTROL 显式撤回。
 static DESKTOP_STEADY_SVC: AtomicU32 = AtomicU32::new(0);
 
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
@@ -4594,11 +4616,12 @@ fn desktop_steady_serve(console: Handle) {
 //     LAUNCHER_CHILD/四源/空 app 表观测构造 ReadyDiag 喂 restart_step——
 //     Healthy 才回 ST_OK（观测即证据，不代表「服务已自证就绪」之外更多
 //     语义）。
-// 诚实边界：本片是**既有镜像的重启**（复用监督装配体），不是 RustStaticElf
-// 换码本体、不是 BUI 视图换代（总纲轮 08 另一链）；域收口 = app 短暂下线
+// gui-wmd 仍只重启既有镜像。静态 ELF 的温状态交接走独立哨兵与新操作码，
+// 不进下方桌面域，也不是 BUI 视图换代；域收口 = app 短暂下线
 // 后桌面重装（非无缝——活 app 不自动恢复，launcher 拉新桌面）。活客户端
 // **迁移**（不杀 app 换端点）为路线 B 后续片。常态（无哨兵）：通道不建、
 // wait 位不排、零新行零漂移。
+mod warm_restart;
 static SVCCTL_RELOAD_SVC: AtomicU32 = AtomicU32::new(0);
 /// 驱动子进程句柄（一次性、无重启帽——死亡仅 reap 清场）。
 static mut SVCCTL_RELOAD_CHILD: Option<ChildHandles> = None;
@@ -4617,6 +4640,12 @@ static mut RELOAD_ELAPSED: u32 = 0;
 /// 供稳态 loop 机会性 drain。失败 = eco loud。
 #[inline(never)]
 fn svcctl_reload_arm(console: Handle) {
+    if let Some(sentinel) = cpio_find(H_ROOTFS, b"etc/warm-restart") {
+        if warm_restart::arm(console, sentinel).is_none() {
+            eco_line(console, b"warm failed");
+        }
+        return;
+    }
     if cpio_find(H_ROOTFS, b"etc/svcctl-reload").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
@@ -4669,16 +4698,18 @@ fn svcctl_reload_arm(console: Handle) {
 fn svcctl_reload_serve(console: Handle) {
     let q = SVCCTL_RELOAD_SVC.load(Ordering::Relaxed) as Handle;
     if q != 0 {
-        // Restart 帧恰长 4+7=11B（slot "gui-wmd"）；20B 缓冲容至槽名上限。
-        let mut msg = [0u8; 20];
-        let mut hh = [0 as Handle; 4];
+        // Both request shapes are handle-free. Drain and reject extra gifts.
+        let mut msg = [0u8; svcctl::SVCCTL_FRAME_MAX];
+        let mut hh = [0 as Handle; 8];
         let mut nb = msg.len();
         let mut nh = hh.len();
         if berry_channel_recv(q, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh) == 0 {
             for i in 0..nh {
                 let _ = berry_handle_close(hh[i]);
             }
-            if nb > 0 {
+            if nh != 0 {
+                let _ = send_retry(q, [svcctl::ST_BAD].as_ptr(), 1);
+            } else if nb > 0 {
                 let _ = svcctl_reload_serve_req(svcctl::parse_req(&msg[..nb]), q, console);
             }
         }
@@ -4698,6 +4729,7 @@ fn svcctl_reload_serve(console: Handle) {
             }
             if nb == 0 && nh == 0 {
                 SVCCTL_RELOAD_OUT.store(0, Ordering::Relaxed);
+                let _ = berry_handle_close(out);
             }
         }
     }
@@ -4707,13 +4739,15 @@ fn svcctl_reload_serve(console: Handle) {
         match berry_object_wait_one(child.hp, SIGNAL_TERMINATED, 0, &mut obs) {
             BERRY_ERR_AGAIN => {}
             0 if obs & SIGNAL_TERMINATED != 0 => {
-                let Ok(_code) = child.reap() else { trap() };
+                let Ok(code) = child.reap() else { trap() };
                 unsafe { *core::ptr::addr_of_mut!(SVCCTL_RELOAD_CHILD) = None; }
                 let out = SVCCTL_RELOAD_OUT.swap(0, Ordering::Relaxed) as Handle;
                 if out != 0 && berry_handle_close(out) != 0 {
                     trap();
                 }
-                eco_line(console, b"reload: done");
+                if !warm_restart::finish(console, code) {
+                    eco_line(console, b"reload: done");
+                }
             }
             _ => trap(),
         }
@@ -4724,6 +4758,9 @@ fn svcctl_reload_serve(console: Handle) {
 /// 亡面行）→ 重装（监督装配体）→ RestartState 状态机接真值（观测构造
 /// ReadyDiag）→ 1B 应答（ST_OK=Healthy；ST_BUSY=失败/耗尽；其余分型）。
 fn svcctl_reload_serve_req(req: Option<svcctl::SvcCtlReq>, q_a: Handle, console: Handle) -> bool {
+    if let Some(sent) = warm_restart::dispatch(req, q_a, console) {
+        return sent;
+    }
     let Some(svcctl::SvcCtlReq::Restart { slot }) = req else {
         return send_retry(q_a, [svcctl::ST_BAD].as_ptr(), 1);
     };
@@ -4981,6 +5018,49 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
 // 桌面启停的子柄槽（启动序）：boot 自检窗（rt 自检）与稳态 serve 域（切片
 // 4.3 事务）都在单线程内执行，无并发 reap。四个 CHILD 的所有权不提前取走：
 // 终止或 reap 失败均留痕，不伪造 mask=0。
+// 该「boot 窗」限定只约束 desktop 四链，不限制 sandbox lease 的
+// AppSpawnTail/reap 补偿路径。
+/// Same boot-only CHILD slots as the desktop supervisor; no new wait set,
+/// polling loop or global state. The sysver page, never a GUI/board heuristic,
+/// supplies the name that authenticates the separately assembled probe list.
+#[inline(never)]
+fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, env: &mut [u8]) -> usize {
+    use svcmgr::product_ready::{snapshot, Observed};
+    let mut form = [0; svcctl::FORM_CAP];
+    let h = H_VER_EFF.load(Ordering::Relaxed);
+    let _ = berry_vmo_read(h, form.as_mut_ptr(), svcctl::FORM_OFF as u64, form.len());
+    let form = &form[..form.iter().position(|&b| b == 0).unwrap_or(form.len())];
+    let mut contract = [0; 128];
+    let bytes = match cpio_find(H_ROOTFS, b"etc/product-contract") {
+        None if form.is_empty() => return 0, // legacy unconfigured boot
+        Some((off, len)) if len <= contract.len() as u64
+            && berry_vmo_read(H_ROOTFS, contract.as_mut_ptr(), off, len as usize) == 0 => &contract[..len as usize],
+        _ => &[][..],
+    };
+    let live = |child: Option<&ChildHandles>| child.is_some_and(|c| {
+        let mut signals = 0;
+        berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut signals) == BERRY_ERR_AGAIN
+    });
+    // SAFETY: boot and supervision are serialized; borrow each slot only for the poll.
+    let [display, input, wm, launcher] = desktop_rt_children().map(|slot| live(unsafe { &*slot }.as_ref()));
+    let obs = Observed {
+        screen: h == H_VER, // slot 9 iff the existing H_FB VMO probe succeeded
+        display, input, wm, launcher,
+        appd: APP_SVC.load(Ordering::Relaxed) != 0,
+        block: BLK_OK.load(Ordering::Relaxed) != 0,
+        fs: live(fs), shell,
+        net: NET_A.load(Ordering::Relaxed) != 0,
+        devmgr: cpio_find(H_ROOTFS, b"bin/devmgr").is_some(),
+    };
+    let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
+    let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
+        .or_else(|| snapshot(form, &[], obs, env, &mut line)) else { return 0 };
+    let _ = send_retry(console, line.as_ptr(), end);
+    n
+}
+
+// 桌面运行期首片：只在 boot 自检窗执行。此时监督循环尚未开始，无并发 reap。
+// 四个 CHILD 的所有权不提前取走：终止或 reap 失败均留痕，不伪造 mask=0。
 fn desktop_rt_children() -> [*mut Option<ChildHandles>; 4] {
     [core::ptr::addr_of_mut!(GUIFBD_CHILD), core::ptr::addr_of_mut!(INPUTD_CHILD),
      core::ptr::addr_of_mut!(WMD_CHILD), core::ptr::addr_of_mut!(LAUNCHER_CHILD)]
@@ -5202,6 +5282,8 @@ fn desktop_rt_start(console: Handle, steady: bool) -> bool {
     if tx.note_started(Child::Launcher).is_err() { return desktop_tx_fail(console, &mut tx, steady, true) }
     if !desktop_rt_live() { return desktop_tx_fail(console, &mut tx, steady, true) }
     // 全部在场才提交模型，部分失败由 status 的实槽并集暴露。
+    // 全部在场才提交模型，部分失败由 status 的实槽并集暴露；此模型位
+    // 仅是 desktop 运行位，不是 `$appdata` 端点存活/租约的判据。
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DESKTOP_OV) };
     for i in 0..svcctl::DESKTOP_SLOTS.len() {
         if ov.start_slot(i).is_err() { return desktop_tx_fail(console, &mut tx, steady, true) }
@@ -7346,7 +7428,7 @@ const U1_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// 降级，不踢门：hexyl 子是急装子（调用方 force_eager——全幅预拷，没有分
 /// 页面），不存在供给停滞；旧的踢门件已整段删除（理由见 `uu_run` 头注）。
 fn verify_hexyl(h: Handle, console: Handle, hp: Handle) {
-    // SAFETY: svcmgr 单线程独占（同 ELF_WIN/PUMP_WIN 纪律）。
+    // SAFETY: svcmgr 单线程独占（同 berry-exec 共享 IO 窗纪律）。
     let cap: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HEX_WIN) as *mut u8, 4096) };
     let mut got = 0usize;
@@ -7941,7 +8023,8 @@ fn wm_subscribe_deliver(console: Handle, fx_a: Handle) -> bool {
 /// take 迁出（wmd 侧对 ST_FULL/畸形拒收面自行 close 随行）——**两态返回
 /// 后调用方对 srv 零收口义务**；未达本函数的调用方自建失败路自收。
 /// `$appdata` 沙箱派生 RPC：向 fsmgr 请求为 `app_id` 派生限域 `/DATA/<APP_ID>/` 的专属 fs 通道。
-fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
+/// 返回私端点与原始 fork_txid；后者只用于后续 RELEASE_SANDBOX 的精确代数匹配。
+fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<(Handle, u32)> {
     let (rep_a, rep_b) = channel_pair_try()?;
     let (sb_a, sb_b) = match channel_pair_try() {
         Some(p) => p,
@@ -7951,8 +8034,9 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
             return None;
         }
     };
+    let fork_txid = next_fs_sandbox_txid();
     let mut req = [0u8; 40];
-    let n = match fsp::encode_fork_sandbox(&mut req, 1, app_id) {
+    let n = match fsp::encode_fork_sandbox(&mut req, fork_txid, app_id) {
         Some(n) => n,
         None => {
             for h in [rep_a, rep_b, sb_a, sb_b] {
@@ -7980,6 +8064,10 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
     if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
         let _ = berry_handle_close(rep_a);
         let _ = berry_handle_close(sb_a);
+        // The fork frame may already be queued at fsmgr even though its ACK
+        // timed out.  Compensate by generation, otherwise a lost ACK leaks a
+        // live endpoint and eventually consumes all 12 admission slots.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         return None;
     }
     let mut rep = [0u8; 32];
@@ -7987,12 +8075,75 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<Handle> {
     let mut nh = 0usize;
     let r = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
     let _ = berry_handle_close(rep_a);
-    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(1) {
-        Some(sb_a)
+    if r == 0 && nb == fsp::HDR && rep[0] == fsp::ST_OK && fsp::hdr_txid(&rep[..nb]) == Some(fork_txid) {
+        Some((sb_a, fork_txid))
     } else {
         let _ = berry_handle_close(sb_a);
+        // A malformed/non-OK ACK still means the fork may have committed.
+        // Release the exact generation before reporting gift preparation
+        // failure to app_launch.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         None
     }
+}
+
+/// Release one sandbox generation through the supervisor-only control end.
+/// The endpoint is invalidated by fsmgr before its acknowledgement is sent;
+/// a bounded retry makes a lost ACK harmless (the second response is ST_NOENT
+/// for an already-released generation). No signal or polling path is involved.
+fn fs_release_sandbox_rpc(fork_txid: u32) -> bool {
+    if fork_txid == 0 {
+        return true;
+    }
+    let control = FS_CONTROL.load(Ordering::Relaxed);
+    if control == 0 {
+        return false;
+    }
+    for _ in 0..2 {
+        let Some((rep_a, rep_b)) = channel_pair_try() else { continue };
+        let request_txid = next_fs_sandbox_txid();
+        let mut req = [0u8; fsp::HDR + 4];
+        let Some(n) = fsp::encode_release_sandbox(&mut req, request_txid, fork_txid) else {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        };
+        let hs = [rep_b];
+        let start = now();
+        let sent = loop {
+            let s = berry_channel_send(control, req.as_ptr(), n, hs.as_ptr(), 1);
+            if s == 0 {
+                break true;
+            }
+            if s != BERRY_ERR_BUSY || !busy_wait(control, start) {
+                break false;
+            }
+        };
+        if !sent {
+            let _ = berry_handle_close(rep_a);
+            let _ = berry_handle_close(rep_b);
+            continue;
+        }
+        let mut obs = 0u64;
+        if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
+            let _ = berry_handle_close(rep_a);
+            continue;
+        }
+        let mut rep = [0u8; fsp::HDR];
+        let mut nb = rep.len();
+        let mut nh = 0usize;
+        let got = berry_channel_recv(rep_a, rep.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+        let _ = berry_handle_close(rep_a);
+        if got == 0
+            && nh == 0
+            && nb == fsp::HDR
+            && fsp::hdr_txid(&rep[..nb]) == Some(request_txid)
+            && (rep[0] == fsp::ST_OK || rep[0] == fsp::ST_NOENT)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn wm_attach_rpc(h: Handle, srv: Handle, cli: Handle, role: u8) -> Result<(u32, u16), ()> {
@@ -8301,10 +8452,11 @@ const CBOX_PATH: &[u8] = b"CBOX.LOG";
 /// 排液快照（syscall 0x42 → berry-cbox 解码）。Err = syscall 失败/快照
 /// 畸（腐坏按失败收口勿落盘——防半解数据毁旧账）；1 = syscall 2 = decode。
 fn cbox_drain_snap() -> Result<cbox::Snapshot, u8> {
-    // SAFETY: CBOX_DRAIN 单线程独占（LAUNCHER_CHILD 同纪律）。
+    // SAFETY: CBOX_IN 此阶段尚未装载账本；解码结果自持有，调用方随后才
+    // 顺序复用 CBOX_IN 读取账本，因此不需要第二个 DRAIN_MAX 静态窗。
     let drain: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(CBOX_DRAIN) as *mut u8,
+            core::ptr::addr_of_mut!(CBOX_IN) as *mut u8,
             cbox::DRAIN_MAX,
         )
     };
@@ -9578,7 +9730,7 @@ fn app_launch(
         }
     };
     let wants_fs = files.is_some();
-    let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);
+    let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));
     // —— GUI 通道授权（波 4 侦察 §二起接线；K1 per-app 通道化换轨）：
     //    [ui] 词在场的 app 建专属 wm 通道——`channel_pair()` 新建对
     //    （srv=本端随行迁给 wmd、cli=交接端给 app）+ attach RPC
@@ -9627,6 +9779,9 @@ fn app_launch(
         let (mut wm_srv, cli) = match channel_pair_try() {
             Some(p) => p,
             None => {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if wants_fs {
                     let _ = berry_handle_close(rootfs_dup);
                     let _ = berry_handle_close(fs_dup);
@@ -9700,6 +9855,9 @@ fn app_launch(
                 }
             }
             if wants_fs {
+                if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                    eco_app(console, id, b"fs release");
+                }
                 if berry_handle_close(rootfs_dup) != 0 || berry_handle_close(fs_dup) != 0 {
                     trap();
                 }
@@ -9806,6 +9964,13 @@ fn app_launch(
     );
     match spawned {
         Err(()) => {
+            // A spawn failure can happen before gifts migrate (Fresh) or
+            // after they were queued (Migrated).  In both cases the fsmgr
+            // lease is independent of the child and must be explicitly
+            // compensated before this path returns.
+            if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+                eco_app(console, id, b"fs release");
+            }
             // spawn Err 默认全在 env send 前（berry-exec 契约）：本表零
             // take，fresh 私有对原值都在——关掉（vblk Err-path close 同款
             // 纪律）。**约束②（2026-11-22 SETTINGS 尸检）nomem 例外形**：
@@ -9952,6 +10117,9 @@ fn app_launch(
                     wm_sid,
                     // 输入通道服务端（简报 S5）：回执随行 dup 的源；reap 面关。
                     input_srv: in_srv,
+                    // `$appdata` lease generation; release is idempotent and
+                    // runs at the start of app_reap_tail.
+                    sandbox_txid,
                     // 入表时刻（记账面——见字段注）。
                     spawn_ns: spawn_at,
                     // 首触时刻 = 拉起时刻（LRU 驱逐选老序源——使用信号
@@ -10691,6 +10859,9 @@ struct AppSpawnTail {
     /// 随尾账关掉（[`app_reap_tail`]——三条出表路径都经它）。0 = 没建（输入对
     /// 建不出，或应用无 wm 面）。
     input_srv: Handle,
+    /// Original fsmgr sandbox fork generation.  Zero for non-sandbox apps;
+    /// released through FS_CONTROL before reap closes the remaining tail.
+    sandbox_txid: u32,
     /// 拉起时刻（`now()` 同源 CLOCK_MONOTONIC ns）：入表序记账（2026-11-21
     /// 真机场 4 槽满案立法面——槽序只反映首空槽扫描序，不可作入表序用；
     /// boot 批同步形同赋值，语义无害——boot 尾不入 APP_CHILDREN）。驱逐
@@ -10768,7 +10939,7 @@ fn app_nowin_detail(console: Handle, id: &[u8], secs: u64, tail: &[u8; APP_TAIL_
 /// `detail` = 稳态监督路（真异常退出时追加退出码数值行 + 输出尾部——GUI
 /// 根修契约 C7；boot 批与回收路传 false，字节零漂）。
 fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -> bool {
-    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
+    let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, sandbox_txid, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
     let id = &id[..id_len];
     // 等通道的稳态诊断行最后补一次发：这一槽随后销毁，没有下一轮了（还满就随槽丢掉——
     // 那一行在尾部环形缓冲里，真异常退出的转储照样带出来）。
@@ -10818,6 +10989,13 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
             false
         }
     };
+    // The child is dead now, so its private endpoint can be invalidated
+    // without racing a final fsproto request.  Releasing at function entry
+    // closes the peer while the freshly spawned app is still running and
+    // turns its first private RPC into BERRY_ERR_BAD_STATE (-37).
+    if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+        eco_app(console, id, b"fs release");
+    }
     // per-app wm 通道注销（K1 §1.3）：进程已死（cli 原柄随子表销毁——本
     // dup 是 cli 侧唯一活读者，零应答互截面）→ DETACH 发自留 dup、wmd
     // 以到达通道命中摘除。失败 loud 一次不阻 reap（wmd 楔死残留 = v1

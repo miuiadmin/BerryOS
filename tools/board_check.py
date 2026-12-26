@@ -455,6 +455,7 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
             errors.append("[recovery].stock_backup_partitions 须为数组")
 
     # 10. 披露字段独立校验；厂商合同比对另按外设和槽位解析，不从固件计数推断。
+    #    零摘要只是 L1 占位：板表自报 L2 及以上时，任何披露件都须给实测 sha256 与 size。
     for name in ("blob", "blobs", "firmware_refs"):
         rows = data.get(name, [])
         if name == "blob" and isinstance(rows, dict):
@@ -464,10 +465,10 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
             continue
         for idx, item in enumerate(rows):
             _validate_blob_fields(item, f"[[{name}]][{idx}]", errors)
-            if (name == "firmware_refs" and isinstance(item, dict) and isinstance(board, dict)
+            if (isinstance(item, dict) and isinstance(board, dict)
                     and board.get("support_level") != "L1_ASSEMBLABLE"
                     and (item.get("sha256") == ZERO_SHA256 or item.get("size") == 0)):
-                errors.append(f"[[firmware_refs]][{idx}] 仅 L1 允许固件占位")
+                errors.append(f"[[{name}]][{idx}] 仅 L1 允许零摘要占位（须给实测 sha256 与 size）")
 
     # 11. [[peripherals]]
     seen: set[tuple[str, str]] = set()
@@ -484,6 +485,10 @@ def validate_board_data(data: dict[str, Any], label: str = "<board>") -> list[st
         _check_enum(p, "absent_policy", ABSENT_POLICY_VALUES, f"peripherals[{idx}]", errors)
         if "blob" in p:
             _validate_blob_fields(p["blob"], f"[[peripherals]][{idx}].blob", errors)
+            if (p.get("vendor_bridge") is not True and isinstance(p["blob"], dict)
+                    and isinstance(board, dict) and board.get("support_level") != "L1_ASSEMBLABLE"
+                    and (p["blob"].get("sha256") == ZERO_SHA256 or p["blob"].get("size") == 0)):
+                errors.append(f"[[peripherals]][{idx}].blob 仅 L1 允许零摘要占位（须给实测 sha256 与 size）")
         if not isinstance(p.get("vendor_bridge", False), bool):
             errors.append(f"peripherals[{idx}].vendor_bridge 须为布尔值")
         elif p.get("vendor_bridge") is True:
@@ -523,7 +528,67 @@ def _check_lock_binding(board: dict[str, Any], lock: dict[str, Any], root: Path)
     return errors
 
 
-def _check_product_binding(path: Path, board: dict[str, Any], lock: dict[str, Any]) -> list[str]:
+def _zero_anchor_error(board: dict[str, Any], kernel_sha: Any, claim: Any) -> str | None:
+    """零摘要只是 L1 占位：真机板（tier ≠ sim）的零 kernel 锚不得支撑 L1 之上的声明。
+
+    仿真参考板的占位锚由打包清单定稿（berry_assemble --finalize-packed-plan），
+    不在此列。"""
+    if board.get("tier") != "sim" and kernel_sha == ZERO_SHA256 and claim != "L1_ASSEMBLABLE":
+        return (f"platform.boot.kernel: 全零摘要只是 L1 占位，不得支撑 {claim} 声明"
+                "（零摘要仅 L1；真机装配须以经验证的 release.lock.toml 锁定实测摘要）")
+    return None
+
+
+def _d7_l4_error(data: dict[str, Any], claim: Any) -> str | None:
+    """D7 只可在 L1/L2 记录无 SMMU；带 DMA Vendor HAL 桥的板升 L4 必须 smmu_enforced = true。"""
+    board = data.get("board")
+    if (claim == "L4_SUPPORTED" and isinstance(board, dict) and board.get("smmu_enforced") is not True
+            and any(isinstance(p, dict) and p.get("vendor_bridge") is True for p in data.get("peripherals", []))):
+        return ("claim_level = L4_SUPPORTED: 以 ADR-82-D7 披露无 SMMU 的板不得带 DMA Vendor HAL 桥升 L4"
+                "——须 [board].smmu_enforced = true（D7 只可在 L1/L2 记录缺席）")
+    return None
+
+
+def check_assembly_admission(data: dict[str, Any], product=None, lock=None) -> list[str]:
+    """板 × 产品 ×（可选）发行锁的装配准入（BSP §3.3、§5.1 闸门 3）。
+
+    只在板表与产品各自通过 schema 校验、锁通过 release_lock.verify_lock 之后
+    调用；不代替三者的结构校验。
+    - EL1 × S4：entry_el = "el1" 的板拒勾选依赖 S4（EL2 虚机化）的能力/服务；
+    - 零摘要仅 L1 占位：真机板的零 kernel 锚只许 L1 声明（有锁取锁的
+      claim_level，无锁取板表 support_level）；
+    - D7 × L4：无 SMMU 且已声明 vendor_bridge 槽的板不得被 L4 锁绑定。
+    静态准入不证明 EL2、SMMU 或设备在实机可用。
+    """
+    from release_lock import check_entry_el_admission
+
+    board = data.get("board")
+    if not isinstance(board, dict):
+        return ["[board] 须为表（装配准入的前置）"]
+    errors: list[str] = []
+    claim = None
+    if isinstance(lock, dict) and isinstance(lock.get("verification"), dict):
+        claim = lock["verification"].get("claim_level")
+    if product is not None:
+        caps = product.capabilities or {}
+        svcs = product.services or {}
+        errors.extend(check_entry_el_admission(
+            board.get("entry_el"),
+            (*caps.get("required", ()), *caps.get("optional", ())),
+            (*svcs.get("required", ()), *svcs.get("optional", ())),
+        ))
+        zero = _zero_anchor_error(board, product.kernel_sha, claim or board.get("support_level"))
+        if zero:
+            errors.append(zero)
+    if lock is not None:
+        d7 = _d7_l4_error(data, claim)
+        if d7:
+            errors.append(d7)
+    return errors
+
+
+def _check_product_binding(path: Path, board: dict[str, Any], lock: dict[str, Any],
+                           data: dict[str, Any]) -> list[str]:
     import hashlib
     from berry_assemble import Reject, validate_product_document
 
@@ -546,6 +611,7 @@ def _check_product_binding(path: Path, board: dict[str, Any], lock: dict[str, An
     errors = [f"{field} 与选定产品绑定不一致" for field, left, right in comparisons if left != right]
     if not product.form:
         errors.append("product.form: 发行产品清单须声明形态")
+    errors.extend(check_assembly_admission(data, product, lock))
     return errors
 
 
@@ -574,6 +640,8 @@ def check_file(path: Path, lock_file: Path | None = None,
         except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
             return [f"{lock_file}: release lock 读取失败：{exc}"]
         errs.extend(_check_lock_binding(data["board"], lock, lock_file.parent))
+        if not errs:
+            errs.extend(check_assembly_admission(data, None, lock))
         if not errs and lock["verification"].get("bringup_stage", 0) > 0:
             for ref in data.get("firmware_refs", []):
                 if not any(all(fw.get(k) == ref.get(k) for k in ("subsystem", "size", "sha256"))
@@ -582,7 +650,7 @@ def check_file(path: Path, lock_file: Path | None = None,
         if not errs:
             errs.extend(_check_vendor_lock(data, lock))
         if not errs and product_file is not None:
-            errs.extend(_check_product_binding(product_file, data["board"], lock))
+            errs.extend(_check_product_binding(product_file, data["board"], lock, data))
     if not errs and summaries is not None:
         summaries.append(_vendor_summary(data))
     return errs
@@ -607,6 +675,9 @@ def check_local_inputs(board_path: Path, product_path: Path, pins_path: Path) ->
     except (OSError, ValueError, Reject) as exc:
         return [f"local input: {exc}"]
     board = data["board"]
+    errors = check_assembly_admission(data, product)
+    if errors:
+        return errors
     if board["support_level"] != "L1_ASSEMBLABLE":
         return ["local inputs require L1_ASSEMBLABLE, not a release or device claim"]
     if product.board != board["id"] or product.arch != board["arch"] or not product.form:
@@ -877,6 +948,58 @@ def _selftest() -> int:
     mut["board"]["smmu_disclosure"] = ""
     leg("smmu_enforced=false 缺披露拒", any("smmu_disclosure" in e for e in validate_board_data(mut)))
 
+    # ⑦b 装配准入（BSP §3.3 / §5.1 闸门 3）：合成变异，不是实机证据。
+    from berry_assemble import validate_product_document as product_view_of
+
+    r11s_bp = DEFAULT_BOARDS_DIR / "qcom-sdm660-r11s.toml"
+    r11s_data = tomllib.loads(r11s_bp.read_text(encoding="utf-8"))
+    r11s_raw = (REPO_ROOT / "products/qcom-sdm660-r11s-phone/product.toml").read_bytes()
+
+    def r11s_product(raw: bytes):
+        return product_view_of(tomllib.loads(raw.decode("utf-8")), "<r11s-product>", lite=True)
+
+    s4_cap = r11s_raw.replace(b'optional = ["input:keyboard", "input:pointer"]',
+                              b'optional = ["input:keyboard", "input:pointer", "compat:t3-microvm"]', 1)
+    s4_svc = r11s_raw.replace(b"optional = []\nforbidden = []",
+                              b'optional = ["berry-vmm"]\nforbidden = []', 1)
+    assert s4_cap != r11s_raw and s4_svc != r11s_raw  # 腿锚串在席（模板漂移护栏）
+    leg("R11s 现行声明过装配准入", check_assembly_admission(r11s_data, r11s_product(r11s_raw)) == [])
+    for label, raw, needle in (("EL1 板拒 S4 能力", s4_cap, "S4"),
+                               ("EL1 板拒 S4 服务", s4_svc, "berry-vmm")):
+        errs = check_assembly_admission(r11s_data, r11s_product(raw))
+        leg(label, any("entry_el" in e and needle in e for e in errs), str(errs))
+    with tempfile.TemporaryDirectory() as td:
+        edited = Path(td) / "s4.toml"
+        pins = REPO_ROOT / "products/qcom-sdm660-r11s-phone/local-inputs.toml"
+        for raw, needle in ((s4_cap, "S4"), (s4_svc, "berry-vmm")):
+            edited.write_bytes(raw)
+            problems = check_local_inputs(r11s_bp, edited, pins)
+            leg(f"L1 本地声明拒 {needle}", any(needle in p for p in problems), str(problems))
+    upgraded = copy.deepcopy(r11s_data)
+    upgraded["board"]["support_level"] = "L3_HW_INSTALLED"
+    errs = check_assembly_admission(upgraded, r11s_product(r11s_raw))
+    leg("真机板零锚只许 L1 声明", any("L1 占位" in e and "L3_HW_INSTALLED" in e for e in errs), str(errs))
+    qemu_data = tomllib.loads((DEFAULT_BOARDS_DIR / "qemu-virt.toml").read_text(encoding="utf-8"))
+    qemu_raw = (REPO_ROOT / "products/qemu-virt-rich/product.toml").read_bytes()
+    leg("仿真板占位锚不受零摘要门限", check_assembly_admission(qemu_data, r11s_product(qemu_raw)) == [])
+    placeholder = {"path": "blobs/placeholder.so", "license": "test", "origin": "fixture",
+                   "usage": "placeholder", "sha256": ZERO_SHA256, "size": 0}
+    mut = copy.deepcopy(base_data)
+    mut["blobs"] = [dict(placeholder)]
+    leg("L2 板表拒零摘要 blob 占位", any("仅 L1" in e for e in validate_board_data(mut)))
+    mut = copy.deepcopy(r11s_data)
+    mut["blobs"] = [dict(placeholder)]
+    leg("L1 板表允许零摘要 blob 占位", not any("仅 L1" in e for e in validate_board_data(mut)))
+    l4_claim = {"verification": {"claim_level": "L4_SUPPORTED"}}
+    d7_board = copy.deepcopy(vendor_fixture)
+    leg("D7 桥板拒 L4", any("D7" in e and "L4" in e for e in check_assembly_admission(d7_board, None, l4_claim)))
+    leg("D7 桥板可记 L2",
+        check_assembly_admission(d7_board, None, {"verification": {"claim_level": "L2_SIM_BOOTED"}}) == [])
+    guarded = copy.deepcopy(vendor_fixture)
+    guarded["board"]["smmu_enforced"] = True
+    leg("已启用 SMMU 的桥板不受 D7 门限", check_assembly_admission(guarded, None, l4_claim) == [])
+    leg("无桥板不借 D7 门限", check_assembly_admission(copy.deepcopy(base_data), None, l4_claim) == [])
+
     # ⑧ 文件路径端到端坏 TOML 拒
     with tempfile.TemporaryDirectory() as td:
         bad_file = Path(td) / "bad.toml"
@@ -932,6 +1055,46 @@ def _selftest() -> int:
         lock_file.write_text(generate_lock(sim, root_dir=lock_file.parent)[1], encoding="utf-8")
         errs = check_file(bp, lock_file)
         leg("板表未升级时拒更高等级", len(errs) == 1 and "verification.claim_level" in errs[0], str(errs))
+
+        # D7 × L4 端到端：合成桥板（无 SMMU、逐槽 D7 披露）自报 L4，配一份不带
+        # blobs 的 L4 合成锁与齐全证据包——带 blobs 的由 release_lock 的 SMMU 门
+        # 先拒。静态对拍齐全也不等于硬件隔离。
+        l4 = _sample_spec("L4_SUPPORTED")
+        l4.pop("blobs")  # 带 blobs 的由 release_lock 的 SMMU 门先拒；这里只验板 × 锁的门
+        vendor_text = (DEFAULT_BOARDS_DIR / "qemu-virt.toml").read_text(encoding="utf-8") + "\n" + fragment
+        assert 'support_level = "L2_SIM_BOOTED"' in vendor_text
+        qemu_board = tomllib.loads(vendor_text)["board"]
+        for key in ("id", "board_rev", "entry_el", "smmu_enforced", "smmu_disclosure"):
+            l4["inputs"]["board"][key] = qemu_board[key]
+        l4["inputs"]["soc"]["id"] = qemu_board["soc"]
+        d7_dir = Path(td) / "d7-l4"
+        d7_dir.mkdir()
+        l4_view = {**l4, "blobs": []}  # 夹具只读 blobs 算槽位；verification 与 l4 同一对象
+        write_assets(d7_dir, l4_view)
+        fixture(d7_dir, l4_view)
+        d7_lock = d7_dir / "release.lock.toml"
+        d7_lock.write_text(generate_lock(l4, root_dir=d7_dir)[1], encoding="utf-8")
+        d7_board = d7_dir / "d7-board.toml"
+        l4_board_text = re.sub(r'(?m)^support_level = "L2_SIM_BOOTED"',
+                               'support_level = "L4_SUPPORTED"', vendor_text, count=1)
+        assert l4_board_text != vendor_text
+        d7_board.write_text(l4_board_text, encoding="utf-8")
+        errs = check_file(d7_board, d7_lock)
+        leg("D7 桥板拒 L4 锁（无 SMMU 不得带 Vendor HAL 升 L4）",
+            len(errs) == 1 and "D7" in errs[0] and "L4" in errs[0], str(errs))
+        smmu_board = re.sub(r"(?m)^smmu_enforced = false", "smmu_enforced = true",
+                            re.sub(r'(?m)^smmu_domain = "none"', 'smmu_domain = "display-1"',
+                                   re.sub(r'(?m)^d7_disclosure = "ADR-82-D7: synthetic fixture without SMMU"',
+                                          'd7_disclosure = ""', l4_board_text, count=1), count=1), count=1)
+        assert smmu_board != l4_board_text and 'smmu_domain = "display-1"' in smmu_board
+        l4["inputs"]["board"].update(smmu_enforced=True, smmu_disclosure="Stage 5 SMMU domain enforcement enabled")
+        write_assets(d7_dir, l4_view)
+        fixture(d7_dir, l4_view)
+        d7_lock.write_text(generate_lock(l4, root_dir=d7_dir)[1], encoding="utf-8")
+        d7_board.write_text(smmu_board, encoding="utf-8")
+        errs = check_file(d7_board, d7_lock)
+        leg("启用 SMMU 后不再以 D7 拒（余下缺件另报）",
+            errs and all("D7" not in e for e in errs), str(errs))
 
         # 让文件、锁与证据包各自合法；仅板表保持原披露，换件重封锁仍须拒绝。
         board_file = Path(td) / "synthetic.toml"

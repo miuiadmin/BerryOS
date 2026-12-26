@@ -1,26 +1,26 @@
 {
   "arch": "x86_64",
   "archive": {
-    "berryver": "7e7c7be7271a|level 1|v0.2.1-beta.16",
-    "manifest": "true 347088 812930 8129c8 8129d1 8129dc\nfalse 347088 1012930 10129c8 10129d1 10129dc\nsysinfo 349552 1812d40 1812dd8 1812de1 1812dec\nseq 351072 2012ec0 2012f58 2012f61 2012f6c\nwc 353304 2813050 28130e8 28130f1 28130fc\nprintenv 349040 3012b90 3012c28 3012c31 3012c3c\n"
+    "berryver": "901ac0c15842|level 1|v0.2.1-beta.16",
+    "manifest": "true 347072 812920 8129b8 8129c1 8129cc\nfalse 347072 1012920 10129b8 10129c1 10129cc\nsysinfo 349536 1812d30 1812dc8 1812dd1 1812ddc\nseq 351040 2012ea0 2012f38 2012f41 2012f4c\nwc 353288 2813040 28130d8 28130e1 28130ec\nprintenv 349024 3012b80 3012c18 3012c21 3012c2c\n"
   },
   "board": "x86-uefi-virt",
-  "bsh": "cdd2d5c309bc3947aa9dcc62c9026cc7b785839d4527e3cd02e177d104dfd8eb",
+  "bsh": "dbba4168d6abce4a79963bb89dd2a582ba1024ce82d48896dfc1a01ae42dca56",
   "children": {
-    "false": "0b8f6242bc688d459953081bd691e753123aa9d289b7d439581422b1ea718b31",
-    "printenv": "c2e2981ab3d7bcc41e329ddfe6e275b4b562a8dad502a21ad08adea277e54aee",
-    "seq": "315284d871e4e1fd782310866fc478abb32f140c97a09493fd23cc9b9c7ebcde",
-    "sysinfo": "cd46da87ccad0c4563a6f58824202434d75ff05bab7ad6e5dc7adb7b4af2bec5",
-    "true": "ca7d9b83f8d5be2a5ed6f7e5f543c2aade27b8b4371e519cd82afac69725ab9c",
-    "wc": "d5b0aad9db60f0c890a2d2117fa8f7835da9c78d8d6d8cf9cfc42b84c0914d50"
+    "false": "df3aa3d38991eb250a7509e3182f21ac1ce1b11b1b47dff1b54f1218f659a4f7",
+    "printenv": "47614a2865dedf3a99c87c4b58811e9046eca2872cb73c7e0cd19c188cb0ceca",
+    "seq": "a42d2767e5b16f7295fad3c7f545c0a54843d18754b139365f370ee93ce6bae2",
+    "sysinfo": "26080082e775c7fd67bdd3479b10d72cf0be7ff6b99e7082cb7feb766524ea98",
+    "true": "84f05bed7a9c2eb9f159425e7e4b20d5cf463dfcf8cd9e26c8044f0958cc5990",
+    "wc": "d13a470f7d50f8e827a568f72751ec8cf57ce5e19c9d0b3d146c5365cd591c03"
   },
   "clock": {
-    "date_epoch": "1798264327",
-    "date_gnu": "Sat Dec 26 05:52:07 UTC 2026",
-    "date_iso": "2026-12-26T05:52:07Z",
+    "date_epoch": "1798278870",
+    "date_gnu": "Sat Dec 26 09:54:30 UTC 2026",
+    "date_iso": "2026-12-26T09:54:30Z",
     "host_utc_window": [
-      1798264314.544974,
-      1798264329.160764
+      1798278857.5844858,
+      1798278872.8619509
     ],
     "sleep_wall_s": 0.99,
     "uptime": [
@@ -28,19 +28,19 @@
       "up 1s"
     ]
   },
-  "commit": "7e7c7be7271a62d7140bacc74755833912904cdb",
+  "commit": "901ac0c158421fa075de25682a9af77b54168f23",
   "disk": {
-    "sectors": 2048,
-    "sha256_after": "5a9cdd5aa99d79c6c50c9c26afeb2766adbe0970f0285cbf644beac7514600bc",
+    "sectors": 16400,
+    "sha256_after": "dc0dbe97b7ab4f1085d90feba0e6afb490b35894a28cd41285ccbed619f69070",
     "text": "BERRYBLK1",
     "write_lba": 7
   },
-  "efi": "7064a62e64b19ccf0440ebca6a161e09788e7b0752b62085e54eee207f3c72aa",
+  "efi": "a92da87a127b96848d5e38aa77df96007f5a0d5ff24ceacea6e339f2622fdafd",
   "evidence": "boot-smoke",
   "executed": {
     "new_session_pcs": 4,
-    "pcs": 378,
-    "run_line": 88,
+    "pcs": 389,
+    "run_line": 92,
     "spawn_windows": 25,
     "windows": [
       [
@@ -141,6 +141,14 @@
       ]
     ]
   },
+  "fat": {
+    "seed_file": "HOSTPAT.TXT",
+    "seed_text": "HOSTPATTERN0001\n",
+    "sha256_after": "dc0dbe97b7ab4f1085d90feba0e6afb490b35894a28cd41285ccbed619f69070",
+    "volume_lba": 16,
+    "write_file": "GUEST.TXT",
+    "write_text": "BERRYFAT16"
+  },
   "form": "server-headless",
   "formal_support_level": "L1_ASSEMBLABLE",
   "identity": {
@@ -149,11 +157,11 @@
     "machine": "x86_64",
     "semver": "0.2.1-beta.16"
   },
-  "image": "0eb2004aa4947130739a49517739e20fff6177b89a70d97c9c6a6ab774c8319a",
+  "image": "7b2ba43cb8020238dcc9f129f742a85c315ce85ae490f210a17d6aa1c59dd48f",
   "image_size_mib": 96,
-  "kernel": "c3c164c83f4b295109c667c9456f338ee1c2dde7096043c47660decc9ae5170d",
-  "log": "630565ed4d8fab08b242714b96ec13554e4222bd86446d6015e95e8939ce13ba",
-  "manifest": "f11b2dc004be7b560e71ea49c658bb0644cb55147d8d53d8a5a11d90a630cfe0",
+  "kernel": "708fbdc510de887b034567eb0e4a61d69e6fce4953c946f74dc9c6522f0ec6aa",
+  "log": "fb4ba11bf501ccaca6ce94cd3ffe3971159b37c5462c36697df900894e12337d",
+  "manifest": "37c190da276eb61d6ef9c68ad79704f20e43a2af1769f91e7c05df9d2624f827",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -168,10 +176,10 @@
   "ovmf_code": "3c50ff1f61152d1d859c091714b2eb491fcaba53aefdb6449714de12cc31dfae",
   "ovmf_vars": "6be60cb1262630be79a89c09b4dae9c7c959cb4c9b26c7ab169676cb7a33e782",
   "product": "berryos-x86-headless",
-  "schema": "berry.x86-headless-product.v15",
+  "schema": "berry.x86-headless-product.v16",
   "tokens": [
-    "03d9776a",
-    "eb75e2e9"
+    "745f29fa",
+    "db9baa51"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on virtio-blk-pci(data, writable, modern-only) -vga none -serial stdio -nic none -no-reboot -d exec"
 }
