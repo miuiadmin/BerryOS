@@ -860,6 +860,9 @@ test-host: check-contributor-links
     python3 -B tools/check-version-sources.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
+    # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
+    python3 -B tools/test-admission-path.py --self-test
+    python3 -B tools/test-admission-path.py
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
