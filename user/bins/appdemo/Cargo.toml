@@ -25,8 +25,15 @@ berry-libc = { path = "../../berry-libc" }
 berry-sys = { path = "../../berry-sys" }
 berry-appwin = { path = "../../berry-appwin" }
 berry-guiproto = { path = "../../berry-guiproto" }
+berry-sdk = { path = "../../berry-sdk" }
 berry-ui = { path = "../../berry-ui", features = ["vector"] }
 berry-gfx = { path = "../../berry-gfx" }
+
+[features]
+default = []
+# Explicit compile-time debug gift lane. Production builds do not contain the
+# hook or marker; the guest route still requires a fresh svcctl gift/ACK.
+app-reload-debug = []
 
 [profile.release]
 opt-level = "z"

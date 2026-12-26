@@ -910,6 +910,8 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path tools/berry/Cargo.toml --target {{host}}
     # 方向 6：同一双节点事务测试在私有副本上逐项变异；编译失败不算检出。
     python3 -B tools/test-bui-transaction.py --self-test
+    # 方向 6.1：APP_RELOAD guest wire + BUI1 typed-tree transaction host gate。
+    python3 -B tools/smoke-bui-reload.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
@@ -2867,6 +2869,11 @@ ver-check:
 # 调试保留串口日志：SMOKE_KEEP_LOG=1 just smoke（M1 起失败自动保留）
 smoke: build
     {{BASH}} tools/smoke.sh
+
+# APP_RELOAD debug lane: host receipt first; a caller may provide a runtime log
+# from an explicit UserDebug/Eng EFI run without changing the production smoke.
+smoke-bui-reload output="out/logs/bui-reload":
+    python3 -B tools/smoke-bui-reload.py --debug --output "{{output}}"
 
 # 同码自一致门：同一份源码跑两遍 boot 相 smoke（SMOKE_MEM 128M 与 256M 各一遍），
 # 标记集合双向差必须为零、源树指纹两跑不变。只跑 boot 相（轻面）；两遍串行，

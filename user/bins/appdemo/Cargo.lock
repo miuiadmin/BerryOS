@@ -10,6 +10,7 @@ dependencies = [
  "berry-gfx",
  "berry-guiproto",
  "berry-libc",
+ "berry-sdk",
  "berry-sys",
  "berry-ui",
 ]
@@ -83,6 +84,19 @@ version = "0.2.1-beta.16"
 [[package]]
 name = "berry-netdproto"
 version = "0.2.1-beta.16"
+
+[[package]]
+name = "berry-sdk"
+version = "0.1.0"
+dependencies = [
+ "berry-appwin",
+ "berry-fsclient",
+ "berry-gfx",
+ "berry-guiproto",
+ "berry-libc",
+ "berry-sys",
+ "berry-ui",
+]
 
 [[package]]
 name = "berry-signal"

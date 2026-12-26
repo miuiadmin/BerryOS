@@ -7,8 +7,7 @@
    `launcher: BUISWAP gen=1 ok`。
 2. 常态零漂移：BUI.HOT 缺席 = load_bui_clock 返 None = 无标记行、时钟
    走原路径（rt/locale/占位三路不变）。
-3. 诚实边界：这是**装载换代**（boot 期一次），不是运行期热替换——总纲
-   轮 08 的 RustStaticElf 换码本体/运行期视图换代仍是后续片。
+3. 诚实边界：本脚本钉的是**旧 BUI.HOT 装载换代**（boot 期一次），不是 APP_RELOAD guest 运行期热更；APP_RELOAD 的版本化 svcctl wire、typed tree 与 ACK 证据由 `tools/smoke-bui-reload.py` 覆盖。RustStaticElf 换码本体仍走受控重启。
 """
 from pathlib import Path
 

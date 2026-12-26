@@ -27,6 +27,7 @@
 // 纯函数面在 lib（同包 lib 加 bin——host 单测腿，见 src/lib.rs 头注）：应用输出尾部的
 // 环形缓冲与按帧切分。
 use svcmgr::admission::{boot_fs, FsGrant};
+use svcmgr::app_reload as app_reload_wire;
 use svcmgr::apptail::{self, APP_TAIL_SZ};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
@@ -10743,6 +10744,24 @@ fn app_serve_one(console: Handle) -> bool {
         let _ = send_retry(svc, buf.as_ptr(), n);
     }
     true
+}
+
+/// APP_RELOAD debug lane hook kept beside appd serve code.  The channel owner
+/// calls this after receiving the explicit gift; production and User builds
+/// therefore have no route and no marker.  ACK bytes stay on the dedicated
+/// svcctl endpoint and never fall back to `APP_SVC`.
+#[allow(dead_code)]
+fn app_reload_debug_preflight(
+    policy: app_reload_wire::DebugGiftPolicy,
+    gift: svcctl::AppReloadDebugGift,
+    app_id: &[u8],
+) -> bool {
+    app_reload_wire::admit_gift(policy, gift, app_id)
+}
+
+#[allow(dead_code)]
+fn app_reload_debug_reject_ack(out: &mut [u8], request_id: u64, generation: u64) -> Option<usize> {
+    app_reload_wire::reject_ack(out, request_id, generation, b"debug gift required")
 }
 
 /// APP_LIST 应答流（裁决二 + §5）：N × ENTRY{id,label,w,h,blob_len} + 每
