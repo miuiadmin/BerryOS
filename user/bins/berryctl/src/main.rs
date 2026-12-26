@@ -1358,6 +1358,41 @@ fn main() {
     // `--json` 首件（shell设计 §3 铁律：纯净 stdout 单对象、诊断走
     // stderr、schema add-only）。不进 smoke boot 序列（零标记面）。
     if sub == "trace" {
+        if args[2..].iter().any(|a| a == "--syscalls") {
+            if !args[2..].iter().any(|a| a == "--json") {
+                eprintln!("usage: berryctl trace --syscalls --json RECEIPT");
+                exit(2);
+            }
+            let path = args[2..]
+                .windows(2)
+                .find(|w| w[0] == "--receipt")
+                .map(|w| w[1].as_str())
+                .or_else(|| {
+                    args[2..]
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .map(String::as_str)
+                });
+            let Some(path) = path else {
+                eprintln!("usage: berryctl trace --syscalls --json RECEIPT");
+                exit(2);
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!("berryctl: trace receipt read failed: {err}");
+                    exit(1);
+                }
+            };
+            match berryctl::parse_syscall_trace_receipt(&bytes) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("berryctl: malformed syscall trace receipt: {err:?}");
+                    exit(1);
+                }
+            }
+            exit(0);
+        }
         let json = args[2..].iter().any(|a| a == "--json");
         let force_v1 = args[2..].iter().any(|a| a == "--v1");
         trace_cmd(json, force_v1);

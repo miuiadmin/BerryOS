@@ -16,12 +16,12 @@
 
 use std::process::ExitCode;
 
-use berryassemble::lite::{load_lite_product, APP_SLOTS};
+use berryassemble::lite::{load_lite_product, load_lite_product_strict, APP_SLOTS};
 use berryassemble::plan::{build_plan, emit_boot_params, BOOT_PARAMS_ENTRY};
 use berryassemble::validate::{format_check_ok, validate_all};
 use berryassemble::{platform_level_of, validate_platform_revision};
 
-const USAGE: &str = "用法：berryassemble --check | --check-lite | --dry-run <product.toml> [--platform-revision N] | --emit <product.toml> --out-dir <dir>（--selftest/--sample 走 python3 tools/berry_assemble.py——CLI oracle 面保留）";
+const USAGE: &str = "用法：berryassemble --check | --check-lite | --check-product-contract | --dry-run <product.toml> [--platform-revision N] | --emit <product.toml> --out-dir <dir>（--selftest/--sample 走 python3 tools/berry_assemble.py——CLI oracle 面保留）";
 
 /// 五刀·tools/ 目录发现（gensourceindex `repo_tools_dir` 同款先例——
 /// CWD/exe 双上溯）。`--check` 默认基座表/user 基准 = Python `ROOT`/
@@ -91,6 +91,45 @@ fn cmd_check_lite(path: &str) -> ExitCode {
         }
         // 解析拒面不带 {path}: 前缀（Python load_product 文件面入口带、
         // 结构面文案本体不带——首刀 parity 先例：分支标识对齐）。
+        Err(e) => {
+            eprintln!("berry-assemble: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_check_product_contract(path: &str) -> ExitCode {
+    let text = match read_product_text(path) {
+        Ok(t) => t,
+        Err(()) => return ExitCode::from(1),
+    };
+    match load_lite_product_strict(&text) {
+        Ok(p) => {
+            let caps = p.capabilities.as_ref();
+            let services = p.services.as_ref();
+            let cap_req = caps.map(|c| c.required.join(",")).unwrap_or_default();
+            let cap_opt = caps.map(|c| c.optional.join(",")).unwrap_or_default();
+            let svc_req = services.map(|s| s.required.join(",")).unwrap_or_default();
+            let svc_opt = services.map(|s| s.optional.join(",")).unwrap_or_default();
+            let svc_forbidden = services.map(|s| s.forbidden.join(",")).unwrap_or_default();
+            let budget_keys = p.budget.as_ref().map(|b| {
+                let mut keys = vec!["max_image_mib", "max_ram_mib", "max_boot_ready_ms", "max_idle_wakeups_per_min"];
+                if b.battery_energy_wh.is_some() { keys.push("battery_energy_wh"); }
+                if b.target_runtime_h.is_some() { keys.push("target_runtime_h"); }
+                if b.duty_cycle_profile.is_some() { keys.push("duty_cycle_profile"); }
+                if b.max_wake_latency_ms.is_some() { keys.push("max_wake_latency_ms"); }
+                keys.sort();
+                keys.join(",")
+            }).unwrap_or_default();
+            println!(
+                "berry-assemble: {path} OK[product-contract]（product={} form={} services={} budget=on caps_req={} caps_opt={} svc_req={} svc_opt={} forbidden={} budget_keys={}）",
+                p.name,
+                berryassemble::lite::normalize_form(&p.form),
+                p.services.as_ref().map(|s| s.required.len()).unwrap_or(0),
+                cap_req, cap_opt, svc_req, svc_opt, svc_forbidden, budget_keys
+            );
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("berry-assemble: {e}");
             ExitCode::from(1)
@@ -316,7 +355,7 @@ fn main() -> ExitCode {
             i += 2;
             continue;
         }
-        if matches!(argv[i].as_str(), "--check" | "--check-lite" | "--dry-run" | "--emit")
+        if matches!(argv[i].as_str(), "--check" | "--check-lite" | "--check-product-contract" | "--dry-run" | "--emit")
             && i + 1 < argv.len()
         {
             if mode.is_some() {
@@ -335,6 +374,9 @@ fn main() -> ExitCode {
         Some("--check-lite") => {
             // out_dir 静默忽略（Python 判序同构：模式分派先于 out_dir 单裁）。
             cmd_check_lite(path.expect("mode 带值"))
+        }
+        Some("--check-product-contract") => {
+            cmd_check_product_contract(path.expect("mode 带值"))
         }
         Some("--emit") => {
             // Python :1908 判序先于执行让位——缺 --out-dir 精确文案。
