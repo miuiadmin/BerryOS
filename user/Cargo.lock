@@ -319,6 +319,9 @@ version = "0.2.1-beta.16"
 [[package]]
 name = "berry-rspproto"
 version = "0.2.1-beta.16"
+dependencies = [
+ "berry-trapface",
+]
 
 [[package]]
 name = "berry-rtc"
@@ -403,6 +406,10 @@ version = "0.2.1-beta.16"
 
 [[package]]
 name = "berry-tls"
+version = "0.2.1-beta.16"
+
+[[package]]
+name = "berry-trapface"
 version = "0.2.1-beta.16"
 
 [[package]]

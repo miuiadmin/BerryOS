@@ -1256,6 +1256,9 @@ test-host: check-contributor-links
     # 与 AArch64 号位；畸形与截断输入零 panic 且 loud 拒；客机 debugserver 与
     # 内核 kgdb-stub 共用这一份协议单源；no_std 零堆分配，零 unsafe 零依赖，
     # host 24 测〔帧 12 + 包体 10 + 号位 2〕）。
+    # 6.2 host half：真实 RSP 会话状态机的 framing/checksum、qSupported/qXfer、
+    # Z0/z0、线程+代数校验与断连恢复 receipt/mutation（TCG smoke 明确 NOT_RUN）。
+    python3 -B tools/test-rsp-session.py --self-test
     # ai-runtime §一.1 首刀：berry-aiproto（.bmod 页对齐模型容器格式
     # 纯函数面——BMOD v1 头/Ed25519 签名域/有界 TLV 超参数表/页对齐
     # 张量段表结构执法，零拷贝零分配，截尾与畸形输入零 panic，host 31 测〔含
