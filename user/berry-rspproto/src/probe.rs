@@ -62,6 +62,27 @@ pub trait DebugTarget {
     fn step_thread(&mut self, thread: ThreadId, generation: u64) -> ExecutionResult;
     /// 包错误、坏帧或断连时恢复普通执行；停止记录由会话保留。
     fn restore_execution(&mut self, thread: ThreadId, generation: u64);
+
+    /// Insert a real software breakpoint in the target address space.  The
+    /// default keeps existing host fixtures as record-only sessions; the
+    /// kernel implementation overrides it to write the AArch64 BRK word and
+    /// perform instruction-cache maintenance.
+    fn insert_breakpoint(&mut self, _addr: u64, kind: u64) -> bool {
+        kind == 4
+    }
+
+    /// Remove a target software breakpoint and restore its saved instruction.
+    fn remove_breakpoint(&mut self, _addr: u64, kind: u64) -> bool {
+        kind == 4
+    }
+
+    /// Read the full AArch64 `g` register block (268B: x0..x30, sp, pc, cpsr)
+    /// from the live stopped frame.  The default keeps existing host fixtures
+    /// answering `g` as unsupported; the kernel implementation returns only
+    /// real register values and never a placeholder.
+    fn read_registers(&mut self, _out: &mut [u8; crate::aarch64::G_LEN]) -> bool {
+        false
+    }
 }
 
 /// 会话运行状态。
@@ -85,6 +106,7 @@ struct BreakpointRecord {
 const BREAKPOINTS: usize = 8;
 const ERR_CONTEXT: u8 = 0x22;
 const ERR_RECORD: u8 = 0x23;
+const ERR_BREAKPOINT: u8 = 0x24;
 const TARGET_XML: &[u8] = br#"<?xml version="1.0"?><target><architecture>aarch64</architecture><feature name="org.gnu.gdb.aarch64.core"><reg name="pc" bitsize="64" regnum="32"/></feature></target>"#;
 const SUPPORTED: &[u8] = b"PacketSize=400;swbreak+;hwbreak-;qXfer:features:read+";
 
@@ -132,6 +154,25 @@ impl Session {
             return None;
         }
         Some(Self::new(thread, generation, DebugStopRecord::decode(bytes)?))
+    }
+
+    /// Replace the stop context with a newer 104B trapface record (the
+    /// session table, negotiated features and breakpoint records are kept).
+    /// Thread/generation metadata stay session-side; the record layout is
+    /// unchanged.  The new generation must be strictly greater than the
+    /// session's current one (stale or repeated stops are refused).
+    pub fn restop(&mut self, thread: ThreadId, generation: u64, record: &[u8; DebugStopRecord::WIRE_LEN]) -> bool {
+        if self.state == SessionState::Detached || generation <= self.generation {
+            return false;
+        }
+        self.accept_record(thread, generation, record)
+    }
+
+    /// Send the current stop reply unprompted (a stop that follows a `c`/`s`
+    /// request is answered by the stop packet itself, as the RSP manual
+    /// specifies for continue/step).
+    pub fn announce_stop<T: ByteTransport>(&self, transport: &mut T) -> Result<(), T::Error> {
+        self.emit_stop(transport)
     }
 
     /// 当前状态。
@@ -242,9 +283,28 @@ impl Session {
             }
             Packet::FeaturesRead { offset, length } => self.emit_features(transport, offset, length),
             Packet::WhyHalted => self.emit_stop(transport),
+            Packet::ReadRegs => {
+                let mut block = [0u8; crate::aarch64::G_LEN];
+                if target.read_registers(&mut block) {
+                    let mut body = [0u8; 2 * crate::aarch64::G_LEN];
+                    let n = packet::put_hex(&block, &mut body).unwrap_or(0);
+                    self.emit_body(transport, &body[..n])
+                } else {
+                    self.emit_reply(transport, PacketReply::Unsupported)
+                }
+            }
             Packet::Breakpoint { insert, point: Point::Software, addr, kind } => {
-                self.record_breakpoint(insert, addr, kind);
-                self.emit_reply(transport, PacketReply::Ok)
+                let changed = if insert {
+                    target.insert_breakpoint(addr, kind)
+                } else {
+                    target.remove_breakpoint(addr, kind)
+                };
+                if changed {
+                    self.record_breakpoint(insert, addr, kind);
+                    self.emit_reply(transport, PacketReply::Ok)
+                } else {
+                    self.emit_reply(transport, PacketReply::Err(ERR_BREAKPOINT))
+                }
             }
             Packet::Breakpoint { .. } => self.emit_reply(transport, PacketReply::Unsupported),
             Packet::Continue { addr: _ } => self.execute_continue(transport, target, self.thread, self.generation),
@@ -598,6 +658,120 @@ mod tests {
         assert_eq!(session.pump(&mut transport, &mut target), Ok(SessionState::Running));
         assert_eq!(target.resumed, 1);
         assert_eq!(session.stop_record().pc, 0x4040);
+    }
+
+    /// Kernel-shaped target: real register block, real software breakpoint
+    /// writes into a tiny fake code page.
+    struct KernelTarget {
+        regs: [u64; 34],
+        page: [u8; 64],
+    }
+
+    impl DebugTarget for KernelTarget {
+        fn continue_thread(&mut self, _thread: ThreadId, _generation: u64) -> ExecutionResult {
+            ExecutionResult::Running
+        }
+
+        fn step_thread(&mut self, _thread: ThreadId, _generation: u64) -> ExecutionResult {
+            ExecutionResult::Running
+        }
+
+        fn restore_execution(&mut self, _thread: ThreadId, _generation: u64) {}
+
+        fn insert_breakpoint(&mut self, addr: u64, kind: u64) -> bool {
+            self.patch(addr, kind, brk_word())
+        }
+
+        fn remove_breakpoint(&mut self, addr: u64, kind: u64) -> bool {
+            self.patch(addr, kind, 0xd503_201f)
+        }
+
+        fn read_registers(&mut self, out: &mut [u8; crate::aarch64::G_LEN]) -> bool {
+            for (num, value) in self.regs.iter().enumerate().take(crate::aarch64::PC as usize) {
+                assert!(crate::aarch64::write(out, num as u32, *value));
+            }
+            crate::aarch64::write(out, crate::aarch64::SP, self.regs[crate::aarch64::SP as usize]);
+            crate::aarch64::write(out, crate::aarch64::PC, self.regs[crate::aarch64::PC as usize]);
+            crate::aarch64::write(out, crate::aarch64::CPSR, 0x3c5)
+        }
+    }
+
+    impl KernelTarget {
+        fn patch(&mut self, addr: u64, kind: u64, word: u32) -> bool {
+            if kind != 4 || addr < 0x4000 || addr + 4 > 0x4040 || addr % 4 != 0 {
+                return false;
+            }
+            let at = (addr - 0x4000) as usize;
+            self.page[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            true
+        }
+    }
+
+    fn brk_word() -> u32 {
+        berry_trapface::debug::brk_instruction(berry_trapface::debug::SOFTWARE_BREAKPOINT_IMM)
+    }
+
+    #[test]
+    fn kernel_shaped_target_reads_registers_and_writes_real_breakpoints() {
+        let mut target = KernelTarget { regs: [0; 34], page: [0; 64] };
+        target.regs[0] = 0x1122_3344_5566_7788;
+        target.regs[31] = 0x8000;
+        target.regs[32] = 0x4010;
+        let mut input = packet(b"qSupported:swbreak+");
+        input.extend_from_slice(&packet(b"Z0,4008,4"));
+        let mut first = MemoryTransport { input, ..Default::default() };
+        let rec = DebugStopRecord::from_trap(0x4008, 0x8000, u64::from(EC_BRK_AARCH64) << berry_trapface::EC_SHIFT, 0, false, [0; 8]);
+        let mut session = Session::new(ThreadId::new(1), 1, rec);
+        assert_eq!(session.pump(&mut first, &mut target), Ok(SessionState::Stopped));
+        assert_eq!(&target.page[8..12], &brk_word().to_le_bytes(), "Z0 must write the real BRK word");
+        assert!(session.has_breakpoint(0x4008, 4));
+        let mut input = packet(b"Z0,4040,4");
+        input.extend_from_slice(&packet(b"Z0,4021,4"));
+        input.extend_from_slice(&packet(b"z0,4008,4"));
+        input.extend_from_slice(&packet(b"g"));
+        let mut transport = MemoryTransport { input, ..Default::default() };
+        assert_eq!(session.pump(&mut transport, &mut target), Ok(SessionState::Stopped));
+        let out = packets(&transport.output);
+        assert_eq!(&target.page[0..4], &[0; 4], "out-of-page address refused");
+        assert_eq!(&target.page[0x21..0x25], &[0; 4], "unaligned address refused");
+        assert_eq!(&target.page[8..12], &0xd503_201fu32.to_le_bytes(), "z0 restores the original word");
+        assert!(!session.has_breakpoint(0x4008, 4), "z0 removed the session record");
+        assert!(!session.has_breakpoint(0x4040, 4) && !session.has_breakpoint(0x4021, 4), "refused inserts are not recorded");
+        assert_eq!(out[0], b"E24", "out-of-page insert refused");
+        assert_eq!(out[1], b"E24", "unaligned insert refused");
+        assert_eq!(out[2], b"OK");
+        assert_eq!(out.len(), 4);
+        let block = &out[3];
+        assert_eq!(block.len(), 2 * crate::aarch64::G_LEN);
+        let mut raw = [0u8; crate::aarch64::G_LEN];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = u8::from_str_radix(core::str::from_utf8(&block[2 * i..2 * i + 2]).unwrap(), 16).unwrap();
+        }
+        assert_eq!(crate::aarch64::read(&raw, 0), Some(0x1122_3344_5566_7788));
+        assert_eq!(crate::aarch64::read(&raw, crate::aarch64::SP), Some(0x8000));
+        assert_eq!(crate::aarch64::read(&raw, crate::aarch64::PC), Some(0x4010));
+        assert_eq!(crate::aarch64::read(&raw, crate::aarch64::CPSR), Some(0x3c5));
+    }
+
+    #[test]
+    fn restop_keeps_session_tables_and_announce_answers_the_manual_way() {
+        let rec = DebugStopRecord::from_trap(0x4050, 0, u64::from(EC_BRK_AARCH64) << berry_trapface::EC_SHIFT, 0, false, [0; 8]);
+        let mut session = Session::new(ThreadId::new(1), 1, rec);
+        let mut transport = MemoryTransport { input: packet(b"qSupported:swbreak+"), ..Default::default() };
+        let mut target = KernelTarget { regs: [0; 34], page: [0; 64] };
+        assert_eq!(session.pump(&mut transport, &mut target), Ok(SessionState::Stopped));
+        let next = stop(0x4054, berry_trapface::debug::EC_SW_STEP_CUR);
+        assert!(session.restop(ThreadId::new(1), 2, &next));
+        assert_eq!(session.state(), SessionState::Stopped);
+        assert_eq!(session.generation(), 2);
+        assert_eq!(session.stop_record().pc, 0x4054);
+        transport.output.clear();
+        assert_eq!(session.announce_stop(&mut transport), Ok(()));
+        assert!(packets(&transport.output)[0].starts_with(b"T05thread:1;"), "negotiated state survives the restop");
+        assert!(!session.restop(ThreadId::new(1), 0, &next), "generation 0 refused");
+        assert!(!session.restop(ThreadId::new(1), 2, &next), "same generation refused");
+        assert!(!session.restop(ThreadId::new(1), 1, &next), "stale generation refused");
+        assert_eq!(session.generation(), 2, "refused restops leave the stop context untouched");
     }
 
     #[test]
