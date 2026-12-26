@@ -94,7 +94,7 @@ A 段输出不出控制台），shell 以 `PROCESS_CAPTURE_READ`（≤256B 分�
 折叠 `.`/`..`，根下 `..` 留根）。**关机即失**，与 fsmgr 的 RAM 树 + FAT 不是一回事：这是 x86 无 fs
 服务档的暂存面，不是持久文件系统。
 
-**x86 产品盘的数据盘（2026-12-25，内核 `bsh-blk`，virtio-blk 1.0 modern）**：第二张盘按 Linux/KVM 标准半虚拟块设备
+**x86 产品盘的数据盘（2026-12-26，内核 `bsh-blk` + 用户态 FAT16 驱动）**：第二张盘按 Linux/KVM 标准半虚拟块设备
 接入（QEMU `-device virtio-blk-pci,disable-legacy=on`，PCI `1af4:1042`），内核在首次调用时懒启动：bus 0 扫描
 （配置机构 #1——q35 MCH 下地址变更后的首个数据访问答的是上一地址，每次访问做两遍取第二答），按 PCI 厂商能力块
 （common/notify/ISR/device cfg，BAR4 64 位——q35 放在 12 TiB，`map_mmio_2m` 以静态页表池把 2 MiB 页恒等映射进活动
@@ -102,11 +102,11 @@ A 段输出不出控制台），shell 以 `PROCESS_CAPTURE_READ`（≤256B 分�
 .bss，数据缓冲 = 父 shell 窗口页），每次调用一个 512 B 扇区、轮询 used 环、无中断、无并发。ABI：`BLK_INFO = TAG|0x62`
 （扇区数 u64 → rdi 所指）、`BLK_RW = TAG|0x63`（buf → rdi，lba → rsi，op 0 读/1 写 → rdx；11B 桩，tail = `[rsi, rdx,
 r10, r8]`）。bsh 内建：`blkinfo` → `vda: N sectors x 512 B`；`blkrd <lba>` → 前 32 B 的 `hexdump -C` 两行；`blkwr <lba>
-<text>` → ASCII 可见 1..=64 B 零填充整扇区写。错误：`out of range`（-22，lba ≥ 扇区数）、usage（参数形，退出 2）、
-`no data disk (bring-up stopped at stage N, diag 0x…)`（-60 − 阶段：1 找到设备 … 7 容量；diag 字 = 能力块缺失
-`hits<<8|cap_ptr` / BAR 与映射 / 环地址读回 `used^avail^desc` / 零容量 `status<<8|enable`）、`bad buffer`（-14，缓冲
-页非 user 可写/非恒等）、`device error`（-5，超时或设备状态 ≠ 0）。**边界**：裸扇区，无文件系统（FAT16 下一片）；写直达
-宿主盘文件（冒烟在 QEMU 退出后读盘逐字节核对 = 预置模式 ⊕ 一条 `blkwr` 文本）；AHCI 路线已试过并放弃——OVMF 交接后
+<text>` → ASCII 可见 1..=64 B 零填充整扇区写。**FAT16 文件面由 bsh 用户态驱动提供三个 add-only 内建**：`fatls` 列根目录
+8.3 文件，`fatread <8.3>` 走 FAT16 簇链读文件，`fatwrite <8.3> <text>` 分配/回收簇链、镜像两份 FAT 并更新根目录项。
+数据盘布局保留 LBA 0..15 的裸扇区前缀（旧 `blkrd`/`blkwr` 证据不变），FAT16 卷从 LBA 16 开始；`HOSTPAT.TXT` 在造盘时
+确定性播种。错误：`out of range`、usage（参数形，退出 2）、`bad 8.3 name`、`not found`、`no space`、`corrupt FAT16 volume`、
+`device error`；`blk*` 仍按原始单扇区语义。宿主在 QEMU 退出后同时核对前缀扇区与 FAT16 `GUEST.TXT` 文件字节。AHCI 路线已试过并放弃——OVMF 交接后
 QEMU 11.2 的 MMIO 重入守卫把内核对 ICH9 AHCI 的写全部丢弃（读正常），不可作为验收面。
 
 **x86 产品盘启动档（2026-12-25，方向 5 无头 e2e 原语）**：归档内两条只读条目 `etc/motd`（横幅，提示符前
