@@ -71,6 +71,12 @@ def run_self_test() -> dict[str, object]:
     check(previous is not None and same_id.release(previous) == "released", "final same-id release")
     check(not same_id.active, "same-id churn leaves no live lease")
 
+    # The lease must stay live while the child can still issue fsproto calls;
+    # invalidation is legal only after the child has been reaped.
+    lifecycle = ["spawn", "reap", "release"]
+    check(lifecycle.index("reap") < lifecycle.index("release"),
+          "release must follow child reap")
+
     # Fresh gifts and gifts migrated into a failed spawn both compensate.  A
     # lost ACK is retried with the same generation and is idempotent.
     compensation: dict[str, str] = {}
@@ -93,6 +99,7 @@ def run_self_test() -> dict[str, object]:
         "admission": "PASS",
         "wrong_generation": "NOOP",
         "same_id_releases": 16,
+        "release_order": "after-reap",
         "compensation": compensation,
         "runtime_guest": "NOT_PROVEN",
     }

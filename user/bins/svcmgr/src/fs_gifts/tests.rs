@@ -24,6 +24,7 @@ struct Mock {
     fail: Option<Call>,
     zero: Option<Call>,
     partial: bool,
+    txid: Option<u32>,
 }
 
 impl Mock {
@@ -63,8 +64,11 @@ impl Ops for Mock {
     fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<(Handle, u32)> {
         assert_eq!(id, b"PRIVATE");
         let call = Fork(fs);
-        (self.record(call) == 0)
-            .then_some(if self.zero == Some(call) { (0, 1) } else { (PRIVATE, 1) })
+        (self.record(call) == 0).then_some(if self.zero == Some(call) {
+            (0, self.txid.unwrap_or(1))
+        } else {
+            (PRIVATE, self.txid.unwrap_or(1))
+        })
     }
 }
 
@@ -162,6 +166,19 @@ fn partial_outputs_are_also_closed() {
         assert!(m.run(grant).is_err());
         assert_eq!(m.calls, expected);
     }
+}
+
+#[test]
+fn zero_fork_generation_is_rejected_and_closes_vmo() {
+    let mut m = Mock {
+        txid: Some(0),
+        ..Mock::default()
+    };
+    assert_eq!(m.run(Sandbox), Err(&b"fs sb"[..]));
+    assert_eq!(
+        m.calls,
+        [NEW, ZERO_PAGE, REDUCE, Close(SOURCE), Fork(FS), Close(VMO)]
+    );
 }
 
 #[test]

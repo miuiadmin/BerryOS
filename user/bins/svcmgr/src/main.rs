@@ -10492,12 +10492,6 @@ fn app_nowin_detail(console: Handle, id: &[u8], secs: u64, tail: &[u8; APP_TAIL_
 fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -> bool {
     let AppSpawnTail { child, out_s, stdout_c, id, id_len, ledger, eof_seen, wm_det, wm_srv_id: _wm_srv_id, wm_sid: _wm_sid, input_srv, sandbox_txid, spawn_ns: _spawn_ns, last_touch_ns: _last_touch_ns, tail, tail_len, mut diag, win_seen: _, nowin_reported: _, nowin_tries: _ } = t;
     let id = &id[..id_len];
-    // Release the fsmgr lease before waiting for the child.  This covers
-    // ordinary exit, supervisor terminate/reap, and a stale/lost ACK retry;
-    // fsmgr's exact-generation match makes repeated calls harmless.
-    if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
-        eco_app(console, id, b"fs release");
-    }
     // 等通道的稳态诊断行最后补一次发：这一槽随后销毁，没有下一轮了（还满就随槽丢掉——
     // 那一行在尾部环形缓冲里，真异常退出的转储照样带出来）。
     diag.flush(id, &mut ConsolePort(console));
@@ -10546,6 +10540,13 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
             false
         }
     };
+    // The child is dead now, so its private endpoint can be invalidated
+    // without racing a final fsproto request.  Releasing at function entry
+    // closes the peer while the freshly spawned app is still running and
+    // turns its first private RPC into BERRY_ERR_BAD_STATE (-37).
+    if sandbox_txid != 0 && !fs_release_sandbox_rpc(sandbox_txid) {
+        eco_app(console, id, b"fs release");
+    }
     // per-app wm 通道注销（K1 §1.3）：进程已死（cli 原柄随子表销毁——本
     // dup 是 cli 侧唯一活读者，零应答互截面）→ DETACH 发自留 dup、wmd
     // 以到达通道命中摘除。失败 loud 一次不阻 reap（wmd 楔死残留 = v1

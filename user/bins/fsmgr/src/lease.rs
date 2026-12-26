@@ -114,4 +114,18 @@ mod tests {
         assert_eq!(len, N);
         assert!(slots[..len].iter().all(|s| s.id[..s.id_len] == *b"SAME"));
     }
+
+    #[test]
+    fn take_returns_exact_endpoint_and_generation() {
+        let (mut slots, mut len) = table();
+        assert_eq!(core::mem::size_of::<SandboxLease>(), 40);
+        assert_eq!(core::mem::align_of::<SandboxLease>(), 8);
+        assert!(insert(&mut slots, &mut len, 0x55, 7, b"APPQUIET"));
+        let lease = take(&mut slots, &mut len, 7).expect("generation is present");
+        assert_eq!(lease.h, 0x55);
+        assert_eq!(lease.fork_txid, 7);
+        assert_eq!(&lease.id[..lease.id_len], b"APPQUIET");
+        assert_eq!(len, 0);
+        assert_eq!(slots[0], SandboxLease::EMPTY);
+    }
 }
