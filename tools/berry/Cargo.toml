@@ -34,6 +34,7 @@ berry-dmface = { path = "../../dmface" }
 # fsmgr 消费同 crate，「写读两端 FAT 实现对拍」按构造成立；跨 workspace
 # path 依赖先例 = berry-cbox。host 工具面，不进客机/ABI。
 berry-fatfs = { path = "../../user/berry-fatfs" }
+berry-svcctl = { path = "../../user/berry-svcctl" }
 berry-ui = { path = "../../user/berry-ui", default-features = false }
 # 应用打包门禁单源（`berry app new/check/pack` 内嵌直调 `tools/mkapp` 纯 Rust 库）。
 mkapp = { path = "../mkapp" }
@@ -67,7 +68,6 @@ bytemuck = "1.25.2"
 
 [dev-dependencies]
 berry-gfx = { path = "../../user/berry-gfx" }
-berry-svcctl = { path = "../../user/berry-svcctl" }
 # 仅测试字节恒等对拍消费（BSHRC 刀 T1：berry 写者产物 vs mkfat build_volume
 # 造盘产物整盘逐字节等值＝写方言≡造盘方言同源证）；零外部 crate。
 mkfat = { path = "../../tools/mkfat" }

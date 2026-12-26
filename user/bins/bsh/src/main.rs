@@ -190,6 +190,9 @@ use berry_fsproto::{FILE_SIZE_MAX, NAME_MAX};
 // 下面这一行导入照旧。
 use bsh::editor;
 
+#[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+mod x86reload;
+
 // 链接种子（stdhello 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的
 // crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
 #[used]
@@ -4844,6 +4847,15 @@ fn render_cmd_items(
             let env_set: Vec<&[u8]> = env_kv.iter().map(|e| e.as_slice()).collect();
             match f.split_first() {
                 Some((_, [name, rargs @ ..])) => {
+                    #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+                    if name == "berryctl" {
+                        let mut argv = Vec::with_capacity(1 + rargs.len());
+                        argv.push(name.clone());
+                        argv.extend(rargs.iter().cloned());
+                        if argv.get(1).map(String::as_str) == Some("reload") {
+                            return x86reload::run(&argv[1..], out);
+                        }
+                    }
                     let argv: Vec<&str> = rargs.iter().map(String::as_str).collect();
                     run_output(name, &argv, &env_set, out)
                 }
@@ -5092,6 +5104,13 @@ fn render_cmd_items(
             }
             if !name.contains('/') {
                 let argv: Vec<&str> = f[1..].iter().map(String::as_str).collect();
+                #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+                if name == "berryctl" && argv.first().copied() == Some("reload") {
+                    let mut full = Vec::with_capacity(1 + argv.len());
+                    full.push("berryctl".to_string());
+                    full.extend(argv.iter().map(|s| (*s).to_string()));
+                    return x86reload::run(&full[1..], out);
+                }
                 // x86 客机实验：跳过 cpio 存在性预检——rootfs 句柄缺席会让
                 // 预检恒假，名字权威验证在内核 spawn（run_output 的实验分支）。
                 #[cfg(not(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl")))]

@@ -924,6 +924,8 @@ test-host: check-contributor-links
     python3 -B tools/test-bui-transaction.py --self-test
     # 方向 6.1：APP_RELOAD guest wire + BUI1 typed-tree transaction host gate。
     python3 -B tools/smoke-bui-reload.py --self-test
+    # 方向 6.4：x86 dev-loop ARQ/AAK/FAT16 mutation matrix。
+    python3 -B tools/test-dev-loop.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
@@ -3672,11 +3674,29 @@ image-product product:
           --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
       efi="$td/x86_64-unknown-uefi/release/berrydump-x86.efi"
       test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
-      python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
-          "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
-          "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
-          "etc/x86-exec.manifest=$td/x86-exec.manifest" \
-          "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+      # 6.4 dev-loop is an explicit UserDebug fixture.  Keep the marker out of
+      # every ordinary product boot; the guest command checks this exact entry
+      # before it can emit APP_RELOAD/semantic markers.
+      dev_loop_entry=""
+      if [ "${X86_DEV_LOOP:-0}" = 1 ]; then
+        printf 'BerryOS dev-loop debug gift v1\n' > "$plan_dir/dev-loop-debug"
+        dev_loop_entry="etc/dev-loop-debug=$plan_dir/dev-loop-debug"
+      fi
+      # Keep the entry list in one mkcpio invocation so an explicit gift is
+      # additive rather than replacing the rootfs assembled above.
+      if [ -n "$dev_loop_entry" ]; then
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+             "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+             "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
+             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile" "$dev_loop_entry"
+      else
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+             "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+             "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
+             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+      fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \
