@@ -25,6 +25,28 @@ python3 -B tools/check-version-sources.py
 
 `check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；image、x86-image 与 tag attach 均直接复跑该门并把 JSON 写入 runner 临时目录/step summary；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
 
+### x86 Parallels Desktop 无头启动实证（方向 12.6）
+
+```sh
+python3 -B tools/parallels-boot.py --self-test
+python3 -B tools/parallels-boot.py \
+  --image out/products/x86-headless/berryos-x86-headless.img \
+  --output out/logs/parallels-boot
+```
+
+工具发现 `prlctl`/`prlsrvctl`，用 `prl_disk_tool create --hdd --alloc-policy prealloc`
+把同一份 x86 raw `.img` 复制到临时 Parallels HDD（没有该工具时回退
+`qemu-img convert -f raw -O parallels`），创建单次 VM，关闭 `net0`，将串口写到
+`serial.log`，以 `smoke-x86-headless-product.py`/`smoke-bsh-input.py:body` 的 v16
+标记集检查 EFI、`bsh>`、x86 `uname`/`sysinfo` 身份；`uname`/`sysinfo`/`exit 7`
+在输出型串口上不可见时列入回执 `optional_missing`，不另造 marker。回执 schema
+为 `berry.parallels-boot.v1`，顶层 `hypervisor=parallels`，并记录镜像摘要、Parallels
+版本、标记与清理结果。VM 和转换盘在 `finally` 中停止、删除并复核 `prlctl list -a`；
+`--reuse` 是显式例外并在回执标注遗留 VM/挂载盘，默认已有同名 VM 直接报红，`--recreate`
+先清掉旧 VM。宿主若 `prlctl start` 报 GUI/login session 限制，回执为
+`status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
+`NOT_PROVEN`。
+
 ### SDK 组件版本单源一致性（方向 11）
 
 ```sh
