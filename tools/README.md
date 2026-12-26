@@ -45,6 +45,15 @@ python3 -B tools/test-handle-rights-contract.py
 
 `test-handle-rights-contract.py` 限定检查 `kernel/src/handle.rs` 的 `HandleTable::duplicate` 函数体：源码顺序必须是取原 rights、SAME 展开、零/严格子集拒绝、分槽、retain、写回 `new_rights`；内部表 API 不增加 syscall `RIGHT_DUPLICATE` 门。纯函数矩阵覆盖 SAME、只读子集、DUP 随持有集合保留、零/超集/MAP/EXECUTE/TRANSFER/INSPECT/MANAGE/SET_POLICY/bit63 新增拒绝及二次增权。回执 schema=`berry.handle-rights.v1`，`scope=host-static-contract`、`runtime_isolation=NOT_PROVEN`；16 个源码变异全拒。本门只证明静态合同与 host 纯函数，不证明运行期 capability 隔离。
 
+### Manifest capability grant wiring ledger（方向 9.3）
+
+```sh
+python3 -B tools/test-capability-grants.py --self-test
+python3 -B tools/test-capability-grants.py
+```
+
+`test-capability-grants.py` 只读取当前 `rootfs-manifest.toml` 引用的应用清单，逐项盘点 `[capabilities]` 的 `console`/`fs`/`net` 与 `[ui]` 元数据，再沿唯一运行期授能路径对账：`app_read_guards` 的 `FsGrant`/`net unserved`、`app_syscall_mask`、`app_launch` 的 rootfs/appdata 句柄与私有 WM/input 通道，以及 `berry-exec` 的 all-or-nothing syscall mask。`fs = ["rootfs"]` 与 `fs = ["$appdata"]` 的 rights 逐项列出；`net = ["client"]` 保持 `net unserved`，不产生回退端点；`[ui]` 只在 WMD/input 服务在席时交付私有端点，永不把 raw/shared 通道当礼物。自检的 11 个变异在内存副本中执行（缺失/多重/未声明授能、WMD 条件、net 回退、mask 重试等），不修改源码。回执 schema=`berry.capability-grants.v1`，`runtime_guest=NOT_PROVEN` 与 `hardware=NOT_PROVEN` 分列；静态 GUI 资产检查不视为运行期授权，也不证明客机或硬件行为。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh

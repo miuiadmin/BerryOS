@@ -52,9 +52,10 @@ RETIRED_DEPENDENCIES = {"berry-room", "berry-nshfont"}
 # （67b9eca58）后不得再出现在任何驱动构建/冒烟/分析的现役工具里——
 # product-e2e/desktop-calib/make_desktop_disk 曾整族漏改（等待已删除件的
 # 标记，工具永不绿），此腿钉死防复发。豁免：本守卫自身（词表所在）与
-# docs-audit.py（淘汰账文件名模式所在）——治理件合法引用退役名。
+# docs-audit.py（淘汰账文件名模式所在）与 check-public-names.py（命名体系
+# §1 退役名 → 现行落点映射所在，方向 8.2）——治理件合法引用退役名。
 RETIRED_TOKENS = ("berrydemo", "uitest", "berry-room", "berry-nshfont")
-RETIRED_SCAN_EXEMPT = {"gui_guard.py", "docs-audit.py"}
+RETIRED_SCAN_EXEMPT = {"gui_guard.py", "docs-audit.py", "check-public-names.py"}
 LEGACY_ALLOWED_DEPENDENCIES = {
     "berry-appwin", "berry-ui", "berry-gfx", "berry-fsclient",
     "berry-libc", "berry-sys", "berry-guiproto",
@@ -636,7 +637,7 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
 
 
 def check_tools_retired_words(root: Path) -> list[str]:
-    """tools/ 在役面退役词零残留（豁免两个治理件自身）。"""
+    """tools/ 在役面退役词零残留（豁免三个治理件自身）。"""
     errors: list[str] = []
     tools_dir = root / "tools"
     if not tools_dir.is_dir():
