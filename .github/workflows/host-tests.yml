@@ -117,7 +117,10 @@ jobs:
           python3 -B tools/sdk_ledger.py --selftest
           python3 -B tools/sdk_facade_ledger.py --check
           python3 -B tools/sdk_facade_ledger.py --selftest
+          # 切片 7.3：升档前置门只检查不升档（stable 四件证据 + GUI/lifecycle 保留 experimental）。
+          python3 -B tools/sdk_facade_ledger.py --promotion-check
           python3 -B tools/api1_manifest.py --check
+          python3 -B tools/api1_manifest.py --promotion-check
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh

@@ -11,7 +11,10 @@ The machine-readable truth is tools/sdk_api.toml. This script:
 5. `--sync` re-aligns the ledger with the facade: names the facade exports and the ledger
    lacks are appended (kind inferred from the source definition, module from the re-export,
    spec/stability/since from the per-module table), ledger names the facade no longer
-   exports are dropped. Existing entries keep their fields.
+   exports are dropped. Existing entries keep their fields. `--sync` never changes a
+   retained entry's stability level, its `[item.evidence]`, or the top-level `[retention]`
+   table (slice 7.3: promotion is an explicit ledger edit gated by
+   `sdk_facade_ledger.py --promotion-check`).
 
 The facade is the compiled module `user/berry-ui/src/sdk.rs` (2026-12-03: it used to be an
 uncompiled file listing an unshipped foundation line; that listing lives in git history).
@@ -45,6 +48,9 @@ UI_PREFIX = "berry_ui::sdk::"
 SDK_PREFIX = "berry_sdk::"
 SDK_MODULES = {"app", "gui", "metrics", "storage", "window", "lifecycle"}
 LIFECYCLE_CFG = 'target_env = "musl"'
+# 切片 7.3：L4 面只认两档。stable 的证据/保留 experimental 规则单源在
+# tools/sdk_facade_ledger.py（--check 与 --promotion-check 执法），这里只钉词表。
+L4_STABILITY = ("experimental", "stable")
 SRC_DIR = ROOT / "user/berry-ui/src"
 DOC = ROOT / "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 BEGIN = "<!-- BEGIN generated:sdk-availability -->"
@@ -165,7 +171,7 @@ def selftest() -> int:
          "breaking": []},
     ]
 
-    def item_toml(entries) -> str:
+    def item_toml(entries, retention=None) -> str:
         lines = [
             "[meta]",
             "format = 1",
@@ -187,6 +193,15 @@ def selftest() -> int:
             lines.append(f'stability = "{entry["stability"]}"')
             lines.append(f'spec = "{entry["spec"]}"')
             lines.append("breaking = []")
+            for key, value in sorted(entry.items()):  # stable 证据子表（7.3）
+                if isinstance(value, dict):
+                    lines.append(f"[item.{key}]")
+                    for field in sorted(value):
+                        lines.append(f'{field} = "{value[field]}"')
+        if retention is not None:
+            lines.append("[retention]")
+            lines.append("modules = [" + ", ".join(f'"{m}"' for m in retention["modules"]) + "]")
+            lines.append(f'reason = "{retention["reason"]}"')
         return "\n".join(lines) + "\n"
 
     import sdk_ledger as mod
@@ -374,11 +389,18 @@ def selftest() -> int:
         (src / "pattern.rs").write_text("pub struct NavItem { pub icon: u16 }\n", encoding="utf-8")
         ledger = tmp_path / "sdk_api.toml"
         keep = dict(items[1], id="berry_ui::sdk::Bar", module="shell", stability="experimental")
+        # 7.3：AppContext 是带证据的 stable（无头 core 首批）——sync 必须原样保留。
+        stable_evidence = {
+            "host_test": "app::tests::app_context_exposes_entry",
+            "target_compile": "cargo build --target aarch64-unknown-linux-musl --no-default-features",
+            "qemu_receipt": "APP ok n=10",
+        }
         l4_items = [
             {"id": "berry_sdk::AppContext", "kind": "type", "module": "app",
              "since": "api1", "channel": "in-tree", "capability": "none",
-             "owner": "berry-sdk", "stability": "experimental",
-             "spec": "user/berry-sdk/README.md", "breaking": []},
+             "owner": "berry-sdk", "stability": "stable",
+             "spec": "user/berry-sdk/README.md", "breaking": [],
+             "evidence": dict(stable_evidence)},
             {"id": "berry_sdk::Storage", "kind": "type", "module": "storage",
              "since": "api1", "channel": "in-tree", "capability": "none",
              "owner": "berry-sdk", "stability": "experimental",
@@ -391,8 +413,9 @@ def selftest() -> int:
         # 同名而来源模块变了：TOP 在旧账里记在 theme 名下（地基线的同名物），对齐后改挂 shell。
         stale_top = dict(items[0], id="berry_ui::sdk::TOP", kind="const", module="theme", since="F4")
         ghost = dict(items[0], id="berry_ui::sdk::Ghost")
+        l4_retention = {"modules": ["metrics"], "reason": "GUI runtime stays experimental"}
         ledger.write_text(
-            item_toml([keep, stale_top, ghost] + l4_items).replace(
+            item_toml([keep, stale_top, ghost] + l4_items, l4_retention).replace(
                 'stability_vocab = ["stable", "deprecated"]',
                 'stability_vocab = ["experimental", "stable", "deprecated"]'),
             encoding="utf-8",
@@ -417,6 +440,11 @@ def selftest() -> int:
             by_id = {item["id"]: item for item in synced}
             retained_l4 = {item_id for item_id in by_id if item_id.startswith("berry_sdk::")}
             assert retained_l4 == {item["id"] for item in l4_items}, retained_l4
+            # 7.3：--sync 不翻级——带证据的 stable 条目经真 sync（本腿有增/改挂/摘）
+            # 档位与证据逐字段零变；守卫对被翻级的保留条目必须拒。
+            assert by_id["berry_sdk::AppContext"] == l4_items[0], "--sync 翻动了 stable 条目"
+            reloaded = tomllib.loads(ledger.read_text(encoding="utf-8"))
+            assert reloaded["retention"] == l4_retention, "写回丢了 [retention]"
             assert by_id["berry_ui::sdk::Bar"]["stability"] == "experimental", "已有条目的字段原样保留"
             assert by_id["berry_ui::sdk::Bar"]["since"] == "F2"
             new = by_id["berry_ui::sdk::TOP"]
@@ -441,9 +469,23 @@ def selftest() -> int:
             finally:
                 shell_path.write_text(shell_text, encoding="utf-8")
             mod.compare_source_kinds(synced)
-            # 幂等：再对齐一次零增零改零减；写回的文件自身能被再次读出。
+            # 幂等：再对齐一次零增零改零减；写回的文件自身能被再次读出，
+            # stable 档位、evidence 子表与 [retention] 都经写回路径（toml_text）存活。
             assert mod.sync() == (0, 0, 0)
+            rewritten = tomllib.loads(ledger.read_text(encoding="utf-8"))
+            assert next(i for i in rewritten["item"] if i["id"] == "berry_sdk::AppContext") == l4_items[0]
+            assert rewritten["retention"] == l4_retention
             mod.compare_facade(mod.validate(mod.load()))
+            synced_items = mod.validate(mod.load())
+            flipped = [dict(i, stability="experimental") if i["id"] == "berry_sdk::AppContext" else i
+                       for i in synced_items]
+            try:
+                mod.assert_sync_keeps_levels(synced_items, flipped)
+            except mod.LedgerError as error:
+                assert "berry_sdk::AppContext" in str(error), error
+            else:
+                raise AssertionError("会翻级的 sync 必须被守卫拒")
+            mod.assert_sync_keeps_levels(synced_items, list(synced_items))
             # 推不出种类要出声：门面导出了一个源码树里没有定义的名字。
             sdk_file.write_text("pub use crate::shell::{TOP, Nowhere};\n", encoding="utf-8")
             try:
@@ -572,8 +614,10 @@ def validate(data: dict) -> list[dict]:
             raise LedgerError(f"{item_id}: unknown stability {raw['stability']!r}")
         if on_sdk and raw["spec"] != "user/berry-sdk/README.md":
             raise LedgerError(f"{item_id}: L4 面 spec 钉 user/berry-sdk/README.md")
-        if on_sdk and raw["stability"] != "experimental":
-            raise LedgerError(f"{item_id}: L4 面未定稿，stability 须 experimental")
+        if on_sdk and raw["stability"] not in L4_STABILITY:
+            raise LedgerError(
+                f"{item_id}: L4 面 stability 须 experimental|stable（frozen/deprecated "
+                f"不适用；升档门 = sdk_facade_ledger.py --promotion-check）")
         spec = raw["spec"]
         if not isinstance(spec, str) or not (ROOT / spec).is_file():
             raise LedgerError(f"{item_id}: spec missing or not a file: {spec}")
@@ -764,8 +808,12 @@ def _toml_str(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def toml_text(meta: dict, items: list[dict]) -> str:
-    """账本文件的规范形：头部 + 按 id 定序的条目（`--sync` 写回用；手工编辑不必守这个形）。"""
+def toml_text(meta: dict, items: list[dict], retention: dict | None = None) -> str:
+    """账本文件的规范形：头部 + 按 id 定序的条目（`--sync` 写回用；手工编辑不必守这个形）。
+
+    条目的 dict 型附加字段（stable 的 `[item.evidence]`）与顶层 `[retention]`
+    原样写回——`--sync` 重写账本不得丢证据、不得改稳定性档位。
+    """
     vocab = lambda key: "[" + ", ".join(_toml_str(v) for v in meta[key]) + "]"  # noqa: E731
     lines = [
         "# BerryUI SDK API ledger (SDK-S0). Single source; see tools/sdk_ledger.py.",
@@ -792,6 +840,15 @@ def toml_text(meta: dict, items: list[dict]) -> str:
                 fields = ", ".join(f"{k} = {_toml_str(str(v))}" for k, v in change.items())
                 lines.append(f"    {{ {fields} }},")
             lines.append("]")
+        for table in sorted(k for k, v in item.items() if isinstance(v, dict)):
+            lines.append(f"[item.{table}]")
+            for key in sorted(item[table]):
+                lines.append(f"{key} = {_toml_str(str(item[table][key]))}")
+        lines.append("")
+    if retention is not None:
+        lines.append("[retention]")
+        lines.append("modules = [" + ", ".join(_toml_str(m) for m in retention["modules"]) + "]")
+        lines.append(f"reason = {_toml_str(str(retention['reason']))}")
         lines.append("")
     return "\n".join(lines)
 
@@ -841,9 +898,29 @@ def sync() -> tuple[int, int, int]:
         })
         added += 1
     dropped = len(existing)
+    assert_sync_keeps_levels(items, aligned)
     if added or rebound or dropped:
-        LEDGER.write_text(toml_text(meta, aligned), encoding="utf-8")
+        LEDGER.write_text(toml_text(meta, aligned, data.get("retention")),
+                          encoding="utf-8")
     return added, rebound, dropped
+
+
+def assert_sync_keeps_levels(before: list[dict], after: list[dict]) -> None:
+    """`--sync` 只增删与改挂，绝不改保留条目（同 id 同模块）的稳定性档位或证据。
+
+    升档/降档只许显式手改账本并过 `sdk_facade_ledger.py --promotion-check`；
+    同名改挂（rebound）按新入账重写，不算保留条目。
+    """
+    after_by_id = {item["id"]: item for item in after}
+    for old in before:
+        new = after_by_id.get(old["id"])
+        if new is None or new["module"] != old["module"]:
+            continue  # 摘掉或同名改挂——不是保留条目
+        if new != old:
+            changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+            raise LedgerError(
+                f"--sync 改动了保留条目 {old['id']}（字段 {changed}）：稳定性档位与证据"
+                f"只许显式手改并过升档门，sync 不得翻级")
 
 
 def matrix(items: list[dict]) -> str:

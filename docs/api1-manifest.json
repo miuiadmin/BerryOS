@@ -7,8 +7,8 @@
     "wire_protos": 7,
     "wire_ops": 84,
     "sdk_items": 215,
-    "sdk_stable": 106,
-    "sdk_experimental": 109,
+    "sdk_stable": 111,
+    "sdk_experimental": 104,
     "sdk_frozen": 0,
     "sdk_deprecated": 0,
     "sdk_modules": 9,
@@ -990,211 +990,266 @@
       "id": "berry_sdk::AppContext",
       "kind": "type",
       "module": "app",
-      "stability": "experimental",
-      "since": "api1"
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：app::tests::app_context_exposes_entry、app::entry_tests::successful_lock_preserves_handler_exit_code（user/berry-sdk/src/app.rs）",
+        "qemu_receipt": "APP ok n=10（tools/markers.sh ECO_MARKERS 单源；tools/smoke.sh rootfs 相与 tools/smoke-image.sh P1 断言）：APPQUIET 经 berry_sdk::app_entry! 与 AppContext 由 boot 批拉起并 reap 真码 0（user/bins/appquiet/src/main.rs）",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
     },
     {
       "id": "berry_sdk::AppWindow",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::Area",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::CRT0_ANCHOR",
       "kind": "const",
       "module": "app",
-      "stability": "experimental",
-      "since": "api1"
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：app::entry_tests::nonzero_lock_status_skips_app、successful_lock_preserves_handler_exit_code、successful_lock_still_checks_argv0（app_entry! 展开引用 $crate::app::CRT0_ANCHOR；user/berry-sdk/src/app.rs）",
+        "qemu_receipt": "APP ok n=10（tools/markers.sh ECO_MARKERS 单源；tools/smoke.sh rootfs 相与 tools/smoke-image.sh P1 断言）：APPQUIET 的 app_entry! 种子引用 CRT0_ANCHOR，拉起后 argv0 断言过并 reap 真码 0（user/bins/appquiet/src/main.rs）",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features（musl 下链接 berry_libc::berry_crt0_anchor 真身）"
+      }
     },
     {
       "id": "berry_sdk::FrameCycle",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::FrameView",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::FsErr",
       "kind": "type",
       "module": "storage",
-      "stability": "experimental",
-      "since": "api1"
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::runtime::absent_or_misleading_gifts_never_send_fs_rpc（LiveFs 三口 → Err(FsErr::NoFs)）、storage::tests::roundtrip_multi_chunk_and_cap_enforcement（MemFs → FsErr::Noent）（user/berry-sdk/src/storage.rs）",
+        "qemu_receipt": "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
     },
     {
       "id": "berry_sdk::Gui",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::GuiError",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::InputItem",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::Phase",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::PhaseError",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::PresentSeq",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::Rect",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::RenderConfig",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::SafeInsets",
       "kind": "type",
       "module": "metrics",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::SharedPixels",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::ShellKind",
       "kind": "type",
       "module": "metrics",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::SizeClass",
       "kind": "type",
       "module": "metrics",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::Storage",
       "kind": "type",
       "module": "storage",
-      "stability": "experimental",
-      "since": "api1"
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::runtime::absent_or_misleading_gifts_never_send_fs_rpc、reserved_app_path_is_not_a_missing_grant、rootfs_pair_is_checked_once_per_operation_not_per_chunk、storage::tests::roundtrip_multi_chunk_and_cap_enforcement（Storage::available/read_all/write_all/exists；user/berry-sdk/src/storage.rs）",
+        "qemu_receipt": "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
     },
     {
       "id": "berry_sdk::StorageErr",
       "kind": "type",
       "module": "storage",
-      "stability": "experimental",
-      "since": "api1"
+      "stability": "stable",
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md",
+      "evidence": {
+        "host_test": "cargo nextest run --manifest-path user/berry-sdk/Cargo.toml --no-default-features --target <host>：storage::tests::first_read_failure_is_not_absence_even_when_retry_succeeds、incomplete_read_reports_file_disappearance、incomplete_read_never_converts_a_late_error_to_eof（StorageErr::NotGranted/NotFound/TooLarge/Io 映射；user/berry-sdk/src/storage.rs）",
+        "qemu_receipt": "tools/smoke-desktop-data.py（just smoke-desktop-data，AAVMF/QEMU 双冷启动）：settings 经 SDK Storage::write_all/read_all 落盘并回读 /SETTINGS.CFG（lang=en、dark=1）后断言可见状态稳定（user/bins/settings/src/settings_io.rs）",
+        "target_compile": "cargo build --locked --offline --target aarch64-unknown-linux-musl --manifest-path user/berry-sdk/Cargo.toml --no-default-features"
+      }
     },
     {
       "id": "berry_sdk::VoteHint",
       "kind": "type",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::WindowConfig",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::WindowError",
       "kind": "type",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::WindowMetrics",
       "kind": "type",
       "module": "metrics",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::checked_framebuffer_stride_bytes",
       "kind": "fn",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::clamp_rect_to_bounds",
       "kind": "fn",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::classify_event",
       "kind": "fn",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::clip_area",
       "kind": "fn",
       "module": "gui",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::framebuffer_stride_bytes",
       "kind": "fn",
       "module": "window",
       "stability": "experimental",
-      "since": "api1"
+      "since": "api1",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::HEAD_V1",
@@ -1202,7 +1257,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LC_EV_PAUSE",
@@ -1210,7 +1266,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LC_EV_RESUME",
@@ -1218,7 +1275,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LcCallback",
@@ -1226,7 +1284,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LcReg",
@@ -1234,7 +1293,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LcRestore",
@@ -1242,7 +1302,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::LcSave",
@@ -1250,7 +1311,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::PAYLOAD_CAP",
@@ -1258,7 +1320,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::STATE_VMO_SZ",
@@ -1266,7 +1329,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::lifecycle_beat",
@@ -1274,7 +1338,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::lifecycle_poll",
@@ -1282,7 +1347,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::lifecycle_register",
@@ -1290,7 +1356,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::state_restore",
@@ -1298,7 +1365,8 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_sdk::lifecycle::state_save",
@@ -1306,1206 +1374,1387 @@
       "module": "lifecycle",
       "stability": "experimental",
       "since": "api1",
-      "cfg": "target_env = \"musl\""
+      "cfg": "target_env = \"musl\"",
+      "spec": "user/berry-sdk/README.md"
     },
     {
       "id": "berry_ui::sdk::ACTIONS_MAX",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::APP_BAR_BACK",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::Action",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Axis",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BAR_GAP_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BAR_ICON_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BAR_PAD_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BLEED_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BOTTOM_BAR_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BottomAppBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BottomBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::BottomBarSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ButtonProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ButtonStyle",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::CardProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::CheckProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ChipProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ColProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Coverage",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::CrossAlign",
       "kind": "type",
       "module": "layout",
       "stability": "stable",
-      "since": "L1"
+      "since": "L1",
+      "spec": "docs/BerryUI-L1LocalConstraintsAdaptiveSlot-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DIALOG_PAD_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DIALOG_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DamageSet",
       "kind": "type",
       "module": "damage",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Density",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DesignScale",
       "kind": "type",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Dialog",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DialogSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DividerProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::DragReorder",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::Drawer",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::FAB_MARGIN_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FLEX_MAP_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FLOATING_BAR_MARGIN_BOT_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FLOATING_BAR_MARGIN_X_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FONT_SCALE_DEFAULT",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FONT_SCALE_MAX",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FONT_SCALE_MIN",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FabSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FixedStep",
       "kind": "type",
       "module": "step",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/GUI-6实施设计草案-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FloatingTabBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::FontFamily",
       "kind": "type",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::GridProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::HIT_TRANSPARENT_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ICON_SZ",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::IconProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::IconSource",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ImageProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::InputKind",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::InputProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Insets",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ItemState",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::KeyAct",
       "kind": "type",
       "module": "text_edit",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-GUIT1TextFieldFoundationBeforeIME-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::LISTITEM_H",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::LISTITEM_PAD_X",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::LISTITEM_RADIUS",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::LIST_ITEM_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ListItem",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ListItemSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::MAX_NODES",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::MSG_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Msg",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::MsgBuf",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::NavButton",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::NavHost",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::NavPage",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::NavStack",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::NavigationBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::NodeId",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Orientation",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::PANEL_RADIUS_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::PERMILLE_MAX",
       "kind": "const",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::PRESS_MAP_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::PadProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Pager",
       "kind": "type",
       "module": "flow",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ProgressProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ProgressStyle",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ProportionalTextMetrics",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Props",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::PtrEvent",
       "kind": "type",
       "module": "hit",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::RADIUS_SCALE_DEFAULT",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::RADIUS_SCALE_MAX",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::RADIUS_SCALE_MIN",
       "kind": "const",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ROLE_BUTTON",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ROLE_IMAGE",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ROLE_LIST_ITEM",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ROLE_TEXT",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ROLE_TOGGLE",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::RectProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Refresh",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::RowProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SNACKBAR_BG",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SNACKBAR_FG",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SNACKBAR_MARGIN_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SNACKBAR_TTL_NS",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SNAP_PAINT_MIN_NS",
       "kind": "const",
       "module": "swipe",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::SOFT_RENDER_HEAVY_PX",
       "kind": "const",
       "module": "frame",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SUBTITLE_EXTRA_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SUBTITLE_GAP_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Scaffold",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ScaffoldSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ScrollProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SearchBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SearchBarSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Seg",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::Sheet",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::Snackbar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::StackAlign",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::StackProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::SwipeItem",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::SwipePager",
       "kind": "type",
       "module": "swipe",
       "stability": "stable",
-      "since": "TRI-CONTROLS-5"
+      "since": "TRI-CONTROLS-5",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.7.md"
     },
     {
       "id": "berry_ui::sdk::TABS_MAX",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TAB_GAP_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TEXT_INLINE",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TOPBAR_H",
       "kind": "const",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::TOP_APP_BAR_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TabBar",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::TabItem",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TabSlot",
       "kind": "type",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::Tabs",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextBuf",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextEm",
       "kind": "type",
       "module": "metrics",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextMetrics",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextProbe",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextScratch",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TextStyle",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Theme",
       "kind": "type",
       "module": "theme",
       "stability": "stable",
-      "since": "F3"
+      "since": "F3",
+      "spec": "docs/BerryDesign-D2TokenPairContract-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TitleAlign",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ToggleProps",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Tokens",
       "kind": "type",
       "module": "theme",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::TopAppBar",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TopAppBarSpec",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Trailing",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Type",
       "kind": "type",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TypeRole",
       "kind": "type",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::TypeToken",
       "kind": "type",
       "module": "tokens",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::Ui",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::UiError",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::UiMain",
       "kind": "type",
       "module": "crate",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ViewKind",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::ViewSpec",
       "kind": "type",
       "module": "desc",
       "stability": "stable",
-      "since": "F2"
+      "since": "F2",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::VoteBallot",
       "kind": "type",
       "module": "frame",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::badge",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::body_font",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::bottom_app_bar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::bottom_sheet",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::density_for",
       "kind": "fn",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::dialog",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::divider",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::drag_slop_px_for",
       "kind": "fn",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::flex",
       "kind": "fn",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::floating_tab_bar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::install",
       "kind": "fn",
       "module": "vector",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::list_item",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::navigation_bar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::progress",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::records",
       "kind": "fn",
       "module": "vector",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::scaffold",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::scratch",
       "kind": "fn",
       "module": "vector",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::scrim",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::search_bar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::snackbar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::snackbar_expired",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::spacer",
       "kind": "fn",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::stack",
       "kind": "fn",
       "module": "pattern",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-TriPlatformControls-v1.15.md"
     },
     {
       "id": "berry_ui::sdk::switch",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::tabs",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::tint",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::title_font",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::top_app_bar",
       "kind": "fn",
       "module": "shell",
       "stability": "experimental",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-Shell组件包-v1.0.md"
     },
     {
       "id": "berry_ui::sdk::vp",
       "kind": "fn",
       "module": "crate",
       "stability": "stable",
-      "since": "S3"
+      "since": "S3",
+      "spec": "docs/BerryUI-F2核心盘点-v1.0.md"
     }
   ],
+  "sdk_retention": {
+    "modules": [
+      "gui",
+      "lifecycle",
+      "metrics",
+      "window"
+    ],
+    "reason": "GUI runtime（gui/metrics/window）与 lifecycle 保持 experimental（切片 7.3 硬裁决；lifecycle 见 #389）"
+  },
   "sdk_modules": [
     {
       "public_path": "berry_sdk::app",
