@@ -70,6 +70,23 @@ python3 -B tools/test-capability-grants.py
 
 `test-capability-grants.py` 只读取当前 `rootfs-manifest.toml` 引用的应用清单，逐项盘点 `[capabilities]` 的 `console`/`fs`/`net` 与 `[ui]` 元数据，再沿唯一运行期授能路径对账：`app_read_guards` 的 `FsGrant`/`net unserved`、`app_syscall_mask`、`app_launch` 的 rootfs/appdata 句柄与私有 WM/input 通道，以及 `berry-exec` 的 all-or-nothing syscall mask。`fs = ["rootfs"]` 与 `fs = ["$appdata"]` 的 rights 逐项列出；`net = ["client"]` 保持 `net unserved`，不产生回退端点；`[ui]` 只在 WMD/input 服务在席时交付私有端点，永不把 raw/shared 通道当礼物。自检的 11 个变异在内存副本中执行（缺失/多重/未声明授能、WMD 条件、net 回退、mask 重试等），不修改源码。回执 schema=`berry.capability-grants.v1`，`runtime_guest=NOT_PROVEN` 与 `hardware=NOT_PROVEN` 分列；静态 GUI 资产检查不视为运行期授权，也不证明客机或硬件行为。
 
+### Supervisor sandbox lease release（方向 10.2）
+
+```sh
+python3 -B tools/smoke-sandbox-lease.py --self-test
+python3 -B tools/smoke-sandbox-lease.py --output out/logs/sandbox-lease
+```
+
+`OP_FORK_SANDBOX`（0x0B）保持原帧与 `FS_CONTROL` 专属授能；内部 experimental
+`OP_RELEASE_SANDBOX`（0x0C）使用 `[op][request_txid][fork_txid]`，请求号只作
+应答定位，只有原始 `fork_txid` 精确匹配才撤回端点。fsmgr 在 ack 前先让端点失效，
+重复/错代回 `ST_NOENT` 且不触碰其他槽；12 个私端点加公共与控制端恰为
+`12+2≤16`，第 13 个拒绝，退出一槽后再准入。svcmgr 的 `AppSpawnTail`、spawn
+Fresh/Migrated 失败和丢 ACK 均走有界幂等补偿，不增加内核信号、控制柄或轮询。
+`--self-test` 回执 schema=`berry.sandbox-lease.v1`；ARM64 命令同时跑
+`smoke-private-gifts.py` 作为真实 FS_CONTROL/FORK 基线，租约 guest 生命周期若
+未在串口中观察则明确写 `runtime_guest=NOT_PROVEN`。
+
 ### 密钥与敏感权限隔离（方向 10）
 
 ```sh

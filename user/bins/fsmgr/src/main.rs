@@ -55,6 +55,7 @@
 
 mod dispatch;
 mod fat;
+mod lease;
 
 use berry_libc::io::{blk_h, gift2_h, gift3_h};
 use berry_sys::{
@@ -71,6 +72,7 @@ use berry_fstree::{ReadDirRes, ReadRes, StatRes, Tree};
 
 use dispatch::{cross_domain_write, public_reserved, readdir_reply, Root};
 use fat::{Fat, FatStat, FatStatfs, GetRes};
+use lease::{insert as insert_sandbox, take as take_sandbox, SandboxLease};
 
 // 链接种子（stdhello/bsh 同款）：rlib/LTO 按需保留——无引用则 berry-libc
 // 的 crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -84,20 +86,9 @@ const TIMEOUT_NS: u64 = 10 * 1_000_000_000;
 /// `$appdata` 隔离沙箱通道上限。
 const SANDBOX_MAX: usize = 12;
 
-#[derive(Clone, Copy)]
-struct SandboxClient {
-    h: Handle,
-    id: [u8; 24],
-    id_len: usize,
-}
-
-impl SandboxClient {
-    const EMPTY: Self = Self {
-        h: 0,
-        id: [0u8; 24],
-        id_len: 0,
-    };
-}
+// On AArch64 this remains 40 bytes per slot (h + fork_txid + 24-byte id +
+// usize), so recording the generation adds no padding; 12 slots = 480 bytes.
+type SandboxClient = SandboxLease;
 
 /// 沙箱路径的两棵树：首段 `tmp` → 共享易失根 `TMP\0<rel>`（无人拥有、重启
 /// 即空、仅 RAM）；其余 → 每应用私有 `DATA\0<APP_ID>[\0<rel>]`（RAM 覆盖层
@@ -357,9 +348,16 @@ fn main() {
         // 请求号——client 收侧按号匹配）；截到 <HDR 取不出 → 0（真请求
         // 永不取 0，错配即弃，client 走诚实超时面）。
         let txid = hdr_txid(&msg[..nb]).unwrap_or(0);
-        // 特权控制请求 OP_FORK_SANDBOX：恰 2 句柄 [rep_h, sb_end]，仅控制端受理，其余请求在控制端同样拒绝。
+        // 特权控制请求：FORK_SANDBOX 恰 2 句柄 [rep_h, sb_end]；
+        // RELEASE_SANDBOX 恰 1 句柄 [rep_h]。两者仅控制端受理。
         if from_control {
-            if nh != 2 {
+            let req = parse_request(&msg[..nb]);
+            let expected = match req.as_ref() {
+                Some(Req::ForkSandbox { .. }) => 2,
+                Some(Req::ReleaseSandbox { .. }) => 1,
+                _ => 0,
+            };
+            if nh != expected {
                 if nh >= 1 {
                     if let Some(l) = encode_reply_status(&mut rep, txid, ST_BAD) {
                         send_reply(hs[0], &rep, l);
@@ -371,11 +369,17 @@ fn main() {
                 continue;
             }
             let rep_h = hs[0];
-            let sb_end = hs[1];
-            let st = match parse_request(&msg[..nb]) {
+            let is_fork = matches!(&req, Some(Req::ForkSandbox { .. }));
+            let st = match req {
                 Some(Req::ForkSandbox { app_id }) => {
-                    if sb_len >= SANDBOX_MAX {
+                    if txid == 0 {
+                        ST_BAD
+                    } else if sb_len >= SANDBOX_MAX {
                         ST_FULL
+                    } else if sandboxes[..sb_len].iter().any(|slot| slot.fork_txid == txid) {
+                        // A fork generation is unique for the boot.  Duplicate
+                        // request numbers cannot alias a live endpoint.
+                        ST_BAD
                     } else {
                         // Volatile shared root: every boot starts empty (RAM
                         // only, never on the volume).
@@ -413,16 +417,32 @@ fn main() {
                                     }
                                 }
                             }
-                            let mut entry = SandboxClient::EMPTY;
-                            entry.h = sb_end;
-                            entry.id_len = app_id.len();
-                            entry.id[..app_id.len()].copy_from_slice(app_id);
-                            sandboxes[sb_len] = entry;
-                            sb_len += 1;
-                            ST_OK
+                            if insert_sandbox(
+                                &mut sandboxes,
+                                &mut sb_len,
+                                hs[1],
+                                txid,
+                                app_id,
+                            ) {
+                                ST_OK
+                            } else {
+                                ST_BAD
+                            }
                         } else {
                             d_st
                         }
+                    }
+                }
+                Some(Req::ReleaseSandbox { fork_txid }) => {
+                    // Invalidate before sending the acknowledgement.  If the
+                    // reply gift is lost, a retry sees ST_NOENT while the
+                    // endpoint remains dead and the slot is already reusable.
+                    match take_sandbox(&mut sandboxes, &mut sb_len, fork_txid) {
+                        Some(lease) => {
+                            let _ = berry_handle_close(lease.h);
+                            ST_OK
+                        }
+                        None => ST_NOENT,
                     }
                 }
                 _ => ST_BAD,
@@ -431,8 +451,8 @@ fn main() {
                 send_reply(rep_h, &rep, l);
             }
             let _ = berry_handle_close(rep_h);
-            if st != ST_OK {
-                let _ = berry_handle_close(sb_end);
+            if is_fork && st != ST_OK {
+                let _ = berry_handle_close(hs[1]);
             }
             continue;
         }
@@ -474,7 +494,7 @@ fn main() {
             | Req::Unlink { path }
             | Req::Readdir { path, .. }
             | Req::Stat { path } => public_reserved(path),
-            Req::List | Req::Statfs | Req::ForkSandbox { .. } => false,
+            Req::List | Req::Statfs | Req::ForkSandbox { .. } | Req::ReleaseSandbox { .. } => false,
             },
             None => false,
         };
@@ -646,7 +666,7 @@ fn main() {
                 None => encode_reply_status(&mut rep, txid, berry_fsproto::ST_NOENT)
                     .unwrap_or_else(|| trap()),
             },
-            Some(Req::ForkSandbox { .. }) | None => {
+            Some(Req::ForkSandbox { .. }) | Some(Req::ReleaseSandbox { .. }) | None => {
                 encode_reply_status(&mut rep, txid, ST_BAD).unwrap_or_else(|| trap())
             }
         };
@@ -941,7 +961,7 @@ fn serve_sandbox_msg(
             None => encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap()),
         },
         Some(Req::Statfs) => encode_reply_status(rep, txid, ST_NOENT).unwrap_or_else(|| trap()),
-        Some(Req::ForkSandbox { .. }) | None => {
+        Some(Req::ForkSandbox { .. }) | Some(Req::ReleaseSandbox { .. }) | None => {
             encode_reply_status(rep, txid, ST_BAD).unwrap_or_else(|| trap())
         }
     };
