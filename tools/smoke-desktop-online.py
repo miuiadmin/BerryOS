@@ -145,23 +145,27 @@ def boot(args, tmp: Path, log: Path) -> None:
     online = tmp / "online"
     package = tmp / "package"
     fault = tmp / "fault"
-    steady.write_bytes(
-        b"online:signed:verified:assets=6"
-        if args.fault != "mid-install" else b"online:unsigned"
-    )
+    # 4.3's one-shot `etc/desktop-fault` is left untouched; the online fixture
+    # uses its own markers: `etc/desktop-online` (mode), `etc/desktop-package`
+    # (signed proof) and `etc/desktop-online-fault` = in-use (fault row).
+    steady.write_bytes(b"1")
     online.write_bytes(b"1")
     package.write_bytes(
         b"desktop-env:signed:verified:assets=6"
         if args.fault != "mid-install" else b"desktop-env:unsigned"
     )
-    fault.write_bytes(b"in-use" if args.fault == "in-use" else b"online")
+    adds = [
+        "--add", f"etc/desktop-steady={steady}",
+        "--add", f"etc/desktop-online={online}",
+        "--add", f"etc/desktop-package={package}",
+    ]
+    if args.fault == "in-use":
+        fault.write_bytes(b"in-use")
+        adds += ["--add", f"etc/desktop-online-fault={fault}"]
     cpio = tmp / "rootfs.cpio"
     subprocess.run([
         sys.executable, "-B", str(TOOLS / "cpio_filter.py"), "rootfs.cpio", str(cpio),
-        "--remove", "bin/gfxdemo",
-        "--add", f"etc/desktop-steady={steady}",
-        "--add", f"etc/desktop-package={package}",
-        "--add", f"etc/desktop-fault={fault}",
+        "--remove", "bin/gfxdemo", *adds,
     ], cwd=ROOT, check=True)
     host = subprocess.check_output(["just", "--evaluate", "host"], cwd=ROOT, text=True).strip()
     # The slice discipline keeps all cargo output in the worktree-level

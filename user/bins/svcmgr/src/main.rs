@@ -4543,16 +4543,24 @@ fn desktop_steady_arm(console: Handle) {
     if cpio_find(H_ROOTFS, b"etc/desktop-steady").is_none() {
         return; // 常态：通道不建、零新行零漂移。
     }
-    let steady_len = cpio_find(H_ROOTFS, b"etc/desktop-steady").map_or(0, |(_, len)| len);
-    // Legacy 4.1/4.3 steady fixtures use a one-byte sentinel (`1`).  The
-    // online fixture carries a signed proof body, so its longer matching
-    // sentinel is a stable mode discriminator even when payload reads are
-    // demand-paged later.
-    let online_fixture = steady_len > 1 || cpio_find(H_ROOTFS, b"etc/desktop-package").is_some();
+    // 切片 4.4：在线模式由独立哨兵 `etc/desktop-online`（或已验签包
+    // `etc/desktop-package`）声明；不借用 4.3 的一次性故障选择器，4.3 的
+    // `etc/desktop-fault` 段逐字不变。`etc/desktop-online-fault` = in-use 为
+    // 在线事务的故障注入（有界、非生产）。
+    let online_fixture = cpio_find(H_ROOTFS, b"etc/desktop-online").is_some()
+        || cpio_find(H_ROOTFS, b"etc/desktop-package").is_some();
+    if let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/desktop-online-fault") {
+        let mut body = [0u8; 16];
+        if len as usize <= body.len()
+            && berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) == 0
+            && &body[..len as usize] == b"in-use"
+        {
+            DESKTOP_FORCE_IN_USE.store(1, Ordering::Relaxed);
+        }
+    }
     if online_fixture {
         DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
     }
-    let online_pkg_present = cpio_find(H_ROOTFS, b"etc/desktop-package").is_some();
     // 切片 4.3：一次性故障选择器 `etc/desktop-fault`——只在本门内
     // （非生产 steady 专用端点）读入；正文须恰为 after-inputd 或
     // before-launcher，否则 loud 拒装（不让拼错的哨兵把故障落到别段）。
@@ -4566,26 +4574,16 @@ fn desktop_steady_arm(console: Handle) {
         } else {
             None
         };
-        if len == 6 && body[..6] == *b"online" {
-            DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
-        } else if len == 6 && body[..6] == *b"in-use" {
-            DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
-            DESKTOP_FORCE_IN_USE.store(1, Ordering::Relaxed);
-        } else {
-            match fault {
-                Some(f) => {
-                    DESKTOP_FAULT.store(f as u32 + 1, Ordering::Relaxed);
-                    DESKTOP_TX_DIAG.store(1, Ordering::Relaxed);
-                }
-                None => {
-                    eco_line(console, b"steady: fault bad");
-                    return;
-                }
+        match fault {
+            Some(f) => {
+                DESKTOP_FAULT.store(f as u32 + 1, Ordering::Relaxed);
+                DESKTOP_TX_DIAG.store(1, Ordering::Relaxed);
+            }
+            None => {
+                eco_line(console, b"steady: fault bad");
+                return;
             }
         }
-    }
-    if online_pkg_present || online_fixture {
-        DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
     }
     if desktop_control_mode(1) != DesktopControlMode::Steady
         || !desktop_rt_live()
