@@ -1,179 +1,154 @@
 #!/usr/bin/env python3
-"""smoke-signed-app —— 验签守卫真值面（方向 9 续片）。
+"""验签冒烟：默认冷启动策略/P3 变异矩阵，显式 --policy 只跑原正签与坏签双腿。
 
-#227 已锁双侧 wire 协议（host 配对）；本脚本让 `eco: app APPDEMO sig ok/bad`
-在真实 QEMU 靴里被断言：
-- 正例腿：带签 rootfs（.sig 伴生 + etc/trust-pk 锚）→ `sig ok` 恰一次 +
-  自检链与 APPDEMO deferral 行不破（dev 档验签通过不改装载行为）；
-- 负例腿：同镜像但信封件尾字节翻转 → `sig bad` 出现（dev 档宽容不拒载
-  = 总纲 §2 裁决 4/5：降级 + eco loud）+ deferral 行仍出（装载照旧）。
-
-镜像由脚本现场构造（rootfs.cpio + cpio_filter 注入），不依赖带签构建。
-回执 schema = berry.signed-app.v1。
+沿用 berry.signed-app.v1。-kernel 直靴没有 EFI launcher，APPDEMO 过门是
+gui deferred，不是 up。等批后 FROZEN 再核对，避免在第一条验签行就收靴。
 """
 import argparse
-import hashlib
 import json
-import re
-import subprocess
-import sys
+import os
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
+import tempfile
+
+from cpio_filter import parse_entries_typed
+from mkcpio import MODE_REG, build_archive_with_modes
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
 require = smoke['require']
 boot = runpy.run_path(str(TOOLS / 'smoke-forms.py'))['boot']
+matrix = runpy.run_path(str(TOOLS / 'test-locked-policy.py'))
 
 SIG_OK_MARK = b'eco: app APPDEMO sig ok'
 SIG_BAD_MARK = b'eco: app APPDEMO sig bad'
 SIG_REFUSED_MARK = b'eco: app APPDEMO sig-refused'
+SIG = b'app/APPDEMO.bap.sig'
+PK = b'etc/trust-pk'
+HELPER = b'bin/berry-verify'
+POLICY = b'etc/load-policy.toml'
+DEFAULT_PK = ROOT / 'tools/testkeys/dev/dev.pk'
+DEFAULT_SIG = ROOT / 'user/userbins/app/APPDEMO.bap.sig'
 
 
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def policy_bytes(policy):
+    if policy == 'absent':
+        return None
+    if policy == 'empty':
+        return b''
+    if policy == 'malformed':
+        return b'schema = 1\ntier = dev\n'
+    if policy == 'oversize':
+        # A permissive prefix must not survive truncation (POLICY_SRC_MAX=256).
+        return (policy_bytes('dev') + b'#').ljust(257, b'x')
+    if policy == 'unknown':
+        return b'schema = 1\ntier = "unknown"\n'
+    require(policy in ('dev', 'product-open', 'product-locked'), f'unknown policy: {policy}')
+    return f'schema = 1\ntier = "{policy}"\n'.encode()
 
 
-def build_images(stock: Path, sig: Path, pk: Path, bap: Path, tmp: Path, *, policy: str = 'dev'):
-    """现场构造正/负例镜像；policy 可选 dev/product-locked。返回 (ok_cpio, bad_cpio)。
-
-    负例 = 篡改信封件本体（尾字节翻转）：manifest 关键域/载荷哈希不变
-    （不撞特权身份内容校验 matches_boot_content——APPDEMO 在 PRELOADS
-    白名单，载荷篡改在验签前就被 content denied 分流）；verify 五步序在
-    信封验证步必拒。
-    """
-    ok_cpio = tmp / 'rootfs-sig-ok.cpio'
-    bad_cpio = tmp / 'rootfs-sig-bad.cpio'
-    tam = bytearray(sig.read_bytes())
-    require(len(tam) >= 64, f'sig envelope too short: {sig}')
-    tam[-1] ^= 0x01
-    bad_sig = tmp / 'APPDEMO.bap.sig'
-    bad_sig.write_bytes(bytes(tam))
-    policy_file = tmp / f'load-policy-{policy}.toml'
-    policy_file.write_text(f'schema = 1\ntier = "{policy}"\n', encoding='utf-8')
-    add_policy = ['--add', f'etc/load-policy.toml={policy_file}']
-    r = subprocess.run([sys.executable, '-B', str(TOOLS / 'cpio_filter.py'), str(stock), str(ok_cpio),
-                        '--add', f'app/APPDEMO.bap.sig={sig}', '--add', f'etc/trust-pk={pk}', *add_policy],
-                       capture_output=True, text=True)
-    require(r.returncode == 0, f'cpio_filter ok-leg failed: {r.stderr or r.stdout}')
-    r = subprocess.run([sys.executable, '-B', str(TOOLS / 'cpio_filter.py'), str(stock), str(bad_cpio),
-                        '--add', f'app/APPDEMO.bap.sig={bad_sig}', '--add', f'etc/trust-pk={pk}', *add_policy],
-                       capture_output=True, text=True)
-    require(r.returncode == 0, f'cpio_filter bad-leg failed: {r.stderr or r.stdout}')
-    return ok_cpio, bad_cpio
-
-
-
-def ensure_signed(sig: Path, bap: Path, pk: Path) -> Path:
-    """.sig 缺则现场签（dev 钥缺则 keygen——tools/testkeys 纪律：钥不入仓）。"""
-    if sig.is_file() and pk.is_file():
-        return sig
-    import shutil
-    bs = None
-    host = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT)
-    triple = next(line.split()[1] for line in host.splitlines() if line.startswith('host:'))
-    for tdir in (ROOT / 'target-cargo', ROOT / 'tools/gensourceindex/cargo-target'):
-        for prof in ('release', 'debug'):
-            cand = tdir / triple / prof / 'berry-sign'
-            if cand.is_file():
-                bs = cand
-                break
-        if bs:
-            break
-    if bs is None:
-        import os
-        host = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT)
-        triple = next(line.split()[1] for line in host.splitlines() if line.startswith('host:'))
-        env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'target-cargo'))
-        subprocess.run(['cargo', 'build', '--manifest-path', str(ROOT / 'user/Cargo.toml'), '-p',
-                        'berry-crypto', '--bin', 'berry-sign', '--target', triple],
-                       check=True, env=env, cwd=ROOT)
-        bs = ROOT / 'target-cargo' / triple / 'debug' / 'berry-sign'
-    keys = ROOT / 'tools/testkeys/dev'
-    keys.mkdir(parents=True, exist_ok=True)
-    sk, pkf = keys / 'dev.sk', keys / 'dev.pk'
-    if not (sk.is_file() and pkf.is_file()):
-        subprocess.run([str(bs), 'keygen', str(sk), str(pkf)], check=True, cwd=ROOT)
-    if not sig.is_file():
-        # .sig 挪临时目录（不留在 user/userbins/app/——mkcpio sig_companions
-        # 见构建树 .sig 即把 stock rootfs 也收编，会撞 sdk-scaffold 等既有
-        # 差集断言面；本片注入副本自带 .sig，主 rootfs 逐字节零漂移）。
-        subprocess.run([str(bs), 'sign', str(sk), str(bap)], check=True, cwd=ROOT)
-        import tempfile, shutil
-        out = Path(tempfile.mkdtemp(prefix='sigsmoke-')) / 'APPDEMO.bap.sig'
-        shutil.move(f'{bap}.sig', out)
-        return out
-    return sig
+def fixture(stock, sig, pk, case):
+    """Only change the detached signature, anchor, helper or policy. Keep the pinned .bap."""
+    additions = {SIG: sig, PK: pk, POLICY: policy_bytes(case.policy)}
+    helper, _ = stock[HELPER]
+    m = case.mutation
+    if m == 'bad-sig':
+        additions[SIG] = sig[:-1] + bytes([sig[-1] ^ 1])
+    elif m == 'missing-sig':
+        additions[SIG] = None
+    elif m == 'missing-verify':
+        helper = None
+    elif m == 'missing-pk':
+        additions[PK] = None
+    elif m in ('pk-0', 'pk-31', 'pk-33'):
+        additions[PK] = (pk + b'\0')[:int(m[3:])]
+    elif m == 'invalid-elf':
+        helper = b'not an ELF'  # present but rejected by spawn_rootfs_elf
+    elif m == 'sigchild':
+        # Stock sigchild sleeps until killed. Exercise the real child.reap()
+        # deadline, not the host boot timeout (which is always a test failure).
+        helper, _ = stock[b'bin/sigchild']
+    else:
+        require(m == 'signed', f'unhandled mutation: {m}')
+    items = [(name, helper if name == HELPER else data, mode)
+             for name, (data, mode) in stock.items() if name != HELPER or helper is not None]
+    items.extend((name, data, MODE_REG) for name, data in additions.items() if data is not None)
+    return build_archive_with_modes(items)
 
 
-def main() -> int:
+def ensure_signed(sig, bap, pk, tmp):
+    """Sign a private copy so neither the stock cpio nor the next build sees a new .sig."""
+    if sig.is_file() or sig != DEFAULT_SIG or pk != DEFAULT_PK:
+        require(sig.is_file() and pk.is_file(), 'provide both --sig and --pk')
+        return sig.read_bytes(), pk.read_bytes()
+    triple = smoke['command']('rustc', '--print', 'host-tuple')
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'cargo-target')).resolve()
+    signer = next((p for folder in (target, ROOT / 'target-cargo', ROOT / 'tools/gensourceindex/cargo-target')
+                   for prof in ('release', 'debug') if (p := folder / triple / prof / 'berry-sign').is_file()), None)
+    if not signer:
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path', 'user/Cargo.toml',
+                        '-p', 'berry-crypto', '--bin', 'berry-sign', '--target', triple],
+                       check=True, env=dict(os.environ, CARGO_TARGET_DIR=str(target)), cwd=ROOT)
+        signer = target / triple / 'debug/berry-sign'
+    sk = ROOT / 'tools/testkeys/dev/dev.sk'
+    if not (sk.is_file() and pk.is_file()):
+        sk, pk = tmp / 'dev.sk', tmp / 'dev.pk'
+        subprocess.run([signer, 'keygen', sk, pk], check=True, cwd=ROOT)
+    copy = tmp / 'APPDEMO.bap'
+    shutil.copyfile(bap, copy)
+    subprocess.run([signer, 'sign', sk, copy], check=True, cwd=ROOT)
+    return (tmp / 'APPDEMO.bap.sig').read_bytes(), pk.read_bytes()
+
+
+def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--stock', type=Path, default=ROOT / 'rootfs.cpio')
-    ap.add_argument('--sig', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap.sig')
-    ap.add_argument('--pk', type=Path, default=ROOT / 'tools/testkeys/dev/dev.pk')
+    ap.add_argument('--sig', type=Path, default=DEFAULT_SIG)
+    ap.add_argument('--pk', type=Path, default=DEFAULT_PK)
     ap.add_argument('--bap', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap')
-    ap.add_argument('--policy', choices=('dev', 'product-locked'), default='dev')
+    ap.add_argument('--policy', choices=('dev', 'product-locked'), help='only run the original pair')
     ap.add_argument('--timeout', type=float, default=420.0)
     args = ap.parse_args()
     kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
-    # 输入自举：.sig / dev 钥缺则现场产（berry-sign 发现序 = justfile
-    # sign-user 同镜像：target-cargo debug/release——CI/本地同路径）。
-    args.sig = ensure_signed(args.sig, args.bap, args.pk)
-    for f in (args.stock, args.sig, args.pk, args.bap):
-        require(f.is_file(), f'missing input: {f}')
+    entries = parse_entries_typed(args.stock.read_bytes())
+    stock = {name: (data, mode) for name, data, mode in entries}
+    require(len(entries) == len(stock) and not ({SIG, PK, POLICY} & stock.keys()),
+            'expected stock rootfs without duplicate entries, signature, anchor or policy')
+    require(stock[b'app/APPDEMO.bap'][0] == args.bap.read_bytes(), 'APPDEMO differs from stock')
+    args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
-    ok_cpio, bad_cpio = build_images(args.stock, args.sig, args.pk, args.bap, args.output, policy=args.policy)
-
-    results = {}
-    for tag, image in (('ok', ok_cpio), ('bad', bad_cpio)):
-        want = SIG_REFUSED_MARK if args.policy == 'product-locked' and tag == 'bad' else SIG_OK_MARK if tag == 'ok' else SIG_BAD_MARK
-        log = args.output / f'signed-{tag}.log'
-        data = boot(kernel, image, log, args.timeout, re.escape(want) + rb'\n')
-        n_ok = data.count(SIG_OK_MARK)
-        n_bad = data.count(SIG_BAD_MARK)
-        n_refused = data.count(SIG_REFUSED_MARK)
-        # 自检链不破（断言面）：STD/ECO ok 仍到。APPDEMO it/deferred 行
-        # 是 boot 截止窗内的时序性回执（可到可不到）——只作观察字段；
-        # 宽容装载语义由坏腿本身证明：sig bad 出现 = 守卫未拒载、批继续
-        # 走到验签点（§1.3.2 dev 行）。
-        app_ok = data.count(b'eco: app APPDEMO it ')
-        deferred = data.count(b'app APPDEMO gui deferred')
-        std_ok = data.count(b'STD ok')
-        eco_ok = data.count(b'ECO ok')
-        require(std_ok >= 1 and eco_ok >= 1, f'{tag}-leg: selftest chain broken: {log}')
-        results[tag] = {
-            'log': log.name, 'sha256': sha256(data),
-            'policy': args.policy,
-            'sig_ok_count': n_ok, 'sig_bad_count': n_bad, 'sig_refused_count': n_refused,
-            'appdemo_selftest': app_ok, 'appdemo_deferred': deferred,
-            'app_batch_ok': data.count(b'APP ok n='),
-            'std_ok': std_ok, 'eco_ok': eco_ok,
-        }
-        print(f"PASS signed-{tag}.log sig_ok={n_ok} sig_bad={n_bad} it={app_ok} deferred={deferred}")
-    if args.policy == 'product-locked':
-        require(results['ok']['sig_ok_count'] == 1 and results['ok']['sig_refused_count'] == 0,
-                f"locked ok-leg must load exactly once: {results}")
-        require(results['bad']['sig_refused_count'] >= 1 and results['bad']['sig_bad_count'] >= 1
-                and results['bad']['app_batch_ok'] == 0,
-                f"locked bad-leg must refuse before batch: {results}")
-    else:
-        require(results['ok']['sig_ok_count'] == 1, f"ok-leg: sig ok must appear exactly once: {results}")
-        require(results['ok']['sig_bad_count'] == 0, f"ok-leg: sig bad must not appear: {results}")
-        require(results['bad']['sig_bad_count'] >= 1, f"bad-leg: sig bad must appear: {results}")
-
-    receipt = {
-        'schema': 'berry.signed-app.v1',
-        'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
-                                 capture_output=True, text=True, check=True).stdout.strip(),
-        'legs': results,
-        'tamper': 'APPDEMO.bap.sig envelope last byte XOR 0x01',
-    }
+    receipt = {'schema': 'berry.signed-app.v1', 'commit': smoke['command']('git', 'rev-parse', 'HEAD'),
+               'legs': {}, 'tamper': 'APPDEMO.bap.sig envelope last byte XOR 0x01',
+               'runtime_efi': 'NOT_PROVEN', 'app_spawn': 'NOT_RUN', 'hardware': 'NOT_PROVEN'}
+    with tempfile.TemporaryDirectory(dir=args.output) as d:
+        tmp = Path(d)
+        # Keep newly generated key material only for the duration of signing.
+        with tempfile.TemporaryDirectory(dir=tmp) as keys:
+            sig, pk = ensure_signed(args.sig, args.bap, args.pk, Path(keys))
+        require(len(sig) >= 64 and len(pk) == 32, 'invalid signature or anchor length')
+        image = tmp / 'fixture.cpio'
+        for case in matrix['cases'](args.policy):
+            if case.skip:
+                receipt['legs'][case.name] = matrix['skipped'](case)
+                print(f'NOT_RUN {case.name} ({case.skip})', flush=True)
+                continue
+            image.write_bytes(fixture(stock, sig, pk, case))
+            log = args.output / f'signed-{case.name}.log'
+            data = boot(kernel, image, log, args.timeout, rb'FROZEN ok n=1\n')
+            row = matrix['observe'](case, log.read_bytes())
+            for mark, key in ((SIG_OK_MARK, 'sig_ok_count'), (SIG_BAD_MARK, 'sig_bad_count'),
+                              (SIG_REFUSED_MARK, 'sig_refused_count')):
+                require(data.count(mark) == row[key], f'{log}: signature counts changed')
+            receipt['legs'][case.name] = row
+            print('PASS', case.name, *row['evidence'][4:], flush=True)
+    matrix['verify'](receipt, lambda name: (args.output / name).read_bytes(), args.policy)
     (args.output / 'signed-app.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     print('Signed app checks passed')
-    return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    main()
