@@ -2,7 +2,7 @@
 
 > **性质**：BerryOS 全部对外 API 面的治理总纲（立法档）。
 > **溯源**：2026-11-07 用户批「落成设计文档」——依据 `research/SDK-03-系统API历史教训与一次设计定谳-v1.0.md` §二/§六 A+D 组；史实论证不重复，见 SDK-03。
-> **状态**：设计定稿 · 未开工 · 预 ADR（落册点见 §八）——执法基建随 SDK-2 落地，落地前本章程为评审依据。
+> **状态**：设计定稿 · 部分落地（2026-12-26 切片 7.3：L4 `berry-sdk` 无头 core 首批 5 项——`AppContext`/`CRT0_ANCHOR`/`Storage`/`StorageErr`/`FsErr`——升**源码 API 级** `stable`，每项带 spec/宿主测试/aarch64 musl 目标编译/最小 QEMU 回执四件证据；GUI runtime 与 lifecycle 保持 experimental；L0/L1 冻结面与 crates.io 发布均未声称，后续 breaking 须 successor + 迁移说明并保留 §三 N=3 窗口）· 预 ADR（落册点见 §八）——其余执法基建随 SDK-2 落地，落地前本章程为评审依据。
 > **效力范围**：syscall（abi.toml）/ 服务 wire 协议 / 公开库 API（berry-sys/libc/gfx/ui 及协议 crate 族）/ 工具 CLI 与输出（mkapp/berryctl/bsh）。
 
 ## 一、兼容承诺分级（唯一口径）
