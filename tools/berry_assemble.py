@@ -2112,11 +2112,12 @@ def product_files(form, name, board, services, capabilities, layer_install="none
     contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
     if len(contract) > 128:
         raise Reject("product-contract exceeds svcmgr 128B window")
-    return {
-        FORM_ENTRY: stamp,
-        CONTRACT_ENTRY: contract,
-        DESKTOP_POLICY_ENTRY: layer_install.encode("ascii"),
-    }
+    files = {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+    # 方向 4.5：只有 signed 策略才落 `etc/desktop-layer-install` 戳——none 产品
+    # 的 initrd 条目集与 4.5 之前逐字节相同（零漂移；svcmgr 不读此戳）。
+    if layer_install == "signed":
+        files[DESKTOP_POLICY_ENTRY] = layer_install.encode("ascii")
+    return files
 
 
 def _pkgtx_verify(data: bytes) -> None:
