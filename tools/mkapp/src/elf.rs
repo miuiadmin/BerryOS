@@ -10,6 +10,8 @@
 
 use crate::gate::Reject;
 
+mod imports;
+
 const EI_CLASS: usize = 4;
 const EI_DATA: usize = 5;
 const ELFCLASS64: u8 = 2;
@@ -204,6 +206,15 @@ pub fn check_elf_security(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> 
     Ok(ElfAudit { is_full_elf64: true, svc_count })
 }
 
+/// Surface metadata exists at packaging time, not in the v1 wire manifest.
+pub(crate) fn check_for_pack(elf: &[u8], entry: &str, sdk_surface: bool) -> Result<(), Reject> {
+    check_elf_security(elf, entry)?;
+    if sdk_surface {
+        imports::check(elf, entry)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +245,73 @@ mod tests {
             buf[code_off..code_off + code.len()].copy_from_slice(code);
         }
         buf
+    }
+
+    /// Minimal static RX ELF with a null symbol, one definition and one import.
+    fn with_import(import: &str) -> Vec<u8> {
+        let mut e = mk_elf64(&[(PT_LOAD, 5, 120, 4)], &[0; 4], 120);
+        let strings = format!("\0berry_channel_send\0{import}\0");
+        let sh = 128usize;
+        let tab = sh + 3 * 64;
+        let names = tab + 3 * 24;
+        e.resize(names, 0);
+        e.extend_from_slice(strings.as_bytes());
+        e[40..48].copy_from_slice(&(sh as u64).to_le_bytes());
+        e[58..62].copy_from_slice(&[64, 0, 3, 0]);
+        e[sh + 64 + 4] = 2; // SHT_SYMTAB, sh_link = 2
+        e[sh + 64 + 24..sh + 64 + 32].copy_from_slice(&(tab as u64).to_le_bytes());
+        e[sh + 64 + 32] = 3 * 24;
+        e[sh + 64 + 40] = 2;
+        e[sh + 64 + 56] = 24;
+        e[sh + 128 + 4] = 3; // SHT_STRTAB
+        e[sh + 128 + 24..sh + 128 + 32].copy_from_slice(&(names as u64).to_le_bytes());
+        e[sh + 128 + 32] = strings.len().try_into().unwrap();
+        e[tab + 24] = 1;
+        e[tab + 24 + 6] = 0xf1; // SHN_ABS: definition, not an import
+        e[tab + 24 + 7] = 0xff;
+        e[tab + 48] = (strings.len() - import.len() - 1).try_into().unwrap();
+        e[tab + 48 + 4] = 0x22; // STB_WEAK | STT_FUNC, SHN_UNDEF
+        e
+    }
+
+    #[test]
+    fn sdk_rejects_syscall_imports_and_aliases() {
+        for name in include_str!("../../fixtures/mkapp-syscall-gate.symbols").lines() {
+            let err = check_for_pack(&with_import(name), "bin/test", true).unwrap_err();
+            assert_eq!(err.code, "bap.elf.raw_syscall", "{name}");
+            assert!(err.message.contains(name) && err.message.contains("berry-sdk"));
+        }
+    }
+
+    #[test]
+    fn legacy_accepts_the_same_imports_and_stripped_elf() {
+        check_for_pack(&with_import("berry_channel_send"), "bin/test", false).unwrap();
+        check_for_pack(b"\x7fELF", "bin/test", false).unwrap();
+    }
+
+    #[test]
+    fn sdk_allows_public_libc_and_linked_sdk_definitions() {
+        for name in ["read", "clock_gettime", "berry_crt0_anchor", "berry_libc::io::console_write"] {
+            check_for_pack(&with_import(name), "bin/test", true).unwrap();
+        }
+    }
+
+    #[test]
+    fn sdk_fails_closed_on_missing_or_malformed_symbols() {
+        let good = with_import("read");
+        for end in 4..good.len() {
+            assert!(check_for_pack(&good[..end], "bin/test", true).is_err(), "{end}");
+        }
+        for (offset, value) in [(60, 0), (196, 11), (232, 4), (248, 1), (260, 2), (368, 255)] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            let err = check_for_pack(&bad, "bin/test", true).unwrap_err();
+            assert_eq!(err.code, "bap.elf.symtab");
+            assert!(err.message.contains(".symtab"));
+        }
+        let mut overflow = good;
+        overflow[40..48].fill(0xff);
+        assert!(check_for_pack(&overflow, "bin/test", true).is_err());
     }
 
     #[test]

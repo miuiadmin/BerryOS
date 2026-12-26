@@ -165,11 +165,13 @@ pub fn json_main_dispatch(args: &[String]) -> Option<(String, i32)> {
             crate::new::do_new(&dir, &id, false).map(|s| s.result_json())
         }));
     }
+    let force_sdk = args.first().is_some_and(|s| s == "--sdk-surface");
+    let args = &args[usize::from(force_sdk)..];
     if args.len() == 2 && !args[0].starts_with('-') {
         let out = args[0].clone();
         let dir = args[1].clone();
         return Some(envelope("build", || {
-            crate::build::build(&out, &dir).map(|s| build_result_json(&s))
+            crate::build::build_with_sdk_surface(&out, &dir, force_sdk).map(|s| build_result_json(&s))
         }));
     }
     None
