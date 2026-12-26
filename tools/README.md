@@ -111,6 +111,28 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 
 `smoke-forms.py` 在真实 `rootfs-watch.cpio` catalog 读取后调用同一函数；无镜像 self-test 保持 `packaged=NOT_RUN`。`bsh` 仍是 CLI 入口，GUI/POWER 证据继续由独立分层门负责。
 
+### Cross-form projection smoke（方向 5.4）
+
+```sh
+# 先用同一 kernel+user build 产出无头基座（不在 smoke 内重复构建）
+just build-boot build-user-server-headless
+python3 -B tools/smoke-form-projection.py --self-test
+python3 -B tools/smoke-form-projection.py --output out/logs/form-projection
+```
+
+`smoke-form-projection.py` 从 `tools/rootfs-manifest.toml` 经
+`rootfs_variant.py` 派生 `server-headless` 与 `server-with-desktop` 两份 CPIO，
+两靴共用同一 kernel+user build，并用现有 EFI/pflash QEMU 拓扑启动。回执
+`berry.form-projection.v1` 固定 `plan.form=server-headless`：无头靴要求
+`eco: fb absent`、零 GUI preload/slot；桌面层靴要求五项 GUI preload 标记
+（`FBW ok`/`FBSERVE ok`/`gui-inputd: up`/`gui-wmd: up`/`LAUNCH ok`）以及
+`WMSUB ok` 与终态标记。`READY_DIAG` 与 `sysinfo form=...` 属方向 1.2，回执
+明确记为 `ready_diag=NOT_PROVEN`/`runtime sysinfo form=NOT_PROVEN`，不伪造
+客机形态证据。host `--self-test` 还核对两份服务集合的差集恰为
+`DESKTOP_ENV_LAYER`，不把 per-service 列表写回 plan。QEMU 产物只落
+`out/logs/form-projection`，跑完可删除；真实 watch/phone/tablet 与
+VMware/VirtualBox 仍为 `NOT_PROVEN`。
+
 ### 桌面装卸证据边界（#202）
 
 `smoke-desktop-plug.py` 的 `berry.desktop-plug.v1` 使用实际 `rootfs-server-headless.cpio`，先按 `rootfs_variant.py` 的 server-headless 正选表核对 CPIO，再临时注入 `gui=false` 与 `etc/desktop-plug`。串口为共享控制台，验收用正则从整份日志**原子抽取完整回执 token 序列**（噪声可在回执之间或同行拼接，但不得插入 token 内部）：序列恰 10 项且顺序 = `status0>install>status1>uninstall>status0>install>status1>uninstall refused st=6>uninstall>status0`；未装基线恰 3、install ok 恰 2、uninstall ok 恰 2、refused st=6 恰 1；宿主退出条件 = 第二次 uninstall ok 后等到第三个未装态 status 才收场（卸载 ACK 不是终态）。回执含 `chain`、`terminal_status`、kernel/CPIO/raw-log 摘要。`assets=3` 只计协议模型，`runtime_chain=false`，不证明 guest 四链、rootfs 在线变更或真实资源回收。
