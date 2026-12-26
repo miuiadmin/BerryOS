@@ -4,13 +4,22 @@ Status: active — 2026-12-13
 Board: `qcom-sdm660-r11s` (`tools/boards/qcom-sdm660-r11s.toml`)
 Support Level: `L1_ASSEMBLABLE`（尚未实机刷写，严格禁止跳级宣告）
 
-### 先核对声明，不把可装配当成已启动
+### 先核对声明，再过发行锁准入——不把可装配当成已启动
 
 ```sh
+# ① L1 声明对账：只冻结本仓板表与产品配方的原始字节和配对关系
 python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
+# ② 无锁装配：只产 L1 计划（release_lock.status = ABSENT / claim_level = L1_ASSEMBLABLE / bringup_stage = 0）
+python3 tools/berry_assemble.py --product qcom-sdm660-r11s-phone
+# ③ 四源锁准入（拿到真实 Core/SoC/Board/Product 字节之后）：四份显式输入缺一即拒；PRODUCT = 原始产品清单
+python3 tools/berry_assemble.py --product qcom-sdm660-r11s-phone \
+  --release-lock bundle/release.lock.toml \
+  --input-file core=CORE --input-file soc=SOC --input-file board=BOARD --input-file product=PRODUCT
+# ④ 诚实门自检（合成夹具只在临时目录生成，不是本板证据）
+python3 -B tools/test-r11s-admission.py
 ```
 
-此检查仅冻结本仓两份文件的 SHA-256 和配对关系。产品内核摘要和可选 ADSP 固件摘要仍是全零占位；没有已验证的四仓发行锁、实际恢复记录或本板启动证据。以下各阶段都是准入条件，不是测试报告。
+①②只说明声明自洽：产品内核摘要与可选 ADSP 固件摘要仍是全零占位（零摘要只是 L1 占位），没有已验证的四仓发行锁、实际恢复记录或本板启动证据，仓内也不得伪造 R11s 锁。③是发行锁准入门：板表 × 锁 × 产品绑定（`board_check`）与四份显式输入字节对账（`release_lock.py` 的 `--l1-machine-check` 同源——同一文件冒充多层、占位来源、全零摘要或提交皆拒）全过，才把锁摘要、`claim_level` 与 `bringup_stage` 写进 `resolved-plan.json`；没有锁的真机板计划不得定稿为镜像计划。`entry_el = "el1"` 拒依赖 S4（EL2 虚机化）的 T3 microVM 产品；无 SMMU 可按 ADR-82-D7 记录，但带 DMA Vendor HAL 的 L4 必须 `smmu_enforced = true`。以下各阶段都是准入条件，不是测试报告。
 
 ## 1. Stage 0：先救砖、后刷机（强制准入门）
 
