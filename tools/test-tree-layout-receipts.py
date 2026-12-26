@@ -39,7 +39,8 @@ class BootReceipts(unittest.TestCase):
             rows = [b'TREEA prior=absent' if boot == 1 else b'TREEA prior=survived',
                     b'TREEA storage roundtrip ok', b'TREEA tmp volatile-write ok',
                     b'TREEB cross-invisible ok' if boot == 1 else b'TREEB prior=survived',
-                    b'TREEB cross-write=InvalidPath', b'TREEB storage roundtrip ok',
+                     b'TREEB cross-write=InvalidPath', b'TREEB cross-ipc=ST_BAD',
+                     b'TREEB storage roundtrip ok',
                     b'TREEB tmp shared ok', b'APP ok n=10']
             sample = b'\r\n'.join(rows) + b'\r\n'
             check = layout['check_receipts']
@@ -47,6 +48,8 @@ class BootReceipts(unittest.TestCase):
             mutations = [sample[:-2], sample.replace(rows[4], b''),
                          sample.replace(rows[4], b'TREEB cross-write=NotGranted'),
                          sample.replace(rows[4], b'TREEB cross-write=Ok'),
+                         sample.replace(rows[5], b'TREEB cross-ipc=ST_NOENT'),
+                         sample.replace(rows[5], b'TREEB cross-ipc=ST_BAD\nTREEB cross-ipc=ST_BAD'),
                          rows[4] + b'\n' + sample, sample + b'TREEB error cross-write=Ok(())\n',
                          sample.replace(rows[3], b'TREEB prior=survived' if boot == 1
                                         else b'TREEB cross-invisible ok')]

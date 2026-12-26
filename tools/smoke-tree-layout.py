@@ -63,6 +63,8 @@ def build(tmp: Path, fixture: str, binary: str) -> Path:
         'berry-libc = { path = "../../../berry-libc" }\n'), encoding='utf-8')
     (tmp / 'src').mkdir(parents=True)
     shutil.copyfile(TOOLS / 'fixtures' / fixture, tmp / 'src/main.rs')
+    if fixture == 'berry-tree-b.rs':
+        shutil.copyfile(TOOLS / 'fixtures' / 'berry-fork-check.rs', tmp / 'src/fork_check.rs')
     lock = (template / 'Cargo.lock').read_text(encoding='utf-8')
     edge = 'dependencies = [\n "berry-sdk",\n]'
     require(lock.count(edge) == 1 and tomllib.loads(lock)['package'][0]['name'] == 'appquiet',
@@ -186,7 +188,8 @@ def check_receipts(data: bytes, boot: int) -> None:
         b'TREEA prior=absent' if boot == 1 else b'TREEA prior=survived',
         b'TREEA storage roundtrip ok', b'TREEA tmp volatile-write ok',
         b'TREEB cross-invisible ok' if boot == 1 else b'TREEB prior=survived',
-        b'TREEB cross-write=InvalidPath', b'TREEB storage roundtrip ok',
+        b'TREEB cross-write=InvalidPath', b'TREEB cross-ipc=ST_BAD',
+        b'TREEB storage roundtrip ok',
         b'TREEB tmp shared ok', b'APP ok n=10',
     ]
     # 允许串口行前缀；不接受截断行或同一行粘连多条回执。
@@ -238,6 +241,7 @@ def main():
             'user_note_before': sha256(user_before),
             'user_note_after': sha256(files_after['/DATA/NOTE.TXT']),
             'sdk_cross_write': 'InvalidPath',
+            'ipc_cross_write': 'ST_BAD',
             'app_a_after_first_boot': sha256(files_first['/SBX/APPQUIET/NOTE.TXT']),
             'appdata': {'APPQUIET': sha256(files_after['/SBX/APPQUIET/NOTE.TXT']),
                         'CONTACTS': sha256(files_after['/SBX/CONTACTS/NOTE.TXT'])},
