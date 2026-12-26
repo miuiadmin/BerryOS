@@ -72,6 +72,15 @@ python3 -B tools/smoke-nonpriv-signed-app.py
 
 `smoke-nonpriv-signed-app.py` 读取现行 `PRELOADS`、rootfs manifest、svcmgr boot/app-spawn 顺序以及既有 `smoke-signed-app.py` 策略面，随后用确定性日志矩阵对拍：特权 `APPDEMO` 的载荷改动必须先得 `content denied`；非特权 `APPQUIET` 必须绕过 content gate 进入 P3，dev 为 `sig bad → app up`，`product-locked` 为 `sig bad → sig-refused` 且零 app 装载；MMS APP_SPAWN 的 dev/locked 顺序也有合成合同。回执 `berry.admission-nonpriv.v1` 固定 `hardware=NOT_PROVEN`、`runtime_efi=NOT_RUN`，因此不冒充实机证据。真实 APP_SPAWN 靴腿仍需设备级回执。
 
+### Unified admission-path static gate（方向 9.1）
+
+```sh
+python3 -B tools/test-admission-path.py --self-test
+python3 -B tools/test-admission-path.py
+```
+
+`test-admission-path.py` 只读 `user/bins/svcmgr/src/main.rs`（并在场时读取 `lib.rs`），以源码/AST 顺序盘点 rootfs 应用拉起入口并固定三枚基线函数：boot batch=`run_rootfs_child`、APP_SPAWN=`app_serve_spawn`、实际 rootfs spawn=`app_launch`。门禁钉死：boot batch 必须是 **content gate → `p3_sig_guard`（五参，末参为 1-page `step`）→ `product_locked` refusal → `app_launch`**；APP_SPAWN 必须先 `app_read_guards` 再碰 slot recycle，随后 P3、product policy refusal，最后才进入 `app_launch`；`app_launch` 内既有重复 `app_read_guards` 保持兼容，不视作旁路。任何直接 `spawn_rootfs_elf*` 应用路径、新的未登记入口、注释伪锚、P3 后移或锁定拒载分支缺席均失败。`dev`/`product-open` 保持容忍，`product-locked` 统一发 `sig-refused` 并跳过 spawn。回执 schema=`berry.admission-path.v1`，`runtime_efi=NOT_PROVEN`；本静态门不伪造 EFI 或靴级证据。
+
 `just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 
 `python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要，并以 `--self-test` 检验 WATCHENTER/WATCHEXIT 唯一性、完整行与顺序。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v2` 分层记录 `packaged=PASS_STATIC`、`cli_measured=PASS_HEAP_MARKERS_ONLY`、`cli_scope=heap_markers_only`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`；无镜像 self-test 回执 `packaged=NOT_RUN`。GUI shell/GUI ready 与整机 POWER_OFF 60s telemetry 仍未测。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
