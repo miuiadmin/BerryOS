@@ -114,11 +114,16 @@ jobs:
 
       # 十一路 ARM64 客机冒烟彼此独立：只读同一份构建产物，各写唯一
       # out/logs/<name>（脚本内部临时目录均 tempfile 前缀、串口走 stdio 且
-      # -net none，不占固定端口）。逐个串行时占 ARM64 墙钟一半以上；3 路并发
-      # 把这一截压到约 1/3。任一路红：xargs 非零退出 + 失败日志逐行回放。
-      - name: ARM64 独立冒烟并行批（3 路 QEMU TCG）
+      # -net none，不占固定端口）。逐个串行时占 ARM64 墙钟一半以上。
+      # 2026-12-27 稳定性收口：3 路 QEMU TCG + 并发 cargo 夹具重编在 4 vCPU
+      # runner 上会扰动内核 ktest 的时序敏感断言（实抓 PP-4：三态 avg 差
+      # 4152‰ 触发 kernel panic，PR415 ARM64 红）；降为 2 路并 export
+      # CARGO_BUILD_JOBS=1，避免多个 rustc 同时抢核，保留约 2/3 并行收益。
+      # 任一路红：xargs 非零退出 + 失败日志逐行回放。
+      - name: ARM64 独立冒烟并行批（2 路 QEMU TCG）
         run: |
           set -uo pipefail
+          export CARGO_BUILD_JOBS=1
           mkdir -p out/logs/parallel
           cat > /tmp/arm64-smoke-jobs.txt <<'EOF'
           smoke-app-grants.py --output out/logs/app-grants
@@ -150,7 +155,7 @@ jobs:
             return "$rc"
           }
           export -f run_one
-          xargs -d '\n' -P 3 -n 1 bash -c 'run_one "$0"' < /tmp/arm64-smoke-jobs.txt
+          xargs -d '\n' -P 2 -n 1 bash -c 'run_one "$0"' < /tmp/arm64-smoke-jobs.txt
 
       - name: Host contract for non-privileged payload admission order
         # APPQUIET 是非特权目标：dev 允许 sig bad 后继续，product-locked
