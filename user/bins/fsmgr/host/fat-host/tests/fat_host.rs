@@ -4,7 +4,8 @@
 //! 只按 FAT 规范的字节偏移读盘，不经 berry-fatfs——盘面写得对不对由它说了算。
 
 use berry_fsproto::{
-    parse_reply_dir, parse_reply_get, parse_reply_statfs, DirPage, CHUNK, DIR_PAGE_MAX,
+    parse_reply_dir, parse_reply_get, parse_reply_list, parse_reply_stat, parse_reply_statfs,
+    DirPage, Req, CHUNK, DIR_PAGE_MAX,
     DIR_PAGE_MAX_CNT, ST_BAD, ST_BUSY, ST_CONFLICT, ST_EXISTS, ST_FULL, ST_NOEMPTY, ST_NOENT,
     ST_OK, TYPE_DIR, TYPE_FILE,
 };
@@ -2359,6 +2360,205 @@ fn remount_walks_deep_and_wide_directories_without_touching_the_disk() {
 
 // ————————————————————— 分派层：根 overlay 全景（RAM + FAT + 暂存名）—————————————————————
 
+fn root_view(fat: &mut Option<fat::Fat>, private: bool) -> dispatch::Root<'_> {
+    if private {
+        dispatch::Root::Private {
+            ram: b"DATA\0APP",
+            volume: b"SBX\0APP",
+            fat: fat.as_mut(),
+        }
+    } else {
+        dispatch::Root::Public(fat.as_ref())
+    }
+}
+
+fn root_reply(tree: &Tree, view: dispatch::Root<'_>, req: Req<'_>) -> Vec<u8> {
+    let mut rep = [0u8; 256];
+    let mut names = [0u8; DIR_PAGE_MAX];
+    let mut ty = [0u8; 2];
+    let n = view.reply(tree, &mut rep, 7, req, DirPage::new(&mut names, &mut ty));
+    assert_eq!(berry_fsproto::hdr_txid(&rep[..n]), Some(7));
+    rep[..n].to_vec()
+}
+
+fn root_count(tree: &Tree, view: dispatch::Root<'_>) -> u32 {
+    let rep = root_reply(tree, view, Req::Stat { path: b"" });
+    let (ty, n) = parse_reply_stat(&rep).unwrap().unwrap();
+    assert_eq!(ty, TYPE_DIR);
+    n
+}
+
+/// 三个应答都走服务端代码。缩小类型缓冲，逐个检查所有起点（含跨层、页尾、越尾）。
+fn assert_root_view(
+    tree: &Tree,
+    fat: &mut Option<fat::Fat>,
+    private: bool,
+    want: &[(&str, u8)],
+) {
+    assert_eq!(root_count(tree, root_view(fat, private)) as usize, want.len());
+    let rep = root_reply(tree, root_view(fat, private), Req::List);
+    let mut expected = String::new();
+    for &(name, _) in want {
+        let sep = if expected.is_empty() { "" } else { " " };
+        if expected.len() + sep.len() + name.len() > berry_fsproto::LIST_MAX {
+            break;
+        }
+        expected.push_str(sep);
+        expected.push_str(name);
+    }
+    assert_eq!(parse_reply_list(&rep), Some(Ok(expected.as_bytes())));
+    for start in 0..=want.len() + 1 {
+        let req = Req::Readdir { path: b"", start: start as u32 };
+        let rep = root_reply(tree, root_view(fat, private), req);
+        let page = parse_reply_dir(&rep).unwrap().unwrap();
+        let got: Vec<_> = page.names
+            .split(|&b| b == 0)
+            .zip(page.ty)
+            .map(|(name, &ty)| (std::str::from_utf8(name).unwrap(), ty))
+            .collect();
+        let expected = &want[start.min(want.len())..(start + 2).min(want.len())];
+        assert_eq!(got, expected, "start={start}");
+        assert_eq!(page.more, start + 2 < want.len(), "start={start}");
+    }
+}
+
+#[test]
+fn private_root_lists_readable_fat_children_after_ram_and_before_staging() {
+    let (mut f, _) = mount16();
+    for dir in [b"SBX".as_slice(), b"SBX\0APP", b"SBX\0OTHER", b"SBX\0APP\0SUB", b"DATA\0APP"] {
+        assert_eq!(f.mkdir(dir), Some(ST_OK));
+    }
+    for path in [
+        b"SBX\0APP\0SAME".as_slice(),
+        b"SBX\0APP\0NOTE.TXT",
+        b"SBX\0OTHER\0OTHER",
+        b"SBX\0APP\0SUB\0DEEP",
+        b"DATA\0APP\0PUBLIC",
+    ] {
+        assert_eq!(put_file(&mut f, path, b"disk"), (ST_OK, 0));
+    }
+    let mut fat = Some(remount());
+    let f = fat.as_mut().unwrap();
+    let (status, held) = put_chunk(f, b"SBX\0APP\0NEW", 0, b"staged", 0);
+    assert_eq!(status, Ok(()));
+    assert_eq!(get_all(f, b"SBX\0APP\0NOTE.TXT").unwrap(), b"disk");
+    assert_eq!(get_all(f, b"SBX\0APP\0NEW").unwrap(), b"staged");
+    Tree::new().with_private(|tree| {
+        for dir in [b"TMP".as_slice(), b"DATA", b"DATA\0APP", b"DATA\0APP\0SAME", b"DATA\0OTHER"] {
+            assert_eq!(tree.mkdir(dir), ST_OK);
+        }
+        assert_eq!(tree.put(b"DATA\0APP\0ram", 0, b"ram"), ST_OK);
+        assert!(matches!(tree.read(b"DATA\0APP\0NOTE.TXT", 0), berry_fstree::ReadRes::Miss));
+        let want = [
+            ("SAME", TYPE_DIR),
+            ("ram", TYPE_FILE),
+            ("SUB", TYPE_DIR),
+            ("NOTE.TXT", TYPE_FILE),
+            ("NEW", TYPE_FILE),
+        ];
+        assert_root_view(tree, &mut fat, true, &want);
+        // RAM 还会遮住暂存项；覆写盘上已有文件时，暂存内容可读但名字不重复。
+        assert_eq!(tree.mkdir(b"DATA\0APP\0NEW"), ST_OK);
+        let shadowed = [want[0], want[1], ("NEW", TYPE_DIR), want[2], want[3]];
+        assert_root_view(tree, &mut fat, true, &shadowed);
+        let f = fat.as_mut().unwrap();
+        assert_eq!(f.stage_trunc(b"SBX\0APP\0NEW", 6, held, 0), Some((ST_OK, 0)));
+        assert_eq!(put_chunk(f, b"SBX\0APP\0NOTE.TXT", 0, b"draft", 0).0, Ok(()));
+        assert_eq!(get_all(f, b"SBX\0APP\0NOTE.TXT").unwrap(), b"draft");
+        assert_root_view(tree, &mut fat, true, &shadowed);
+    });
+}
+
+#[test]
+fn private_root_counts_beyond_list_cap_and_filters_shadows_before_paging() {
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"SBX\0APP"), Some(ST_OK));
+    let names: Vec<_> = (0..32).map(|i| format!("F{i:07}.BIN")).collect();
+    for name in &names {
+        assert_eq!(put_file(&mut f, format!("SBX\0APP\0{name}").as_bytes(), b"x"), (ST_OK, 0));
+    }
+    assert_eq!(put_chunk(&mut f, b"SBX\0APP\0Z", 0, b"draft", 0).0, Ok(()));
+    Tree::new().with_private(|tree| {
+        assert_eq!(tree.mkdir(b"DATA"), ST_OK);
+        assert_eq!(tree.mkdir(b"DATA\0APP"), ST_OK);
+        let mut want = Vec::new();
+        for i in [18, 1, 31] {
+            assert_eq!(tree.mkdir(format!("DATA\0APP\0{}", names[i]).as_bytes()), ST_OK);
+            want.push((names[i].as_str(), TYPE_DIR));
+        }
+        for (i, name) in names.iter().enumerate() {
+            if ![18, 1, 31].contains(&i) {
+                want.push((name.as_str(), TYPE_FILE));
+            }
+        }
+        want.push(("Z", TYPE_FILE));
+        assert_root_view(tree, &mut Some(f), true, &want);
+    });
+}
+
+#[test]
+fn private_root_without_a_volume_directory_never_falls_back_to_public_data() {
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"DATA\0APP"), Some(ST_OK));
+    assert_eq!(put_file(&mut f, b"DATA\0APP\0LEAK", b"public"), (ST_OK, 0));
+    Tree::new().with_private(|tree| {
+        assert_eq!(tree.mkdir(b"DATA"), ST_OK);
+        assert_eq!(tree.mkdir(b"DATA\0APP"), ST_OK);
+        assert_root_view(tree, &mut None, true, &[]);
+        assert_eq!(tree.put(b"DATA\0APP\0ram", 0, b"ram"), ST_OK);
+        assert_root_view(tree, &mut None, true, &[("ram", TYPE_FILE)]);
+        assert_root_view(tree, &mut Some(f), true, &[("ram", TYPE_FILE)]);
+    });
+}
+
+#[test]
+fn private_root_reports_unreadable_volume_instead_of_a_partial_ram_view() {
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"SBX\0APP"), Some(ST_OK));
+    assert_eq!(put_file(&mut f, b"SBX\0APP\0FILE", b"disk"), (ST_OK, 0));
+    let mut fat = Some(remount());
+    Tree::new().with_private(|tree| {
+        assert_eq!(tree.mkdir(b"DATA"), ST_OK);
+        assert_eq!(tree.mkdir(b"DATA\0APP"), ST_OK);
+        assert_eq!(tree.put(b"DATA\0APP\0ram", 0, b"ram"), ST_OK);
+        for req in [Req::List, Req::Readdir { path: b"", start: 0 }, Req::Stat { path: b"" }] {
+            berry_sys::set_read_fail_at(Some(berry_sys::io_counts().0 + 1));
+            let rep = root_reply(tree, root_view(&mut fat, true), req);
+            assert_eq!(rep, [ST_BAD, 7, 0, 0, 0]);
+        }
+        berry_sys::set_read_fail_at(None);
+        assert_root_view(tree, &mut fat, true, &[("ram", TYPE_FILE), ("FILE", TYPE_FILE)]);
+    });
+}
+
+#[test]
+fn public_root_hides_reserved_names_in_all_layers_before_paging() {
+    assert!(dispatch::public_reserved(b"SBX\0APP"));
+    assert!(dispatch::public_reserved(b"SBX.\0APP"));
+    assert!(!dispatch::public_reserved(b"SBX.TXT"));
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"SBX\0APP"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"AFTER"), Some(ST_OK));
+    let mut tree = Tree::new();
+    for dir in [b"SBX".as_slice(), b"SBX.", b"SBX.TXT"] {
+        assert_eq!(tree.mkdir(dir), ST_OK);
+    }
+    let want = [
+        ("SBX.TXT", TYPE_DIR),
+        ("HELLO.TXT", TYPE_FILE),
+        ("PATTERN.BIN", TYPE_FILE),
+        ("DATA", TYPE_DIR),
+        ("AFTER", TYPE_DIR),
+    ];
+    assert_root_view(&tree, &mut Some(f), false, &want);
+    let (mut f, _) = mount16();
+    assert_eq!(put_chunk(&mut f, b"SBX", 0, b"hidden", 0).0, Ok(()));
+    assert_root_view(&Tree::new(), &mut Some(f), false, &want[1..4]);
+}
+
 /// 客户端的根 READDIR 分页环——走分派层的 `readdir_reply`（服务循环里的同一段代码）。
 fn root_readdir(tree: &Tree, fat: &mut Option<fat::Fat>) -> Vec<(String, u8)> {
     let mut out = Vec::new();
@@ -2438,19 +2638,15 @@ fn the_root_overlay_lists_ram_then_fat_then_the_staged_name_and_all_three_faces_
     assert_eq!(listed, want);
     // STAT 根 size 口径 = 同一份名单的项数。
     assert_eq!(
-        dispatch::root_overlay_count(&tree, fat.as_ref()),
+        root_count(&tree, dispatch::Root::Public(fat.as_ref())),
         want.len() as u32
     );
     // LIST 与它同源同序（这里没到 LIST_MAX）：RAM 段 16 + 盘上前三名 27 + 11 件 × 13 + 尾接 8
     // = 194。
-    let mut names = [0xEEu8; 256];
-    let n = tree.list_root(&mut names);
-    let n = fat
-        .as_ref()
-        .unwrap()
-        .append_names(&tree.root_names(), &mut names, n, b' ');
-    assert_eq!(n, 194);
-    let listed_list: Vec<&str> = std::str::from_utf8(&names[..n])
+    let rep = root_reply(&tree, dispatch::Root::Public(fat.as_ref()), Req::List);
+    let names = parse_reply_list(&rep).unwrap().unwrap();
+    assert_eq!(names.len(), 194);
+    let listed_list: Vec<&str> = std::str::from_utf8(names)
         .unwrap()
         .split(' ')
         .collect();
@@ -2465,7 +2661,7 @@ fn the_root_overlay_lists_ram_then_fat_then_the_staged_name_and_all_three_faces_
     );
     assert_eq!(root_readdir(&tree, &mut fat), want);
     assert_eq!(
-        dispatch::root_overlay_count(&tree, fat.as_ref()),
+        root_count(&tree, dispatch::Root::Public(fat.as_ref())),
         want.len() as u32
     );
     // 上层遮下层：RAM 里建一个同名的目录，盘上那个文件被影子掉——列出来的是 RAM 的目录。
@@ -2474,7 +2670,7 @@ fn the_root_overlay_lists_ram_then_fat_then_the_staged_name_and_all_three_faces_
     shadowed[3].1 = TYPE_DIR;
     assert_eq!(root_readdir(&tree, &mut fat), shadowed);
     assert_eq!(
-        dispatch::root_overlay_count(&tree, fat.as_ref()),
+        root_count(&tree, dispatch::Root::Public(fat.as_ref())),
         shadowed.len() as u32
     );
 }
@@ -4504,9 +4700,9 @@ fn random_crash_injection_remount_and_recovery_keep_disk_consistent() {
 /// 三层根 overlay（RAM `Tree` + FAT 盘面 + FAT 暂存槽）随机交错对模型：
 /// 反复增删 RAM 根文件/目录（含故意与 FAT 盘面和暂存槽同名的 8.3 大写影子项）、
 /// 增删/暂存 FAT 根文件与目录，每步对账：
-/// 1) `dispatch::root_overlay_count` == 模型合并项数；
+/// 1) 根 STAT == 模型合并项数；
 /// 2) `dispatch::readdir_reply` 跨页与越尾 == 模型合并序列（名与类型逐项同序）；
-/// 3) 未撞 `LIST_MAX` 时 `tree.list_root` + `fat.append_names` 与模型名序逐项一致。
+/// 3) 未撞 `LIST_MAX` 时根 LIST 与模型名序逐项一致。
 #[test]
 fn root_overlay_random_interleaving_keeps_readdir_stat_and_list_in_agreement() {
     let mut rng = Rng(0x0EE7_1A2B_3C4D_5E6F);
@@ -4657,8 +4853,8 @@ fn root_overlay_random_interleaving_keeps_readdir_stat_and_list_in_agreement() {
         }
 
         // 对账 1：STAT 根项数 == 合并长度
-        let cnt = dispatch::root_overlay_count(&tree, fat.as_ref());
-        assert_eq!(cnt as usize, want.len(), "步{step}：root_overlay_count 与模型不符");
+        let cnt = root_count(&tree, dispatch::Root::Public(fat.as_ref()));
+        assert_eq!(cnt as usize, want.len(), "步{step}：根 STAT 与模型不符");
 
         // 对账 2：READDIR 根分页全量 == 合并序列（逐项同序同类型），且越尾空页
         let got = root_readdir(&tree, &mut fat);
@@ -4673,13 +4869,11 @@ fn root_overlay_random_interleaving_keeps_readdir_stat_and_list_in_agreement() {
         }
 
         // 对账 3：v1 LIST（空格连接）与合并名序完全一致（本例总长远小于 LIST_MAX=200）
-        let mut lbuf = [0u8; 256];
-        let n0 = tree.list_root(&mut lbuf);
-        let rn = tree.root_names();
-        let nl = fat.as_ref().unwrap().append_names(&rn, &mut lbuf, n0, b' ');
+        let rep = root_reply(&tree, dispatch::Root::Public(fat.as_ref()), Req::List);
+        let names = parse_reply_list(&rep).unwrap().unwrap();
         let want_list = want.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ");
         assert_eq!(
-            std::str::from_utf8(&lbuf[..nl]).unwrap(),
+            std::str::from_utf8(names).unwrap(),
             want_list,
             "步{step}：v1 LIST 与三层模型不符"
         );
