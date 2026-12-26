@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import build_download_site as site
 import check_download_site as pages
+import release_notes
 from release_assets import RECORD, editions_for, public_names
 
 
@@ -67,16 +68,66 @@ class SiteTests(unittest.TestCase):
                 site.render(output)
             self.assertFalse(output.exists())
 
+    def test_notes_html_renders_english_first_and_rejects_bad_notes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            notes = Path(temp)
+            (notes / 'v0.2.1-beta.99.md').write_text(release_notes.template('0.2.1-beta.99'),
+                                                     encoding='utf-8')
+            with patch.object(site, 'NOTES_DIR', notes):
+                html = site.notes_html('v0.2.1-beta.99')
+            self.assertIn('<h3>Highlights</h3>', html)
+            self.assertIn('<h3>版本亮点</h3>', html)
+            self.assertLess(html.find('lang="en"'), html.find('lang="zh-CN"'))
+            self.assertNotIn('内部工程', html)
+            self.assertNotIn('releases/download', html)
+            with patch.object(site, 'NOTES_DIR', notes):
+                with self.assertRaisesRegex(ValueError, 'release notes fail check'):
+                    (notes / 'v0.2.1-beta.99.md').write_text('# bad\n', encoding='utf-8')
+                    site.notes_html('v0.2.1-beta.99')
+                with self.assertRaisesRegex(ValueError, 'missing release notes'):
+                    site.notes_html('v0.2.1-beta.98')
+            page = (Path(site.__file__).resolve().parent / 'download-center.html').read_text(encoding='utf-8')
+            self.assertIn('@@NOTES@@', page)
+            self.assertIn('@@NOTES_ATTR@@', page)
+            self.assertIn('#notes .notes-zh', page)
+
+    def test_build_embeds_notes_or_hides_section(self):
+        import download_center
+        tag, commit = 'v0.2.1-beta.17', 'a' * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            images = {}
+            for variant in editions_for(tag):
+                files, _ = public_names(variant, tag[1:])
+                image = next(n for n in files.values() if n.endswith('.img'))
+                (folder / image).write_bytes(b'x')
+                images[image] = 'a' * 64
+            notes = '<div class="notes notes-en" lang="en"><h2>t</h2></div>'
+            with patch.object(download_center, 'VERIFY', return_value={'images': images}), \
+                    patch.object(download_center, 'inspect'):
+                shown = download_center.build(folder, tag, commit, '42', notes_html=notes)
+                self.assertIn(notes, shown)
+                self.assertIn('aria-label="版本特性 / Release notes">', shown)
+                self.assertNotIn('@@', shown)
+                hidden = download_center.build(folder, tag, commit, '42')
+                self.assertIn('aria-label="版本特性 / Release notes" hidden>', hidden)
+                self.assertNotIn('@@', hidden)
+
     def test_only_static_files_published(self):
         def fixture(folder, name, *_):
             (folder / name).write_text(json.dumps({'run_id': '42'}) if name == RECORD else 'never publish')
         with tempfile.TemporaryDirectory() as tmp, patch.object(site, 'api', return_value={'sha': self.commit}), \
                 patch.object(site, 'releases', return_value=[self.release(self.tag)]), \
                 patch.object(site, 'verify_run'), patch.object(site, 'fetch', side_effect=fixture), \
-                patch.object(site, 'build', return_value='<html></html>'):
+                patch.object(site, 'notes_html', return_value='<div class="notes notes-en" lang="en">ok</div>') as notes, \
+                patch.object(site, 'build', return_value='<html></html>') as build:
             output = Path(tmp) / 'site'
             site.render(output)
             self.assertEqual({p.name for p in output.iterdir()}, {'index.html', 'release.json'})
+            self.assertIn('notes_html', build.call_args.kwargs)
+            self.assertEqual(build.call_args.kwargs['notes_html'],
+                             '<div class="notes notes-en" lang="en">ok</div>')
+            notes.assert_called_once_with(self.tag)
             with self.assertRaisesRegex(ValueError, 'new site directory'):
                 site.render(output)
 
