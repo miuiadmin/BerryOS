@@ -40,7 +40,8 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 
 ```sh
 just download desktop
-just download core
+just download core@arm64    # ARM64 command-line Core
+just download core@x86_64   # x86_64 pure-Shell Core (same edition name, picked by architecture; bare `core` is refused as ambiguous)
 just download core-preview
 just download diagnostics
 ```

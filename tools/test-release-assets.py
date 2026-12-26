@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from release_assets import EDITIONS, RECORD, digest, public_names, resolve, stage
+from release_assets import EDITIONS, RECORD, digest, editions_for, public_names, resolve, stage
 
 
 VERIFY = Path(__file__).with_name('verify-release-set.py')
@@ -18,9 +18,86 @@ verify = runpy.run_path(str(VERIFY))['verify']
 
 # One record plus every edition's files and checksum list (5 editions = 21).
 ASSET_COUNT = sum(len(files) + 1 for _, _, _, files in EDITIONS.values()) + 1
+# One record plus the four-edition catalog's files (releases before the fifth disk).
+OLD_ASSET_COUNT = sum(len(files) + 1 for v, (_, _, _, files) in EDITIONS.items() if v != 'x86-headless') + 1
 
 
 class EditionTest(unittest.TestCase):
+    def test_catalog_is_gated_by_release_version(self):
+        # Historical releases (beta.10..15) carry four editions and must verify
+        # as complete; the fifth disk attaches from v0.2.1-beta.16 on.
+        self.assertEqual(list(editions_for('v0.2.1-beta.15')), ['full', 'shell', 'diagnostic', 'preview'])
+        self.assertEqual(list(editions_for('v0.2.1-beta.16')), list(EDITIONS))
+        self.assertEqual(list(editions_for('0.2.2-beta.1')), list(EDITIONS))
+        for bad in ('v1.0.0', 'v0.2.1', 'v0.2.1-beta.01', '', None, '0.2.1-rc.1'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                editions_for(bad)
+        old = {name for k in editions_for('v0.2.1-beta.15') for names, sums in [public_names(k, '0.2.1-beta.15')]
+               for name in (*names.values(), sums)}
+        self.assertEqual(len(old), OLD_ASSET_COUNT)
+
+    def test_historical_four_edition_release_verifies_complete(self):
+        version = '0.2.1-beta.15'
+        tag = 'v' + version
+        dest = self.root / 'old-assets'
+        record = json.loads((self.root / 'bundle-shell' / RECORD).read_text())
+        record.update(version=version, ref='refs/tags/' + tag)
+        dest.mkdir()
+        for variant in editions_for(tag):
+            _, _, _, files = EDITIONS[variant]
+            names, sums = public_names(variant, version)
+            for old, new in names.items():
+                (dest / new).write_bytes(json.dumps(record).encode() if old == RECORD else files[old].encode())
+            (dest / sums).write_text(''.join(f'{digest(dest / n)}  {n}\n' for n in names.values()))
+        self.assertEqual(len(list(dest.iterdir())), OLD_ASSET_COUNT)
+        result = verify(dest, tag, 'a' * 40, '42')
+        self.assertEqual(sorted(result['images']), sorted(
+            n for k in editions_for(tag) for names, _ in [public_names(k, version)] for n in names.values() if n.endswith('.img')))
+        with self.assertRaisesRegex(ValueError, 'not published'):
+            verify(dest, tag, 'a' * 40, '42', edition='x86-headless')
+        with self.assertRaisesRegex(ValueError, 'not published'):
+            verify(self.root / 'old-assets', tag, 'a' * 40, '42', edition='x86-headless')
+
+    def test_downloader_selector_refuses_ambiguous_core(self):
+        import download_edition as dl
+        self.assertEqual(dl.resolve('core@arm64'), 'shell')
+        self.assertEqual(dl.resolve('core@x86_64'), 'x86-headless')
+        self.assertEqual(dl.resolve('diagnostics'), 'diagnostic')
+        self.assertEqual(dl.resolve('desktop@arm64'), 'full')
+        with self.assertRaisesRegex(ValueError, 'ambiguous edition \'core\': use core@arm64 or core@x86_64'):
+            dl.resolve('core')
+        with self.assertRaisesRegex(ValueError, 'unknown edition'):
+            dl.resolve('nosuch')
+
+    def test_x86_pure_shell_public_receipt_is_bound_to_the_disk(self):
+        # The release ships the v15 evidence under public names next to the disk;
+        # the downloaded disk must re-verify it (and the release commit when given).
+        import local_editions
+        fixture = Path(__file__).with_name('fixtures') / 'x86-headless-product'
+        receipt = json.loads((fixture / 'receipt.json').read_text(encoding='utf-8'))
+        names, _ = public_names('x86-headless', receipt['identity']['semver'])
+        version = receipt['identity']['semver']
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            image = folder / names['berryos-x86-headless.img']
+            image.write_bytes(b'opaque disk bytes: the structural check runs before this hook')
+            self.assertFalse(local_editions.verify_public_receipt(image, version))
+            (folder / names['x86-headless-receipt.json']).write_bytes((fixture / 'receipt.json').read_bytes())
+            with self.assertRaises(ValueError):
+                local_editions.verify_public_receipt(image, version)  # evidence pair incomplete
+            (folder / names['x86-headless-boot.log']).write_bytes(
+                bytes.fromhex((fixture / 'console.log.hex').read_text(encoding='utf-8').strip()))
+            with self.assertRaisesRegex(ValueError, 'image digest drift'):
+                local_editions.verify_public_receipt(image, version)  # the disk is bound too
+            self.assertTrue(local_editions.verify_public_receipt(image, version, bind_disk=False))
+            self.assertTrue(local_editions.verify_public_receipt(image, version, receipt['commit'], bind_disk=False))
+            with self.assertRaises(ValueError):
+                local_editions.verify_public_receipt(image, version, 'b' * 40, bind_disk=False)
+            (folder / names['x86-headless-boot.log']).write_bytes(
+                (folder / names['x86-headless-boot.log']).read_bytes() + b'panic\r\n')
+            with self.assertRaises(ValueError):
+                local_editions.verify_public_receipt(image, version, receipt['commit'], bind_disk=False)
+
     def test_x86_pure_shell_is_a_core_edition(self):
         # The x86 pure-Shell product disk is the x86_64 peer of the ARM64 core
         # edition: same `core` edition name, guest ISA in the public stem.
@@ -35,7 +112,7 @@ class EditionTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.dest = self.root / 'public-assets'
-        self.version = '0.2.1-beta.10'
+        self.version = '0.2.1-beta.16'  # first release carrying the fifth disk
         self.tag = 'v' + self.version
         record = json.dumps(dict(repository='miuiadmin/BerryOS', version=self.version,
                                  ref='refs/tags/' + self.tag, event='push', schema=1,
@@ -335,7 +412,7 @@ class LocalEditionTest(unittest.TestCase):
                 path.touch()
                 with patch('local_editions.inspect') as check:
                     self.assertEqual(export_identity(path, '1.2.3'), (path.stem, arch))
-                    check.assert_called_once_with(path, variant, '0.2.1-beta.10')
+                    check.assert_called_once_with(path, variant, '0.2.1-beta.10', None)
                 with self.assertRaises((ValueError, LedgerError)):
                     export_identity(path, '1.2.3')
 

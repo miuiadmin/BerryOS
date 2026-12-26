@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-from release_assets import EDITIONS, RECORD, digest, public_names, regular
+from release_assets import RECORD, digest, editions_for, public_names, regular
 
 
 def verify(directory, tag, commit, run_id, *, edition=None):
@@ -16,9 +16,10 @@ def verify(directory, tag, commit, run_id, *, edition=None):
         raise ValueError('expected a full commit and decimal tag run ID')
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('expected a release directory')
-    if edition is not None and edition not in EDITIONS:
-        raise ValueError('unknown edition')
-    variants = EDITIONS if edition is None else (edition,)
+    catalog = editions_for(tag)
+    if edition is not None and edition not in catalog:
+        raise ValueError('unknown edition, or not published in this release')
+    variants = catalog if edition is None else (edition,)
     bundles = {v: public_names(v, tag[1:]) for v in variants}
     expected = {name for names, sums in bundles.values() for name in (*names.values(), sums)}
     if {p.name for p in directory.iterdir()} != expected:
