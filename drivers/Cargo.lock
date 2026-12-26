@@ -95,6 +95,14 @@ name = "berry-partition"
 version = "0.2.1-beta.16"
 
 [[package]]
+name = "berry-policy"
+version = "0.2.1-beta.16"
+dependencies = [
+ "berry-sys",
+ "berry-tierface",
+]
+
+[[package]]
 name = "berry-signal"
 version = "0.2.1-beta.16"
 
@@ -160,6 +168,7 @@ dependencies = [
  "berry-exec",
  "berry-guiproto",
  "berry-libc",
+ "berry-policy",
  "berry-sys",
  "berry-telface",
  "berry-virtio",

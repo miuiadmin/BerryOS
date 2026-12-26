@@ -32,6 +32,7 @@ license = "Apache-2.0"
 
 [dependencies]
 berry-sys = { path = "../../berry-sys" }
+berry-policy = { path = "../../berry-policy" }
 berry-guiproto = { path = "../../berry-guiproto" }
 
 # guest 面依赖（musl/linux 侧）：gift 收割/park/crt0 锚（gfxdemo 同款）。

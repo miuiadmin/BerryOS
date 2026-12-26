@@ -67,6 +67,8 @@
 #[cfg(target_env = "musl")]
 use berry_guiproto as gp;
 #[cfg(target_env = "musl")]
+use berry_policy::{read_tier_projection, TierProjection};
+#[cfg(target_env = "musl")]
 use berry_sys::{
     berry_boot_event, berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
     berry_handle_close, berry_handle_duplicate, berry_object_wait_many,
@@ -355,7 +357,8 @@ impl Port for ChanPort {
 /// （单飞属主账）+ [`WaitQueue`]（Busy 的 SUBMIT 让位队列）。
 #[cfg(target_env = "musl")]
 fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
-         present_cli: Handle, hdi_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle]) {
+         present_cli: Handle, hdi_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle],
+         tier: &TierProjection) {
     match msg.first() {
         Some(&op) if (gp::OP_GETINFO..=gp::OP_FRAME_TIMING).contains(&op) => {
             let pop = if op == gp::OP_SUBMIT {
@@ -376,6 +379,11 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq:
             }
             if pop == PresentOp::Submit && !hs.is_empty() {
                 if let Some(sid) = gp::parse_submit_surface_id(msg) {
+                    if tier.freeze_bg_strict && table.surface_is_background(sid) {
+                        close_all(hs);
+                        st_rep(ch, gp::ST_BUSY);
+                        return;
+                    }
                     let mut port = ChanPort;
                     table.record_frame(&mut port, ch, sid, hs[0]);
                 }
@@ -579,6 +587,31 @@ fn app_alive(table: &WmTable, h: Handle) -> bool {
 
 #[cfg(target_env = "musl")]
 fn main() {
+    // Read policy before touching any GUI gifts: headless products must park
+    // without consuming endpoint handles or starting the relay loop.
+    let tier = match read_tier_projection(berry_libc::io::self_proc_h()) {
+        Some(p) => p,
+        None => {
+            eprintln!("gui-wmd: tier receipt unavailable; park");
+            berry_libc::park();
+        }
+    };
+    println!(
+        "eco: tier policy applied cpu={} mem={} gpu={} effects={} refresh={} fps={} freeze={} deep_idle={}",
+        tier.receipt.cpu_tier,
+        tier.receipt.mem_tier,
+        tier.receipt.gpu_tier,
+        tier.receipt.effects_tier,
+        tier.max_refresh_hz,
+        tier.target_fps_cap,
+        tier.freeze_bg_strict as u8,
+        tier.sched_deep_idle as u8
+    );
+    if !tier.gui_enabled() {
+        eprintln!("gui-wmd: no-screen tier; park");
+        berry_libc::park();
+    }
+
     // —— 启动序①：收割四端（extras 4 枚恰 8/8——Q12 冻结面）。0 值 =
     // 协议破缺（EFI 链 svcmgr arm Ok 恒随行）：eprintln + park 兜底。
     let wm_srv = berry_libc::io::wm_srv_h();
@@ -697,7 +730,7 @@ fn main() {
             serve_waiters(&table, &mut rstate, &mut arb, &mut wq, present_cli, wm_srv);
         }
         if let Some((msg, hs)) = poll(wm_srv) {
-            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1]);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1], &tier);
             continue;
         }
         if let Some((msg, hs)) = poll(push_srv) {
@@ -707,7 +740,7 @@ fn main() {
         // apps 轮询段（K1 I1）：一路至多一帧（串行 RPC 纪律同上；命中帧
         // 同走 on_wm——应答参数化回该通道；病态通道在段内 close+摘表）。
         if let Some(f) = table.poll_apps(&mut port) {
-            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh]);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh], &tier);
             continue;
         }
         // wait 集 = [wm_srv, push_srv] + 事件通道（属主+订阅者）+ apps，

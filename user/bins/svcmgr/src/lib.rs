@@ -20,3 +20,25 @@ pub mod fs_watch;
 pub mod sigproto;
 pub mod version;
 pub mod wakehints;
+
+/// Preload gate shared by the GUI arm.  The boot framebuffer probe is the
+/// svcmgr-side source for the receipt's S0/no-screen bit before child process
+/// self handles exist; any nonzero projected screen tier is eligible.
+pub mod gui_policy {
+    pub const fn gui_preload_allowed(screen_tier: u8) -> bool {
+        screen_tier >= 1 && screen_tier <= 4
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::gui_preload_allowed;
+
+        #[test]
+        fn no_screen_preload_gate_is_closed() {
+            assert!(!gui_preload_allowed(0));
+            assert!(gui_preload_allowed(1));
+            assert!(gui_preload_allowed(4));
+            assert!(!gui_preload_allowed(5));
+        }
+    }
+}

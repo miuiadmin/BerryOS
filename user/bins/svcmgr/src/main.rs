@@ -30,6 +30,7 @@ use svcmgr::admission::{boot_fs, FsGrant};
 use svcmgr::apptail::{self, APP_TAIL_SZ};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
+use svcmgr::gui_policy::gui_preload_allowed;
 use svcmgr::sigproto;
 use svcmgr::wakehints;
 
@@ -1769,8 +1770,13 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // Ok 路落值后不 close 不清零——guifbd 侧收 'm' 后 close 的是对端读端，
     // 本写端随 wmd arm 门常驻表内（boot 一次性投递，无第二读者面）。
     let mut guifbd_fx_a: Handle = 0;
-    if berry_vmo_get_size(H_FB, &mut msz) != 0 {
-        eco_skip(b"fb absent");
+    // S0 preload gate: H_FB is the boot-side screen projection available to
+    // svcmgr before child self-process handles exist.  Keep the gate in this
+    // GUI preload arm so headless products create no GUI child processes.
+    let fb_present = berry_vmo_get_size(H_FB, &mut msz) == 0;
+    let gui_screen_tier = if fb_present { 1 } else { 0 };
+    if !gui_preload_allowed(gui_screen_tier) {
+        eco_gui_preload_skip(console);
     } else if gui_off() {
         // CLI/GUI 分离：帧缓存在席但产品说不要 GUI（rootfs 内 `gui = false`）——
         // 与 fb absent 同形的可见降级；present_cli/hdi_cli 留 0 → wmd/gfxdemo/
@@ -7862,6 +7868,13 @@ fn eco_line(console: Handle, why: &[u8]) {
     line[5..n].copy_from_slice(why);
     line[n] = b'\n';
     let _ = send_retry(console, line.as_ptr(), n + 1);
+}
+
+/// The preload gate's positive evidence is longer than the compact eco-line
+/// reason budget; keep it bounded in its own fixed buffer.
+fn eco_gui_preload_skip(console: Handle) {
+    let text = b"eco: gui preload skipped (no screen)\n";
+    let _ = send_retry(console, text.as_ptr(), text.len());
 }
 
 /// app 降级行 `eco: app <id> <why>`——与 eco_skip/eco_line 分立：那两窗

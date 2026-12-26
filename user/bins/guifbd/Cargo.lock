@@ -102,6 +102,14 @@ name = "berry-netdproto"
 version = "0.2.1-beta.16"
 
 [[package]]
+name = "berry-policy"
+version = "0.2.1-beta.16"
+dependencies = [
+ "berry-sys",
+ "berry-tierface",
+]
+
+[[package]]
 name = "berry-progface"
 version = "0.2.1-beta.16"
 
@@ -184,6 +192,7 @@ dependencies = [
  "berry-guiproto",
  "berry-hofface",
  "berry-libc",
+ "berry-policy",
  "berry-progface",
  "berry-pwproto",
  "berry-sys",
