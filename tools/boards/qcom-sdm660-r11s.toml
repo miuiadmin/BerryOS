@@ -14,10 +14,13 @@
 #     ABL 运行时 DTB 为唯一事实源，仓内库存 .dts 与本文件数值均不作运行时交接证据。
 #
 # Stage 0-5 Bring-up 前置说明（严禁跳级宣告，详见 docs/BSP与板级平台契约标准-v1.0.md §6）：
+#   当前 DTB parser/no-map/UARTDM/GIC 代码与夹具均为 host/design-only；未取得
+#   Android ABL 冷启动串口或 ramoops 日志前，不构成 Stage 0/1 runtime evidence，
+#   本板 support_level 仍为 L1_ASSEMBLABLE。
 #   - Stage 0（先救砖后刷机）：须先记录主板修订号与原厂基线固件版本，备份 boot/recovery/
 #     dtbo/modem/persist/efs1/efs2 分区并完成至少一次 fastboot/EDL 9008 原厂回滚演练，
 #     未过演练严禁向真机刷写自定义内核；
-#   - Stage 1（早期可观测与运行时内存图）：先过 QEMU -machine virt,gic-version=3 前置回归
+#   - Stage 1（早期可观测与运行时内存图，当前仅 host/design-only）：先过 QEMU -machine virt,gic-version=3 前置回归
 #     及 i-cache/非一致性 DMA 缓存维护与 no-map 挖空夹具验证，再经 android-aboot-img 入口
 #     以 qcom-uartdm（或 ramoops 黑匣子）采集真机 EL1、运行时 FDT 地址、多段 DRAM 与 no-map 扣减；
 #   - Stage 2（单核 GICv3/定时器与无头 Shell）：初始化 SDM660 GICv3 与 19.2 MHz 通用定时器 IRQ，

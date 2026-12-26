@@ -810,11 +810,36 @@ fn stats_cmd(json: bool) {
 /// 1B 回执只表示 accepted，最后一帧 status 才观察四 CHILD 的真实状态。
 /// 任何一轮失败（exit≠0 路径）= 整体 stderr 一行 + exit 1；全绿打终行
 /// `berryctl: desktop-steady done`（冒烟终态标记）。
+///
+/// 切片 4.3：start 之后的 status 若报 `installed=1 mask=0x00 refs=0`（svcmgr
+/// 已把部分启动失败逆序回滚到事务前的已停止态——start 的 accepted 不代表
+/// 成功），**有界重试**恰一次：`start` 再发一帧 + `status` 复查。重试仍非
+/// 0x0f = `desktop-steady: retry failed` + exit 1；重试成功照常收口。
 fn desktop_steady_cmd() {
     println!("eco: steady: handshake");
+    let mut last = None;
     for action in ["status", "stop", "status", "start", "status"] {
-        // desktop_cmd's send/recv loops use RPC_CAP_NS bounded waits.
-        desktop_cmd(action);
+        // desktop_cmd's send/recv loops use RPC_CAP_NS bounded waits; the
+        // last call is the post-start status (completion observation).
+        last = desktop_cmd(action);
+    }
+    match last {
+        Some(st) if st.running_mask == 0x0f => {}
+        Some(st) if st.installed && st.running_mask == 0 && st.active_refs == 0 => {
+            println!("desktop: start rolled back mask=0x{:02x} retry=1", st.running_mask);
+            desktop_cmd("start");
+            match desktop_cmd("status") {
+                Some(again) if again.running_mask == 0x0f => {}
+                _ => {
+                    eprintln!("berryctl: desktop-steady: retry failed");
+                    exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!("berryctl: desktop-steady: start not complete");
+            exit(1);
+        }
     }
     println!("berryctl: desktop-steady done");
 }
@@ -1187,7 +1212,9 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
     Some(())
 }
 
-fn desktop_cmd(action: &str) {
+/// `status` 动作返回解析后的四元组（驱动据此判定完成——start 的 accepted
+/// 不算完成）；其余动作返回 None。
+fn desktop_cmd(action: &str) -> Option<svcctl::DesktopEnvStatus> {
     let a = match action {
         "status" => svcctl::DESKTOP_ACTION_STATUS,
         "install" => svcctl::DESKTOP_ACTION_INSTALL,
@@ -1256,10 +1283,13 @@ fn desktop_cmd(action: &str) {
     }
     if a == svcctl::DESKTOP_ACTION_STATUS {
         match svcctl::parse_desktop_status_rep(&rep[..nb]) {
-            Some(st) => println!(
-                "desktop: status installed={} mask=0x{:02x} refs={} assets={}",
-                st.installed as u8, st.running_mask, st.active_refs, st.mounted_assets
-            ),
+            Some(st) => {
+                println!(
+                    "desktop: status installed={} mask=0x{:02x} refs={} assets={}",
+                    st.installed as u8, st.running_mask, st.active_refs, st.mounted_assets
+                );
+                Some(st)
+            }
             None => {
                 eprintln!("berryctl: desktop: bad status rep len={nb}");
                 exit(1);
@@ -1280,6 +1310,7 @@ fn desktop_cmd(action: &str) {
                 exit(1);
             }
         }
+        None
     }
 }
 
@@ -1332,7 +1363,7 @@ fn main() {
         }
     }
     if sub == "desktop" {
-        desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
+        let _ = desktop_cmd(args.get(2).map(String::as_str).unwrap_or(""));
         exit(0);
     }
     // `desktop-steady` 早分支（轮 07 续片——稳态驱动形态：svcmgr 哨兵门内

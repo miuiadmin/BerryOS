@@ -860,6 +860,10 @@ test-host: check-contributor-links
     python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
+    # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
+    python3 -B tools/release_notes.py --self-test
+    python3 -B tools/release_notes.py --check-all
+    python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
@@ -2678,6 +2682,14 @@ test-host: check-contributor-links
     # boundary 自检覆盖真实 berryctl 客户端、相位与错序变异。
     python3 tools/test-desktop-steady-boundary.py --self-test
     python3 tools/test-desktop-steady-boundary.py
+    # 切片 4.3 桌面部分启动失败逆序回滚（2026-12-26）：源码契约（start/stop
+    # 由 desktop_tx::StartTxn 账本驱动、FONT_VMO cache 所有、Fresh/Migrated
+    # 礼物分治、一次性故障选择器只属非生产 steady 端点、berryctl 事务后
+    # status + 恰一次有界重试）+ 两种故障的回执变异矩阵（注入缺席/清理
+    # 缺失/提前成功/双关/重试失败/帽烧全红）。真实故障靴另由
+    # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
+    python3 -B tools/test-desktop-rollback.py --self-test
+    python3 -B tools/test-desktop-rollback.py
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟
