@@ -36,6 +36,7 @@ license = "Apache-2.0"
 [dependencies]
 berry-pwproto = { path = "../../berry-pwproto" }
 berry-sys = { path = "../../berry-sys" }
+berry-policy = { path = "../../berry-policy" }
 berry-exec = { path = "../../berry-exec" }
 berry-confont = { path = "../../berry-confont" }
 berry-fbcon = { path = "../../berry-fbcon" }

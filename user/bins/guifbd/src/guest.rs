@@ -117,11 +117,12 @@
 //! 因果与合同见 plan .agents/plans/2026-11-17-wm订阅私有通道RPC面.md。
 
 use berry_exec::{FB_VA, VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
+use berry_policy::{clamp_refresh_hz, read_tier_projection, TierProjection};
 use berry_bootlog::FOLLOW_V2_HDR_BYTES;
 use berry_confont as confont;
 use berry_fbcon::render::{Fbcon, PixelFormat};
 use berry_guiproto as gp;
-use berry_libc::io::{gift2_h, gift3_h, hdi_srv_h, present_srv_h, read, stdin_h};
+use berry_libc::io::{gift2_h, gift3_h, hdi_srv_h, present_srv_h, read, self_proc_h, stdin_h};
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_event_create,
     berry_handle_close, berry_object_signal, berry_object_wait_many, berry_object_wait_one,
@@ -711,6 +712,9 @@ struct Srv<'a> {
     console_full_n: u64,
     /// GUI 模式：console 只记账/串口，不上屏（防测试/日志盖桌面）。
     gui: bool,
+    /// Read-only runtime tier projection. Effects are consumed by the
+    /// present/animation scheduler; raw caps never enter this service.
+    tier: TierProjection,
     /// B1-b：vgpu 后端实例（None = ramfb 单后端——现役路径）。console/
     /// SUBMIT 写路径后的全帧 TRANSFER+FLUSH 钩子面（ramfb 相恒短路）。
     vgpu: Option<Vgpu>,
@@ -812,6 +816,7 @@ impl<'a> Srv<'a> {
         stride: usize,
         fmt: PixelFormat,
         gui: bool,
+        tier: TierProjection,
         vgpu: Option<Vgpu>,
         cfg: gp::softpanel::PanelCfg,
         boot_hz: u16,
@@ -822,7 +827,12 @@ impl<'a> Srv<'a> {
         // 语义层校验/回退先走（loud 诊断行在 boot_panel_tier），SoftPanel
         // 构造内自查表落周期——period 首值不外传；仲裁器同 boot 档起（A11
         // 无票缺省 = 平台表达档）。
-        let (hz, _) = boot_panel_tier(&cfg, boot_hz);
+        let (panel_hz, _) = boot_panel_tier(&cfg, boot_hz);
+        let receipt_cap = match (tier.max_refresh_hz, tier.target_fps_cap) {
+            (0, cap) | (cap, 0) => cap,
+            (refresh, fps) => refresh.min(fps),
+        };
+        let hz = clamp_refresh_hz(panel_hz, receipt_cap);
         let arb = gp::arbiter::Arbiter::new(&cfg, hz);
         // 带缓存每槽行数由分配到的长度反推（lib `band_cache_bytes` = w × 行帽 × 4 × 槽数）。
         let band_rows = band_cache.as_ref().map_or(0, |c| c.len() / (w * BAND_SLOTS));
@@ -868,6 +878,7 @@ impl<'a> Srv<'a> {
             gfxf: false,
             console_full_n: 0,
             gui,
+            tier,
             vgpu,
             bounce: [0; ROW_BOUNCE_MAX],
             // wm 面：AwaitHandle 起步（'m'+订阅者 cli 端由 svcmgr boot 走查
@@ -2674,7 +2685,12 @@ impl<'a> Srv<'a> {
             }
         }
         // latch 拍点裁决（P2/P6 分面）。
-        let latch_ns = if target_present_ns == 0 {
+        // E0/E1 are instant-cut thresholds from the receipt projection. Do
+        // not defer them to a refresh lattice; E2+ keeps the existing vsync
+        // scheduler and its frame budget.
+        let latch_ns = if self.tier.effects.tier as u8 <= 1 {
+            now
+        } else if target_present_ns == 0 {
             now // 无目标 = 尽快（P1 语义直通——latch 已过即即时）
         } else if self.panel.per_frame() {
             // P6 扫描点 = max(上一扫描 + min_interval, target)——帧就绪
@@ -4599,6 +4615,31 @@ pub(crate) fn main() {
         let n = read(0, b.as_mut_ptr() as *mut core::ffi::c_void, 1);
         backend_from_handoff(if n == 1 { Some(b[0]) } else { None })
     };
+    // Runtime GUI policy is supplied by the kernel's TierReceipt projection.
+    // Read it before touching the framebuffer or probing the GPU so S0/E0
+    // products never run a GUI service.
+    let tier = match read_tier_projection(self_proc_h()) {
+        Some(p) => p,
+        None => {
+            eprintln!("guifbd: tier receipt unavailable; park");
+            berry_libc::park();
+        }
+    };
+    println!(
+        "eco: tier policy applied cpu={} mem={} gpu={} effects={} refresh={} fps={} freeze={} deep_idle={}",
+        tier.receipt.cpu_tier,
+        tier.receipt.mem_tier,
+        tier.receipt.gpu_tier,
+        tier.receipt.effects_tier,
+        tier.max_refresh_hz,
+        tier.target_fps_cap,
+        tier.freeze_bg_strict as u8,
+        tier.sched_deep_idle as u8
+    );
+    if !tier.gui_enabled() {
+        eprintln!("guifbd: no-screen tier; park");
+        berry_libc::park();
+    }
     // 几何 info VMO（boot 72B 九域 u64 LE：fb_pa/w/h/stride/fmt/gui/
     // refresh_hz + 软面板 cfg 两域——第 8/9 域 = 刀2 尾插；refresh 刀2
     // 尾插域经薄壳交接面透传，ours 48B 六域旧注由本注取代）。
@@ -4848,7 +4889,7 @@ pub(crate) fn main() {
         eprintln!("guifbd: no fb pipe gift");
         berry_libc::park();
     }
-    let mut srv = Srv::new(con, w, h, stride, fmt, gui, vgpu, panel_cfg, boot_hz, band_cache, splash, blog);
+    let mut srv = Srv::new(con, w, h, stride, fmt, gui, tier, vgpu, panel_cfg, boot_hz, band_cache, splash, blog);
     // —— 四路 serve：wm→present→hdi→console 确定性轮询（第二轮后半起 wm 排最前：契约 S10——
     // 通道里已有的 Table 通知先排到、拉表先发出，present 的帧才轮到；表可能滞后时入途的帧走
     // 暂缓管线、token 照常应答，见模块头 S10 注——present 面**不扣不收**，wmd 的中继不因它等；

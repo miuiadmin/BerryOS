@@ -316,6 +316,18 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
+### x86 dev-loop E2E（6.4）
+
+`tools/berry dev-loop --self-test` 运行 host 侧 ARQ/AAK golden 与拒绝矩阵；`tools/berry dev-loop --source DIR` 可把目录中的 `*.toml` 编辑快照映射为显式迭代；`tools/test-dev-loop.py --self-test` 另验坏 BUI 不发送、陈旧代拒绝、ACK 缺失保旧树并停环、语义漂移变红及生产形无 debug gift/marker。真靴命令为：
+
+```sh
+X86_PROFILE=products/x86-headless/profile.dev-loop.bsh X86_DEV_LOOP=1 \
+  just image-product x86-headless
+python3 -B tools/smoke-dev-loop.py --output out/logs/dev-loop
+```
+
+smoke 在临时 FAT16 数据盘写入两代 `.BUI` 与一个坏包，x86 headless OVMF 通过 `berryctl reload --app APPDEMO --from <8.3>` 走现有 ARQ/AAK 字节形并收 `generation/committed_frame` 与 `semantic-stable`；输出 `dev-loop: PASS iterations=2`。普通产品盘没有 `etc/dev-loop-debug`，因此无 reload 入口或 marker。NOT_PROVEN：ARM64 来宾、任意第三方应用、Rust 原生代码替换。
+
 ### Desktop-env receipt 摘要链
 
 回执中的 `base/before/after_manifest_sha256` 是对应最终写盘 manifest 文件的原始字节 SHA-256（不是另一份 canonical render）；因此 install 的 `after` 必须等于后续 uninstall 的 `before`。重复安装允许且必须生成 `added=[]/removed=[]` 空 delta。`--receipt` 仅接受 `server-headless`/`server-with-desktop` 的 current manifest 事务；仍固定 `runtime_chain=false`、`assets_semantics=manifest-only`、`rollback=not-runtime`。

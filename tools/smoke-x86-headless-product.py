@@ -24,7 +24,8 @@ VMware/VirtualBox 前台或实机。
 
 用法：
   python3 tools/smoke-x86-headless-product.py OVMF_CODE OVMF_VARS IMG MANIFEST PLAN OUT_DIR \\
-      BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP  # OUT_DIR 须为新目录
+      BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP WC_MAP PRINTENV_MAP \\
+      [--data-disk DATA_IMG]  # OUT_DIR 须为新目录；发行束显式给出原盘，只挂其可写副本
   python3 tools/smoke-x86-headless-product.py --verify OUT_DIR COMMIT [--image IMG]
       离线复核回执（给出 --image 时另核盘 sha 与盘内 ROOTFS.CPI 子 ELF 摘要）
 退出：0 过；1 盘不符/启动失败/回执不符；2 用法错。
@@ -719,9 +720,17 @@ def archive_children(image: Path, maps: dict[str, Path] | None) -> tuple[dict, s
 
 
 def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, out: Path,
-         bsh: Path, kernel: Path, efi: Path, bsh_map: Path, *child_maps: Path):
+         bsh: Path, kernel: Path, efi: Path, bsh_map: Path, *child_maps: Path,
+         data_disk: Path | None = None):
     if len(child_maps) != len(CHILDREN) or out.exists() or out.is_symlink():
         raise ValueError(f"须给 {len(CHILDREN)} 份命令映射且 OUT_DIR 须为新目录")
+    seed_path = data_disk or image.parents[2] / f"{image.parent.name}-data.img"
+    if (seed_path.is_symlink() or not seed_path.is_file()
+            or seed_path.stat().st_size != DATA_SECTORS * mkfat.SECTOR):
+        raise ValueError(f"missing or invalid FAT16 data disk: {seed_path}")
+    seed = seed_path.read_bytes()
+    if seed != data_image_seed():
+        raise ValueError(f"FAT16 geometry or seed mismatch: {seed_path}")
     doc = static_checks(image, manifest, plan)
     V = runpy.run_path(str(TOOLS / "verify-product-image.py"))
     ledger = V["parse_manifest"](manifest.read_text(encoding="utf-8"))
@@ -748,16 +757,12 @@ def main(code: Path, variables: Path, image: Path, manifest: Path, plan: Path, o
 
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         data = Path(tmp) / "data.img"
-        seed_path = image.parents[2] / f"{image.parents[0].name}-data.img"
-        if seed_path.is_file():
-            data.write_bytes(seed_path.read_bytes())
-        else:
-            data.write_bytes(data_image_seed())
+        data.write_bytes(seed)
         tokens, pcs = B["boot"](Path(tmp), code, variables, image, out / LOG, symbols, False,
                                 drive_guest=drive, data_disk=data,
                                 validate=lambda sym, trace: check_exec_session_path(B, sym, trace))
         written = data.read_bytes()
-    if sha256_file(image) != before:
+    if sha256_file(image) != before or seed_path.read_bytes() != seed:
         raise ValueError("source disk changed")
     # Host-side proof of the guest's single-sector write: the whole data disk must
     # equal the seeded image with exactly the one text sector written by blkwr.
@@ -861,11 +866,16 @@ if __name__ == "__main__":
             if len(argv) != 3:
                 raise Usage("usage: --verify OUT_DIR COMMIT [--image IMG]")
             result = verify(Path(argv[1]), argv[2], image)
-        elif len(sys.argv) == 11 + len(CHILDREN):
-            result = main(*map(Path, sys.argv[1:]))
         else:
-            raise Usage("用法：smoke-x86-headless-product.py OVMF_CODE OVMF_VARS IMG MANIFEST PLAN OUT_DIR "
-                        "BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP")
+            argv = sys.argv[1:]
+            disk = None
+            if argv[-2:-1] == ["--data-disk"]:
+                disk, argv = Path(argv[-1]), argv[:-2]
+            if len(argv) != 10 + len(CHILDREN):
+                raise Usage("用法：smoke-x86-headless-product.py OVMF_CODE OVMF_VARS IMG MANIFEST PLAN OUT_DIR "
+                            "BSH_ELF KERNEL_ELF EFI BSH_MAP TRUE_MAP FALSE_MAP SYSINFO_MAP SEQ_MAP "
+                            "WC_MAP PRINTENV_MAP [--data-disk DATA_IMG]")
+            result = main(*map(Path, argv), data_disk=disk)
     except Usage as exc:
         print(f"smoke-x86-headless-product: {exc}", file=sys.stderr)
         sys.exit(2)

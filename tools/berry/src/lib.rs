@@ -4,6 +4,7 @@ pub mod commands;
 pub mod control;
 pub mod crashlog;
 pub mod crash_receipt;
+pub mod dev_loop;
 pub mod device;
 pub mod display;
 pub mod doctor;

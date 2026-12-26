@@ -1,0 +1,8 @@
+# Explicit development-loop profile.  The host smoke supplies these root-file
+# BUI1 payloads on the FAT16 data disk before boot.  The normal product profile
+# has no reload command or debug-gift marker.
+berryctl reload --app APPDEMO --from ITER1.BUI
+berryctl reload --app APPDEMO --from ITER2.BUI
+berryctl reload --app APPDEMO --from BAD.BUI
+berryctl reload --app APPDEMO --from ITER1.BUI --expected-generation 0
+echo dev-loop: PASS iterations=2

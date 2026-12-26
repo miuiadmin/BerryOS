@@ -59,6 +59,7 @@ fn main() {}
 mod guest {
     use berry_exec::{VIRTIO_MMIO_SLOTS, VIRTIO_MMIO_STRIDE, VIRTIO_MMIO_VA};
     use berry_guiproto as gp;
+    use berry_policy::read_tier_projection;
     use berry_libc::io::{gift2_h, wm_push_h};
     use berry_sys::{
         berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
@@ -223,6 +224,31 @@ mod guest {
     }
 
     pub(super) fn run() {
+        // Input is a GUI service: consume the read-only projection before
+        // probing devices, and keep headless products at G0/S0/E0 with no
+        // service activity.
+        let tier = match read_tier_projection(berry_libc::io::self_proc_h()) {
+            Some(p) => p,
+            None => {
+                eprintln!("gui-inputd: tier receipt unavailable; park");
+                berry_libc::park();
+            }
+        };
+        println!(
+            "eco: tier policy applied cpu={} mem={} gpu={} effects={} refresh={} fps={} freeze={} deep_idle={}",
+            tier.receipt.cpu_tier,
+            tier.receipt.mem_tier,
+            tier.receipt.gpu_tier,
+            tier.receipt.effects_tier,
+            tier.max_refresh_hz,
+            tier.target_fps_cap,
+            tier.freeze_bg_strict as u8,
+            tier.sched_deep_idle as u8
+        );
+        if !tier.gui_enabled() {
+            eprintln!("gui-inputd: no-screen tier; park");
+            berry_libc::park();
+        }
         let plan = match find_input_devices() {
             Some(p) => p,
             None => berry_libc::park(), // 诊断行已在 find 内打——优雅退出

@@ -19,6 +19,7 @@ license = "Apache-2.0"
 [dependencies]
 berry-guiproto = { path = "../../../user/berry-guiproto" }
 berry-sys = { path = "../../../user/berry-sys" }
+berry-policy = { path = "../../../user/berry-policy" }
 berry-exec = { path = "../../../user/berry-exec" }
 berry-virtio = { path = "../../berry-virtio" }
 

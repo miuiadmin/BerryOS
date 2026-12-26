@@ -864,6 +864,8 @@ test-host: check-contributor-links
     # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
     python3 -B tools/release_notes.py --self-test
     python3 -B tools/release_notes.py --check-all
+    python3 -B tools/release_assets.py --self-test
+    python3 -B tools/test-release-data-disk.py --self-test
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
@@ -893,14 +895,15 @@ test-host: check-contributor-links
     # 5.2 codec mutations + guest evidence verifier (no cross-build/QEMU here).
     python3 -B tools/test-syscall-trace.py --self-test
     python3 -B tools/smoke-syscall-trace.py --self-test
-    # user 子工作区一次调用（76 包；白名单避开 berry-libc host 编译雷）
-    cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-confont -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
+    # user 子工作区一次调用（79 包；白名单避开 berry-libc host 编译雷）
+    cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-confont -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-policy -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
     # 独立 manifest（按原 -p/--lib/--locked 分组保真）
     cargo nextest run --manifest-path drivers/Cargo.toml -p berry-virtio -p gui-inputd --target {{host}}
     cargo nextest run --manifest-path user/bins/devmgr/Cargo.toml --lib --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-power/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/bins/berry-thermal/Cargo.toml --target {{host}}
     python3 -B tools/test-tier-pressure.py --self-test
+    python3 -B tools/smoke-tier-consume.py --self-test
     cargo nextest run --manifest-path user/berry-em/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-slackface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/pm-integration/Cargo.toml --target {{host}}
@@ -924,6 +927,8 @@ test-host: check-contributor-links
     python3 -B tools/test-bui-transaction.py --self-test
     # 方向 6.1：APP_RELOAD guest wire + BUI1 typed-tree transaction host gate。
     python3 -B tools/smoke-bui-reload.py --self-test
+    # 方向 6.4：x86 dev-loop ARQ/AAK/FAT16 mutation matrix。
+    python3 -B tools/test-dev-loop.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
@@ -3684,11 +3689,29 @@ image-product product:
           --target x86_64-unknown-uefi --features bsh-start --bin berrydump-x86
       efi="$td/x86_64-unknown-uefi/release/berrydump-x86.efi"
       test -f "$efi" || { echo "image-product: BOOTX64.EFI 源缺席 $efi"; exit 1; }
-      python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
-          "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
-          "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
-          "etc/x86-exec.manifest=$td/x86-exec.manifest" \
-          "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+      # 6.4 dev-loop is an explicit UserDebug fixture.  Keep the marker out of
+      # every ordinary product boot; the guest command checks this exact entry
+      # before it can emit APP_RELOAD/semantic markers.
+      dev_loop_entry=""
+      if [ "${X86_DEV_LOOP:-0}" = 1 ]; then
+        printf 'BerryOS dev-loop debug gift v1\n' > "$plan_dir/dev-loop-debug"
+        dev_loop_entry="etc/dev-loop-debug=$plan_dir/dev-loop-debug"
+      fi
+      # Keep the entry list in one mkcpio invocation so an explicit gift is
+      # additive rather than replacing the rootfs assembled above.
+      if [ -n "$dev_loop_entry" ]; then
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+             "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+             "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
+             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile" "$dev_loop_entry"
+      else
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+             "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+             "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
+             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+      fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \
@@ -3805,12 +3828,8 @@ verify-product-image product:
 # 先以 imgledger 三件复核盘 ↔ 清单与 (size+17MiB) 几何，再按 smoke-bsh-input 的
 # QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，raw snapshot，USB 盘，-vga none，
 # 串口 stdio）冷启动一次：READY 对话 → echo 随机挑战回显 → exit 7 退场尾 + 执行
-# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v15 + console.log 落
-# out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
-# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
-# 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 8 步与
-# 随机挑战；88 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
-# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v16 + console.log 落
+# 轨迹钉板；两盘前后恒等。第三参数可指定发行束数据盘，只挂可写副本，缺件即失败。
+# 回执 berry.x86-headless-product.v16 + console.log 落
 # out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
 # .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
 # 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 12 步（8 条裸扇区
@@ -3840,7 +3859,7 @@ e2e-x86-headless ovmf_code ovmf_vars:
       print("e2e-x86-headless: PASS", lines)
       PY
 
-smoke-x86-headless-product ovmf_code ovmf_vars:
+smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":
     #!/bin/sh
     set -e
     td="$PWD/cargo-target/x86-headless"
@@ -3858,7 +3877,8 @@ smoke-x86-headless-product ovmf_code ovmf_vars:
         "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
         "$td/x86_64-unknown-linux-musl/release/seq.map" \
         "$td/x86_64-unknown-linux-musl/release/wc.map" \
-        "$td/x86_64-unknown-linux-musl/release/printenv.map"
+        "$td/x86_64-unknown-linux-musl/release/printenv.map" \
+        --data-disk {{quote(data_disk)}}
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

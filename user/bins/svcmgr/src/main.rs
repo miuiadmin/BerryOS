@@ -36,6 +36,7 @@ use svcmgr::desktop_control::{
 use svcmgr::desktop_tx::{self as desktop_tx, Child, FaultPoint, GiftState, StartTxn};
 use svcmgr::dpgyield;
 use svcmgr::fontgift;
+use svcmgr::gui_policy::gui_preload_allowed;
 use svcmgr::sigproto;
 use svcmgr::wakehints;
 use berry_pkgtx::desktop::{
@@ -1117,10 +1118,10 @@ const H_SIM_ACK: Handle = 0x0001_0006;
 /// cpio 步进窗：头 110B + 名（mkcpio 名 ≤ 56B 绰绰有余，盖不住 = 诚实拒）。
 /// （ELF_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
 static mut STEP_WIN: [u8; 512] = [0; 512];
-/// hexyl 终验收齐窗：子 stdout 全量（基准 2156B + 版本漂移余量）。
+/// 启动自验的私有 stdout：U1 先顺序用前 2 KiB，之后 hexyl 仍用完整 4 KiB
+/// （基准 2156B + 版本漂移余量）。两段都只消费当次 [..got]，不依赖旧字节。
 static mut HEX_WIN: [u8; 4096] = [0; 4096];
-/// C-2a U1 收集窗（uu 子私有 stdout；ls 两条目 + 上游格式余量，2KiB）。
-static mut U1_WIN: [u8; 2048] = [0; 2048];
+const U1_WIN_LEN: usize = 2048;
 /// vnet（常驻网络服务）client 端（A-8b）：vnet 预拉 Ok 后本表留持的
 /// net_a——A-8c 起作 DNS 自验的 client 端消费；本步只保活（唯一 client
 /// 端 close = 服务端孤儿端，v1 无对端关闭检测，留表即留命）。
@@ -1951,8 +1952,14 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // Ok 路落值后不 close 不清零——guifbd 侧收 'm' 后 close 的是对端读端，
     // 本写端随 wmd arm 门常驻表内（boot 一次性投递，无第二读者面）。
     let mut guifbd_fx_a: Handle = 0;
-    if berry_vmo_get_size(H_FB, &mut msz) != 0 {
-        eco_skip(b"fb absent");
+    // S0 preload gate: H_FB is the boot-side screen projection available to
+    // svcmgr before child self-process handles exist.  Keep the gate in this
+    // GUI preload arm so headless products create no GUI child processes.
+    let fb_present = berry_vmo_get_size(H_FB, &mut msz) == 0;
+    let gui_preload = gui_preload_allowed(u8::from(fb_present));
+    if !gui_preload {
+        eco_gui_preload_skip(console);
+        eco_skip(b"fb absent"); // shared form-projection and debug boot marker
     } else if gui_off() {
         // CLI/GUI 分离：帧缓存在席但产品说不要 GUI（rootfs 内 `gui = false`）——
         // 与 fb absent 同形的可见降级；present_cli/hdi_cli 留 0 → wmd/gfxdemo/
@@ -2252,9 +2259,8 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             }
         }
     }
-    // ---- GUI-4 段②：gui-inputd 预拉（virtio-tablet 输入服务）。门控同 vnet
-    // 两道：H_MMIO 在席（EFI/裸拓扑缺席 → eco_skip(b"mmio absent") 静默
-    // 零扰动）+ cpio_find(H_ROOTFS, b"bin/gui-inputd")。
+    // ---- GUI-4 段②：gui-inputd 预拉（virtio-tablet 输入服务）。inputd
+    // 不依赖 present_cli，须显式复用无屏门；另需 H_MMIO 与清单条目。
     // P1-1：inputd 无 fs/net/blk 依赖（不吃 fb 几何——gift 面 = in_b +
     // 可选 wmd push 端），自旧位（fsmgr/vnet 后）前移到 wmd arm 后、
     // gfxdemo 阻塞 reap 前——push_b 接线依赖保序（WMD_PUSH_B wmd Ok 路
@@ -2276,9 +2282,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // inputpoll 面静默降级（input_h()==0 → "input: absent"）。
     if berry_vmo_get_size(H_MMIO, &mut msz) != 0 {
         eco_skip(b"mmio absent");
-    } else if gui_off() {
-        // CLI/GUI 分离：GUI 服务关 → 输入守护也不拉。静默——降级行由 guifbd 臂
-        // 的 `eco: gui off` 统一点名，本臂不重复打。INPUT_A 留 0 → bsh
+    } else if !gui_preload || gui_off() {
+        // 无屏或 GUI 服务关 → 输入守护也不拉。降级行由 guifbd 臂
+        // 统一点名，本臂不重复打。INPUT_A 留 0 → bsh
         // inputpoll 面「input: absent」、launcher 的 input gift 截断，与 inputd
         // 缺席形同口径。
     } else if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/gui-inputd") {
@@ -2763,7 +2769,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 次序保留为标记次序与资源峰值零漂移；bsh arm 在本 arm 之后）。fsmgr 未起（fs_a_h==0）→
     // 静默跳过（rootfs 相 fsmgr 链断本就该 FAIL——U1 缺失 loud）。
     // 开机双模式 §9（任务书 V5）：生产形整段不跑 uutils 自验（`U1 ok`）。
-    if !prod_form() && fs_a_h != 0 && u1_selftest(console, fs_a_h) {
+    // SAFETY: boot 线程独占；唯一借用在此建立。U1 的收集和核验在返回前
+    // 完成，随后走查的 hexyl 仅重借同一窗，无子进程或 pager 持有其地址。
+    let stdout_win = unsafe { &mut *core::ptr::addr_of_mut!(HEX_WIN) };
+    if !prod_form() && fs_a_h != 0 && u1_selftest(console, fs_a_h, &mut stdout_win[..U1_WIN_LEN]) {
         let _ = send_retry(console, U1_OK.as_ptr(), U1_OK.len());
     }
     // 走查早退、无 bsh 和 bsh 收尾共用。只接收尚未迁出的客户端；
@@ -2892,7 +2901,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                             // hp 传入 = 等 EOF 同等 TERMINATED（GUI 根修第二轮 V-2
                             // 同形）。急装子（上方 force_eager: true）没有分页面，
                             // EOF 超帽不踢门、直接降级（见 verify_hexyl 头注）。
-                            verify_hexyl(out_s, console, child.hp);
+                            verify_hexyl(out_s, console, child.hp, stdout_win);
                             // Plan B：终验后 best-effort 回收（Err 静默跳过——
                             // HEXYL ok 语义只锚定输出面，不叠回收成败；30s 帽
                             // 内 EOF 已收 = 子进程退出在即，常态瞬回）。
@@ -4040,9 +4049,11 @@ fn ps_selftest(console: Handle) {
     if berry_vmo_get_size(H_MMIO, &mut msz) == 0 {
         ok = ok
             && has_sub(&cap[..got], b"vblk alive\n")
-            && has_sub(&cap[..got], b"vnet alive\n")
-            // GUI-4 段②：gui-inputd 预拉同 H_MMIO 门（在席即 alive 行必在）。
-            && has_sub(&cap[..got], b"inputd alive\n");
+            && has_sub(&cap[..got], b"vnet alive\n");
+        // Slot 9 iff the boot framebuffer probe passed. A headless roster
+        // must not acquire an inputd just because MMIO is available.
+        let expect_input = H_VER_EFF.load(Ordering::Relaxed) == H_VER && !gui_off();
+        ok = ok && has_sub(&cap[..got], b"inputd alive\n") == expect_input;
     }
     if !ok {
         eco_skip(b"ps roster");
@@ -7772,10 +7783,7 @@ const U1_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// 缺席 = 红得可见，启动链不停）。EOF 超帽（子活着却不退出）= 直接 no-EOF
 /// 降级，不踢门：hexyl 子是急装子（调用方 force_eager——全幅预拷，没有分
 /// 页面），不存在供给停滞；旧的踢门件已整段删除（理由见 `uu_run` 头注）。
-fn verify_hexyl(h: Handle, console: Handle, hp: Handle) {
-    // SAFETY: svcmgr 单线程独占（同 berry-exec 共享 IO 窗纪律）。
-    let cap: &mut [u8] =
-        unsafe { core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(HEX_WIN) as *mut u8, 4096) };
+fn verify_hexyl(h: Handle, console: Handle, hp: Handle, cap: &mut [u8; 4096]) {
     let mut got = 0usize;
     let mut msg = [0u8; 256];
     let mut eof = false;
@@ -8736,6 +8744,13 @@ fn eco_line(console: Handle, why: &[u8]) {
     let _ = send_retry(console, line.as_ptr(), n + 1);
 }
 
+/// The preload gate's positive evidence is longer than the compact eco-line
+/// reason budget; keep it bounded in its own fixed buffer.
+fn eco_gui_preload_skip(console: Handle) {
+    let text = b"eco: gui preload skipped (no screen)\n";
+    let _ = send_retry(console, text.as_ptr(), text.len());
+}
+
 /// app 降级行 `eco: app <id> <why>`——与 eco_skip/eco_line 分立：那两窗
 /// 24B 装不下带 id 的形态，本行独立 64B 窗（最大 9+24+1+24+1 = 59）。
 /// id ≤ ID_MAX=24（收集臂执法）、why ≤ 24B（现役理由全 ASCII 短语 +
@@ -9113,7 +9128,7 @@ fn collect_eof(h: Handle) -> bool {
 /// GNU 兼容面，不是字节基准）；cat = 输出恰空（空文件零输出 + 真码 0）。
 /// 全链只造/搬/删**空文件与目录**——12 命令无内容写路径（touch 空建、cp
 /// 复制既有），分片数据面（PUT/GET chunk）留 C-2b。
-fn u1_selftest(console: Handle, fs_a: Handle) -> bool {
+fn u1_selftest(console: Handle, fs_a: Handle, cap: &mut [u8]) -> bool {
     // (cpio 名, argv[1..], ls 子串断言, 输出恰空断言)。ls 显式
     // `--color=never`：uu_ls 0.12 默认 Color=Auto，非 tty 虽应回落 plain，
     // 显式关掉防上游行为漂移（hexyl 同款口径）。
@@ -9130,17 +9145,14 @@ fn u1_selftest(console: Handle, fs_a: Handle) -> bool {
     ];
     const _: () = assert!(STEPS.len() < 10, "u1 diag step 位单数字");
     for (i, (name, args, want_subs, want_empty)) in STEPS.iter().enumerate() {
-        let code = match uu_run(console, fs_a, name, args) {
+        let code = match uu_run(console, fs_a, name, args, cap) {
             None => {
                 u1_diag(console, i, 0xEE00);
                 return false;
             }
             Some((c, len)) => {
                 if c == 0 && *want_subs {
-                    // SAFETY: svcmgr 单线程独占（HEX_WIN 同纪律）。
-                    let out: &[u8] = unsafe {
-                        core::slice::from_raw_parts(core::ptr::addr_of!(U1_WIN) as *const u8, len)
-                    };
+                    let out = &cap[..len];
                     if !has_sub(out, b"src.txt") || !has_sub(out, b"mvd.txt") {
                         u1_diag(console, i, 0xEE01);
                         return false;
@@ -9205,7 +9217,7 @@ fn x6_mark(console: Handle) {
 
 /// U1 单子拉起：fs gift（[rootfs dup, fs 客户端 dup]——gift[2]/[3] 槽位
 /// 语义同 bsh，libc `rootfs_h()`/`fs_h()` 消费，stdhello 预拉同款）+ 私有
-/// stdout（收进 [`U1_WIN`]）+ 阻塞 reap，返 Some((真码, 长度))。失败（档
+/// stdout（收进调用方的 [`U1_WIN_LEN`] 字节窗）+ 阻塞 reap，返 Some((真码, 长度))。失败（档
 /// 缺/spawn Err/无 EOF/reap Err）返 None——步链上层打诊断行（arm 不自
 /// 陷：标记缺失已 loud，诊断留给 u1_diag 汇总）。
 ///
@@ -9220,7 +9232,7 @@ fn x6_mark(console: Handle) {
 /// 服务环里，所以整段删除：EOF 超帽 = 直接 no-EOF 降级加僵尸收口。将来若
 /// 真要给按需装载的子进程踢门，需要内核给一个带超时的形（ABI 加号，归
 /// owner），届时再按那个形重写。
-fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<(i32, usize)> {
+fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]], cap: &mut [u8]) -> Option<(i32, usize)> {
     let (data_off, data_len) = cpio_find(H_ROOTFS, name)?;
     let (out_s, out_c) = channel_pair();
     let mut rootfs_dup = 0 as Handle;
@@ -9275,10 +9287,6 @@ fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<
     };
     // 私有 stdout 收齐（EOF = libc exit 族零长消息，d-3b；活动帽 30s——
     // fs RPC 链慢而活着不误杀）。随行 handle 丢弃（collect_eof 同款纪律）。
-    // SAFETY: svcmgr 单线程独占（HEX_WIN 同纪律）。
-    let cap: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(U1_WIN) as *mut u8, 2048)
-    };
     let mut got = 0usize;
     let mut eof = false;
     while !eof {
