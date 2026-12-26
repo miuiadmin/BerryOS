@@ -117,10 +117,13 @@ jobs:
       # -net none，不占固定端口）。逐个串行时占 ARM64 墙钟一半以上。
       # 2026-12-27 稳定性收口：3 路 QEMU TCG + 并发 cargo 夹具重编在 4 vCPU
       # runner 上会扰动内核 ktest 的时序敏感断言（实抓 PP-4：三态 avg 差
-      # 4152‰ 触发 kernel panic，PR415 ARM64 红）；降为 2 路。实测
-      # CARGO_BUILD_JOBS=1 会把夹具重编串行化、并行批拖到 ~23min（PR417）；
-      # 改为每路 2 编译线程（2 路 ≤4 rustc + 2 QEMU 线程，仍低于 3 路默认
-      # 的过载），在稳定与速度间取平衡。任一路红：xargs 非零退出 + 失败日志回放。
+      # 4152‰ 触发 kernel panic，PR415 ARM64 红）；后降 2 路并限
+      # CARGO_BUILD_JOBS=2。实测并行批的尾部是 smoke-signed-app 全矩阵单腿
+      # ~15min（PR403 扩到 20 靴；其余 10 腿 7.4min 即完，PR418 批 19.4min）。
+      # 现把全矩阵按 --shard 1/3..3/3 拆三片并行（每片 ~5min），2 路调度下
+      # 总工作量/2 且消除 15min 单腿尾（PR419 试过 3 路：9 线程争用让
+      # tree-layout 靴超时，故保持 2 路 + CARGO_BUILD_JOBS=2）。
+      # 任一路红：xargs 非零退出 + 失败日志回放。
       - name: ARM64 独立冒烟并行批（2 路 QEMU TCG）
         run: |
           set -uo pipefail
@@ -134,7 +137,9 @@ jobs:
           smoke-reload-selftest.py --output out/logs/reload
           smoke-debug.py --output out/logs/debug-stub
           smoke-forms.py --output out/logs/forms
-          smoke-signed-app.py --output out/logs/signed-app
+          smoke-signed-app.py --shard 1/3 --output out/logs/signed-app-1
+          smoke-signed-app.py --shard 2/3 --output out/logs/signed-app-2
+          smoke-signed-app.py --shard 3/3 --output out/logs/signed-app-3
           smoke-signed-app.py --policy product-locked --output out/logs/signed-app-locked
           smoke-sdk-scaffold.py --output out/logs/sdk-scaffold
           smoke-fsmgr-exit.py --output out/logs/fsmgr-exit

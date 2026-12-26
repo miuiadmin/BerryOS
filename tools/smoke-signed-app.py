@@ -5,6 +5,7 @@
 gui deferred，不是 up。等批后 FROZEN 再核对，避免在第一条验签行就收靴。
 """
 import argparse
+import re
 import json
 import os
 from pathlib import Path
@@ -111,8 +112,16 @@ def main():
     ap.add_argument('--pk', type=Path, default=DEFAULT_PK)
     ap.add_argument('--bap', type=Path, default=ROOT / 'user/userbins/app/APPDEMO.bap')
     ap.add_argument('--policy', choices=('dev', 'product-locked'), help='only run the original pair')
+    ap.add_argument('--shard', help='run only shard I/N (1-based) of the selected case list')
     ap.add_argument('--timeout', type=float, default=420.0)
     args = ap.parse_args()
+    shard = None
+    if args.shard:
+        sm = re.fullmatch(r'(\d+)/(\d+)', args.shard)
+        require(sm is not None, f'invalid --shard {args.shard!r} (want I/N)')
+        index, count = int(sm.group(1)) - 1, int(sm.group(2))
+        require(count >= 1 and 0 <= index < count, f'invalid --shard {args.shard!r}')
+        shard = (index, count)
     kernel = smoke['command']('bash', 'tools/paths.sh', 'kernel')
     entries = parse_entries_typed(args.stock.read_bytes())
     stock = {name: (data, mode) for name, data, mode in entries}
@@ -131,7 +140,11 @@ def main():
             sig, pk = ensure_signed(args.sig, args.bap, args.pk, Path(keys))
         require(len(sig) >= 64 and len(pk) == 32, 'invalid signature or anchor length')
         image = tmp / 'fixture.cpio'
-        for case in matrix['cases'](args.policy):
+        selected = matrix['cases'](args.policy)
+        if shard is not None:
+            selected = [c for i, c in enumerate(selected) if i % shard[1] == shard[0]]
+        require(selected, f'shard {args.shard} selected no cases')
+        for case in selected:
             if case.skip:
                 receipt['legs'][case.name] = matrix['skipped'](case)
                 print(f'NOT_RUN {case.name} ({case.skip})', flush=True)
@@ -145,7 +158,7 @@ def main():
                 require(data.count(mark) == row[key], f'{log}: signature counts changed')
             receipt['legs'][case.name] = row
             print('PASS', case.name, *row['evidence'][4:], flush=True)
-    matrix['verify'](receipt, lambda name: (args.output / name).read_bytes(), args.policy)
+    matrix['verify'](receipt, lambda name: (args.output / name).read_bytes(), args.policy, shard=shard)
     (args.output / 'signed-app.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     print('Signed app checks passed')
 
