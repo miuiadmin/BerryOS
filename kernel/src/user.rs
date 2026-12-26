@@ -1861,11 +1861,46 @@ core::arch::global_asm!(
     "__user_pf_idle_end:",
 );
 
+// 6.2 RSP 调试靶（`debug_target::spawn`，仅显式 debug-gift + eng/userdebug
+// 门内装配）：直线无分支小程序——入口 +0x00 是 attach 停点（内核装配时把这条
+// `nop` 换成 `BRK #0xF000`，首停即会话入口），+0x04 是内核选定的宿主断点
+// 地址（`DEBUG target addr=` 行公布），其后 12 条直线指令给单步窗（pc 逐条
+// 前进 4），末了 `process_exit(0)` 干净收场——调试会话结束后靶任务退场，
+// 其余用户态照常启动。模板内**不含**任何 BRK：无 gift 的靴既不装配本靶也
+// 不改写它，用户态 BRK 的既有 G1.5 杀链零样本。
+core::arch::global_asm!(
+    ".balign 16",
+    ".globl __user_dbg_target",
+    "__user_dbg_target:",
+    "    nop",                        // +0x00 attach 停点（门内由内核换 BRK #0xF000）
+    "    nop",                        // +0x04 内核选定的宿主软件断点地址
+    "    nop",                        // +0x08
+    "    add  x0, x0, #1",            // +0x0c
+    "    add  x1, x1, #2",            // +0x10
+    "    nop",                        // +0x14
+    "    nop",                        // +0x18
+    "    eor  x2, x2, x2",            // +0x1c
+    "    nop",                        // +0x20
+    "    nop",                        // +0x24
+    "    add  x3, x3, #3",            // +0x28
+    "    nop",                        // +0x2c
+    "    nop",                        // +0x30
+    "    nop",                        // +0x34
+    "    mov  x1, xzr",               // process_exit(0)
+    "    movz x0, #0x33",
+    "    svc  #0",
+    "    b    .",                     // 不返；防御兜底
+    ".globl __user_dbg_target_end",
+    "__user_dbg_target_end:",
+);
+
 extern "C" {
     static __user_pf_run: u8;
     static __user_pf_run_end: u8;
     static __user_pf_idle: u8;
     static __user_pf_idle_end: u8;
+    static __user_dbg_target: u8;
+    static __user_dbg_target_end: u8;
 }
 
 /// 入口预缺页钉板的子进程执行器模板（`ktest::task_prefault_kt`）。
@@ -1878,6 +1913,17 @@ pub fn user_pf_run_code() -> &'static [u8] {
 pub fn user_pf_idle_code() -> &'static [u8] {
     // SAFETY: 同上。
     unsafe { blob(&__user_pf_idle, &__user_pf_idle_end) }
+}
+
+/// 6.2 RSP 调试靶的 attach 停点相对入口偏移（模板首条 `nop`）。
+pub const DBG_TARGET_ATTACH_OFF: usize = 0x00;
+/// 6.2 RSP 调试靶内核选定的宿主断点相对入口偏移（模板第二条 `nop`）。
+pub const DBG_TARGET_BP_OFF: usize = 0x04;
+
+/// 6.2 RSP 调试靶用户程序模板（见 `__user_dbg_target` 头注）。
+pub fn user_dbg_target_code() -> &'static [u8] {
+    // SAFETY: 同一 global_asm 块内连续。
+    unsafe { blob(&__user_dbg_target, &__user_dbg_target_end) }
 }
 
 /// 取 `[start,end)` 机器码模板。
@@ -2116,6 +2162,19 @@ pub struct UserProcess {
 }
 
 impl UserProcess {
+    /// code 区页取整长度（与 [`Self::build`] 的 `code_len` 同源）——6.2 RSP
+    /// 调试靶的断点地址界检用。
+    pub fn code_len(&self) -> usize {
+        self._vmos[0].size()
+    }
+
+    /// code 区第 `page_idx` 页的后备物理地址（未提交 → `None`）。6.2 RSP
+    /// 调试靶经内核直映射读写自己的代码页（不依赖任何任务的 TTBR0，
+    /// PAN 开启的硬件上同样成立）；只读账面，不改 VMO 状态。
+    pub fn code_page_pa(&self, page_idx: usize) -> Option<usize> {
+        self._vmos[0].page_pa(page_idx)
+    }
+
     /// 建一个用户进程：root Vmar + code（页取整，单程序常 1 页）+ data 一页
     /// （全 `UserRw`）+ 拷代码 + 写数据页魔数。栈区 [`USER_STACK_PAGES`] 页
     /// 全零（sp0 自顶向下）+ 其下一页**不映保护页**（svcmgr 双崩刀件 1——崩 A

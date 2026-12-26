@@ -429,6 +429,30 @@ pub unsafe fn user_fault_exit() -> Option<UserFaultExit> {
     USER_FAULT_EXIT
 }
 
+// ---- 6.2 RSP 调试停止回调槽（HAL→内核，函数指针槽反转；仅 EL0 同步异常臂）----
+//
+// 异常向量在本叶子 crate，RSP 会话与断点表在内核——回调保住依赖方向。
+// 槽未注册 = production 路径：EL0 BRK/单步异常沿既有 G1.5 杀链，零调试
+// 标记；注册仅发生在显式 debug-gift + eng/userdebug 双门之后（内核
+// `debug_target::init`）。回调返 `false` 时调用方的原异常策略逐位不变。
+
+/// 调试异常回调：返 `true` 仅当显式 debug gift 消费了该帧（停点/继续/
+/// 单步）；返 `false` 调用方原路径不变。
+pub type DebugTrap = unsafe extern "C" fn(&mut trap::TrapFrame) -> bool;
+
+static mut DEBUG_TRAP: Option<DebugTrap> = None;
+
+/// 显式 fw_cfg gift + build-type 双门过后、首个用户任务执行前注册。
+pub fn set_debug_trap(f: DebugTrap) {
+    // SAFETY: boot is single-threaded and DAIF is masked during registration.
+    unsafe { DEBUG_TRAP = Some(f) };
+}
+
+/// Read the callback from synchronous exception context.
+pub unsafe fn debug_trap() -> Option<DebugTrap> {
+    DEBUG_TRAP
+}
+
 // ---- 崩溃记录钩子（HAL→内核 cbox，函数指针槽反转；同上避循环依赖）----
 //
 // cbox 黑匣子（`kernel/src/cbox.rs` / `.agents/plans/cbox/design.md`）：同步异常

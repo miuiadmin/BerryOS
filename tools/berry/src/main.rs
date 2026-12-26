@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 
 use berry::commands::{
-    self, DeviceStartArgs, InputAction, InputArgs, RunArgs, ScaleMode,
+    self, DeviceStartArgs, InputAction, InputArgs, RunArgs, RspArgs, ScaleMode,
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
@@ -51,6 +51,8 @@ enum Cmd {
     Screenshot(ScreenshotCmd),
     /// Session management (start/list/status/restart/stop/cleanup).
     Device(DeviceCmd),
+    /// Host-side GDB Remote Serial Protocol session.
+    Rsp(RspCmd),
     /// Power actions on a running device.
     Power(PowerCmd),
     /// Read the session serial log.
@@ -863,6 +865,40 @@ struct InputCmd {
     action: InputActionCmd,
 }
 
+#[derive(Parser, Debug)]
+struct RspCmd {
+    /// Run the deterministic in-memory protocol/transport self-test.
+    #[arg(long)]
+    self_test: bool,
+    /// Endpoint URI: unix:/path, tcp:HOST:PORT, or serial:/path.
+    #[arg(long, value_name = "URI")]
+    endpoint: Option<String>,
+    /// Unix-domain socket endpoint (equivalent to --endpoint unix:PATH).
+    #[arg(long, value_name = "PATH")]
+    unix: Option<PathBuf>,
+    /// TCP endpoint (HOST:PORT; equivalent to --endpoint tcp:HOST:PORT).
+    #[arg(long, value_name = "HOST:PORT")]
+    tcp: Option<String>,
+    /// Serial byte-stream placeholder (PATH; equivalent to --endpoint serial:PATH).
+    #[arg(long, value_name = "PATH", visible_alias = "tty")]
+    serial: Option<PathBuf>,
+    /// Software breakpoint address (hex, with optional 0x prefix).
+    #[arg(long, value_parser = parse_hex_u64)]
+    breakpoint: Option<u64>,
+    /// Number of single-step requests after the breakpoint hit.
+    #[arg(long, default_value_t = 0)]
+    steps: usize,
+    /// Expected PC at the software-breakpoint stop (defaults to --breakpoint).
+    #[arg(long, value_parser = parse_hex_u64)]
+    expect_pc: Option<u64>,
+    /// Per-request read/write timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+    /// Human stop-line substring required before the first RSP request.
+    #[arg(long, default_value = "DEBUG stop")]
+    stop_cue: String,
+}
+
 #[derive(Subcommand, Debug)]
 enum InputActionCmd {
     /// QEMU qcode, e.g. ret, esc, a.
@@ -1087,6 +1123,19 @@ fn dispatch(cli: Cli) -> Result<()> {
                 commands::device_cleanup(s.run.as_deref(), s.all, cli.json)
             }
         },
+        Some(Cmd::Rsp(c)) => commands::rsp(RspArgs {
+            endpoint: c.endpoint,
+            unix: c.unix,
+            tcp: c.tcp,
+            serial: c.serial,
+            self_test: c.self_test,
+            breakpoint: c.breakpoint,
+            steps: c.steps,
+            expect_pc: c.expect_pc,
+            timeout: Duration::from_millis(c.timeout_ms),
+            stop_cue: c.stop_cue,
+            json: cli.json,
+        }),
         Some(Cmd::Power(c)) => {
             commands::power(c.run.as_deref(), &c.action, c.force, cli.json)
         }
@@ -1582,6 +1631,11 @@ fn parse_scale(s: &str) -> Result<ScaleMode> {
         other => Err(BerryError::new(2, format!("unknown scale '{other}'"))
             .with_hint("fit | 1 | 2")),
     }
+}
+
+fn parse_hex_u64(s: &str) -> std::result::Result<u64, String> {
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u64::from_str_radix(digits, 16).map_err(|e| format!("expected hexadecimal address: {e}"))
 }
 
 /// 十三刀补：main.rs 1043 行零测试破冰——parse_scale 接受梯与拒面
