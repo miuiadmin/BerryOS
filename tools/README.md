@@ -282,6 +282,25 @@ python3 -B tools/check-vendor-bridge.py --release-lock bundle/release.lock.toml
 
 默认也在临时工作区运行[合成显示桥](fixtures/vendor-bridge/display.toml)正例；`inventory=0` 表示仓内没有真实桥。自检另含逐字段缺失、共用进程、私有 wire、启动阻塞、D7 与锁错配、换名可选依赖及跨工作区间接依赖等变异。R11s 仍为 `L1_ASSEMBLABLE`；`runtime_cage=NOT_PROVEN hardware=NOT_PROVEN`。
 
+### PIL 固件契约静态门（方向 3.5）
+
+```sh
+python3 -B tools/check-pil-firmware.py --self-test
+python3 -B tools/check-pil-firmware.py
+```
+
+`check-pil-firmware.py` 是 host-only 门禁，对 `soc/<soc>/fw/<subsys>/`、
+`tools/boards/<board>/fw/<subsys>/` 与 `vendor-bridges/<bridge>/fw/<subsys>/`
+做固件清单盘点。每个 `.mdt` 必须有连续的同名 `.bNN` 分段；完整 `.mbn`
+可单独存在；孤儿/缺段、fw 目录越界和 ELF magic 伪装均拒绝。每个载荷须有
+`[blob]` 的五字段 `license`、`origin`、`sha256`、`size`、`usage`，若包命名
+`release.lock.toml` 则进一步复用 `tools/release_lock.py` 的 `[[firmware]]` /
+`[[blobs]]` 每文件锁格式并实算摘要/大小。`kernel/`、`sched/`、`mm/`、`arch/`
+中的 `include_bytes!`/`include_str!` 固件路径及带 `reserved-memory` 标签的
+`0x8...` carved-out 常量均为拒绝项。门禁只证明静态/宿主契约，不实现或声称
+真实 PIL loader、PAS/SCM、安全签名、防回滚、协处理器启动或运行期 DTB 保留内存
+授权；当前仓内库存可为 0，合成夹具仍会运行正例和全部负例矩阵。
+
 ### 板级 Bring-up 证据包（离线，不连接设备）
 
 ```sh
