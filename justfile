@@ -2232,6 +2232,13 @@ test-host: check-contributor-links
     python3 -B tools/smoke-nonpriv-signed-app.py --self-test
     python3 -B tools/smoke-nonpriv-signed-app.py
     python3 tools/board_check.py tools/boards/qcom-sdm660-r11s.toml --product-manifest products/qcom-sdm660-r11s-phone/product.toml --local-inputs products/qcom-sdm660-r11s-phone/local-inputs.toml
+    # 方向 3.3：R11s 四源 release.lock 装配准入与 EL1 / D7 / 零摘要诚实门
+    # （板 × 锁 × 产品联合口 + 装配器 --release-lock 路径；合成夹具只在临时
+    # 目录生成——仓内不伪造 R11s 锁，R11s 保持 L1；实机与四源真实性
+    # NOT_PROVEN）。改 berry_assemble / board_check / release_lock 的准入面必跑；
+    # selftest_guard 零豁免契约（带 --self-test 的工具必须在 justfile 有接线行）。
+    python3 -B tools/test-r11s-admission.py --self-test
+    python3 -B tools/test-r11s-admission.py
     # 宿主门 hostgate（2026-12-05；仓里 tools/hostgate*.py 是源，常驻件部署在
     # 仓外、各会话的重活入口都指着它）：纯逻辑面全平台跑，实机腿（起停、守一步、
     # 处置演练、传令兵、部署）只在 darwin 上跑——CI 的 linux 上自动跳过。

@@ -1,8 +1,11 @@
 # products/qcom-sdm660-r11s-phone/product.toml —— OPPO R11s (Qualcomm SDM660) 真机手机产品配方
 #
-# 对齐十维整顿方向 1–3：三层单向解耦落地（板级 tools/boards/qcom-sdm660-r11s.toml +
-# 六维 berry-tierface 能力分级 + phone 形态可装配产品清单）。
-# 诚实声明：当前板级 support_level = "L1_ASSEMBLABLE"，用于可机验组装与门禁回归。
+# 仅声明，不是证据：三层引用（tools/boards/qcom-sdm660-r11s.toml × profiles/t3.toml × 本清单）
+# 供 `berry_assemble --product` 生成 L1 计划；不是四源发行锁、可启动镜像或实机记录。
+# 仓内没有、也不得伪造 R11s 的 release.lock.toml——没有真实 Core/SoC/Board/Product 字节摘要、
+# Stage 0 恢复与设备日志之前恒为 L1_ASSEMBLABLE，不作 L2/L3/L4 声明；下方零摘要锚只是 L1 占位。
+# 装配准入（无锁只产 L1 计划、有锁须四份显式输入、entry_el = el1 拒 S4/T3、D7 不抵 L4）见
+# boards/qcom-sdm660-r11s/RECOVERY.md「先核对声明」节与 tools/test-r11s-admission.py。
 
 schema = 1
 
