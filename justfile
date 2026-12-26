@@ -2212,6 +2212,9 @@ test-host: check-contributor-links
     # 或基座表的 GUI 条目名必跑；selftest_guard 零豁免契约（带 --selftest 的
     # 工具必须在 justfile 有接线行）。
     python3 tools/rootfs_variant.py --selftest
+    # 方向 5.4：同一计划在两份 manifest layer 上投影；宿主矩阵不触 QEMU，
+    # 客机两靴由 smoke-form-projection.py 复用同一 kernel+user build。
+    python3 -B tools/smoke-form-projection.py --self-test
     python3 tools/board_check.py --selftest && python3 tools/board_check.py --all
     python3 tools/release_lock.py --selftest
     python3 tools/check-board-evidence.py --self-test
