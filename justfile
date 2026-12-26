@@ -60,7 +60,8 @@ default: run
 # 415 字节，再抬 176→192KiB、钉位上移到 0x30000；2026-12-20 四度
 # 抬 192→208KiB、钉位 0x34000（product-locked 执法刀并入后 .bss 超旧钉
 # 0x23F 字节），内核
-# USER_CODE_MAX 同步对齐成 48 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
+# USER_CODE_MAX 同步对齐成 48 页；平像上限固定 212992B，pager 前保留至少 2KiB
+# .data+.bss 余量（由 tools/check-svcmgr-budget.py 机器门执法）；T-1 thrchild 16384（4 页墙
 # ——t2 栈 2048B 内嵌 .bss 与代码共页，平像恰 1 页；镜像最大 4 页时 svcmgr
 # 映射窗 [0x1000,0x7000) 的主栈区仍余 2 页）；G4-2 dpgp 8192（2 页墙——零
 # 句柄受验子像 1 页）。内核侧产物 kernel/src/userbins/
@@ -2665,6 +2666,9 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    # svcmgr 固定 pager 钉位预算：ELF .data+.bss 距 0x34000 至少 2KiB，
+    # flat 镜像不得越过 212992B；构建产物检查按 acceptance 显式传入路径。
+    python3 -B tools/check-svcmgr-budget.py --self-test
     # 方向 5.1：统一结构化崩溃回执 host-only 适配器与离线验收。
     python3 -B tools/test-crash-receipt.py --selftest
     # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，

@@ -1,5 +1,21 @@
 # BerryOS 工具说明
 
+### svcmgr release 镜像预算（固定 pager 钉位）
+
+```sh
+python3 -B tools/check-svcmgr-budget.py --self-test
+python3 -B tools/check-svcmgr-budget.py --check \
+  --elf cargo-target/aarch64-unknown-none/release/svcmgr \
+  --flat kernel/src/userbins/svcmgr.bin
+```
+
+`user/bins/svcmgr/link-user.ld` 的 `pager_entry` 起点 `0x34000`
+（212992B flat image）是固定设计常量，不能移动或抬高 `--max`。预算门直接
+解析 release ELF 的 `.data`/`.bss` section，要求 RW 末端 `<= 0x34000 -
+2048`，并要求 flat 文件 `<= 212992`；缺 ELF、缺 flat、section 缺席或任一
+超限均 fail closed。`--self-test` 覆盖 `.bss` 越过 2KiB margin、flat 超帽和
+缺 ELF 三类突变。该门只证明 host 侧尺寸预算，不替代 host/QEMU 行为验收。
+
 ### 三版本源一致性（方向 11）
 
 ```sh

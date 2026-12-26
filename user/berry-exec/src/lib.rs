@@ -69,9 +69,8 @@ use berry_winplan::{WinKind, WinPlan};
 pub use berry_winplan::WIN_MAX;
 
 /// ELF 首窗：ehdr + 全部 phdr（真实 lld 产物 phnum ≤ 10 量级，4KiB 绰绰）。
+/// 段泵送在首窗解析完成后顺序复用这块缓冲，避免第二扇重复静态窗。
 static mut ELF_WIN: [u8; 4096] = [0; 4096];
-/// 段字节泵窗：rootfs VMO → 子 VMO 的 4KiB 中转（std 镜像 ~283KB ≈ 70 泵）。
-static mut PUMP_WIN: [u8; 4096] = [0; 4096];
 /// cpio 步进窗（cpio_find 用）：头 110B + 名（mkcpio 名 ≤ 56B 绰绰）。
 static mut STEP_WIN: [u8; 512] = [0; 512];
 
@@ -81,9 +80,9 @@ static mut STEP_WIN: [u8; 512] = [0; 512];
 /// 第一次用就是被内核写，必拒。读一次再挥发写回（读故障映射页、写故障落
 /// 可写叶——之后内核拷贝查得到可写叶）；页已映射时只是一次存储。
 /// 页集按窗的实际地址范围算（[`berry_spawngeo::prefault_each_page`]——首
-/// 字节所在页到末字节所在页）：三扇静态窗都不对齐，4096 窗跨两页，只触
+/// 字节所在页到末字节所在页）：共享 IO 窗不对齐，4096 窗跨两页，只触
 /// 首字节所在页时第二页仍缺叶（第二轮驳斥者的插窗突变体实证——此前能过
-/// 全靠三扇窗在 .bss 里首尾相接的布局巧合）。
+/// 全靠静态窗在 .bss 里首尾相接的布局巧合）。
 fn prefault_pages(buf: &mut [u8]) {
     berry_spawngeo::prefault_each_page(buf.as_ptr() as usize, buf.len(), |pa| {
         // SAFETY: 本窗归调用方独占（各窗 SAFETY 头注同款纪律）；pa 落在本窗
@@ -112,7 +111,7 @@ static mut DEMAND_UNREG: Option<DemandUnregFn> = None;
 
 /// boot 期一次性注入（svcmgr `_start` 首段；单调用方契约，无并发写面）。
 pub fn set_demand_hooks(reg: DemandRegFn, unreg: DemandUnregFn) {
-    // SAFETY: boot 单线程期写、此后只读（ELF_WIN/PUMP_WIN 同款纪律）。
+    // SAFETY: boot 单线程期写、此后只读（共享 IO 窗同款纪律）。
     unsafe {
         core::ptr::addr_of_mut!(DEMAND_REG).write(Some(reg));
         core::ptr::addr_of_mut!(DEMAND_UNREG).write(Some(unreg));
@@ -841,23 +840,20 @@ pub fn spawn_rootfs_elf_with(
         (*data_off, *data_len, *stdout, *stack_pages, *mmio_va, *intent);
     let want = (data_len.min(4096u64)) as usize;
     // SAFETY: 调用方单线程顺序调用（svcmgr/bsh 主循环），本窗独占。
-    let win: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(ELF_WIN) as *mut u8, 4096)
-    };
-    // 两扇 4KiB 窗先触页：下面 vmo_read 直接往 ELF_WIN 写（缺叶即 -EFAULT），
-    // 段泵送段的 PUMP_WIN 同理。
-    prefault_pages(win);
-    // SAFETY: 同上（PUMP_WIN 独占）。
-    let pump_win: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
-    };
-    prefault_pages(pump_win);
-    if berry_vmo_read(h_rootfs, win.as_mut_ptr(), data_off, want) != 0 {
-        return Err(());
-    }
-    let h = match berry_loader::elf_head(&win[..want], data_len) {
-        Ok(h) => h,
-        Err(_) => return Err(()), // 截断/野值/不收面：可见降级，不杀调用方
+    // Header 解析结束后 `win` 离开作用域，段泵送顺序复用同一窗；不改变
+    // chunk 大小或错误语义，只移除一扇永不同时使用的 4KiB 静态窗。
+    let h = {
+        let win: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(ELF_WIN) as *mut u8, 4096)
+        };
+        prefault_pages(win);
+        if berry_vmo_read(h_rootfs, win.as_mut_ptr(), data_off, want) != 0 {
+            return Err(());
+        }
+        match berry_loader::elf_head(&win[..want], data_len) {
+            Ok(h) => h,
+            Err(_) => return Err(()), // 截断/野值/不收面：可见降级，不杀调用方
+        }
     };
     let base = berry_loader::page_floor(h.image_min);
     let len = berry_loader::page_ceil(h.image_span);
@@ -991,7 +987,7 @@ pub fn spawn_rootfs_elf_with(
                             // SAFETY: 同 eager 段泵窗纪律（单线程顺序调用）。
                             let pump: &mut [u8] = unsafe {
                                 core::slice::from_raw_parts_mut(
-                                    core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8,
+                                    core::ptr::addr_of_mut!(ELF_WIN) as *mut u8,
                                     4096,
                                 )
                             };
@@ -1059,7 +1055,7 @@ pub fn spawn_rootfs_elf_with(
         // 并按 p_flags 以严格 W^X 映射（RX → READ|EXECUTE、RO → READ、RW → READ|WRITE）；
         // 历史共享页 ELF 保持单 VMO 铺平兜底，零回归。
         let pump: &mut [u8] = unsafe {
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
+            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(ELF_WIN) as *mut u8, 4096)
         };
         if h.wx_segments_page_disjoint() && h.segments().len() <= WIN_MAX {
             for seg in h.segments() {
@@ -1501,7 +1497,7 @@ pub fn spawn_rootfs_elf_with(
     })
 }
 
-/// 把系统盘 VMO 的一段拷进另一枚 VMO 的开头，经段字节泵窗 [`PUMP_WIN`] 分块
+/// 把系统盘 VMO 的一段拷进另一枚 VMO 的开头，经共享段字节泵窗分块
 /// （4KiB 一次——不添静态缓冲：平像程序的 `.bss` 余量以字节计）。调用方保证此刻
 /// 没有别的调用在用 `spawn_rootfs_elf`（同一进程单线程顺序调用即满足——泵窗
 /// 是它独占的那一扇）。读或写失败返 `false`，已经拷进去的部分留在目标 VMO 里。
@@ -1516,7 +1512,7 @@ pub fn vmo_pump_from_rootfs(h_rootfs: Handle, off: u64, len: u64, dst: Handle) -
 pub fn vmo_pump_from_rootfs_at(h_rootfs: Handle, off: u64, len: u64, dst: Handle, dst_off: u64) -> bool {
     // SAFETY: 调用方单线程顺序调用；泵窗此刻独占。
     let pump: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(PUMP_WIN) as *mut u8, 4096)
+        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(ELF_WIN) as *mut u8, 4096)
     };
     prefault_pages(pump);
     let mut done = 0u64;
