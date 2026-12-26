@@ -368,7 +368,7 @@ def _check_launch(sources: dict[str, str]) -> None:
     _need(compact, "app_read_guards(console, id, bap_off, bap_len, step, mf, icons, views)", "app_launch guard consumer")
     _need(compact, "svcmgr::fs_gifts::prepare(grant, H_ROOTFS, source, id, fs_fork_sandbox_rpc)", "app_launch fs grant")
     _need(compact, "let wants_fs = files.is_some();", "app_launch fs declaration gate")
-    _need(compact, "let [rootfs_dup, fs_dup] = files.unwrap_or([0, 0]);", "app_launch fs pair")
+    _need(compact, "let ([rootfs_dup, fs_dup], sandbox_txid) = files.unwrap_or(([0, 0], 0));", "app_launch fs pair + sandbox lease txid")
     _need(compact, "let wants_gui = man.ui.is_some();", "app_launch UI declaration gate")
     _need(compact, "let wmd_src = WMD_CLI_DUP.load(Ordering::Relaxed);", "app_launch WMD source")
     _need(compact, "if wants_gui && wmd_src != 0", "private WM dependency gate")
