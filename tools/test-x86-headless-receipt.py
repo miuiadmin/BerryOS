@@ -362,7 +362,12 @@ class ReceiptTest(unittest.TestCase):
         S["check_clocks"](r["clock"])
         S["check_archive"](r["archive"], r["identity"])
         # The receipt's identity is the plan's: board/form + the archive stamp's semver.
-        self.assertEqual(r["identity"], identity())
+        # The fixture is a real boot, so take the semver from its own .berryver line
+        # instead of the synthetic identity() constant (the version moves with main).
+        import re
+        m = re.search(rb"\|v(0\.2\.1-beta\.\d+)bsh>", LOG)
+        self.assertIsNotNone(m, "fixture log lacks the .berryver stamp")
+        self.assertEqual(r["identity"], S["identity_of"](m.group(1).decode(), "x86-uefi-virt", "server-headless"))
         self.assertEqual(r["board"], r["identity"]["board"])
         self.assertEqual(r["form"], r["identity"]["form"])
 
