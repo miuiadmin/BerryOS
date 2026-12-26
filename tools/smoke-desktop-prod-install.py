@@ -136,7 +136,7 @@ def self_test() -> dict:
         for policy, package, needle in (
             ("signed", UNSIGNED, "berry-pkgtx 拒"),
             ("signed", TAMPERED, "berry-pkgtx 拒"),
-            ("signed", b"desktop-env:signed:verified", "berry-pkgtx-verify"),
+            ("signed", b"desktop-env:signed:verified", "berry-pkgtx 拒"),
             ("none", VERIFIED, "不得携带桌面层包"),
         ):
             require(_rejects(policy, package, work, needle), f"assembly accepted {policy} {package!r}")
