@@ -44,6 +44,8 @@ x86-guest-ramfs = ["x86-guest-exit"]
 # x86 环境消息：ENV_LOAD 桩——为下一次 spawn 预灌 `K=V\0…` 环境块（processargs v1.1 消息二），
 # 子进程 libc 二收进 environ；实验盘不启用。
 x86-guest-env = ["x86-guest-exit"]
+# x86 数据盘（virtio-blk）：BLK_INFO/BLK_RW 桩——单扇区读写，持久化的第一步。
+x86-guest-blk = ["x86-guest-exit"]
 
 [dependencies]
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path

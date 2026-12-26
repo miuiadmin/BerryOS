@@ -177,8 +177,8 @@ esac
         self.assertIn('--guest-ramfs', x86_pack)
         # Archive view: bsh links the archive stubs, the kernel records every
         # archive entry at boot and serves LIST/READ, the audit pins ten stubs.
-        self.assertIn("--features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \\\n          --features x86-guest-ramfs --features x86-guest-env", x86_pack)
-        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env", x86_pack)
+        self.assertIn("--features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \\\n          --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk", x86_pack)
+        self.assertIn("--features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk", x86_pack)
         self.assertIn('--guest-ramfs', x86_pack)
         self.assertNotIn("--guest-clock'", x86_pack)
         self.assertIn('python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest"', x86_pack)
@@ -310,7 +310,7 @@ esac
         tools.mkdir()
         for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "imgledger.py",
                      "verify-product-image.py", "x86-exec-manifest.py", "boards", "abi.toml",
-                     "rootfs-manifest.toml"):
+                     "rootfs-manifest.toml", "rootfs_variant.py"):
             (tools / name).symlink_to(ROOT / "tools" / name)
         # The kernel step runs `cd arch/x86_64 && cargo build` (cargo stubbed).
         (root / "arch/x86_64").mkdir(parents=True)
@@ -569,7 +569,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         tools.mkdir()
         for name in ("berry_assemble.py", "mkcpio.py", "mkapp.py", "cpio_filter.py", "imgledger.py",
                      "verify-product-image.py", "mkimage.py", "mkfat.py", "boards", "abi.toml",
-                     "rootfs-manifest.toml"):
+                     "rootfs-manifest.toml", "rootfs_variant.py"):
             (tools / name).symlink_to(ROOT / "tools" / name)
         (tools / "paths.sh").write_text('printf "%s\\n" kernel.elf\n', encoding="ascii")
         (root / "kernel.elf").write_bytes(b"previous kernel")
@@ -680,15 +680,17 @@ if os.environ.get("TAMPER_MANIFEST"):
 
     def test_registered_watch_publishes_mbr_image_with_plan_geometry(self):
         product = "qemu-virt-watch"
+        # The watch budget (product.budget.max_image_mib = 96) is enforced since the
+        # five-form contract slice: honour a non-default size that stays inside it.
         root, run, published = self._publish_mbr_product(
-            product, "build-user-watch", "rootfs-watch.cpio", size_override=128)
+            product, "build-user-watch", "rootfs-watch.cpio", size_override=96)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         result = json.loads((published / "resolved-plan.json").read_text())
         self.assertEqual((result["product"]["form"], result["tier"]["tier"], result["board"]["id"]),
                          ("watch", "t1", "qemu-virt"))
-        self.assertEqual(result["storage"]["image_size_mib"], 128)
+        self.assertEqual(result["storage"]["image_size_mib"], 96)
         initrd_arg, size_arg = (root / "packed-args").read_text().split(" ")
-        self.assertEqual(size_arg, "128")
+        self.assertEqual(size_arg, "96")
         self.assertEqual(os.path.basename(initrd_arg), "initrd.cpio", initrd_arg)
         # The temporary manifest copy (sched 100) is what landed in
         # the INITRD: params are read from the product, never hard-coded.
@@ -696,7 +698,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         self.assertEqual(entries[b"etc/boot-params.toml"],
                          b'schema = 1\nintent_default = "background"\nsched_slice_hz = 100\n')
         image = published / f"berryos-{product}.img"
-        self.assertEqual(image.stat().st_size, (128 + 16) * self.MIB)
+        self.assertEqual(image.stat().st_size, (96 + 16) * self.MIB)
         self.assertEqual(result["kernel"]["measured_sha"], hashlib.sha256(b"new packed kernel").hexdigest())
         self.assertEqual(sorted(p.name for p in published.iterdir()),
                          [f"berryos-{product}.img", f"{product}.manifest.txt", "resolved-plan.json"])

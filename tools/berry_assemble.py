@@ -164,6 +164,7 @@ except ModuleNotFoundError:  # CLT python3=3.9 无 tomllib（mkapp/gen_abi 同�
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mkcpio import LINK_PREFIX, load_manifest_full, validate_symlinks  # noqa: E402（V13 数据化接口复用——单加载器纪律）
+from rootfs_variant import VARIANTS as _VARIANTS, derive as _variant_derive  # noqa: E402（禁带闭包按变体投影后的终表判）
 
 ROOT = os.path.dirname(os.path.abspath(__file__))            # .../tools
 REPO = os.path.dirname(ROOT)
@@ -1805,12 +1806,20 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
                        (not pattern.endswith("/") and name == pattern)
                        for pattern in forbidden)
 
+        # 禁带闭包按**变体投影后的终表**判：无头/手表产品的真实 rootfs 由
+        # tools/rootfs_variant.py 从基座表派生（正选锚点），基座表里未被正选的
+        # GUI 件不是残留；GUI 形态（phone/tablet/desktop）不投影，全表即终表。
+        variant = {"server-headless": "server-headless", "watch": "watch"}.get(prod.form)
+        if variant:
+            shipped, shipped_links = _variant_derive(dict(final), dict(symlinks), _VARIANTS[variant])
+        else:
+            shipped, shipped_links = final, symlinks
         prod.forbidden_closure = sorted(
-            name for name in list(final) + list(symlinks) if denied(name)
+            name for name in list(shipped) + list(shipped_links) if denied(name)
         )
         if prod.forbidden_closure:
             raise Reject("product.services.forbidden: 禁带件残留 "
-                         f"{prod.forbidden_closure}（装配终表/符号链接闭包非空）")
+                         f"{prod.forbidden_closure}（变体投影后的装配终表/符号链接闭包非空）")
     if prod.launcher and prod.launcher not in final and prod.launcher not in symlinks:
         raise Reject(f"product.defaults.launcher: {prod.launcher!r} 不在 rootfs 终表"
                      f"（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）")
