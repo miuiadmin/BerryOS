@@ -156,6 +156,13 @@ pub fn version(as_json: bool) {
     }
 }
 
+/// Decode one x86 FAT16 `berry.systrace.v1` file into deterministic JSONL.
+pub fn trace_export(input: PathBuf, format: String) -> Result<()> {
+    let jsonl = crate::trace_export::export(&input, &format)?;
+    print!("{jsonl}");
+    Ok(())
+}
+
 pub fn run(args: RunArgs) -> Result<()> {
     let qemu = Qemu::discover()?;
     let kernel = qemu::resolve_kernel(args.kernel)?;

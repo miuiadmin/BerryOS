@@ -170,4 +170,5 @@ dependencies = [
  "berry-poll",
  "berry-svcctl",
  "berry-sys",
+ "berry-telface",
 ]

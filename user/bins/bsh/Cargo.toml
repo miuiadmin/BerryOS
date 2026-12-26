@@ -32,6 +32,8 @@ x86-guest-pipe = ["berry-sys/x86-guest-pipe"]
 x86-guest-ramfs = ["berry-sys/x86-guest-ramfs"]
 # x86 数据盘（virtio-blk）：`blkinfo`/`blkrd`/`blkwr` 内建（BLK_INFO/BLK_RW 桩：单扇区读写）；产品内核须同时开 bsh-blk。
 x86-guest-blk = ["berry-sys/x86-guest-blk"]
+# x86 5.3 sink: request-block wrappers for the frozen 0x83 trace family.
+x86-guest-trace = ["berry-sys/x86-guest-trace"]
 # `date` 内建随 x86-guest-clock（CLOCK_DATE 桩：CMOS RTC 的 UTC 民用时）。
 # x86 环境消息（processargs v1.1 消息二）：启用 berry-sys/x86-guest-env 的 ENV_LOAD 桩；
 # 产品内核须同时开 bsh-env。
@@ -74,6 +76,7 @@ berry-guiproto = { path = "../../berry-guiproto" }
 # x86 换窗 spawn 的 argv 组装律（argv0\0 + 各参\0，192B 整参或零参截断）与
 # ARM64 berry-exec 同源：processargs v1.1 一份组装函数，两架构一份语义。
 berry-argv = { path = "../../berry-argv" }
+berry-telface = { path = "../../../telface" }
 
 # 客机面依赖（musl/linux 侧才在场——devmgr / berryctl 同款按靶门控）：berry-libc 的 crt0 与
 # 内联汇编在 macOS 宿主的测试构建里编不过，不门控的话整包连 lib 的宿主测试都建不起来。
