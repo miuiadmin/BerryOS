@@ -53,7 +53,7 @@ BERRY_LIBC_LIFECYCLE = ROOT / "user/berry-libc/src/lifecycle.rs"
 SPEC = "user/berry-sdk/README.md"
 
 PREFIX = "berry_sdk::"
-MODULES = {"app", "gui", "metrics", "storage", "window"}
+MODULES = {"app", "gui", "metrics", "reload", "storage", "window"}  # reload = APP_RELOAD typed-tree 会话（方向 6.1）
 LIFECYCLE_MODULE = "lifecycle"
 LIFECYCLE_CFG = 'target_env = "musl"'
 SINCE = "api1"

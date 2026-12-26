@@ -55,16 +55,23 @@ cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/window.rs"
 
 [[module]]
+public_path = "berry_sdk::reload"
+kind = "module"
+source = "user/berry-sdk/src/lib.rs:22"
+cfg = "feature = \"ui\""
+wiring = "external:user/berry-sdk/src/reload.rs"
+
+[[module]]
 public_path = "berry_sdk::lifecycle"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:24"
+source = "user/berry-sdk/src/lib.rs:26"
 cfg = "target_env = \"musl\""
 wiring = "inline:berry_libc::lifecycle::*"
 
 [[module]]
 public_path = "berry_sdk::ui"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:30"
+source = "user/berry-sdk/src/lib.rs:32"
 cfg = "feature = \"ui\""
 wiring = "inline:berry_ui::sdk::*"
 
