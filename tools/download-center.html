@@ -8,11 +8,26 @@
 #exporter strong{margin-right:auto}#exporter select,#exporter input{font:inherit;color:inherit;background:#f6f8fc;border:1px solid #a8bbdb;border-radius:9px;padding:7px 10px;max-width:100%}#exporter input{width:95px}
 #exporter button{background:#2059d4;color:white}#exporter button:hover{background:#1548b6}#exporter button:disabled{opacity:.5;cursor:wait}#exporter #forget{color:#264f92;background:#edf3ff}#exporter small{display:block;color:#52637e;margin:6px 0 0}#export-status{display:block;overflow-wrap:anywhere;margin-top:10px}#export-status:empty{display:none}
 @media(max-width:600px){#exporter{padding:16px}#exporter .line button{width:100%}#exporter .line strong{flex-basis:100%}}
+#notes{padding:26px 28px;margin:18px 0;background:white;border:1px solid #dce3f0;border-radius:21px}
+#notes h2.notes-title{font-size:25px;line-height:1.25;letter-spacing:-.6px;margin:0 0 10px}
+#notes .notes-zh{margin-top:28px;padding-top:26px;border-top:1px solid #e3e9f3}
+#notes h3{font-size:19px;margin:22px 0 8px}
+#notes h4{font-size:16px;margin:16px 0 6px}
+#notes p{color:#3d4f6b;margin:8px 0}
+#notes ul{margin:8px 0;padding-left:22px}
+#notes ul.sub{margin:4px 0 4px 6px}
+#notes li{margin:7px 0}
+#notes li.sub{margin:4px 0}
+#notes code{background:#eef2fb;border-radius:5px;padding:1px 5px;font:13px/1.5 ui-monospace,monospace;color:#22406f;overflow-wrap:anywhere}
+#notes strong{color:#14223b}
+#notes a{overflow-wrap:anywhere}
+@media(max-width:720px){#notes{padding:18px 17px}#notes h2.notes-title{font-size:22px}}
 </style></head>
 <body><header><div class="brand"><img src="data:image/svg+xml;base64,@@LOGO@@" alt="">BerryOS</div><a class="tag" id="release" target="_blank" rel="noopener"></a></header>
 <main><noscript>请启用 JavaScript，或访问 <a href="https://github.com/miuiadmin/BerryOS/releases">GitHub Releases</a>。</noscript>
 <section class="intro row"><div><h1>选择你的 BerryOS</h1><p>按虚拟机或设备的 CPU 架构选盘。下载的是可启动硬盘镜像，不是安装 ISO。</p></div><nav aria-label="来宾处理器架构"><button aria-pressed="true" data-cpu="arm64">ARM64</button><button aria-pressed="false" data-cpu="x86_64">x86_64</button></nav></section>
 <section id="cards" class="grid" aria-live="polite"></section><div id="notice" role="status"></div>
+<section id="notes" class="release-notes" aria-label="版本特性 / Release notes"@@NOTES_ATTR@@>@@NOTES@@</section>
 <section class="verify"><div><h3>校验 IMG，生成虚拟磁盘</h3><p>选择或拖入下载的原始 .img。校验通过后可导出 VDI 或 VMDK，无需安装转换工具。文件留在本机。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
 <section id="exporter" hidden aria-label="本地磁盘导出">
  <div class="row"><h3 id="disk-title"></h3><button id="forget">移除镜像</button></div>
