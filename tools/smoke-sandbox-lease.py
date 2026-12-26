@@ -92,6 +92,16 @@ def run_self_test() -> dict[str, object]:
             check(not t.active, f"{state} compensation leaves no slot")
             compensation[f"{state}/{ack}"] = f"{first}/{second}"
 
+    # The fork reply itself can be lost or malformed after fsmgr committed the
+    # generation; the caller must compensate before returning no gifts.
+    fork_ack = LeaseTable()
+    fork_generation = fork_ack.fork("ACK_LOST")
+    check(fork_generation is not None, "fork ACK fixture allocates")
+    check(fork_ack.release(fork_generation) == "released",
+          "fork ACK failure compensates the committed generation")
+    check(not fork_ack.active, "fork ACK compensation leaves no live slot")
+    compensation["ForkAck/lost"] = "released/stale"
+
     return {
         "schema": "berry.sandbox-lease.v1",
         "max_concurrent": MAX,

@@ -7780,6 +7780,10 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<(Handle, u32)> {
     if berry_object_wait_one(rep_a, SIGNAL_READABLE, now() + BLKD_REPLY_CAP, &mut obs) != 0 {
         let _ = berry_handle_close(rep_a);
         let _ = berry_handle_close(sb_a);
+        // The fork frame may already be queued at fsmgr even though its ACK
+        // timed out.  Compensate by generation, otherwise a lost ACK leaks a
+        // live endpoint and eventually consumes all 12 admission slots.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         return None;
     }
     let mut rep = [0u8; 32];
@@ -7791,6 +7795,10 @@ fn fs_fork_sandbox_rpc(fs_a: Handle, app_id: &[u8]) -> Option<(Handle, u32)> {
         Some((sb_a, fork_txid))
     } else {
         let _ = berry_handle_close(sb_a);
+        // A malformed/non-OK ACK still means the fork may have committed.
+        // Release the exact generation before reporting gift preparation
+        // failure to app_launch.
+        let _ = fs_release_sandbox_rpc(fork_txid);
         None
     }
 }
