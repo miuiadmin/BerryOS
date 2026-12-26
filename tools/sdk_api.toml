@@ -2420,3 +2420,188 @@ owner = "berry-sdk"
 stability = "experimental"
 spec = "user/berry-sdk/README.md"
 breaking = []
+
+# berry-sdk lifecycle L4 surface. The inline module is target-gated by
+# `target_env = "musl"`; module/macro paths (including app_entry!) remain in
+# tools/sdk_modules.toml and are not duplicated as root-item rows.
+[[item]]
+id = "berry_sdk::lifecycle::HEAD_V1"
+kind = "const"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LC_EV_PAUSE"
+kind = "const"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LC_EV_RESUME"
+kind = "const"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LcCallback"
+kind = "type"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LcReg"
+kind = "type"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LcRestore"
+kind = "type"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::LcSave"
+kind = "type"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::PAYLOAD_CAP"
+kind = "const"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::STATE_VMO_SZ"
+kind = "const"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::lifecycle_beat"
+kind = "fn"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::lifecycle_poll"
+kind = "fn"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::lifecycle_register"
+kind = "fn"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::state_restore"
+kind = "fn"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []
+
+[[item]]
+id = "berry_sdk::lifecycle::state_save"
+kind = "fn"
+module = "lifecycle"
+since = "api1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-sdk"
+stability = "experimental"
+spec = "user/berry-sdk/README.md"
+cfg = "target_env = \"musl\""
+breaking = []

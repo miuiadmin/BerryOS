@@ -3,7 +3,9 @@
 
 机器真值 = `tools/sdk_api.toml` 中 `berry_sdk::*` 条目；门面 =
 `user/berry-sdk/src/lib.rs` 的根级再导出（`pub use <module>::{...}` 形，
-cfg 门控不评估——按源文本记账）。与 `sdk_ledger.py` 的 berry-ui 面
+cfg 门控按源文本记账）。musl-gated `berry_sdk::lifecycle::*` 是显式
+inventory compartment（wildcard 不摊平为根符号），与 `sdk_modules_ledger.py`
+的 module/macro compartment 分离。与 `sdk_ledger.py` 的 berry-ui 面
 （`berry_ui::sdk::*` ↔ `user/berry-ui/src/sdk.rs`）共用同一账本文件、
 各自独立双向对账：L4 名缺席即 missing，账本多出即 stale。
 
@@ -23,6 +25,7 @@ spec = `user/berry-sdk/README.md`（门面自述文档）。
 from __future__ import annotations
 
 import argparse
+import copy
 import re
 import sys
 try:
@@ -39,12 +42,37 @@ ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "tools/sdk_api.toml"
 SDK_CRATE = ROOT / "user/berry-sdk/src/lib.rs"
 SDK_SRC_DIR = ROOT / "user/berry-sdk/src"
+BERRY_LIBC_LIFECYCLE = ROOT / "user/berry-libc/src/lifecycle.rs"
 SPEC = "user/berry-sdk/README.md"
 
 PREFIX = "berry_sdk::"
 MODULES = {"app", "gui", "metrics", "storage", "window"}
+LIFECYCLE_MODULE = "lifecycle"
+LIFECYCLE_CFG = 'target_env = "musl"'
 SINCE = "api1"
 STABILITY = "experimental"
+
+# The inline wildcard in berry-sdk/lib.rs is deliberately not treated as a
+# root-item export.  This is the explicit, target-gated public lifecycle
+# surface documented by the SDK: the five calls, their result/callback types,
+# event constants, and the state-blob capacity constants.  Private diagnostic
+# helpers in berry-libc::lifecycle remain out of the L4 item ledger.
+LIFECYCLE_EXPORTS = (
+    ("lifecycle_register", "fn"),
+    ("state_save", "fn"),
+    ("state_restore", "fn"),
+    ("lifecycle_poll", "fn"),
+    ("lifecycle_beat", "fn"),
+    ("LcCallback", "type"),
+    ("LcReg", "type"),
+    ("LcSave", "type"),
+    ("LcRestore", "type"),
+    ("LC_EV_PAUSE", "const"),
+    ("LC_EV_RESUME", "const"),
+    ("HEAD_V1", "const"),
+    ("PAYLOAD_CAP", "const"),
+    ("STATE_VMO_SZ", "const"),
+)
 
 
 class FacadeError(Exception):
@@ -92,6 +120,82 @@ def facade_names() -> list[tuple[str, str]]:
     return unique
 
 
+def lifecycle_cfg() -> str:
+    """Read the cfg guarding the inline lifecycle module in berry-sdk.
+
+    The wildcard body itself is not a root export.  Requiring the exact musl
+    cfg here prevents a host-only build or a missing attribute from making the
+    lifecycle entries look available on the host.
+    """
+    text = SDK_CRATE.read_text(encoding="utf-8")
+    match = re.search(
+        r"(?ms)#\[\s*cfg\s*\((?P<cfg>[^)]*)\)\s*\]\s*"
+        r"pub\s+mod\s+lifecycle\s*\{(?P<body>.*?)^\s*\}",
+        text,
+    )
+    if match is None:
+        raise FacadeError("lifecycle target cfg missing")
+    cfg = re.sub(r"\s+", " ", match.group("cfg").strip())
+    if cfg != LIFECYCLE_CFG:
+        raise FacadeError(
+            f"lifecycle target cfg drifted: expected {LIFECYCLE_CFG!r}, got {cfg!r}"
+        )
+    if not re.search(r"\bpub\s+use\s+berry_libc::lifecycle::\*\s*;", match.group("body")):
+        raise FacadeError("lifecycle explicit export wiring missing")
+    return cfg
+
+
+def lifecycle_source_kind(name: str) -> str | None:
+    """Infer the selected lifecycle symbol kind from berry-libc source."""
+    source = BERRY_LIBC_LIFECYCLE.read_text(encoding="utf-8")
+    escaped = re.escape(name)
+    if re.search(rf"^\s*pub\s+const\s+{escaped}\b", source, re.M):
+        return "const"
+    if re.search(rf"^\s*pub\s+(?:const\s+)?fn\s+{escaped}\b", source, re.M):
+        return "fn"
+    if re.search(
+        rf"^\s*pub\s+(?:struct|enum|type|trait)\s+{escaped}\b", source, re.M
+    ):
+        return "type"
+    # These three caps are re-exported from berry-lifecycle by the libc module.
+    if name in {"HEAD_V1", "PAYLOAD_CAP", "STATE_VMO_SZ"} and re.search(
+        rf"\bpub\s+use\s+berry_lifecycle::\{{[^}}]*\b{escaped}\b[^}}]*\}}",
+        source,
+        re.S,
+    ):
+        return "const"
+    return None
+
+
+def lifecycle_inventory() -> dict[str, dict[str, str]]:
+    """Return the explicit target-gated lifecycle symbol inventory."""
+    # Small non-lifecycle fixtures used by the facade selftest (and older
+    # SDK snapshots) have no lifecycle module at all; they should continue to
+    # exercise only their declared root exports.  Once a public lifecycle
+    # module is present, its cfg and selected symbols are mandatory.
+    if not re.search(r"\bpub\s+mod\s+lifecycle\b", SDK_CRATE.read_text(encoding="utf-8")):
+        return {}
+    cfg = lifecycle_cfg()
+    if not BERRY_LIBC_LIFECYCLE.is_file():
+        raise FacadeError(f"lifecycle source missing: {BERRY_LIBC_LIFECYCLE}")
+    inventory: dict[str, dict[str, str]] = {}
+    for name, expected_kind in LIFECYCLE_EXPORTS:
+        actual_kind = lifecycle_source_kind(name)
+        if actual_kind is None:
+            raise FacadeError(f"lifecycle symbol absent: {name}")
+        if actual_kind != expected_kind:
+            raise FacadeError(
+                f"lifecycle kind drifted: {name} (source={actual_kind!r}, "
+                f"expected={expected_kind!r})"
+            )
+        inventory[f"{LIFECYCLE_MODULE}::{name}"] = {
+            "module": LIFECYCLE_MODULE,
+            "kind": actual_kind,
+            "cfg": cfg,
+        }
+    return inventory
+
+
 def load_items() -> list[dict]:
     data = tomllib.loads(LEDGER.read_text(encoding="utf-8"))
     return [item for item in data.get("item", [])
@@ -108,15 +212,26 @@ def validate(items: list[dict]) -> None:
             raise FacadeError(f"duplicate id: {item_id}")
         ids.add(item_id)
         name = item_id.removeprefix(PREFIX)
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        lifecycle_item = name.startswith(f"{LIFECYCLE_MODULE}::")
+        symbol = name.removeprefix(f"{LIFECYCLE_MODULE}::") if lifecycle_item else name
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol):
             raise FacadeError(f"{item_id}: 名字形非法")
-        if raw.get("module") not in MODULES:
+        if lifecycle_item and "::" in symbol:
+            raise FacadeError(f"{item_id}: lifecycle item path must be one symbol")
+        if raw.get("module") not in (MODULES | {LIFECYCLE_MODULE}):
             raise FacadeError(f"{item_id}: unknown module {raw.get('module')!r}")
         if raw.get("owner") != "berry-sdk":
             raise FacadeError(f"{item_id}: owner must be berry-sdk")
         if raw.get("stability") != STABILITY:
             raise FacadeError(f"{item_id}: L4 面未定稿，stability must be "
-                              f"{STABILITY}（升档须先定稿）")
+                               f"{STABILITY}（升档须先定稿）")
+        if lifecycle_item:
+            if raw.get("module") != LIFECYCLE_MODULE:
+                raise FacadeError(f"{item_id}: lifecycle item module must be lifecycle")
+            if raw.get("cfg") != LIFECYCLE_CFG:
+                raise FacadeError(
+                    f"{item_id}: lifecycle cfg must be {LIFECYCLE_CFG!r}"
+                )
         if raw.get("kind") not in {"fn", "type", "const"}:
             raise FacadeError(f"{item_id}: kind must be fn/type/const")
 
@@ -130,14 +245,22 @@ def source_kind(name: str, module: str) -> str:
 
 def compare(items: list[dict]) -> None:
     ledger = {item["id"].removeprefix(PREFIX): item for item in items}
-    source = dict(facade_names())
+    root_source = dict(facade_names())
+    lifecycle_source = lifecycle_inventory()
+    source = {
+        **{
+            name: {"module": module, "kind": source_kind(name, module)}
+            for name, module in root_source.items()
+        },
+        **lifecycle_source,
+    }
     missing = sorted(set(source) - set(ledger))
     stale = sorted(set(ledger) - set(source))
     drifted = sorted(name for name in set(source) & set(ledger)
-                     if ledger[name]["module"] != source[name])
+                     if ledger[name]["module"] != source[name]["module"])
     kind_drifted = sorted(
         name for name in set(source) & set(ledger)
-        if ledger[name]["kind"] != source_kind(name, source[name])
+        if ledger[name]["kind"] != source[name]["kind"]
     )
     details = []
     if missing:
@@ -314,7 +437,131 @@ def selftest() -> int:
             globals()["SDK_SRC_DIR"] = real["SDK_SRC_DIR"]
             globals()["SDK_CRATE"] = real_crate
 
-    print("sdk_facade_ledger selftest: 4 腿全绿（提取形/恰等对账/模块与 kind 漂移/拒面族）")
+    # ④ lifecycle target-gated explicit export inventory.  The wildcard in
+    # lib.rs must not become root symbols; selected names are checked against
+    # the actual berry-libc source and the exact musl cfg.  Mutations cover the
+    # four failure classes called out by SDK-2: missing cfg, kind drift, symbol
+    # absence, and a host-only cfg that must not be treated as a host export.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "user" / "berry-sdk" / "src").mkdir(parents=True)
+        (tmp_path / "user" / "berry-sdk" / "README.md").write_text(
+            "spec\n", encoding="utf-8")
+        sdk_lib = tmp_path / "user" / "berry-sdk" / "src" / "lib.rs"
+        sdk_lib.write_text(
+            '#[cfg(target_env = "musl")]\n'
+            "pub mod lifecycle {\n"
+            "    pub use berry_libc::lifecycle::*;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        libc_src = tmp_path / "user" / "berry-libc" / "src"
+        libc_src.mkdir(parents=True)
+        libc_file = libc_src / "lifecycle.rs"
+        libc_file.write_text(
+            "pub use berry_lifecycle::{HEAD_V1, PAYLOAD_CAP, STATE_VMO_SZ};\n"
+            "pub const LC_EV_PAUSE: i32 = 1;\n"
+            "pub const LC_EV_RESUME: i32 = 2;\n"
+            "pub type LcCallback = extern \"C\" fn(ev: i32);\n"
+            "pub enum LcReg { Ok, Absent }\n"
+            "pub enum LcSave { Ok, TooLarge, Absent, IoErr }\n"
+            "pub enum LcRestore { Fresh, Restored(usize), BadFmt }\n"
+            "pub fn lifecycle_register() -> LcReg { LcReg::Absent }\n"
+            "pub fn state_save() -> LcSave { LcSave::Absent }\n"
+            "pub fn state_restore() -> LcRestore { LcRestore::Fresh }\n"
+            "pub fn lifecycle_poll() -> u32 { 0 }\n"
+            "pub fn lifecycle_beat() -> u32 { 0 }\n",
+            encoding="utf-8",
+        )
+
+        def lifecycle_entry(name: str, kind: str) -> dict:
+            return {
+                "id": f"berry_sdk::lifecycle::{name}", "kind": kind,
+                "module": LIFECYCLE_MODULE, "since": SINCE,
+                "channel": "in-tree", "capability": "none",
+                "owner": "berry-sdk", "stability": STABILITY,
+                "spec": SPEC, "cfg": LIFECYCLE_CFG, "breaking": [],
+            }
+
+        lifecycle_items = [lifecycle_entry(name, kind)
+                           for name, kind in LIFECYCLE_EXPORTS]
+        real = {
+            "LEDGER": globals()["LEDGER"], "ROOT": globals()["ROOT"],
+            "SDK_CRATE": globals()["SDK_CRATE"],
+            "SDK_SRC_DIR": globals()["SDK_SRC_DIR"],
+            "BERRY_LIBC_LIFECYCLE": globals()["BERRY_LIBC_LIFECYCLE"],
+        }
+        globals()["LEDGER"] = _TOML(lifecycle_items)
+        globals()["ROOT"] = tmp_path
+        globals()["SDK_CRATE"] = sdk_lib
+        globals()["SDK_SRC_DIR"] = tmp_path / "user" / "berry-sdk" / "src"
+        globals()["BERRY_LIBC_LIFECYCLE"] = libc_file
+        try:
+            assert len(check()) == len(lifecycle_items)
+
+            # Missing cfg.
+            sdk_lib.write_text(
+                sdk_lib.read_text(encoding="utf-8").replace(
+                    '#[cfg(target_env = "musl")]\n', "", 1),
+                encoding="utf-8")
+            try:
+                check()
+            except FacadeError as error:
+                assert "target cfg missing" in str(error)
+            else:
+                raise AssertionError("missing lifecycle cfg must reject")
+            sdk_lib.write_text(
+                '#[cfg(target_env = "musl")]\n'
+                "pub mod lifecycle {\n"
+                "    pub use berry_libc::lifecycle::*;\n"
+                "}\n",
+                encoding="utf-8")
+
+            # Ledger kind drift.
+            drifted = copy.deepcopy(lifecycle_items)
+            drifted[0]["kind"] = "type"
+            globals()["LEDGER"] = _TOML(drifted)
+            try:
+                check()
+            except FacadeError as error:
+                assert "kind drifted" in str(error)
+            else:
+                raise AssertionError("lifecycle kind drift must reject")
+            globals()["LEDGER"] = _TOML(lifecycle_items)
+
+            # Symbol absence in the underlying wildcard source.
+            source_text = libc_file.read_text(encoding="utf-8")
+            libc_file.write_text(
+                source_text.replace("pub enum LcSave { Ok, TooLarge, Absent, IoErr }\n", "", 1),
+                encoding="utf-8")
+            try:
+                check()
+            except FacadeError as error:
+                assert "symbol absent: LcSave" in str(error)
+            else:
+                raise AssertionError("missing lifecycle symbol must reject")
+            libc_file.write_text(source_text, encoding="utf-8")
+
+            # A host-only cfg must not make lifecycle symbols look available.
+            sdk_lib.write_text(
+                sdk_lib.read_text(encoding="utf-8").replace(
+                    '#[cfg(target_env = "musl")]',
+                    '#[cfg(target_os = "none")]', 1),
+                encoding="utf-8")
+            try:
+                check()
+            except FacadeError as error:
+                assert "target cfg drifted" in str(error)
+            else:
+                raise AssertionError("host-only lifecycle cfg must reject")
+        finally:
+            globals()["LEDGER"] = real["LEDGER"]
+            globals()["ROOT"] = real["ROOT"]
+            globals()["SDK_CRATE"] = real["SDK_CRATE"]
+            globals()["SDK_SRC_DIR"] = real["SDK_SRC_DIR"]
+            globals()["BERRY_LIBC_LIFECYCLE"] = real["BERRY_LIBC_LIFECYCLE"]
+
+    print("sdk_facade_ledger selftest: 8 腿全绿（提取形/恰等对账/模块与 kind 漂移/拒面族/生命周期 cfg 与符号变异）")
     return 0
 
 
@@ -349,6 +596,9 @@ class _TOML(_SyntheticSdk):
                         "capability", "owner", "stability", "spec"):
                 value = str(item[key]).replace("\\", "\\\\").replace('"', '\\"')
                 lines.append(f'{key} = "{value}"')
+            if "cfg" in item:
+                value = str(item["cfg"]).replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(f'cfg = "{value}"')
             lines.append("breaking = []")
             lines.append("")
         self._text = "\n".join(lines) + "\n"
@@ -366,17 +616,19 @@ def main() -> int:
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()
     if args.selftest:
-        return selftest()
-    if not args.check:
+        selftest()
+    if args.check:
+        items = check()
+        by_module: dict[str, int] = {}
+        for item in items:
+            by_module[item["module"]] = by_module.get(item["module"], 0) + 1
+        print(f"sdk facade ledger: PASS ({len(items)} berry_sdk:: entries, "
+              f"全部 experimental)")
+        for module in sorted(by_module):
+            print(f"  {module}: {by_module[module]}")
+        return 0
+    if not args.selftest:
         parser.error("choose --check or --selftest")
-    items = check()
-    by_module: dict[str, int] = {}
-    for item in items:
-        by_module[item["module"]] = by_module.get(item["module"], 0) + 1
-    print(f"sdk facade ledger: PASS ({len(items)} berry_sdk:: entries, "
-          f"全部 experimental)")
-    for module in sorted(by_module):
-        print(f"  {module}: {by_module[module]}")
     return 0
 
 

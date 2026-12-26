@@ -43,7 +43,8 @@ SDK = ROOT / "user/berry-ui/src/sdk.rs"
 # 但校验全账本：两个前缀各按各的词表/属主执法，防串面错账。
 UI_PREFIX = "berry_ui::sdk::"
 SDK_PREFIX = "berry_sdk::"
-SDK_MODULES = {"app", "gui", "metrics", "storage", "window"}
+SDK_MODULES = {"app", "gui", "metrics", "storage", "window", "lifecycle"}
+LIFECYCLE_CFG = 'target_env = "musl"'
 SRC_DIR = ROOT / "user/berry-ui/src"
 DOC = ROOT / "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 BEGIN = "<!-- BEGIN generated:sdk-availability -->"
@@ -550,6 +551,15 @@ def validate(data: dict) -> list[dict]:
         if on_sdk:
             if raw["owner"] != "berry-sdk":
                 raise LedgerError(f"{item_id}: L4 面 owner must be berry-sdk")
+            if item_id.startswith(f"{SDK_PREFIX}lifecycle::"):
+                if raw["module"] != "lifecycle":
+                    raise LedgerError(
+                        f"{item_id}: lifecycle item module must be lifecycle"
+                    )
+                if raw.get("cfg") != LIFECYCLE_CFG:
+                    raise LedgerError(
+                        f"{item_id}: lifecycle cfg must be {LIFECYCLE_CFG!r}"
+                    )
         elif raw["owner"] != owner:
             raise LedgerError(f"{item_id}: owner mismatch")
         if not isinstance(raw["since"], str) or not raw["since"]:
@@ -696,6 +706,27 @@ def source_kind(name: str, module: str) -> str:
 
 def sdk_source_kind(name: str, module: str) -> str:
     """Infer the L4 berry-sdk face kind from its source workspace."""
+    if module == "lifecycle":
+        source_path = ROOT / "user" / "berry-libc" / "src" / "lifecycle.rs"
+        if not source_path.is_file():
+            raise LedgerError(f"lifecycle source missing: {source_path}")
+        source = source_path.read_text(encoding="utf-8")
+        escaped = re.escape(name)
+        if re.search(rf"^\s*pub\s+const\s+{escaped}\b", source, re.M):
+            return "const"
+        if re.search(rf"^\s*pub\s+(?:const\s+)?fn\s+{escaped}\b", source, re.M):
+            return "fn"
+        if re.search(
+            rf"^\s*pub\s+(?:struct|enum|type|trait)\s+{escaped}\b", source, re.M
+        ):
+            return "type"
+        if name in {"HEAD_V1", "PAYLOAD_CAP", "STATE_VMO_SZ"} and re.search(
+            rf"\bpub\s+use\s+berry_lifecycle::\{{[^}}]*\b{escaped}\b[^}}]*\}}",
+            source,
+            re.S,
+        ):
+            return "const"
+        raise LedgerError(f"lifecycle symbol absent: {name}")
     try:
         return infer_source_kind(ROOT / "user" / "berry-sdk" / "src", name, module)
     except ValueError as error:
@@ -718,6 +749,8 @@ def compare_source_kinds(items: list[dict], *, skip_stale_ui: bool = False) -> N
             expected = source_kind(name, item["module"])
         elif item_id.startswith(SDK_PREFIX):
             name = item_id.removeprefix(SDK_PREFIX)
+            if item["module"] == "lifecycle":
+                name = name.removeprefix("lifecycle::")
             expected = sdk_source_kind(name, item["module"])
         else:
             continue
@@ -748,6 +781,8 @@ def toml_text(meta: dict, items: list[dict]) -> str:
         lines.append("[[item]]")
         for key in ("id", "kind", "module", "since", "channel", "capability", "owner", "stability", "spec"):
             lines.append(f"{key} = {_toml_str(item[key])}")
+        if "cfg" in item:
+            lines.append(f"cfg = {_toml_str(item['cfg'])}")
         breaking = item["breaking"]
         if not breaking:
             lines.append("breaking = []")
