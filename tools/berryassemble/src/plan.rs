@@ -98,6 +98,11 @@ pub fn build_plan(
             parts.join(", ")
         ));
     }
+    // 方向 4.5：装配期桌面层策略行（Python 同行同位：budget 之后、条目之前）。
+    let layer_policy = if p.desktop_layer_install.is_empty() { "none" } else { p.desktop_layer_install.as_str() };
+    lines.push(format!(
+        "berry-assemble: desktop.layer_install '{layer_policy}'（assembly-time signed layer policy；package verification = berry-pkgtx only, boot-time integrity = release lock）"
+    ));
     for item in items {
         let (name, path) = match item.split_once('=') {
             Some((n, r)) => (n, r),

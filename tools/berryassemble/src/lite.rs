@@ -58,8 +58,8 @@ const SIZE_MIB_RANGE: (u32, u32) = (48, 1024);
 const SPLIT_MIB_RANGE: (u32, u32) = (8, 64);
 const BOOT_KEYS: [&str; 2] = ["kernel", "params"];
 const STORAGE_KEYS: [&str; 3] = ["image_size_mib", "min_power_atomicity", "rootfs_split_mib"];
-const PRODUCT_KEYS: [&str; 13] = [
-    "apps", "board", "branding", "budget", "capabilities", "defaults", "desktop_env", "form", "name", "services", "source", "trust", "vendor",
+const PRODUCT_KEYS: [&str; 14] = [
+    "apps", "board", "branding", "budget", "capabilities", "defaults", "desktop", "desktop_env", "form", "name", "services", "source", "trust", "vendor",
 ];
 // v4 设备分级 P0 刀1：形态/档位双轴（add-only 扩键——缺省 = 未声明，rich
 // 基线兼容）。形态归 [product] 自由面、档位归 [platform] 合同面，两轴正交。
@@ -834,6 +834,8 @@ pub struct LiteProduct {
     pub profile: String,
     /// 十维 Wave 26：可插拔桌面开关（缺省 None = 未声明；server-headless 形态严禁 true）。
     pub desktop_env: Option<bool>,
+    /// 方向 4.5：`[product.desktop] layer_install` 装配期策略（缺省 "" = none；Python 同源）。
+    pub desktop_layer_install: String,
     pub capabilities: Option<ProductCapabilities>,
     pub services: Option<ProductServices>,
     pub budget: Option<ProductBudget>,
@@ -1297,6 +1299,33 @@ fn check_product_section(p: &mut LiteProduct, sect: &View) -> Result<(), Reject>
             ));
         }
         p.desktop_env = Some(on);
+    }
+    // 方向 4.5：[product.desktop] 装配期桌面层策略（可选——缺省 none；枚举外值硬拒，
+    // 与 Python `_check_desktop_section` 同文案同位次：desktop_env 之后、board 之前）。
+    if let Some(node) = sect.get("desktop") {
+        let table = match node {
+            Node::Table(t) => t,
+            other => return Err(Reject(format!("product.desktop: 应为节（键值表）（got {}）", type_name(other)))),
+        };
+        for key in table.order.iter() {
+            if key != "layer_install" {
+                return Err(Reject(format!("product.desktop: 未知键 {key:?}（add-only 词表 [\"layer_install\"]）")));
+            }
+        }
+        match table.get("layer_install") {
+            Some(Node::Leaf(Val::Str(v))) if v == "signed" || v == "none" => p.desktop_layer_install = v.clone(),
+            Some(other) => {
+                let shown = match other {
+                    Node::Leaf(Val::Str(v)) => format!("{v:?}"),
+                    Node::Leaf(_) => "<非字符串>".to_string(),
+                    Node::Table(_) => "<表>".to_string(),
+                };
+                return Err(Reject(format!(
+                    "product.desktop.layer_install: 枚举外值 {shown}（词表 [\"signed\", \"none\"]——生产形桌面层装配期策略）"
+                )));
+            }
+            None => return Err(Reject("product.desktop.layer_install: 缺少 layer_install（词表 [\"signed\", \"none\"]——生产形桌面层装配期策略）".to_string())),
+        }
     }
     let board = match sect.get("board") {
         Some(Node::Leaf(Val::Str(s))) => s.clone(),
