@@ -5,14 +5,13 @@ name = "devmgr"
 version = "0.2.0"
 edition = "2021"
 
-# devmgr v1（驱动子系统研究报告 §4.2 交付 1.1 的最小先行版）：用户态
-# 设备管理服务——枚举 + 驱动匹配 + 服务状态报告。devmgr v2（DTB 枚举 →
-# 资源池 → 匹配 → 授权 → /svc 注册）的纯观察半边先落：扫 32 槽
-# virtio-mmio 窗读 MagicValue/DeviceID 建设备清单，按设备 ID 查驱动
-# 匹配表（blk=2→vblk / net=1→vnet / input=18→gui-inputd / gpu=16→
-# guifbd），再查 svcmgr 拉起账本（berry-psproto PS_LIST RPC，ps bin 同
-# 拓扑）打每设备服务在席状态，缺席者 WARN。**不拉起任何服务**（svcmgr
-# 点名拉起链不动，v2 才做自动拉起）。
+# devmgr v2（驱动子系统研究报告 §4.2）：用户态设备管理服务的枚举与资源
+# 观察面。真实板以 bootstrap gift 交付的只读 runtime DTB VMO 为唯一拓扑输入，
+# 解析 compatible/reg/interrupts/iommus，MMIO 重叠与坏 DTB 硬拒；仅显式
+# qemu-virt 使用 32 槽 virtio-mmio 编译期几何回退。DtbInventory 只生成
+# 确定性的 ResourcePlan（MMIO/IRQ/SMMU/BridgeCage/slot/缺席政策）；grant
+# 保持 OBSERVATION_ONLY，待 devmgr/kernel Interrupt/SMMU 原语后再接授权与
+# /svc。svcmgr bootstrap gift wiring 是下一步，**本片不改 svcmgr**。
 #
 # lib/bin 双面（guifbd 先例）：lib = 枚举/匹配/报告纯面（SlotReader/
 # SvcLedger 注入，host `cargo test --lib` 可测，零 syscall 面）；bin =
@@ -24,6 +23,10 @@ edition = "2021"
 # unknown（不致命——枚举报告仍完整输出）。musl std 独立小工作区
 # （stdhello/ps 同链）。
 license = "Apache-2.0"
+
+[features]
+# 真实板构建显式开启；默认只服务 qemu-virt，避免把 virtio 几何误当真机拓扑。
+qcom-sdm660 = []
 
 [workspace]
 
