@@ -16,8 +16,9 @@ VERIFY = Path(__file__).with_name('verify-release-set.py')
 verify = runpy.run_path(str(VERIFY))['verify']
 
 
-# One record plus every edition's files and checksum list (5 editions = 21).
-ASSET_COUNT = sum(len(files) + 1 for _, _, _, files in EDITIONS.values()) + 1
+# Keep exercising the first five-edition catalog (21 assets, before FAT16).
+FIRST_FIVE = '0.2.1-beta.16'
+ASSET_COUNT = sum(len(files) + 1 for _, _, _, files in editions_for(FIRST_FIVE).values()) + 1
 # One record plus the four-edition catalog's files (releases before the fifth disk).
 OLD_ASSET_COUNT = sum(len(files) + 1 for v, (_, _, _, files) in EDITIONS.items() if v != 'x86-headless') + 1
 
@@ -112,12 +113,12 @@ class EditionTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.dest = self.root / 'public-assets'
-        self.version = '0.2.1-beta.16'  # first release carrying the fifth disk
+        self.version = FIRST_FIVE
         self.tag = 'v' + self.version
         record = json.dumps(dict(repository='miuiadmin/BerryOS', version=self.version,
                                  ref='refs/tags/' + self.tag, event='push', schema=1,
                                  run_id='42', commit='a' * 40)).encode()
-        for key, _, _, files in EDITIONS.values():
+        for key, _, _, files in editions_for(self.version).values():
             directory = self.root / ('bundle-' + key)
             directory.mkdir()
             for name in files:
@@ -342,6 +343,8 @@ class EditionTest(unittest.TestCase):
 
     def test_tag_must_match(self):
         with self.assertRaisesRegex(ValueError, 'disagree'):
+            stage(self.root, self.dest, 'v0.2.1-beta.17')
+        with self.assertRaises(ValueError):
             stage(self.root, self.dest, 'v1.0.0')
         self.assertFalse(self.dest.exists())
 

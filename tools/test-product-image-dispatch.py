@@ -196,9 +196,10 @@ esac
         for forbidden in ("--emit", "boot-params", "INITRD", "BOOTAA64", "pack_mbr_product", "just image", "static-route"):
             self.assertNotIn(forbidden, x86_pack)
         self.assertNotIn("PLAN_ONLY", image_product, "x86-headless is no longer plan-only")
-        smoke = justfile[justfile.index("smoke-x86-headless-product ovmf_code ovmf_vars:"):]
+        smoke = justfile[justfile.index('smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":'):]
         smoke = smoke[:smoke.index("\n# ")]
         self.assertIn("tools/smoke-x86-headless-product.py", smoke)
+        self.assertIn("--data-disk {{quote(data_disk)}}", smoke)
         self.assertIn("out/products/x86-headless/evidence", smoke)
         for name in ("true", "false", "sysinfo", "seq", "wc", "printenv"):
             self.assertIn(f"$td/x86_64-unknown-linux-musl/release/{name}.map", smoke)

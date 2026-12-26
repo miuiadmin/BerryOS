@@ -336,11 +336,11 @@ jobs:
 
       # x86 纯 Shell 发行册（core-x86_64）：GPT + FAT32 产品原盘，EFI 自举到 bsh，
       # 清单命令 / 管道 / RAM 文件与目录 / virtio-blk 数据盘齐备；与 ARM64 core 版别同形（来宾架构各建一盘）。
-      - name: x86_64 纯 Shell 产品原盘（GPT 产品盘 + OVMF 串口冒烟 v15 + 发行束）
+      - name: x86_64 纯 Shell 产品原盘（GPT 系统盘 + FAT16 数据盘 + OVMF 串口冒烟 v16 + 发行束）
         run: |
           set -eu
           just image-product x86-headless
-          bash tools/stage-x86-headless-bundle.sh             /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd out/x86-headless
+          bash tools/stage-x86-headless-bundle.sh /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd out/x86-headless
 
       - name: Archive x86_64 pure-Shell product bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 
-from release_assets import RECORD, digest, editions_for, public_names, regular
+from release_assets import RECORD, digest, editions_for, public_names, regular, verify_bundle_manifest
 
 
 def verify(directory, tag, commit, run_id, *, edition=None):
@@ -50,6 +50,7 @@ def verify(directory, tag, commit, run_id, *, edition=None):
                 raise ValueError(f'checksum mismatch: {name}')
         if remaining:
             raise ValueError(f'incomplete checksum list: {sums}')
+        verify_bundle_manifest(directory, names, hashes)
     schema = 'berry.release-set.v1' if edition is None else 'berry.release-edition.v1'
     return {'schema': schema, 'tag': tag, 'commit': commit, 'run_id': run_id,
             'images': {name: h for name, h in hashes.items() if name.endswith('.img')}}
