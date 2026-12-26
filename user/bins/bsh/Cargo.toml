@@ -16,6 +16,8 @@ license = "Apache-2.0"
 [features]
 default = ["berry-libc/heap-4m"]
 watch-small = ["berry-libc/dynamic-heap-off"]
+# Disposable test volume only; also requires non-production boot and etc/test-plan.
+test-plan = []
 # x86 换窗 spawn 派发：需同时启用 berry-sys/x86-guest-spawn（桩符号）。
 x86-guest-exec = []
 # x86 客机时钟（uptime/sleep）：启用 berry-sys/x86-guest-clock 的 CLOCK_READ/

@@ -407,9 +407,9 @@ fn main() {
     if std::env::var_os("BERRY_PROD_FORM").is_some() {
         interactive(&mut vars, &mut status);
     }
-    // —— 自驱自验：内部 `run hexyl`，全链（cpio 查询 → 流式拉起 → feeder →
-    //    私有 stdout 收齐）即交互 `run` 的同一台机器——自验过 = 交互面可信。
-    //    输出绑 `hexyl_out` 留用：fs 自验的 2156B 多片写入样本（P6 A-1）。
+    #[cfg(feature = "test-plan")]
+    if test_plan_enabled() { println!("bsh: berry.test-plan.v1 ready"); interactive(&mut vars, &mut status); }
+    // 自驱自验：内部 `run hexyl` 走交互 run 全链；输出留作 fs 自验 2156B 多片写入样本。
     let hexyl_out: Vec<u8> = if let Some((o, _)) =
         run_capture("hexyl", Some(&HEXYL_STDIN), &["--color=never"])
     {
@@ -920,9 +920,9 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
             editor::Flow::Line(line) => {
                 out.write_all(b"\n").unwrap(); // Enter 回显（归调用方契约）
                 let s = String::from_utf8_lossy(&line).into_owned();
-                // B5（作业控制 v2）：下条命令前通报（job_sweep 同 B4 扫荡
-                // ——bash 哑终端本真行为；空行 Enter 亦触发 Line 事件＝轻敲
-                // 即刷 Done；空表零输出零字节）。
+                #[cfg(feature = "test-plan")]
+                test_plan_probe(&s);
+                // B5（作业控制 v2）：下条命令前通报；空行 Enter 亦刷 Done。
                 job_sweep(&mut out);
                 run_line(s.trim_end_matches(['\n', '\r']), vars, status, &mut out, ed.history());
                 prompt_pending = true;
@@ -11009,4 +11009,28 @@ fn now() -> u64 {
         berry_libc::park();
     }
     t
+}
+
+// The ARM server volume deliberately omits hexyl. Its disposable debug shell
+// uses the normal interactive loop; the probe is a comment, never an evaluator.
+#[cfg(feature = "test-plan")]
+fn test_plan_enabled() -> bool {
+    const GIFT: &[u8] = b"berry.test-plan.v1";
+    let mut bytes = [0u8; GIFT.len()];
+    let root = rootfs_h();
+    std::env::var_os("BERRY_PROD_FORM").is_none()
+        && cpio_find(root, b"etc/test-plan").is_some_and(|(off, len)| {
+            len == GIFT.len() as u64
+                && berry_sys::berry_vmo_read(root, bytes.as_mut_ptr(), off, bytes.len()) == 0
+                && bytes == GIFT
+        })
+}
+
+#[cfg(feature = "test-plan")]
+fn test_plan_probe(line: &str) {
+    if let Some(nonce) = line.trim_end().strip_prefix("#test-plan ") {
+        if nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) && test_plan_enabled() {
+            println!("bsh: berry.test-plan.v1 debug {nonce}");
+        }
+    }
 }
