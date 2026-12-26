@@ -17,6 +17,8 @@ pub mod qemu;
 pub mod qmp;
 pub mod qr;
 pub mod run_dir;
+pub mod rsp;
+pub mod rsp_client;
 pub mod semantic_snapshot;
 pub mod semantic_forensics;
 pub mod semantic_dispatch;
