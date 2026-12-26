@@ -24,6 +24,7 @@ struct Mock {
     fail: Option<Call>,
     zero: Option<Call>,
     partial: bool,
+    txid: Option<u32>,
 }
 
 impl Mock {
@@ -60,10 +61,14 @@ impl Ops for Mock {
     fn close(&mut self, h: Handle) -> Status {
         self.record(Close(h))
     }
-    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<Handle> {
+    fn fork(&mut self, fs: Handle, id: &[u8]) -> Option<(Handle, u32)> {
         assert_eq!(id, b"PRIVATE");
         let call = Fork(fs);
-        (self.record(call) == 0).then_some(if self.zero == Some(call) { 0 } else { PRIVATE })
+        (self.record(call) == 0).then_some(if self.zero == Some(call) {
+            (0, self.txid.unwrap_or(1))
+        } else {
+            (PRIVATE, self.txid.unwrap_or(1))
+        })
     }
 }
 
@@ -80,7 +85,7 @@ const FS_DUP: Call = Dup(
 fn headless_sandbox_gets_a_fresh_pair_per_launch() {
     let mut m = Mock::default();
     for _ in 0..2 {
-        assert_eq!(m.run(Sandbox), Ok(Some([VMO, PRIVATE])));
+        assert_eq!(m.run(Sandbox), Ok(Some(([VMO, PRIVATE], 1))));
         assert_eq!(m.calls, [NEW, ZERO_PAGE, REDUCE, Close(SOURCE), Fork(FS)]);
         m.calls.clear();
     }
@@ -122,7 +127,7 @@ fn sandbox_stops_and_releases_owned_handles_without_fallback() {
 fn main_grants_retain_original_masks_and_cleanup() {
     for grant in [Main, TerminalMain] {
         let mut m = Mock::default();
-        assert_eq!(m.run(grant), Ok(Some([VMO, MAIN])));
+        assert_eq!(m.run(grant), Ok(Some(([VMO, MAIN], 0))));
         assert_eq!(m.calls, [ROOT_DUP, FS_DUP]);
         for (fail, expected) in [
             (ROOT_DUP, vec![ROOT_DUP]),
@@ -161,6 +166,19 @@ fn partial_outputs_are_also_closed() {
         assert!(m.run(grant).is_err());
         assert_eq!(m.calls, expected);
     }
+}
+
+#[test]
+fn zero_fork_generation_is_rejected_and_closes_vmo() {
+    let mut m = Mock {
+        txid: Some(0),
+        ..Mock::default()
+    };
+    assert_eq!(m.run(Sandbox), Err(&b"fs sb"[..]));
+    assert_eq!(
+        m.calls,
+        [NEW, ZERO_PAGE, REDUCE, Close(SOURCE), Fork(FS), Close(VMO)]
+    );
 }
 
 #[test]
