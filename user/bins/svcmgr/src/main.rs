@@ -8846,8 +8846,11 @@ fn p3_sig_guard(console: Handle, id: &[u8], bap_off: u64, bap_len: u64, step: &m
         eco_app(console, id, sigproto::ECO_SIG_NOSVC); // 助手件缺席
         return false;
     };
-    let Some((pk_off, _pk_len)) = cpio_find(H_ROOTFS, b"etc/trust-pk") else {
-        eco_app(console, id, sigproto::ECO_SIG_NOPK); // 锚件缺席
+    // 锚 = 恰 32B raw（`tree_probe::signed_env` 与 mkimage/berry_assemble 同律）：
+    // 长度不是 32 的 `etc/trust-pk` 不是锚——berry-verify 只按偏移读 32B，放行
+    // 31/33B 件会跨归档条目边界混读相邻字节。
+    let Some((pk_off, 32)) = cpio_find(H_ROOTFS, b"etc/trust-pk") else {
+        eco_app(console, id, sigproto::ECO_SIG_NOPK); // 锚件缺席或非 32B
         return false;
     };
     let mut args = [[0u8; 8]; 5];

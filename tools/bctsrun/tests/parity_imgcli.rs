@@ -99,6 +99,17 @@ fn markers_fn_body(name: &str) -> String {
     out.join("\n")
 }
 
+/// `tools/markers.sh` 的变量赋值行逐字提取（单源）：镜像腿 banner 门消费的
+/// `$BANNER_FORM_RE`（含 1.0 前 `-beta.N` 发行形）——oracle 与 Rust 主判定同源，
+/// 不手抄正则字面量。
+fn markers_var(name: &str) -> String {
+    let text = std::fs::read_to_string(repo_root().join("tools/markers.sh")).expect("读 markers.sh");
+    text.lines()
+        .find(|l| l.starts_with(&format!("{name}='")))
+        .unwrap_or_else(|| panic!("markers.sh 缺变量 {name}"))
+        .to_string()
+}
+
 /// 顶层函数体提取（零缩进 `}` 闭合——runner::fn_body 同律）。
 fn fn_body(name: &str) -> String {
     let lines = src_lines();
@@ -145,7 +156,7 @@ fn oracle_script() -> String {
     let leg = oracle_image_leg();
     let step5 = body_between("PASS_N=0", "exit 0");
     format!(
-        "{assert_marker}\n{sha256_of}\n{img_stop}\n{kpc}\n\
+        "{assert_marker}\n{sha256_of}\n{img_stop}\n{banner_re}\n{kpc}\n\
          IMG_EFI_FIXED=({efi_fixed})\n\
          IMG_EFI_ERE=({efi_ere})\n\
          IMG_CONT_MARKERS=({cont})\n\
@@ -160,6 +171,7 @@ fn oracle_script() -> String {
         sha256_of = fn_body("sha256_of"),
         img_stop = fn_body("img_stop"),
         kpc = markers_fn_body("kernel_panic_check"),
+        banner_re = markers_var("BANNER_FORM_RE"),
         efi_fixed = IMG_EFI_FIXED.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         efi_ere = IMG_EFI_ERE.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         cont = IMG_CONT_MARKERS.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),

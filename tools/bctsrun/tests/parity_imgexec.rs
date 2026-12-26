@@ -99,6 +99,17 @@ fn markers_fn_body(name: &str) -> String {
     fn_body_in(&lines, name)
 }
 
+/// `tools/markers.sh` 的变量赋值行逐字提取（单源）：镜像腿 banner 门消费的
+/// `$BANNER_FORM_RE`（含 1.0 前 `-beta.N` 发行形）——oracle 与 Rust 主判定同源，
+/// 不手抄正则字面量。
+fn markers_var(name: &str) -> String {
+    let text = std::fs::read_to_string(repo_root().join("tools/markers.sh")).expect("读 markers.sh");
+    text.lines()
+        .find(|l| l.starts_with(&format!("{name}='")))
+        .unwrap_or_else(|| panic!("markers.sh 缺变量 {name}"))
+        .to_string()
+}
+
 /// 真源 :674-746 镜像腿段体：`QEMU_BIN=` 赋值行起 → 到齐 echo 行**之后首个
 /// `img_stop` 行**止（含）——终点必须含真源 :746 收尾：漏它则 oracle 到齐
 /// 路径从不调 `img_stop`，stub QEMU `exec sleep` 的进程在 oracle bash `exit`
@@ -514,6 +525,7 @@ fn kernel_panic_red_is_immediate_not_deadline() {
         "set -u\n\
          {img_stop}\n\
          {assert_marker}\n\
+         {banner_re}\n\
          {kpc}\n\
          IMG_EFI_FIXED=({efi_fixed})\n\
          IMG_EFI_ERE=({efi_ere})\n\
@@ -532,6 +544,7 @@ fn kernel_panic_red_is_immediate_not_deadline() {
         img_stop = fn_body("img_stop"),
         assert_marker = fn_body("assert_marker"),
         kpc = markers_fn_body("kernel_panic_check"),
+        banner_re = markers_var("BANNER_FORM_RE"),
         efi_fixed = IMG_EFI_FIXED.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         efi_ere = IMG_EFI_ERE.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         cont = IMG_CONT_MARKERS.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
@@ -607,6 +620,7 @@ fn run_oracle(
          date() {{ echo 0; }}\n\
          {img_stop}\n\
          {assert_marker}\n\
+         {banner_re}\n\
          {kpc}\n\
          IMG_EFI_FIXED=({efi_fixed})\n\
          IMG_EFI_ERE=({efi_ere})\n\
@@ -625,6 +639,7 @@ fn run_oracle(
         img_stop = fn_body("img_stop"),
         assert_marker = fn_body("assert_marker"),
         kpc = markers_fn_body("kernel_panic_check"),
+        banner_re = markers_var("BANNER_FORM_RE"),
         efi_fixed = IMG_EFI_FIXED.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         efi_ere = IMG_EFI_ERE.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         cont = IMG_CONT_MARKERS.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
@@ -1077,6 +1092,7 @@ fn kernel_panic_post_loop_race_parity() {
          date() {{ echo 0; }}\n\
          {img_stop}\n\
          {assert_marker}\n\
+         {banner_re}\n\
          {kpc}\n\
          IMG_EFI_FIXED=({efi_fixed})\n\
          IMG_EFI_ERE=({efi_ere})\n\
@@ -1096,6 +1112,7 @@ fn kernel_panic_post_loop_race_parity() {
         img_stop = fn_body("img_stop"),
         assert_marker = fn_body("assert_marker"),
         kpc = markers_fn_body("kernel_panic_check"),
+        banner_re = markers_var("BANNER_FORM_RE"),
         efi_fixed = IMG_EFI_FIXED.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         efi_ere = IMG_EFI_ERE.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
         cont = IMG_CONT_MARKERS.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(" "),
