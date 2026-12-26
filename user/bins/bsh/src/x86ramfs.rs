@@ -4,7 +4,9 @@
 //! data-less directory entry), ≤ 32 entries of ≤ 64 KiB, lost on reboot; names
 //! that match or shadow archive entries are refused (the archive is read-only).
 //! The shell's working directory lives here (`cwd`/`set_cwd`): libc has no fs
-//! to chdir into on this guest.
+//! to chdir into on this guest. Every path face resolves once through
+//! [`Target`] (absolute display path + kernel key) and reads one directory
+//! view ([`dir_view`]) built from both kernel LISTs.
 
 /// One kernel read (and the parent-page validation) is bounded to 256 bytes.
 pub const CHUNK: usize = 256;
@@ -108,6 +110,35 @@ pub fn resolve(cwd: &str, path: &str) -> Option<String> {
     Some(format!("/{}", out.join("/")))
 }
 
+/// One resolution for every x86 path face (`ls`/`cd`/`cat`/`>`/`rm`/`mkdir`/
+/// `source`/Tab): the absolute display path and the kernel key — the same
+/// path without its leading slash. Callers keep the original input for
+/// diagnostics; the key is what the kernel table and the archive table
+/// compare against.
+pub struct Target {
+    /// Absolute path (`/`, `/d/f`): display and the directory view.
+    pub abs: String,
+    /// Kernel/archive key (`d/f`; empty for the root), never a leading slash.
+    pub key: String,
+}
+
+impl Target {
+    /// Fold `input` against `cwd` (`.` skipped, `..` pops, the root stays the
+    /// root); an empty input is the root.
+    pub fn parse(cwd: &str, input: &str) -> Target {
+        let abs = resolve(cwd, input).unwrap_or_else(|| "/".to_owned());
+        Target { key: abs.trim_start_matches('/').to_owned(), abs }
+    }
+}
+
+/// `mkdir`/`rm` guard (shell design §2.1), decided on the input before any
+/// dot folding: the root itself, or a last segment that is `.` or `..`, is
+/// `bad path` (code 1) and nothing is touched — after folding, `rm d/.`
+/// would delete `d` itself.
+pub fn dot_target(input: &str) -> bool {
+    input == "/" || matches!(input.rsplit('/').next(), Some(".") | Some(".."))
+}
+
 /// The shell's working directory on this guest (process-wide, root at start).
 static CWD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -120,26 +151,13 @@ pub fn set_cwd(path: &str) {
     *CWD.lock().unwrap() = path.trim_end_matches('/').to_owned();
 }
 
-/// Directory entries in the RAM table, without their trailing slash.
-pub fn dir_entries() -> Vec<String> {
-    list().into_iter().filter_map(|n| n.strip_suffix('/').map(str::to_owned)).collect()
-}
-
-/// Merge archive and RAM names for `ls` (order kept; `ls_of` dedupes/sorts).
-/// RAM directory entries are dropped: a directory exists through the entries
-/// below it (`ls_of` would read a bare `d` as a file); an empty directory is
-/// reported by the caller from `dir_entries`.
-pub fn merged_names(archive: &[String], ram: &[String]) -> Vec<String> {
-    let mut out = archive.to_vec();
-    for name in ram {
-        if name.ends_with('/') {
-            continue;
-        }
-        if !out.iter().any(|n| n == name) {
-            out.push(name.to_owned());
-        }
-    }
-    out
+/// The one directory view shared by `ls`, `cd` and Tab for the absolute
+/// `dir`: the names directly under it from both kernel LISTs — archive
+/// entries and RAM entries, an explicit (possibly empty) RAM directory
+/// included once in its parent. `None` when `dir` is not a directory.
+pub fn dir_view(dir: &str) -> Option<Vec<String>> {
+    let target = Target::parse("", dir);
+    crate::x86archive::dir_view(&crate::x86archive::list(), &list(), &target.key)
 }
 
 #[cfg(all(feature = "x86-guest-ramfs", target_arch = "x86_64", target_env = "musl"))]
@@ -237,14 +255,6 @@ pub fn remove(_name: &str) -> Result<(), Error> {
     Err(Error::NotFound)
 }
 
-/// Does the RAM table hold the directory entry of this absolute path?
-pub fn is_ram_dir(path: &str) -> bool {
-    match path_name(path) {
-        Some(entry) => dir_entries().iter().any(|d| d == entry),
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,17 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn merged_listing_keeps_children_and_drops_directory_entries() {
-        let archive = [".berryver".to_owned(), "bin/bsh".to_owned()];
-        let ram = ["d/".to_owned(), "d/f".to_owned(), "n".to_owned()];
-        let merged = merged_names(&archive, &ram);
-        assert!(merged.contains(&"d/f".to_owned()) && merged.contains(&"n".to_owned()) && merged.contains(&"bin/bsh".to_owned()));
-        assert!(!merged.contains(&"d".to_owned()) && !merged.contains(&"d/".to_owned()));
-        assert_eq!(crate::x86archive::ls_of(&merged, "d"), Some(vec!["f".to_owned()]));
-        assert_eq!(crate::x86archive::ls_of(&merged, ""), Some(vec![".berryver".to_owned(), "bin".to_owned(), "d".to_owned(), "n".to_owned()]));
-    }
-
-    #[test]
     fn status_round_trips_every_error() {
         for e in [Error::NotFound, Error::ReadOnly, Error::IsDir, Error::BadName, Error::TooBig, Error::NoSpace, Error::NotEmpty, Error::Fault] {
             assert_eq!(Error::from_status(e.status()), e);
@@ -305,10 +304,43 @@ mod tests {
     }
 
     #[test]
-    fn merged_listing_keeps_archive_then_new_ram_names() {
-        let archive = [".berryver".to_owned(), "bin".to_owned(), "etc".to_owned()];
-        let ram = ["n.txt".to_owned(), "etc".to_owned()];
-        assert_eq!(merged_names(&archive, &ram), [".berryver", "bin", "etc", "n.txt"]);
+    fn one_target_carries_the_display_path_and_the_kernel_key() {
+        for (cwd, input, abs, key) in [
+            ("/", "/etc/motd", "/etc/motd", "etc/motd"),
+            ("/etc", "motd", "/etc/motd", "etc/motd"),
+            ("/etc", "../etc/motd", "/etc/motd", "etc/motd"),
+            ("/v", "./note", "/v/note", "v/note"),
+            ("/v", "../etc/", "/etc", "etc"),
+            ("/d", "", "/d", "d"),
+            ("/", ".", "/", ""),
+            ("/a/b", "../../..", "/", ""),
+        ] {
+            let t = Target::parse(cwd, input);
+            assert_eq!((t.abs.as_str(), t.key.as_str()), (abs, key), "{input:?} from {cwd}");
+            if !t.key.is_empty() {
+                assert_eq!(path_name(&t.abs), Some(t.key.as_str()), "the RAM face compares the same key");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_targets_are_refused_before_folding() {
+        for input in ["/", ".", "..", "/.", "/..", "d/.", "d/..", "./..", "/v/.", "d/../.."] {
+            assert!(dot_target(input), "{input}");
+        }
+        for input in ["d", "/d", "a/../b", "...", ".hid", "a..b", "d/..."] {
+            assert!(!dot_target(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_directory_view_reads_both_kernel_lists() {
+        // Off the x86 guest both kernel LISTs are empty: the root is a
+        // directory and nothing below it exists.
+        assert_eq!(dir_view("/"), Some(Vec::<String>::new()));
+        assert_eq!(dir_view(""), Some(Vec::<String>::new()));
+        assert!(dir_view("/d").is_none() && dir_view("/d/").is_none());
+        assert!(dir_view("/bi").is_none(), "a partial segment is not a directory");
     }
 
     #[test]

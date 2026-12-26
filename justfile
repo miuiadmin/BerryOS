@@ -860,6 +860,10 @@ test-host: check-contributor-links
     python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
+    # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
+    python3 -B tools/release_notes.py --self-test
+    python3 -B tools/release_notes.py --check-all
+    python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
@@ -2044,6 +2048,10 @@ test-host: check-contributor-links
     python3 tools/test-product-image-dispatch.py
     python3 tools/test-verify-product-image.py
     python3 tools/test-x86-headless-receipt.py
+    # 切片 4.2：x86 bsh 视图统一冒烟（cwd/归档回读/空目录/Tab 同一张目录视图 + 键长边界）
+    # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
+    # python3 -B tools/smoke-x86-shell-view.py --code … --vars … --output …（需 QEMU）。
+    python3 tools/smoke-x86-shell-view.py --selftest
     # V-0a 刀 1：berry-efi（EFI 结构最小面——偏移/尺寸/签名/UTF-16 编码
     # host 钉板）+ elf2pe 自检（合成 ELF 全链转换钉板 + 未知重定位型负样本）
     # + mkfat --selftest（--put 引导盘构造面：链回读/嵌套目录/负样本——此前
@@ -2667,8 +2675,19 @@ test-host: check-contributor-links
     # 轮 07 稳态通道阻断证据（2026-12-19）：desktop serve 仅 boot 自检窗可达，
     # 稳态 supervise() wait_many 集零 desktop 端点——4 变异矩阵钉死，防任何
     # steady_state=true 宣称（对拍面 = test-desktop-boundary reject_claims）。
+    # 轮 07 稳态通道合同：desktop serve 仅非生产 + matching sentinel 的
+    # dedicated endpoint 可达；ordinary boot 的 wait_many 零 desktop 端点。
+    # boundary 自检覆盖真实 berryctl 客户端、相位与错序变异。
     python3 tools/test-desktop-steady-boundary.py --self-test
     python3 tools/test-desktop-steady-boundary.py
+    # 切片 4.3 桌面部分启动失败逆序回滚（2026-12-26）：源码契约（start/stop
+    # 由 desktop_tx::StartTxn 账本驱动、FONT_VMO cache 所有、Fresh/Migrated
+    # 礼物分治、一次性故障选择器只属非生产 steady 端点、berryctl 事务后
+    # status + 恰一次有界重试）+ 两种故障的回执变异矩阵（注入缺席/清理
+    # 缺失/提前成功/双关/重试失败/帽烧全红）。真实故障靴另由
+    # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
+    python3 -B tools/test-desktop-rollback.py --self-test
+    python3 -B tools/test-desktop-rollback.py
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟
@@ -2679,11 +2698,11 @@ test-host: check-contributor-links
     python3 tools/test-bui-runtime-swap.py
     python3 tools/test-search-filter.py --self-test
     python3 tools/test-search-filter.py
-    # 轮 07 稳态真接线（2026-12-19）：smoke-desktop-steady 本机 TCG 环境阻断
-    # （fresh-vars 时序漂移——rt 靴同形复现）——CI 判据面；host 契约在位。
+    # 轮 07 稳态真接线：smoke-desktop-steady 使用四 CHILD 稳态拓扑、真实
+    # status→stop→status→start→status 事务；CI 记录 fresh-vars 环境差异。
     # 轮 08 受控重启真接线（2026-12-19）：smoke-svcctl-reload 同靴形同纪律
     # （本地 TCG 阻断即 env_blocked 记录、CI 为判）；host 契约 =
-    # test-desktop-steady-boundary v3（reload 端点四断言 + 帧直喂锁）。
+    # test-desktop-steady-boundary v4（真实客户端/相位/错序 + reload 端点断言）。
     # 工程纪律刀阶段 2 接线：判据单源与新鲜度三门自检——markers（canon
     # 互非子串 + 哨兵↔消费者 1:1 映射）、image-fresh（manifest 对拍、镜像内容
     # 对账与生产盘形坏样本、经 run_check 两条入口的接线腿）、floor-check
@@ -3532,8 +3551,8 @@ image-product product:
     # x86_handoff 约定）：独立构建树 cargo-target/x86-headless（持久，供发布后复核
     # 以源件对账）→ bsh musl（x86-guest-input + x86-guest-spawn/exec，串口 COM1 可
     # 交互并可带参 run 清单命令：argv 走 berry-argv 单源 blob、内核按实长回放）+ check-x86
-    # 静态审计 → xcoreutils 四命令 true/false/sysinfo/seq（互异基址；身份字段编译期
-    # 烘焙）+ 归档清单 etc/x86-exec.manifest（上限 4）→ 内核 bsh-session,bsh-exec（只
+    # 静态审计 → xcoreutils 六命令 true/false/sysinfo/seq/wc/printenv（互异基址；身份字段
+    # 编译期烘焙）+ 归档清单 etc/x86-exec.manifest（上限 6 = 子窗表）→ 内核 bsh-session,bsh-exec（只
     # 烘焙 bsh；命令元数据全由归档清单在启动时登记）→ berrydump-x86
     # EFI（bsh-start）→ mkcpio 最小档（.berryver + bin/bsh——bsh_start::pinned 白名单，
     # 不注入 boot-params）→ Rust mkimage `--arch x86_64 --gpt` 三件 → 几何门
@@ -3731,11 +3750,14 @@ verify-product-image product:
 # 先以 imgledger 三件复核盘 ↔ 清单与 (size+17MiB) 几何，再按 smoke-bsh-input 的
 # QEMU/OVMF（q35/TCG/256M，pflash 临时 VARS 副本，raw snapshot，USB 盘，-vga none，
 # 串口 stdio）冷启动一次：READY 对话 → echo 随机挑战回显 → exit 7 退场尾 + 执行
-# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v1 + console.log 落
+# 轨迹钉板；盘 sha256 前后恒等。回执 berry.x86-headless-product.v15 + console.log 落
 # out/products/x86-headless/evidence/。对话含 uname（BerryOS x86_64 <semver>，与盘内
-# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）与 run nosuch
-# 拒绝（127）。只证明仿真启动、串口 Shell 与清单命令执行，不证明 Core 完整、通用
-# 装载器、持久化/网络、两家 VM 前台或实机。
+# .berryver 对账）、sysinfo（os/machine/board/form 四行）、true/false（$? 0/1）、run nosuch
+# 拒绝（127）、时钟/日期、归档视图、管道、RAM 文件与目录、环境消息、数据盘 8 步与
+# 随机挑战；88 条 run_line、25 窗。视图专用冒烟（cwd/归档回读/空目录/Tab 同视图 +
+# 31/32/33B 键长边界，零 spawn 窗）另走 python3 -B tools/smoke-x86-shell-view.py
+# --code … --vars … --output <新目录>。只证明仿真启动、串口 Shell 与清单命令执行，
+# 不证明 Core 完整、通用装载器、持久化/网络、两家 VM 前台或实机。
 # 无头 e2e（方向 5）：归档内启动档跑完整条用例并以标记行收场，宿主零按键。
 e2e-x86-headless ovmf_code ovmf_vars:
       #!/usr/bin/env bash
