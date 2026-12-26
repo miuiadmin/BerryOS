@@ -30,6 +30,8 @@ wired = []
 frame-probe = [] # isolated EFI diagnostics only
 
 [dependencies]
+# 运行期压力快照与六端回执的单源 ABI/语义。
+berry-tierface = { path = "../../../tierface" }
 # 契约单源：sim 三设备快照协议（帧/ACK/流式解码——ADR #68 ③ SDK 面零新
 # syscall 的协议载体，sim-S1 冻结）。
 berry-pwproto = { path = "../../berry-pwproto" }

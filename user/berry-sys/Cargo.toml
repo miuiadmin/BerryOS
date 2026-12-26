@@ -46,6 +46,8 @@ x86-guest-ramfs = ["x86-guest-exit"]
 x86-guest-env = ["x86-guest-exit"]
 
 [dependencies]
+# 运行期压力与 TierReceipt 的 ABI 结构单源（kernel op=8/op=10 已在役）。
+berry-tierface = { path = "../../tierface", version = "=0.2.1-beta.16" }
 # W3-Q106：vDSO 页布局/换算单源（berry_clock_read MONOTONIC fast path
 # 消费；内核侧 kernel/src/vdso.rs 同源建页——「不长第二套」）。
 berry-vdsoface = { path = "../berry-vdsoface", version = "0.2.1-beta.16" }

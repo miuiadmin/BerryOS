@@ -21,8 +21,8 @@
 //!   超容 overutil 让位）。
 //! - **场景 C（充电票+关机边界）**：JEITA 温区票（mA）→ ChgArbiter 三席
 //!   仲裁 → 低电票叠加 → min(三票) + 归因切换 + 不限哨兵穿透 +
-//!   critical 停充边界（关机短链在内核，ADR #66 ③——用户态纯面验到
-//!   「票 0 + 帽 25% + 发布 3」为止）。
+//!   Emergency 停充边界（关机短链在内核，ADR #66 ③——用户态纯面验到
+//!   「票 0 + 帽 25% + 发布 5」为止）。
 //!
 //! ## 两座测试桥（推断标注——桥非裁决）
 //!
@@ -170,15 +170,16 @@ mod contract_pins {
         assert!(QEMU_VIRT_DUAL.npoints <= EM_POINTS_MAX);
     }
 
-    /// 席位/档位约定钉：thermal 档表四值 [100,70,45,25]、critical = 3 =
-    /// `THERMAL_LEVEL_MAX`（pwproto 单源）；帽源席/票席号均在册
+    /// 席位/档位约定钉：thermal 六级档表 [100,100,85,65,40,25]、
+    /// Critical = 4、Emergency = 5 = `THERMAL_LEVEL_MAX`（pwproto 单源）；
+    /// 帽源席/票席号均在册
     /// （`CAP_SRC_THERMAL`/`CHG_SLOT_JEITA` 各归其位——场景 A/C 的写席
     /// 约定）。
     #[test]
     fn seat_and_level_contracts_pinned() {
-        assert_eq!(LEVEL_FREQ_CAP_PCT, [100, 70, 45, 25]);
-        assert_eq!(LEVEL_CRITICAL, 3);
-        assert_eq!(THERMAL_LEVEL_MAX, 3);
+        assert_eq!(LEVEL_FREQ_CAP_PCT, [100, 100, 85, 65, 40, 25]);
+        assert_eq!(LEVEL_CRITICAL, 4);
+        assert_eq!(THERMAL_LEVEL_MAX, 5);
         assert!(berry_power::CAP_SRC_THERMAL < CAP_SOURCES as u8);
         assert!(berry_power::CHG_SLOT_JEITA < CHG_SLOTS as u8);
         // util per-CPU 面（UtilTrack，berry-power util 模块 re-export 自

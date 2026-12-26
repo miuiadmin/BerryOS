@@ -1468,9 +1468,9 @@ const _: () = {
     assert!(offset_of!(PolicyBandEntry, _pad) == 9);
 };
 
-/// op 词汇表（内核 0x83 dispatch 已扩至六臂，S6-e）：1 COMMIT / 2 STATUS /
-/// 3 PROMOTE / 4 DEMOTE / 5 UNBIND / 6 SHADOW_COMMIT——本 crate 按消费面逐
-/// op 包装（先 COMMIT/STATUS，其余随需求落）。
+/// op 词汇表（内核 0x83 dispatch）：1 COMMIT / 2 STATUS / 3 PROMOTE /
+/// 4 DEMOTE / 5 UNBIND / 6 SHADOW_COMMIT / 7 PROFILE_COMMIT /
+/// 8 PRESSURE_COMMIT / 9 BAND_COMMIT / 10 TIER_RECEIPT。
 ///
 /// `op = 1`：COMMIT——整表提交为活跃策略快照（表形参走
 /// [`berry_policy_bind`]；op=6 SHADOW_COMMIT 同形，比照对象换 shadow 谱系）。
@@ -1485,6 +1485,63 @@ pub const POLICY_OP_BAND_COMMIT: u64 = 9;
 /// `op = 2`：STATUS——双谱系世代 + 调用者自身策略键一次读全（见
 /// [`berry_policy_status`]）。
 pub const POLICY_OP_STATUS: u64 = 2;
+
+/// `op = 8`：运行期压力整快照换装（只增 ABI 包装，不改既有 op）。
+pub const POLICY_OP_PRESSURE_COMMIT: u64 = 8;
+
+/// `op = 10`：同代六端执行回执只读。
+pub const POLICY_OP_TIER_RECEIPT: u64 = 10;
+
+/// op=8 用户态镜像（内核 `RuntimePressureAbi`，恰 16B）。
+///
+/// `RuntimePressure` 的语义字段来自 berry-tierface；这里保留 ABI 的 6B
+/// 尾垫，避免把 Rust `bool` 布局直接暴露到 syscall。所有保留字节必须为 0。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuntimePressureAbi {
+    pub thermal_level: u8,
+    pub battery_pct: u8,
+    pub on_ac_power: u8,
+    pub power_reserve: u8,
+    pub power_mode: u8,
+    pub mem_pressure: u8,
+    pub wake_flood_active: u8,
+    pub gpu_fault_fallback: u8,
+    pub reduce_motion: u8,
+    pub reduce_transparency: u8,
+    pub _pad: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<RuntimePressureAbi>() == 16);
+const _: () = assert!(core::mem::align_of::<RuntimePressureAbi>() == 1);
+
+/// op=10 回执结构直接复用 tierface 单源（`#[repr(C)]`，24B）。
+pub use berry_tierface::TierReceipt;
+const _: () = assert!(core::mem::size_of::<TierReceipt>() == 24);
+
+impl RuntimePressureAbi {
+    /// 从 tierface 语义快照落 ABI 字节面；不做值域放宽或静默修正。
+    pub const fn from_pressure(p: &berry_tierface::RuntimePressure) -> Self {
+        Self {
+            thermal_level: p.thermal_level,
+            battery_pct: p.battery_pct,
+            on_ac_power: p.on_ac_power as u8,
+            power_reserve: p.power_reserve as u8,
+            power_mode: p.power_mode,
+            mem_pressure: p.mem_pressure,
+            wake_flood_active: p.wake_flood_active as u8,
+            gpu_fault_fallback: p.gpu_fault_fallback as u8,
+            reduce_motion: p.reduce_motion as u8,
+            reduce_transparency: p.reduce_transparency as u8,
+            _pad: [0; 6],
+        }
+    }
+}
+
+impl From<berry_tierface::RuntimePressure> for RuntimePressureAbi {
+    fn from(p: berry_tierface::RuntimePressure) -> Self {
+        Self::from_pressure(&p)
+    }
+}
 
 /// 0x83：v3 号提前实现（S6-b 最小 COMMIT 面）。abi.toml 在册但 stage=v3——
 /// 常量层只产 v1/1.1 行（gen_abi.py defined 集），`nr::POLICY_BIND` 不存在，
@@ -1522,6 +1579,41 @@ pub extern "C" fn berry_policy_bind(
             count as usize,
             gen as usize,
             rsv as usize,
+        )
+    }
+}
+
+/// `berry_pressure_commit(auth, pressure)`（0x83 op=8）：提交完整运行期压力
+/// 快照。内核按 op=8 原有语义做值域校验、整份换装与即时重投影；本 wrapper
+/// 不写任何旧策略表/静态调度槽。
+#[no_mangle]
+pub extern "C" fn berry_pressure_commit(auth: Handle, pressure: *const RuntimePressureAbi) -> Status {
+    unsafe {
+        sys(
+            POLICY_BIND_NR,
+            auth as usize,
+            POLICY_OP_PRESSURE_COMMIT as usize,
+            pressure as usize,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// `berry_tier_receipt_read(auth, out)`（0x83 op=10）：读回最近一次成功压力
+/// 提交的同代 `TierReceipt`。只读回执；调用方必须核对 `out.gen` 与提交代号。
+#[no_mangle]
+pub extern "C" fn berry_tier_receipt_read(auth: Handle, out: *mut TierReceipt) -> Status {
+    unsafe {
+        sys(
+            POLICY_BIND_NR,
+            auth as usize,
+            POLICY_OP_TIER_RECEIPT as usize,
+            out as usize,
+            0,
+            0,
+            0,
         )
     }
 }
