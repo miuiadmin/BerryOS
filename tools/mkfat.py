@@ -106,6 +106,16 @@ FIXTURE16_PUTS = [
 ]
 FIXTURE16_VOL_SECTORS = 16384
 
+# x86 headless data disk (slice 12.4): retain the #380 raw-sector prefix at
+# LBA 0..15, then place a real FAT16 volume at LBA 16.  The host pattern is
+# present both in the legacy raw sector and as HOSTPAT.TXT in the FAT root so
+# raw blkrd legs and file-level read-back have independent evidence.
+DATA_DISK_HIDDEN = RESERVED_ZONE
+DATA_DISK_VOL_SECTORS = FIXTURE16_VOL_SECTORS
+DATA_DISK_SECTORS = DATA_DISK_HIDDEN + DATA_DISK_VOL_SECTORS
+DATA_HOST_PATTERN = b"HOSTPATTERN0001\n"
+DATA_DISK_PUTS = [(b"/HOSTPAT.TXT", DATA_HOST_PATTERN)]
+
 
 def u16(v: int) -> bytes:
     return v.to_bytes(2, "little")
@@ -476,6 +486,19 @@ def build_volume_puts(puts: list, vol_sectors: int = DISK_SECTORS,
                  "next_clus": next_clus, "spc": spc}
 
 
+def build_data_disk() -> tuple:
+    """Build the x86 data disk: raw prefix + hidden FAT16 volume.
+
+    The prefix keeps ``blkrd 0``/``blkwr 7`` byte-compatible with #380.  The
+    FAT16 root contains HOSTPAT.TXT so the file-level smoke can prove the same
+    deterministic seed through the user-side driver and a host read-back.
+    """
+    vol, geo = build_volume_puts(DATA_DISK_PUTS, DATA_DISK_VOL_SECTORS,
+                                 fat16=True, hidden=DATA_DISK_HIDDEN)
+    disk = bytearray(DATA_DISK_SECTORS * SECTOR)
+    disk[:len(DATA_HOST_PATTERN)] = DATA_HOST_PATTERN
+    disk[DATA_DISK_HIDDEN * SECTOR:] = vol
+    return disk, geo
 def fat12_get(fat: bytes, n: int) -> int:
     """FAT12 表项读取（fat12_set 的逆——自检回读对拍用）。"""
     off = n * 3 // 2
@@ -791,6 +814,30 @@ def main() -> int:
         print(f"mkfat: {fx} {n * SECTOR}B (fat16 fixture) "
               f"clusters={geo['clusters']} fat={geo['fat_sz']}x{NUM_FATS} "
               f"spc={geo['spc']}")
+        return 0
+    if args[:1] in (["--data-disk"], ["--check-data-disk"]):
+        if len(args) != 2:
+            sys.stderr.write(f"mkfat: {args[0]} 需要一个输出路径参数\\n")
+            return 2
+        disk, geo = build_data_disk()
+        path = args[1]
+        if args[0] == "--check-data-disk":
+            try:
+                with open(path, "rb") as f:
+                    got = f.read()
+            except OSError as e:
+                print(f"mkfat: check-data-disk FAIL: 读不了 {path}：{e}")
+                return 1
+            if got != bytes(disk):
+                print(f"mkfat: check-data-disk FAIL: {path} 与现行 FAT16 数据盘不一致"
+                      f"（got {len(got)}B / want {len(disk)}B）")
+                return 1
+            print(f"mkfat: check-data-disk ok: {path} {len(disk)}B")
+            return 0
+        with open(path, "wb") as f:
+            f.write(disk)
+        print(f"mkfat: {path} {len(disk)}B (x86 FAT16 data disk @LBA{DATA_DISK_HIDDEN}) "
+              f"clusters={geo['clusters']} fat={geo['fat_sz']}x{NUM_FATS} spc={geo['spc']}")
         return 0
     if not args or args[0].startswith("-"):
         sys.stderr.write(__doc__)

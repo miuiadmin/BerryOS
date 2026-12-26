@@ -22,6 +22,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-fatfs"
+version = "0.2.1-beta.16"
+
+[[package]]
 name = "berry-fsclient"
 version = "0.2.1-beta.16"
 dependencies = [
@@ -141,6 +145,7 @@ dependencies = [
  "berry-argv",
  "berry-complete",
  "berry-exec",
+ "berry-fatfs",
  "berry-fsproto",
  "berry-guiproto",
  "berry-jobs",
