@@ -387,8 +387,10 @@ impl Session {
     }
 }
 
-/// Same shape as [`readable`] for a kernel-written destination: every page must
-/// be present, user and writable, and map the window's own virtual address.
+/// Range check for a kernel-written destination: every page must be present,
+/// user and writable, and map the window's own virtual address (≤ 256 B: the
+/// channel's own transfers). [`writable_sector`] lifts the size to one disk
+/// sector for the block device.
 pub fn writable(
     ptr: usize,
     len: usize,
@@ -396,19 +398,18 @@ pub fn writable(
     end: usize,
     leaf: impl Fn(usize) -> u64,
 ) -> bool {
-    if len == 0 || len > 256 || ptr < base {
-        return false;
-    }
-    let Some(top) = ptr.checked_add(len) else {
-        return false;
-    };
-    if top > end {
-        return false;
-    }
-    ((ptr & !4095)..top).step_by(4096).all(|va| {
-        let bits = leaf((va - base) / 4096);
-        bits & 7 == 7 && bits & 0x000f_ffff_ffff_f000 == va as u64
-    })
+    access(ptr, len, 256, true, base, end, leaf)
+}
+
+/// [`writable`] for one 512-byte disk sector (BLK_RW read destination).
+pub fn writable_sector(
+    ptr: usize,
+    len: usize,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> bool {
+    access(ptr, len, 512, true, base, end, leaf)
 }
 
 /// Check the entire half-open range, including the second page of a split send.
@@ -419,7 +420,30 @@ pub fn readable(
     end: usize,
     leaf: impl Fn(usize) -> u64,
 ) -> bool {
-    if len == 0 || len > 256 || ptr < base {
+    access(ptr, len, 256, false, base, end, leaf)
+}
+
+/// [`readable`] for one 512-byte disk sector (BLK_RW write source).
+pub fn readable_sector(
+    ptr: usize,
+    len: usize,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> bool {
+    access(ptr, len, 512, false, base, end, leaf)
+}
+
+fn access(
+    ptr: usize,
+    len: usize,
+    cap: usize,
+    want_write: bool,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64,
+) -> bool {
+    if len == 0 || len > cap || ptr < base {
         return false;
     }
     let Some(top) = ptr.checked_add(len) else {
@@ -428,9 +452,10 @@ pub fn readable(
     if top > end {
         return false;
     }
+    let need = if want_write { 7 } else { 5 };
     ((ptr & !4095)..top).step_by(4096).all(|va| {
         let bits = leaf((va - base) / 4096);
-        bits & 5 == 5 && bits & 0x000f_ffff_ffff_f000 == va as u64
+        bits & need == need && bits & 0x000f_ffff_ffff_f000 == va as u64
     })
 }
 

@@ -40,6 +40,8 @@ bsh-ramfs = ["bsh-archive"]
 # x86 环境消息：ENV_LOAD 预灌 `K=V\0…`（≤192B/≤16 项），子进程 bootstrap 第二消息投递进
 # libc environ（processargs v1.1 消息二）；实验盘不启用。
 bsh-env = ["bsh-exec"]
+# x86 数据盘（virtio-blk 1.0 modern，PCI 1af4:1042）：BLK_INFO/BLK_RW 单扇区读写——持久化的第一步；实验盘不启用。
+bsh-blk = ["bsh-exec"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
