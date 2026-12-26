@@ -1,7 +1,7 @@
 {
   "arch": "x86_64",
   "archive": {
-    "berryver": "72025ab61a8d-dirty|level 1|v0.2.1-beta.16",
+    "berryver": "901ac0c15842|level 1|v0.2.1-beta.16",
     "manifest": "true 347072 812920 8129b8 8129c1 8129cc\nfalse 347072 1012920 10129b8 10129c1 10129cc\nsysinfo 349536 1812d30 1812dc8 1812dd1 1812ddc\nseq 351040 2012ea0 2012f38 2012f41 2012f4c\nwc 353288 2813040 28130d8 28130e1 28130ec\nprintenv 349024 3012b80 3012c18 3012c21 3012c2c\n"
   },
   "board": "x86-uefi-virt",
@@ -15,20 +15,20 @@
     "wc": "d13a470f7d50f8e827a568f72751ec8cf57ce5e19c9d0b3d146c5365cd591c03"
   },
   "clock": {
-    "date_epoch": "1798278574",
-    "date_gnu": "Sat Dec 26 09:49:34 UTC 2026",
-    "date_iso": "2026-12-26T09:49:34Z",
+    "date_epoch": "1798278870",
+    "date_gnu": "Sat Dec 26 09:54:30 UTC 2026",
+    "date_iso": "2026-12-26T09:54:30Z",
     "host_utc_window": [
-      1798278561.249849,
-      1798278576.123778
+      1798278857.5844858,
+      1798278872.8619509
     ],
-    "sleep_wall_s": 1.0,
+    "sleep_wall_s": 0.99,
     "uptime": [
       "up 0s",
       "up 1s"
     ]
   },
-  "commit": "72025ab61a8daf11d5109b1b6d29c5218fc71e00",
+  "commit": "901ac0c158421fa075de25682a9af77b54168f23",
   "disk": {
     "sectors": 16400,
     "sha256_after": "dc0dbe97b7ab4f1085d90feba0e6afb490b35894a28cd41285ccbed619f69070",
@@ -157,11 +157,11 @@
     "machine": "x86_64",
     "semver": "0.2.1-beta.16"
   },
-  "image": "2e075c05441f8159679658469e7fe53c086a7b35c7a2a4904850c44464623f47",
+  "image": "7b2ba43cb8020238dcc9f129f742a85c315ce85ae490f210a17d6aa1c59dd48f",
   "image_size_mib": 96,
   "kernel": "708fbdc510de887b034567eb0e4a61d69e6fce4953c946f74dc9c6522f0ec6aa",
-  "log": "5ca002d18bd04eab4b176d9c7adaf1c97fbe202672d610e2884d4d15e42a5a36",
-  "manifest": "ffc9ec02b66dcf8ad08d66e490489cf834e019943118bbbd6e080ebc0ee01a2f",
+  "log": "fb4ba11bf501ccaca6ce94cd3ffe3971159b37c5462c36697df900894e12337d",
+  "manifest": "37c190da276eb61d6ef9c68ad79704f20e43a2af1769f91e7c05df9d2624f827",
   "not_proven": [
     "core_complete",
     "general_elf_loader",
@@ -178,8 +178,8 @@
   "product": "berryos-x86-headless",
   "schema": "berry.x86-headless-product.v16",
   "tokens": [
-    "be37193e",
-    "32a3d8f1"
+    "745f29fa",
+    "db9baa51"
   ],
   "topology": "qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) usb-storage snapshot=on virtio-blk-pci(data, writable, modern-only) -vga none -serial stdio -nic none -no-reboot -d exec"
 }
