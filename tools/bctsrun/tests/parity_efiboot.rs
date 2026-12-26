@@ -89,7 +89,7 @@ fn oracle_poll_script(work: &str, log: &str) -> String {
 fn oracle_banner_script(log: &str) -> String {
     format!(
         "IMG_LOG=\"{log}\"\n\
-grep -m1 'BerryOS boot' \"$IMG_LOG\" | grep -Eq 'BerryOS boot [0-9]+\\.[0-9]+\\.[0-9]+ \\([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\\)' \\\n\
+grep -m1 'BerryOS boot' \"$IMG_LOG\" | grep -Eq 'BerryOS boot [0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[1-9][0-9]*)? \\([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\\)' \\\n\
   || {{ echo \"bcts: FAIL: boot banner 形态缺（G-ver-2；正则 = smoke-image.sh 同款）：$(grep -m1 'BerryOS boot' \"$IMG_LOG\" || echo '（日志无 BerryOS boot 行）')\"; exit 1; }}\n\
 grep -m1 'BerryOS boot' \"$IMG_LOG\" | grep -q 'nogit' \\\n\
   && {{ echo \"bcts: FAIL: boot banner ident 为 nogit——nogit 标识产物不得进发布链/过认证门（版本管理标准 §6）：$(grep -m1 'BerryOS boot' \"$IMG_LOG\")\"; exit 1; }}\n\
@@ -343,6 +343,13 @@ fn parity_banner_ere_corpus_matrix() {
         "x BerryOS boot 1.2.3 (abc) y",
         "BerryOS boot 1.2.3 (abc) nogit",
         "BerryOS boot 1.2.3a (abc)",
+        // 1.0 前的唯一发行形 `-beta.N`（版本管理标准 §3）：N 正整数、无前导零、无尾巴。
+        "BerryOS boot 0.2.1-beta.16 (267d437076bd rustc1.99.0 rel)",
+        "BerryOS boot 0.2.1-beta.2 (v0.2.1-beta.2-3-gabc123 rustc1.97.0 dbg)",
+        "BerryOS boot 0.2.1-beta.0 (abc)",
+        "BerryOS boot 0.2.1-beta.01 (abc)",
+        "BerryOS boot 0.2.1-beta. (abc)",
+        "BerryOS boot 0.2.1-beta.2.extra (abc)",
     ];
     let root = repo_root();
     let work = root.join("target/bctsrun-parity-banner-matrix");
@@ -353,7 +360,7 @@ fn parity_banner_ere_corpus_matrix() {
         std::fs::write(&p, format!("{l}\n")).unwrap();
         // bash：grep -Eq 单行真跑。
         let script = format!(
-            "grep -Eq 'BerryOS boot [0-9]+\\.[0-9]+\\.[0-9]+ \\([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\\)' \"$1\" && echo Y || echo N",
+            "grep -Eq 'BerryOS boot [0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[1-9][0-9]*)? \\([A-Za-z0-9.-]+( rustc[A-Za-z0-9.?]+ (dbg|rel))?\\)' \"$1\" && echo Y || echo N",
         );
         let o = Command::new("bash")
             .arg("-c")
