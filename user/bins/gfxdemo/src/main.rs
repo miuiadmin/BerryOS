@@ -559,6 +559,7 @@ fn resid_p99(dts: &[u64], period: u64) -> (u64, u64) {
     (aerr[rank - 1], miss)
 }
 
+#[allow(unreachable_code)]
 fn main() {
     // —— panic 也是一条退场路（本 crate panic=abort，钩子先于 abort 跑）：建窗
     // 之后任何 panic 都先销掉自己建下的窗，再交给缺省钩子打原诊断。
@@ -840,6 +841,44 @@ fn main() {
         fail(&format!("release count={} nh={}", rel.count, nh));
     }
     close_h(rhs[0]);
+
+    // Dedicated TierReceipt/PANELARB cadence leg. It intentionally exits
+    // after the basic present proof, before the high-rate arbiter probes below:
+    // a 60 Hz receipt must make those probes reject their 120/240 Hz requests,
+    // while this workload only needs the ordinary frame transaction path.
+    #[cfg(feature = "panelarb-soak")]
+    {
+        const SOAK_NS: u64 = 60 * 1_000_000_000;
+        const FRAME_NS: u64 = 1_000_000_000 / 60;
+        let started = clock();
+        let mut frames = 0u32;
+        while clock().saturating_sub(started) < SOAK_NS {
+            // Leave one extra period between the client target and the
+            // service's newly armed grid.  The panel contract chooses the
+            // greatest grid point <= target; one period would otherwise let
+            // an RPC's scheduling skew select the current point immediately.
+            let target = clock().saturating_add(2 * FRAME_NS);
+            let token = submit_full(hw, vmo, target);
+            let done = frame_callback(hw, token);
+            if done.status != gp::FRAME_PRESENTED {
+                fail(&format!("panelarb workload frame={} status={}", frames, done.status));
+            }
+            release_n(hw, 1);
+            println!(
+                "PANELARB workload frame={} target={} done={}",
+                frames, target, done.presented_ns
+            );
+            frames = frames.wrapping_add(1);
+        }
+        println!(
+            "PANELARB workload complete frames={} elapsed_ns={}",
+            frames,
+            clock().saturating_sub(started)
+        );
+        println!("GFX ok");
+        destroy_owned_win();
+        exit(0);
+    }
 
     // Separate diagnostic phase: never inject stalls into the k6p latency test.
     #[cfg(feature = "frame-probe")]

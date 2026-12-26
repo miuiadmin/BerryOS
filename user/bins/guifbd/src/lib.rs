@@ -3884,4 +3884,78 @@ mod tests {
         assert_eq!(state, before);
     }
 
+    #[test]
+    fn panelarb_receipt_cap_clamps_sources_across_generations() {
+        let cfg = gp::softpanel::PanelCfg::DEFAULT;
+        let mut arb = gp::arbiter::Arbiter::new(&cfg, 120);
+
+        let down = arb
+            .apply_tier_projection(1, 60, 60, 0)
+            .expect("first receipt generation");
+        assert_eq!(down.cap_hz, 60);
+        assert_eq!(down.source_hz, 120);
+        assert_eq!(down.decision, gp::arbiter::Decision::Switch {
+            hz: 60,
+            src: gp::arbiter::Src::TierCap,
+        });
+        assert_eq!(arb.hz(), 60, "pressure downshift is same-frame arbiter state");
+        assert_eq!(arb.tier_cap_hz(), 60);
+
+        // Duplicate and stale generations cannot reopen the cap.
+        assert!(arb.apply_tier_projection(1, 120, 120, 1).is_none());
+        assert!(arb.apply_tier_projection(0, 120, 120, 2).is_none());
+        assert_eq!(arb.tier_cap_hz(), 60);
+
+        // A high-rate vote and boost source remain capped while the pressure
+        // receipt is active.
+        assert_eq!(
+            arb.on_vote(
+                2,
+                false,
+                gp::arbiter::Ballot {
+                    sticky: false,
+                    intent: gp::Intent::Interactive as u8,
+                    min_hz: 0,
+                    max_hz: 240,
+                    preferred_hz: 120,
+                },
+            ),
+            gp::arbiter::Decision::Stay,
+            "vote source cannot exceed the receipt cap"
+        );
+        assert_eq!(
+            arb.on_input_pulse(3, false),
+            gp::arbiter::Decision::Stay,
+            "boost cannot exceed the receipt cap"
+        );
+        assert!(arb.hz() <= 60);
+    }
+
+    #[test]
+    fn panelarb_release_returns_only_to_new_cap() {
+        let cfg = gp::softpanel::PanelCfg::DEFAULT;
+        let mut arb = gp::arbiter::Arbiter::new(&cfg, 120);
+        let _ = arb.apply_tier_projection(1, 60, 60, 0);
+
+        let release = arb
+            .apply_tier_projection(2, 120, 120, 1)
+            .expect("new pressure generation");
+        assert_eq!(release.cap_hz, 120);
+        assert_eq!(release.source_hz, 120);
+        assert_eq!(release.decision, gp::arbiter::Decision::Switch {
+            hz: 120,
+            src: gp::arbiter::Src::TierCap,
+        });
+        assert_eq!(arb.hz(), 120);
+        assert!(arb.hz() <= release.cap_hz);
+
+        // A later lower cap wins even when the source remains a 120 Hz vote.
+        let later = arb
+            .apply_tier_projection(3, 60, 120, 2)
+            .expect("later pressure generation");
+        assert_eq!(later.cap_hz, 60);
+        assert_eq!(arb.hz(), 60);
+        assert!(arb.hz() <= later.cap_hz);
+    }
+
 }
