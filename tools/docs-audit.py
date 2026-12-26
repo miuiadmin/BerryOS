@@ -34,7 +34,7 @@ MASTER = 'BerryOS全栈整顿总纲-v1.0.md'
 ROUNDS_PREFIX = 'rounds/'
 ROUNDS_README = 'rounds/README.md'
 LEGACY_ROUNDS = '轮次实施记录.md'
-LEGACY_ROUNDS_SHA256 = 'd91e2b9b54a2000141c668bc05b948ab823da2b1ec15d74da7778abf8fecfe04'
+LEGACY_ROUNDS_SHA256 = '674aa8131842a4db76ac054d07a61ee8a9372acdec4538c7af0cbcc1a3425978'
 ROUND_NAME_RE = re.compile(r'^rounds/(\d{4}-\d{2}-\d{2})-[A-Za-z0-9][A-Za-z0-9._-]*\.md$')
 ROUND_HEADING_RE = re.compile(r'^### \S.*（(\d{4}-\d{2}-\d{2})）\s*$')
 
