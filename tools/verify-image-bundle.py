@@ -208,8 +208,11 @@ def main():
                 expected_version=record["version"],
             )
             if args.require_build_identity:
-                manifest_name = names.get("manifest.txt") or names.get(
-                    "berryos-cli.manifest.txt", "manifest.txt")
+                # Local artifact bundles carry no public-name table; the Shell
+                # bundle keeps its manifest as berryos-cli.manifest.txt.
+                default_manifest = ("berryos-cli.manifest.txt" if args.variant == "shell"
+                                    else "manifest.txt")
+                manifest_name = names.get(default_manifest, default_manifest)
                 # Preserve CR bytes: Path.read_text() uses universal-newline
                 # translation and would turn a CRLF drift into a valid LF copy.
                 manifest = file_at(args.directory, manifest_name).read_bytes().decode("ascii")
