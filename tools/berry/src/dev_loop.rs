@@ -151,17 +151,27 @@ pub fn golden_bui(label: &[u8]) -> Vec<u8> {
 /// the Python smoke harness; this command provides the deterministic host
 /// transaction face and is useful for a quick local preflight.
 pub fn command(
+    arch: &str,
     iterations: u32,
     self_test: bool,
     output: Option<&std::path::Path>,
     source: Option<&std::path::Path>,
 ) -> crate::error::Result<()> {
+    if !matches!(arch, "x86_64" | "aarch64") {
+        return Err(crate::error::BerryError::new(2, "--arch must be x86_64 or aarch64"));
+    }
     if self_test {
         let mut s = DevLoopSession::new(APP_ID, BuildType::UserDebug, true, true);
         let a = golden_bui(b"dev-loop");
         let r = s.apply(1, 0, 1, APP_ID, &a, |_| true, |_| true)
             .map_err(|e| crate::error::BerryError::protocol(e.to_string()))?;
-        println!("berry dev-loop selftest: PASS generation={} frame={}", r.generation, r.committed_frame);
+        println!(
+            "berry dev-loop selftest: PASS arch={} transport={} generation={} frame={}",
+            arch,
+            if arch == "aarch64" { "rootfs-reemit" } else { "fat16" },
+            r.generation,
+            r.committed_frame
+        );
         return Ok(());
     }
     let iterations = if let Some(dir) = source {
@@ -194,6 +204,8 @@ pub fn command(
     }
     let report = serde_json::json!({
         "schema": "berry.dev-loop.v1",
+        "arch": arch,
+        "transport": if arch == "aarch64" { "rootfs-reemit" } else { "fat16" },
         "iterations": iterations,
         "generation": s.generation(),
         "committed_frame": s.committed_frame(),

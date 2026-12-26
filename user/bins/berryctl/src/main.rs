@@ -54,6 +54,9 @@ use berry_sys::{
     BERRY_ERR_BUSY, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, TELEMETRY_RINGS_V2_MAX,
 };
 
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+mod arm64reload;
+
 // 链接种子（stdhello 同款）：无引用则 berry-libc crt0（含 `_start`）不进
 // 链接；`#[used]` 防死码消除。
 #[used]
@@ -1465,6 +1468,17 @@ fn caps_cmd(json: bool) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let sub = args.get(1).map(String::as_str).unwrap_or("");
+    if sub == "reload" {
+        #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+        {
+            std::process::exit(arm64reload::run(&args[1..], &mut std::io::stdout()));
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+        {
+            eprintln!("berryctl: reload is available on the ARM64 guest debug lane");
+            exit(1);
+        }
+    }
     if sub == "ready" {
         if args.len() != 2 { eprintln!("usage: berryctl ready"); exit(2); }
         let ch = gift2_h();

@@ -900,6 +900,9 @@ enum TestCmd {
 
 #[derive(Parser, Debug)]
 struct DevLoopCmd {
+    /// Guest architecture. ARM64 uses rootfs re-emission; x86 keeps FAT16.
+    #[arg(long, default_value = "x86_64", value_parser = ["x86_64", "aarch64"])]
+    arch: String,
     /// Source directory snapshot; each `*.toml` edit becomes one iteration.
     #[arg(long)]
     source: Option<PathBuf>,
@@ -1035,7 +1038,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Events(c)) => {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
-        Some(Cmd::DevLoop(c)) => dev_loop::command(c.iterations, c.self_test, c.output.as_deref(), c.source.as_deref()),
+        Some(Cmd::DevLoop(c)) => dev_loop::command(
+            &c.arch,
+            c.iterations,
+            c.self_test,
+            c.output.as_deref(),
+            c.source.as_deref(),
+        ),
         Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {
             berry::test_plan::command(file.as_deref(), console.as_deref(), verify.as_deref())
         }

@@ -194,6 +194,8 @@ use bsh::editor;
 mod x86reload;
 #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
 mod x86trace;
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+mod armreload;
 
 // 链接种子（stdhello 同款）：rlib/LTO 按需保留——无引用则 berry-libc 的
 // crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
@@ -412,6 +414,16 @@ fn main() {
     #[cfg(feature = "test-plan")]
     if test_plan_enabled() { println!("bsh: berry.test-plan.v1 ready"); interactive(&mut vars, &mut status); }
     // 自驱自验：内部 `run hexyl` 走交互 run 全链；输出留作 fs 自验 2156B 多片写入样本。
+    #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+    if arm64_dev_loop_fixture() {
+        // The ARM64 rootfs dev-loop is an explicit guest fixture.  Enter the
+        // profile before the normal FAT self-test, which intentionally parks
+        // on an EFI boot without a data disk.
+        interactive(&mut vars, &mut status);
+    }
+    // —— 自驱自验：内部 `run hexyl`，全链（cpio 查询 → 流式拉起 → feeder →
+    //    私有 stdout 收齐）即交互 `run` 的同一台机器——自验过 = 交互面可信。
+    //    输出绑 `hexyl_out` 留用：fs 自验的 2156B 多片写入样本（P6 A-1）。
     let hexyl_out: Vec<u8> = if let Some((o, _)) =
         run_capture("hexyl", Some(&HEXYL_STDIN), &["--color=never"])
     {
@@ -708,6 +720,49 @@ fn x86_profile(vars: &mut Vec<(String, String)>, status: &mut i32) {
     let _ = out.flush();
 }
 
+/// ARM64 development-loop profile. The script is an explicit rootfs fixture
+/// and is only consumed when the matching debug gift marker is present.
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+fn arm64_dev_loop_fixture() -> bool {
+    let mut armed = false;
+    cpio_names(rootfs_h(), b"etc/", &mut |name| {
+        if name == b"dev-loop-debug" {
+            armed = true;
+        }
+    });
+    armed
+}
+
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+fn arm64_dev_loop_profile(vars: &mut Vec<(String, String)>, status: &mut i32) {
+    if !arm64_dev_loop_fixture() {
+        return;
+    }
+    // The fixture is in the immutable rootfs CPIO, not the fsmgr overlay.
+    // Read it through the existing cpio VMO API so this lane adds no syscall
+    // or transport and does not depend on a FAT16 mount.
+    let Some((off, len)) = cpio_find(rootfs_h(), b"etc/dev-loop-profile") else {
+        return;
+    };
+    if len > 8 * 1024 {
+        return;
+    }
+    let mut script = vec![0u8; len as usize];
+    if berry_sys::berry_vmo_read(rootfs_h(), script.as_mut_ptr(), off, script.len()) != 0 {
+        return;
+    }
+    let mut out = std::io::stdout();
+    writeln!(out, "dev-loop: profile armed transport=rootfs-reemit").ok();
+    for line in String::from_utf8_lossy(&script).split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        run_line(line, vars, status, &mut out, &[]);
+    }
+    let _ = out.flush();
+}
+
 /// `date`（x86 时钟档）：CLOCK_DATE 取 CMOS RTC 的 UTC 民用时，格式化经 `x86date::render`。
 #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
 fn date_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
@@ -883,6 +938,8 @@ fn interactive(vars: &mut Vec<(String, String)>, status: &mut i32) -> ! {
     // 与提示符同一行文法、恰执行一次；`exit` 行 = 无头收场）。
     #[cfg(all(feature = "x86-guest-archive", target_arch = "x86_64", target_env = "musl"))]
     x86_profile(vars, status);
+    #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+    arm64_dev_loop_profile(vars, status);
     let stdin = std::io::stdin();
     let mut sin = stdin.lock();
     let mut out = std::io::stdout();
@@ -4858,6 +4915,13 @@ fn render_cmd_items(
                             return x86reload::run(&argv[1..], out);
                         }
                     }
+                    #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+                    if name == "berryctl" && rargs.first().map(String::as_str) == Some("reload") {
+                        let mut argv = Vec::with_capacity(1 + rargs.len());
+                        argv.push(name.clone());
+                        argv.extend(rargs.iter().cloned());
+                        return armreload::run(&argv[1..], out);
+                    }
                     let argv: Vec<&str> = rargs.iter().map(String::as_str).collect();
                     run_output(name, &argv, &env_set, out)
                 }
@@ -5114,6 +5178,13 @@ fn render_cmd_items(
                     full.push("berryctl".to_string());
                     full.extend(argv.iter().map(|s| (*s).to_string()));
                     return x86reload::run(&full[1..], out);
+                }
+                #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+                if name == "berryctl" && argv.first().copied() == Some("reload") {
+                    let mut full = Vec::with_capacity(1 + argv.len());
+                    full.push("berryctl".to_string());
+                    full.extend(argv.iter().map(|s| (*s).to_string()));
+                    return armreload::run(&full[1..], out);
                 }
                 // x86 客机实验：跳过 cpio 存在性预检——rootfs 句柄缺席会让
                 // 预检恒假，名字权威验证在内核 spawn（run_output 的实验分支）。
