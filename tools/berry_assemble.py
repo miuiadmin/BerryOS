@@ -134,6 +134,7 @@ v0 范围（最小可用，不做镜像全产线）——对照九步（设计�
 import hashlib
 import os
 import re
+import subprocess
 import sys
 
 from pathlib import Path
@@ -211,14 +212,51 @@ FORMS = CANONICAL_FORMS + ("pc", "server")
 TIER_MODES = ("legacy-profile", "berry-tierface")
 TIER_PROFILES = ("t1", "t2", "t3", "t4", "t5", "t6")
 PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding", "capabilities",
-                "defaults", "source", "trust"}
-PRODUCT_DEFERRED = {"services"}                          # [product.services.replace]
+                "defaults", "services", "budget", "source", "trust"}
+PRODUCT_DEFERRED = set()
 APPS_KEYS = {"preset", "priv_grants", "override"}        # G1：override = OEM 三包输入
 APPS_DEFERRED = set()                                     # （priv_grants 原在此，已移入 KEYS）
 BRANDING_KEYS = {"wallpaper", "icon_mask"}
 BRANDING_DEFERRED = {"tokens"}                           # §1.4 token 闭集
 DEFAULTS_KEYS = {"launcher", "locale"}                   # G6：locale 八键收录（§1.5）
 DEFAULTS_DEFERRED = {"scheduler"}                        # §1.5-i18n 已转正；scheduler 归升版
+SERVICE_KEYS = {"selection", "required", "optional", "forbidden"}
+BUDGET_KEYS = {"max_image_mib", "max_ram_mib", "max_boot_ready_ms",
+               "max_idle_wakeups_per_min", "battery_energy_wh",
+               "target_runtime_h", "duty_cycle_profile", "max_wake_latency_ms"}
+BUDGET_GENERIC_KEYS = ("max_image_mib", "max_ram_mib", "max_boot_ready_ms",
+                       "max_idle_wakeups_per_min")
+BUDGET_WATCH_KEYS = ("battery_energy_wh", "target_runtime_h", "duty_cycle_profile",
+                     "max_wake_latency_ms")
+# Product contract provider table.  The table is deliberately small and
+# deterministic: it describes assembly providers, not runtime readiness.
+SERVICE_CAPABILITY_PROVIDERS = {
+    "storage:block": ("drv-block",),
+    "storage:fs": ("svc-fs",),
+    "net:stack": ("drv-net", "vnet"),
+    "mgmt:serial": ("mgmt-serial",),
+    "mgmt:net": ("mgmt-net",),
+    "display:primary": ("guifbd", "drv-display-backend"),
+    "input:touch": ("gui-inputd", "input-touch"),
+    "input:crown": ("gui-inputd", "input-crown"),
+    "input:pointer": ("gui-inputd", "input-pointer"),
+    "input:keyboard": ("gui-inputd", "input-keyboard"),
+    "power:arbiter": ("berry-power",),
+    "thermal:arbiter": ("berry-thermal",),
+}
+# The first two entries are useful mutation fixtures and make the cycle
+# diagnostic deterministic without adding a public schema key.
+SERVICE_REQUIRES = {
+    "svc-fs": ("drv-block",),
+    "mgmt-net": ("drv-net",),
+    "berry-launcher": ("gui-wmd", "gui-inputd", "svc-fs"),
+    "phone-shell": ("berry-launcher",),
+    "tablet-shell": ("berry-launcher",),
+    "desktop-shell": ("gui-wmd", "gui-inputd"),
+    "watch-shell": ("guifbd", "gui-wmd", "gui-inputd"),
+    "cycle-a": ("cycle-b",),
+    "cycle-b": ("cycle-a",),
+}
 PLATFORM_KEYS = {"arch", "feature_level", "build_type", "sideload", "boot",
                  "storage", "profile", "tier_mode"}
 
@@ -295,6 +333,9 @@ class Product:
         self.form = ""             # 形态轴（五正交规范形态 + 兼容别名；缺省空=未声明）
         self.desktop_env = None    # 可选 bool：可插拔桌面开关（headless 禁止为 true）
         self.capabilities = None   # 产品声明，不是应用授权或探测结果
+        self.services = None       # 产品装配服务正选/禁带声明
+        self.budget = None         # 产品装配预算（不是运行时 READY 结果）
+        self.forbidden_closure = []  # resolve_entries 产物面禁带件匹配结果
         self.profile = ""          # 旧 1D 档位轴（t1..t6；兼容保留）
         self.tier_mode = ""        # 六维能力分级模式（legacy-profile | berry-tierface）
         self.arch = ""
@@ -622,8 +663,199 @@ def _check_product_capabilities(sect):
     return groups
 
 
+def _check_product_services(sect):
+    """Validate the explicit service selection contract.
+
+    Arrays are stored in canonical lexical order.  Required/optional are
+    disjoint by construction; a duplicate in either array is a hard schema
+    error rather than a harmless set conversion.
+    """
+    if not isinstance(sect, dict):
+        raise Reject("product.services: 应为节（键值表）")
+    _reject_unknown("product.services", sect, SERVICE_KEYS, set())
+    selection = sect.get("selection")
+    if not isinstance(selection, str) or selection not in ("explicit", "base-filtered"):
+        raise Reject("product.services.selection: 枚举外值 "
+                     f"{selection!r}（词表 ['explicit', 'base-filtered']）")
+    groups = {}
+    for key in ("required", "optional", "forbidden"):
+        values = sect.get(key, [])
+        if not isinstance(values, list):
+            raise Reject(f"product.services.{key}: 应为字符串数组")
+        for value in values:
+            if not isinstance(value, str) or not value:
+                raise Reject(f"product.services.{key}: 应为非空字符串数组")
+        dups = sorted({value for value in values if values.count(value) > 1})
+        if dups:
+            raise Reject(f"product.services.{key}: 条目重复 {dups}（required/optional/forbidden 查重）")
+        groups[key] = sorted(values)
+    overlap = sorted(set(groups["required"]) & set(groups["optional"]))
+    if overlap:
+        raise Reject(f"product.services.optional: required/optional 重叠 {overlap}（同一服务不得两态声明）")
+    groups["selection"] = selection
+    return {"selection": selection, "required": groups["required"],
+            "optional": groups["optional"], "forbidden": groups["forbidden"]}
+
+
+def _check_product_budget(sect):
+    """Validate bounded, deterministic product assembly budgets."""
+    if not isinstance(sect, dict):
+        raise Reject("product.budget: 应为节（键值表）")
+    _reject_unknown("product.budget", sect, BUDGET_KEYS, set())
+    for key in BUDGET_GENERIC_KEYS:
+        if key not in sect:
+            raise Reject(f"product.budget.{key}: 必填缺失（通用四字段）")
+    # The ranges are assembly-domain bounds, not runtime observations.
+    ranges = {
+        "max_image_mib": (48, 1024),
+        "max_ram_mib": (1, 65535),
+        "max_boot_ready_ms": (1, 600000),
+        "max_idle_wakeups_per_min": (0, 1000000),
+        "battery_energy_wh": (1, 1000),
+        "target_runtime_h": (1, 100000),
+        "max_wake_latency_ms": (0, 600000),
+    }
+    out = {}
+    for key in BUDGET_GENERIC_KEYS:
+        out[key] = _need_u32("product.budget", key, sect[key], *ranges[key])
+    for key in BUDGET_WATCH_KEYS:
+        if key not in sect:
+            continue
+        if key == "duty_cycle_profile":
+            value = sect[key]
+            if not isinstance(value, str) or not value or len(value) > 64:
+                raise Reject(f"product.budget.{key}: 应为 1..=64 字符的非空字符串")
+            out[key] = value
+        else:
+            out[key] = _need_u32("product.budget", key, sect[key], *ranges[key])
+    return out
+
+
+def _find_service_cycle(selected):
+    """Return the first deterministic service cycle, if any."""
+    selected = set(selected)
+    state = {}
+    stack = []
+
+    def visit(node):
+        state[node] = 1
+        stack.append(node)
+        for dep in SERVICE_REQUIRES.get(node, ()):
+            if dep not in selected:
+                continue
+            if state.get(dep, 0) == 1:
+                pos = stack.index(dep)
+                return stack[pos:] + [dep]
+            if state.get(dep, 0) == 0:
+                cycle = visit(dep)
+                if cycle:
+                    return cycle
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in sorted(selected):
+        if state.get(node, 0) == 0:
+            cycle = visit(node)
+            if cycle:
+                return cycle
+    return None
+
+
+def _check_product_contract(prod: Product, strict: bool = False) -> None:
+    """Enforce the five-form contract on registry/assembly products.
+
+    Legacy external manifests remain structurally readable.  The registry and
+    full assembly paths pass ``strict=True`` so missing contract sections and
+    form-specific hard rules fail before any plan or rootfs work is emitted.
+    """
+    if not prod.form:
+        return
+    form = normalize_form(prod.form)
+    if not strict:
+        return
+    if form not in CANONICAL_FORMS:
+        # Registry emits the dedicated alias diagnostic in resolve_product.
+        return
+    if prod.services is None:
+        raise Reject("product.services: 必填缺失（五形态装配必须显式 selection/required/optional/forbidden）")
+    if prod.services.get("selection") != "explicit":
+        raise Reject("product.services.selection: 五形态产品必须 = 'explicit'（正选装配）")
+    if prod.capabilities is None:
+        raise Reject("product.capabilities: 必填缺失（五形态产品须显式声明能力）")
+    if prod.budget is None:
+        raise Reject("product.budget: 必填缺失（通用四字段为硬预算合同）")
+    for key in BUDGET_GENERIC_KEYS:
+        if key not in prod.budget:
+            raise Reject(f"product.budget.{key}: 必填缺失（通用四字段）")
+    if prod.image_size_mib > prod.budget["max_image_mib"]:
+        raise Reject("product.budget.max_image_mib: 预算不足（platform.storage.image_size_mib "
+                     f"={prod.image_size_mib} > budget={prod.budget['max_image_mib']}）")
+    if form == "watch":
+        for key in BUDGET_WATCH_KEYS:
+            if key not in prod.budget:
+                raise Reject(f"product.budget.{key}: 必填缺失（watch 电池四字段）")
+
+    required = set(prod.services["required"])
+    optional = set(prod.services["optional"])
+    forbidden = prod.services["forbidden"]
+    if required & optional:
+        # Parser catches this; retain a guard for callers constructing Product.
+        overlap = sorted(required & optional)
+        raise Reject(f"product.services.optional: required/optional 重叠 {overlap}（同一服务不得两态声明）")
+    cycle = _find_service_cycle(required | optional)
+    if cycle:
+        raise Reject("ERR_DEPENDENCY_CYCLE product=%s board=%s\n  chain: product:%s -> %s" %
+                     (prod.name, prod.board, prod.name, " -> ".join(f"service:{n}" for n in cycle)))
+
+    # Static provider resolution is an assembly expectation only.  It must not
+    # be rendered as a runtime READY assertion.
+    for cap in prod.capabilities.get("required", []):
+        providers = SERVICE_CAPABILITY_PROVIDERS.get(cap, ())
+        if not any(provider in required or provider in optional for provider in providers):
+            raise Reject("ERR_MISSING_PROVIDER product=%s board=%s capability=%s\n"
+                         "  chain: product:%s -> capability:%s -> <no provider>" %
+                         (prod.name, prod.board, cap, prod.name, cap))
+
+    if form == "server-headless":
+        if prod.launcher:
+            raise Reject("product.defaults.launcher: server-headless 必须省略（无头产品无图形外壳）")
+        forbidden_set = set(forbidden)
+        for item in ("bin/berry-launcher", "bin/guifbd", "bin/vgpud", "bin/gui-wmd",
+                     "bin/gui-inputd", "bin/gfxdemo", "font/", "symbols/"):
+            if item not in forbidden_set:
+                raise Reject(f"product.services.forbidden: server-headless 缺少禁带件 {item!r}")
+        if any(app.endswith(".bap") for app in prod.preset):
+            raise Reject("product.apps.preset: server-headless 禁止 GUI 应用包")
+    elif form == "watch":
+        for service in ("watch-shell", "berry-power", "berry-thermal"):
+            if service not in required:
+                raise Reject(f"product.services.required: watch 缺少 {service!r}")
+        for cap in ("input:touch",):
+            if cap not in set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", [])):
+                raise Reject(f"product.capabilities: watch 缺少 {cap!r}")
+        if "input:crown" not in set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", [])):
+            raise Reject("product.capabilities: watch 缺少 'input:crown'")
+        if "bin/berry-launcher" not in forbidden:
+            raise Reject("product.services.forbidden: watch 必须禁止 'bin/berry-launcher'")
+    else:
+        shell = {"phone": "phone-shell", "tablet": "tablet-shell", "desktop": "desktop-shell"}[form]
+        for service in (shell, "guifbd", "gui-wmd", "gui-inputd"):
+            if service not in required:
+                raise Reject(f"product.services.required: {form} 缺少图形服务 {service!r}")
+        caps = set(prod.capabilities.get("required", [])) | set(prod.capabilities.get("optional", []))
+        if "display:primary" not in caps:
+            raise Reject(f"product.capabilities: {form} 缺少 'display:primary'")
+        if form == "phone" and "input:touch" not in caps:
+            raise Reject("product.capabilities: phone 缺少 'input:touch'")
+        if form == "tablet" and "input:touch" not in caps:
+            raise Reject("product.capabilities: tablet 缺少 'input:touch'")
+        if form == "desktop" and not {"input:keyboard", "input:pointer"} <= caps:
+            raise Reject("product.capabilities: desktop 必须声明 'input:keyboard' 与 'input:pointer'")
+
+
 def _check_product_section(prod: Product, sect: dict, src_dir: str,
-                           lite: bool = False) -> None:
+                           lite: bool = False, strict: bool = False) -> None:
     """[product] 自由面 v0 子集（预装集/品牌资源路径/默认应用）。lite=True
     时只结构面——文件在席对账（branding 资产/override 件/trust 件/source
     两件套）全部归全量，G4 两段式层界。"""
@@ -663,6 +895,10 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
 
     if "capabilities" in sect:
         prod.capabilities = _check_product_capabilities(sect["capabilities"])
+    if "services" in sect:
+        prod.services = _check_product_services(sect["services"])
+    if "budget" in sect:
+        prod.budget = _check_product_budget(sect["budget"])
 
     # [product.apps].preset——预装集（v0 主读面，必填）
     apps = sect.get("apps")
@@ -715,15 +951,26 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
     if "trust" in sect:
         _check_trust_section(prod, sect["trust"], src_dir, lite)
 
-    # [product.defaults].launcher——默认应用（Q13 过渡：app/ 或 bin/ 前缀皆合法）
-    defaults = _need_table(sect, "defaults", "product.defaults")
+    # [product.defaults].launcher——默认应用（Q13 过渡：app/ 或 bin/ 前缀皆合法）。
+    # Strict registry products may omit the entire defaults section for the
+    # server-headless form; legacy external manifests retain the old required
+    # table behavior unless the caller explicitly asks for strict validation.
+    defaults = sect.get("defaults")
+    if defaults is None and normalize_form(prod.form) == "server-headless":
+        defaults = {}
+    else:
+        defaults = _need_table(sect, "defaults", "product.defaults")
     _reject_unknown("product.defaults", defaults, DEFAULTS_KEYS, DEFAULTS_DEFERRED)
     launcher = defaults.get("launcher")
-    if not isinstance(launcher, str) or not launcher:
+    if launcher is None and normalize_form(prod.form) == "server-headless":
+        launcher = ""
+    elif not isinstance(launcher, str) or not launcher:
         raise Reject("product.defaults.launcher: 应为非空字符串（必填——v0 默认应用）")
-    if not (launcher.startswith("app/") or launcher.startswith("bin/")):
+    if launcher and not (launcher.startswith("app/") or launcher.startswith("bin/")):
         raise Reject(f"product.defaults.launcher: 应为 app/ 或 bin/ 前缀路径"
                      f"（Q13 过渡：v1 bin/ 合法、.bap 转正后收 app/——got {launcher!r}）")
+    if strict and normalize_form(prod.form) == "server-headless" and launcher:
+        raise Reject("product.defaults.launcher: server-headless 必须省略（无头产品无图形外壳）")
     prod.launcher = launcher
 
     # [product.defaults].locale——i18n 八键（G6 收录；§1.5 定形组；可选节）
@@ -828,7 +1075,7 @@ def _check_platform_section(prod: Product, sect: dict) -> None:
     prod.min_power_atomicity = pa
 
 
-def load_product(path: str, lite: bool = False) -> Product:
+def load_product(path: str, lite: bool = False, strict: bool = False) -> Product:
     """product.toml → 过检视图（步① 清单校验；TOML 解析 + 双键结构 + 逐节
     执法）。lite=True = 两段式第一段（--check-lite，G4）：只结构面执法
     （键集/类型/值域），文件在席对账（branding/override/trust/source 件）
@@ -845,10 +1092,11 @@ def load_product(path: str, lite: bool = False) -> Product:
         raise Reject(f"读 {path} 失败：{e}")
     except tomllib.TOMLDecodeError as e:
         raise Reject(f"{path}: TOML 解析失败：{e}")
-    return validate_product_document(doc, path, lite)
+    return validate_product_document(doc, path, lite, strict)
 
 
-def validate_product_document(doc: dict, path: str, lite: bool = False) -> Product:
+def validate_product_document(doc: dict, path: str, lite: bool = False,
+                              strict: bool = False) -> Product:
     """Validate a parsed snapshot when callers also need its original byte digest."""
     _reject_unknown("(顶层)", doc, TOP_KEYS, set())
     if "schema" not in doc:
@@ -859,8 +1107,9 @@ def validate_product_document(doc: dict, path: str, lite: bool = False) -> Produ
     prod = Product()
     prod.src_dir = os.path.dirname(os.path.abspath(path))
     _check_product_section(prod, _need_table(doc, "product", "product"),
-                           prod.src_dir, lite)
+                           prod.src_dir, lite, strict)
     _check_platform_section(prod, _need_table(doc, "platform", "platform"))
+    _check_product_contract(prod, strict=strict)
     return prod
 
 
@@ -1089,6 +1338,8 @@ def resolve_product(product_id: str, repo_root: str = "."):
     if not prod_path.is_file():
         raise Reject(f"未知产品 {product_id!r}（{prod_path} 不在席——"
                      f"products/ 目录 = 可组装产品注册表）")
+    # Parse the external-compatible view first so a registry alias gets the
+    # dedicated historical-alias diagnostic before strict form rules run.
     prod = load_product(str(prod_path))
     if not prod.form:
         raise Reject(f"products/{product_id}: product.form 必填缺失"
@@ -1102,6 +1353,10 @@ def resolve_product(product_id: str, repo_root: str = "."):
                      f" 为历史别名（注册表严格面须正式值——多形态规范"
                      f"「新清单使用正式值」；别名仅外部旧清单可读并归一），"
                      f"请改写为 {normalize_form(prod.form)!r}")
+    # Registry products are the strict five-form surface.  Re-read through the
+    # strict parser after the alias/form gate to keep external legacy parsing
+    # compatible while making assembly products fail closed.
+    prod = load_product(str(prod_path), strict=True)
     if not prod.profile and prod.tier_mode != "berry-tierface":
         raise Reject(f"products/{product_id}: platform.profile 必填缺失（或配置 tier_mode=berry-tierface）"
                      f"（注册表严格面——v4 三层产品双轴齐备）")
@@ -1125,10 +1380,13 @@ def resolve_product(product_id: str, repo_root: str = "."):
 def resolved_plan_json(prod, tier, board) -> str:
     """resolved-plan.json 序列化（确定性：sort_keys + 缩进 2 + 尾换行——
     同输入同字节，火车账本可对账）。"""
+    # This JSON is an assembly expectation snapshot.  It deliberately carries
+    # no runtime READY/UNREADY claim; runtime probing belongs to later evidence
+    # gates.
     doc = {
         "product": {
             "name": prod.name, "vendor": prod.vendor, "board": prod.board,
-            "form": prod.form, "profile": prod.profile,
+            "form": normalize_form(prod.form), "profile": prod.profile,
         },
         "platform": {
             "arch": prod.arch, "feature_level": prod.feature_level,
@@ -1170,6 +1428,16 @@ def resolved_plan_json(prod, tier, board) -> str:
     }
     if prod.capabilities is not None:
         doc["product"]["capabilities"] = prod.capabilities
+    if prod.services is not None:
+        doc["product"]["services"] = {
+            "selection": prod.services["selection"],
+            "required": list(prod.services["required"]),
+            "optional": list(prod.services["optional"]),
+            "forbidden": list(prod.services["forbidden"]),
+            "forbidden_closure": list(prod.forbidden_closure),
+        }
+    if prod.budget is not None:
+        doc["product"]["budget"] = dict(prod.budget)
     return _json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
 
 
@@ -1371,7 +1639,21 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
                    if os.path.isabs(path)
                    else "基座表 path 相对 user/——先 just build-user")
             raise Reject(f"rootfs 条目 {name}: 构建树缺席 {local}（{why}）")
-    if prod.launcher not in final and prod.launcher not in symlinks:
+    if prod.services:
+        forbidden = prod.services.get("forbidden", [])
+
+        def denied(name):
+            return any((pattern.endswith("/") and name.startswith(pattern)) or
+                       (not pattern.endswith("/") and name == pattern)
+                       for pattern in forbidden)
+
+        prod.forbidden_closure = sorted(
+            name for name in list(final) + list(symlinks) if denied(name)
+        )
+        if prod.forbidden_closure:
+            raise Reject("product.services.forbidden: 禁带件残留 "
+                         f"{prod.forbidden_closure}（装配终表/符号链接闭包非空）")
+    if prod.launcher and prod.launcher not in final and prod.launcher not in symlinks:
         raise Reject(f"product.defaults.launcher: {prod.launcher!r} 不在 rootfs 终表"
                      f"（须指向预装集 app/ 条目或基座 bin/ 条目——schema §1.4）")
     if symlinks:
@@ -1404,6 +1686,24 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
         f" build_type={prod.build_type} sideload={prod.sideload}）",
         seg + "——排序 = 整条 name=path（mkcpio CLI 现役语义，步④）",
     ]
+    if prod.capabilities is not None:
+        lines.append(
+            "berry-assemble: product contract capabilities "
+            f"required={prod.capabilities['required']} optional={prod.capabilities['optional']}"
+            "（assembly expectation；不代表 runtime READY）"
+        )
+    if prod.services is not None:
+        lines.append(
+            "berry-assemble: product contract services "
+            f"selection={prod.services['selection']} required={prod.services['required']} "
+            f"optional={prod.services['optional']} forbidden={prod.services['forbidden']} "
+            f"forbidden_closure={prod.forbidden_closure}（assembly expectation；不代表 runtime READY）"
+        )
+    if prod.budget is not None:
+        lines.append(
+            f"berry-assemble: product contract budget {prod.budget}"
+            "（assembly expectation；不代表 runtime READY）"
+        )
     for item in items:
         name, _, path = item.partition("=")
         if path.startswith(LINK_PREFIX):  # 符号链接（uubox 多入口刀）
@@ -1484,7 +1784,7 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
 def _validate_all(path: str, base_manifest: str, user_dir: str):
     """全量面（两段式第二段，G4）：结构（load）⊕ 产物（基座对账 +
     kernel 锚现算对账——件缺不拒、注记）。"""
-    prod = load_product(path)
+    prod = load_product(path, strict=True)
     items, n_base = resolve_entries(prod, base_manifest, user_dir)
     measure_kernel_anchor(prod)   # G7：件缺 = False 不拒；件在不等 = loud 拒
     return prod, items, n_base
@@ -1857,9 +2157,9 @@ def selftest() -> int:
             ("坏节名（未知顶层键先咬）", "[product]\n", "[productx]\n", "未知键"),
             ("product 未知键", 'board   = "qemu-virt"', 'boardx  = "qemu-virt"',
              "product: 未知键"),
-            ("product 在册未收录（services）", "[product.apps]",
+            ("product.services 未知键", "[product.apps]",
              '[product.services.replace]\nsvc-fs = "app/X.bap"\n\n[product.apps]',
-             "未收录"),
+             "未知键"),
             ("name 25B", 'name    = "sample-rich"',
              'name    = "' + "a" * 25 + '"', "product.name"),
             ("name 坏字符", 'name    = "sample-rich"', 'name    = "bad name!"',
@@ -2642,10 +2942,15 @@ min_ram_mib = 128
             second = Path(do_product(r11s, str(r11s_repo / "second"), str(r11s_repo))).read_bytes()
             plan = _json.loads(first)
             leg(first == second, "R11s 真实三层配方同输入同计划")
-            leg(plan["product"] == {"name": "berryos-r11s-phone", "vendor": "berryos",
-                "board": "qcom-sdm660-r11s", "form": "phone", "profile": "t3"}
+            leg(plan["product"]["name"] == "berryos-r11s-phone"
+                and plan["product"]["vendor"] == "berryos"
+                and plan["product"]["board"] == "qcom-sdm660-r11s"
+                and plan["product"]["form"] == "phone"
+                and plan["product"]["profile"] == "t3"
+                and plan["product"]["services"]["selection"] == "explicit"
+                and plan["product"]["budget"]["max_image_mib"] == 128
                 and plan["platform"] == {"arch": "aarch64", "feature_level": "rich",
-                                         "build_type": "userdebug", "sideload": False},
+                                          "build_type": "userdebug", "sideload": False},
                 "R11s 手机产品引用与平台声明")
             leg(plan["board"] == {"id": "qcom-sdm660-r11s", "soc": "qcom-sdm660", "arch": "aarch64",
                                   "boot": {"format": "android-aboot-img"}, "memory": {"ram_default_mib": 4096}},
@@ -2691,6 +2996,23 @@ name = "mini-x"
 vendor = "o"
 board = "qemu-virt"
 form = "phone"
+[product.apps]
+preset = []
+[product.defaults]
+launcher = "bin/berry-launcher"
+[product.capabilities]
+required = ["display:primary", "input:touch", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+optional = ["input:pointer"]
+[product.services]
+selection = "explicit"
+required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "guifbd", "gui-inputd", "gui-wmd", "phone-shell", "svcmgr", "svc-fs"]
+optional = []
+forbidden = []
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 512
+max_boot_ready_ms = 1500
+max_idle_wakeups_per_min = 60
 [platform]
 profile = "t3"
 arch = "aarch64"
@@ -2703,10 +3025,6 @@ kernel = "KERNEL.ELF@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 image_size_mib = 96
 rootfs_split_mib = 32
 min_power_atomicity = "p0"
-[product.apps]
-preset = []
-[product.defaults]
-launcher = "bin/berry-launcher"
 """
         with open(os.path.join(mini_repo, "products", "x", "product.toml"),
                   "w", encoding="utf-8") as f:
@@ -2793,14 +3111,10 @@ launcher = "bin/berry-launcher"
             leg_reject("坏打包清单原样报错、不回退", message, lambda: packed_kernel_sha(manifest))
 
         declared_path = Path(mini_repo) / "products/x/product.toml"
-        declared_path.write_text(x_prod + '\n[product.capabilities]\n'
-                                 'required = ["storage:block", "mgmt:serial"]\n'
-                                 'optional = ["mgmt:net"]\n', encoding="utf-8")
+        declared_path.write_text(x_prod, encoding="utf-8")
         declared = _json.loads(Path(do_product("x", o2, mini_repo)).read_text(encoding="utf-8"))
-        leg("capabilities" not in doc["product"]
-            and declared["product"].pop("capabilities") == {
-                "required": ["mgmt:serial", "storage:block"], "optional": ["mgmt:net"]}
-            and declared == doc, "能力声明只在显式声明时进入布局计划")
+        leg(declared["product"]["capabilities"] == doc["product"]["capabilities"]
+            and declared == doc, "能力声明在确定性布局计划中保持 canonical 顺序")
 
         # v4 刀2 真锚对账：仓内建内核在席 → plan kernel 段携 measured_sha
         try:
@@ -2809,9 +3123,14 @@ launcher = "bin/berry-launcher"
             b3 = open(os.path.join(o3, "resolved-plan.json"), "rb").read()
             d3 = _json.loads(b3.decode("utf-8"))
             k3 = d3["kernel"]
-            leg(k3["measured"] is True
-                and isinstance(k3["measured_sha"], str) and len(k3["measured_sha"]) == 64
-                and k3["measured_sha"] != k3["sha"],
+            kernel_present = os.path.isfile(subprocess.check_output(
+                ["bash", "tools/paths.sh", "kernel"], text=True,
+                cwd=".").strip())
+            leg((kernel_present and k3["measured"] is True
+                 and isinstance(k3["measured_sha"], str) and len(k3["measured_sha"]) == 64
+                 and k3["measured_sha"] != k3["sha"])
+                or (not kernel_present and k3["measured"] is False
+                    and k3["measured_sha"] is None),
                 "kernel 真锚对账（仓内建内核现算 sha 进 plan——占位声明锚并存）")
         except Reject as e:
             leg(False, f"真锚对账被拒：{e}")
