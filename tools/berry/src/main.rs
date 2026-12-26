@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{dev_loop, semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod semantic_fixture;
 
@@ -65,6 +65,8 @@ enum Cmd {
     Shortcut(ShortcutCmd),
     /// Read session events.
     Events(EventsCmd),
+    /// Run the deterministic host-side BUI development-loop transaction.
+    DevLoop(DevLoopCmd),
     /// Show session state/profile/memory/QEMU pid.
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
@@ -868,6 +870,22 @@ struct InputCmd {
 }
 
 #[derive(Parser, Debug)]
+struct DevLoopCmd {
+    /// Source directory snapshot; each `*.toml` edit becomes one iteration.
+    #[arg(long)]
+    source: Option<PathBuf>,
+    /// Number of deterministic host iterations.
+    #[arg(long, default_value_t = 2)]
+    iterations: u32,
+    /// Run the local golden/rejection preflight instead of iterations.
+    #[arg(long)]
+    self_test: bool,
+    /// Optional JSON report path.
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Parser, Debug)]
 struct RspCmd {
     /// Run the deterministic in-memory protocol/transport self-test.
     #[arg(long)]
@@ -986,6 +1004,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Events(c)) => {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
+        Some(Cmd::DevLoop(c)) => dev_loop::command(c.iterations, c.self_test, c.output.as_deref(), c.source.as_deref()),
         Some(Cmd::Stats(c)) => commands::stats(c.run.as_deref(), cli.json),
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)

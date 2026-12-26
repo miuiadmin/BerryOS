@@ -193,10 +193,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "berry-lifecycle"
-version = "0.2.1-beta.17"
-
-[[package]]
 name = "berry-lkface"
 version = "0.2.1-beta.17"
 
@@ -232,13 +228,6 @@ name = "berry-piface"
 version = "0.2.1-beta.17"
 dependencies = [
  "berry-wqmatch",
-]
-
-[[package]]
-name = "berry-pkgtx"
-version = "0.2.1-beta.17"
-dependencies = [
- "berry-lifecycle",
 ]
 
 [[package]]
@@ -333,7 +322,6 @@ name = "berry-svcctl"
 version = "0.2.1-beta.17"
 dependencies = [
  "berry-guiproto",
- "berry-pkgtx",
 ]
 
 [[package]]
