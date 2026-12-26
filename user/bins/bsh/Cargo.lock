@@ -107,6 +107,10 @@ name = "berry-strmem"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-svcctl"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-sys"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -153,5 +157,6 @@ dependencies = [
  "berry-libc",
  "berry-netdproto",
  "berry-poll",
+ "berry-svcctl",
  "berry-sys",
 ]

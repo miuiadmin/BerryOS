@@ -26,6 +26,10 @@
 
 mod restart;
 pub use restart::*;
+// Additive, read-only identity window in the kernel's existing sysver VMO.
+pub const FORM_OFF: usize = 256;
+pub const FORM_CAP: usize = 16;
+pub mod product;
 
 pub const SVCCTL_MAGIC: u8 = 0x53; // 'S'
 pub const SVCCTL_VERSION: u8 = 1;

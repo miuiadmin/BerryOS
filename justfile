@@ -944,6 +944,7 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
+    python3 -B tools/smoke-product-ready.py --self-test
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
     # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
@@ -3529,17 +3530,13 @@ image-product product:
       just "$rootfs_recipe"
       test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
       test -f "$initrd" || { echo "$initrd 缺失——先 just $rootfs_recipe"; exit 1; }
-      # 产品 [platform.boot.params] 投放：--emit 复验 product.toml 并序列化
-      # etc/boot-params.toml（空参数零产件 = 不注入）；cpio_filter 把它追加进
-      # 主档——mkcpio 主档是完整归档（编号卷只切字节流），MBR --initrd 读主档。
+      # 参数可空；产品戳与探测合同必备。核对实际注入的主档与计划后才打包。
       # 注入失败即退出，不落 packed plan、不发布。
       python3 tools/berry_assemble.py --emit "products/$product/product.toml" --out-dir "$plan_dir/emit" \
           > "$plan_dir/emit.log" 2>&1 || { cat "$plan_dir/emit.log"; exit 1; }
-      if [ -f "$plan_dir/emit/etc/boot-params.toml" ]; then
-        python3 tools/cpio_filter.py "$initrd" "$plan_dir/initrd.cpio" \
-            --add "etc/boot-params.toml=$plan_dir/emit/etc/boot-params.toml"
-        initrd="$plan_dir/initrd.cpio"
-      fi
+      python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
+          "$plan_dir/emit" "$initrd" "$plan_dir/initrd.cpio"
+      initrd="$plan_dir/initrd.cpio"
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \

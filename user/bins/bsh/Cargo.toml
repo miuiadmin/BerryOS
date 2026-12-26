@@ -41,6 +41,7 @@ x86-guest-env = ["berry-sys/x86-guest-env"]
 
 [dependencies]
 berry-sys = { path = "../../berry-sys" }
+berry-svcctl = { path = "../../berry-svcctl" }
 berry-exec = { path = "../../berry-exec" }
 berry-fsproto = { path = "../../berry-fsproto" }
 berry-fatfs = { path = "../../berry-fatfs" }
