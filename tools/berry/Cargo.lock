@@ -174,7 +174,9 @@ dependencies = [
  "berry-dmface",
  "berry-fatfs",
  "berry-gfx",
+ "berry-rspproto",
  "berry-svcctl",
+ "berry-trapface",
  "berry-ui",
  "bytemuck",
  "clap",
@@ -229,11 +231,22 @@ name = "berry-manifest"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-rspproto"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-trapface",
+]
+
+[[package]]
 name = "berry-svcctl"
 version = "0.2.1-beta.17"
 
 [[package]]
 name = "berry-tierface"
+version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-trapface"
 version = "0.2.1-beta.17"
 
 [[package]]
