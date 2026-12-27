@@ -8,14 +8,14 @@ spec = "user/berry-sdk/README.md"
 [[module]]
 public_path = "berry_sdk::app"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:9"
+source = "user/berry-sdk/src/lib.rs:11"
 cfg = "always"
 wiring = "external:user/berry-sdk/src/app.rs"
 
 [[module]]
 public_path = "berry_sdk::gui"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:11"
+source = "user/berry-sdk/src/lib.rs:13"
 cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/gui.rs"
 
@@ -29,56 +29,56 @@ wiring = "external:user/berry-sdk/src/gui/session.rs;parent=gui"
 [[module]]
 public_path = "berry_sdk::metrics"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:13"
+source = "user/berry-sdk/src/lib.rs:15"
 cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/metrics.rs"
 
 [[module]]
 public_path = "berry_sdk::window_migration"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:15"
+source = "user/berry-sdk/src/lib.rs:17"
 cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/window_migration.rs"
 
 [[module]]
 public_path = "berry_sdk::storage"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:16"
+source = "user/berry-sdk/src/lib.rs:18"
 cfg = "always"
 wiring = "external:user/berry-sdk/src/storage.rs"
 
 [[module]]
 public_path = "berry_sdk::window"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:18"
+source = "user/berry-sdk/src/lib.rs:20"
 cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/window.rs"
 
 [[module]]
 public_path = "berry_sdk::reload"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:20"
+source = "user/berry-sdk/src/lib.rs:22"
 cfg = "feature = \"ui\""
 wiring = "external:user/berry-sdk/src/reload.rs"
 
 [[module]]
 public_path = "berry_sdk::lifecycle"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:24"
+source = "user/berry-sdk/src/lib.rs:26"
 cfg = "target_env = \"musl\""
 wiring = "inline:berry_libc::lifecycle::*"
 
 [[module]]
 public_path = "berry_sdk::ui"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:30"
+source = "user/berry-sdk/src/lib.rs:32"
 cfg = "feature = \"ui\""
 wiring = "inline:berry_ui::sdk::*"
 
 [[module]]
 public_path = "berry_sdk::time"
 kind = "module"
-source = "user/berry-sdk/src/lib.rs:33"
+source = "user/berry-sdk/src/lib.rs:35"
 cfg = "always"
 wiring = "external:user/berry-sdk/src/time.rs"
 
