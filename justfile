@@ -976,6 +976,8 @@ test-host: check-contributor-links
     python3 -B tools/test-fixture-gen.py --self-test
     # 方向 5.8：应用私树数据面冒烟（夹具授权/嵌套 SBX/外来者负腿）宿主自检。
     python3 -B tools/smoke-app-private-data.py --self-test
+    # 方向 5.9：真实 CLI 对拍节点动作回执与拒绝矩阵；宿主计划不等于客机执行。
+    python3 -B tools/test-semantic-actions.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}

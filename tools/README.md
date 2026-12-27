@@ -517,7 +517,34 @@ just image
 python3 -B tools/smoke-fixture-gen.py --output out/logs/fixture-gen
 ```
 
-smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 无 fs 授权、仅用内置种子，消费 `NOT_PROVEN`。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
+smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 的 `$appdata` 实读与跨域负例另跑 `smoke-app-private-data.py`（[10.7 记录](../docs/rounds/2026-12-27-fat-private-tree-boot.md)）。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
+
+### 节点动作矩阵（5.9）
+
+`berry semantic-action --request request.json --context context.json --frame frame.bin --json` 只规划一个节点动作，既不连接会话也不发坐标。以下为两份独立的宿主 JSON 示例，把摘要换成 `frame.bin`（LE u64 帧号 + 最多 40 条 P0）的 SHA-256。完整字段与拒绝条件见 [AI 工程面 §6.3](../docs/AI工程面设计-v1.0.md#63-节点动作矩阵59宿主合同)。
+
+```json
+{"schema":"berry.semantic-action.v1","seq":4,"frame_id":41,"node_id":17,"action":{"kind":"input","text":"搜索"}}
+```
+
+```json
+{"schema":"berry.semantic-action-context.v1","form":"desktop","screen_on":true,"production":false,"gui8":true,"node_id":17,"capability":"text-edit","frame_sha256":"<64 lowercase hex>"}
+```
+
+滑动时两边都选当前页节点，换 `action` 为 `{"kind":"swipe","direction":"left"}` 或 `right`，并提供该节点的 `swipe` 能力。缺授权、坏帧或载荷违规退 7，文件错误退 6；成功仅为 `planned`。下列第一组执行真实 CLI 变异矩阵和宿主 BerryUI 输入框/分页器测试；第二组沿用上节 5.5 的构建前提，三条客机命令**相互独立**。
+
+```sh
+export CARGO_TARGET_DIR=cargo-target
+python3 -B tools/test-semantic-actions.py --self-test
+cargo nextest run --locked --offline --manifest-path tools/berry/Cargo.toml --target "$(rustc --print host-tuple)" -E 'test(semantic_action::)'
+
+python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
+export AAVMF_VARS=/opt/homebrew/share/qemu/edk2-aarch64-vars.fd
+python3 -B tools/smoke-treeq-wire.py --text-edit --search-node 0 --output out/logs/treeq-search
+python3 -B tools/smoke-treeq-wire.py --adjust --output out/logs/treeq-adjust
+```
+
+GUI8 对照只验原始语义点击及取屏。后两条是**无 `GUI8.SMK`** 的签名诊断双靴，分别验证搜索输入格和调页的错签拒绝及正签 P0 回读。`SEMDISPATCH` 未接 TextEdit/Swipe，Adjust 和 RFB 手势都不替代 Swipe，故 GUI8 新动作 `NOT_PROVEN`。
 
 ### x86 dev-loop E2E（6.4）
 
