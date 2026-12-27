@@ -15,3 +15,11 @@
 回执。`tools/smoke-desktop-selfheal.py --self-test` 覆盖四子和 retry-exhaustion
 变异矩阵；EFI/pflash QEMU 逐子靴取证由同一工具的非 self-test 路径执行。生产
 形不读取注入选择器，在线装卸和 GUI 像素/真机证据边界保持原状。
+
+最终 EFI/pflash 复核使用 `/opt/homebrew/share/qemu/edk2-aarch64-vars.fd`，四个
+真实腿均到达 `LAUNCH v=1`，但在 45 s bounded 等待内没有出现
+`berry.desktop-selfheal.v1` 或 `eco: steady: done`。因此四腿和
+retry-exhaustion 均记为 `NOT_PROVEN(reason=runtime lacks receipt/steady completion:
+TimeoutError)`；`LAUNCH` 不被当作自愈证据。host synthetic 五腿（含 retry exhaustion）
+仍 PASS，正式 svcmgr 预算 `bss_headroom=2072B`、pager margin `2048B`、flat
+`212992B` PASS。
