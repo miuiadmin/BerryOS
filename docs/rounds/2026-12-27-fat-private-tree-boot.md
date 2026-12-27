@@ -10,3 +10,9 @@
 - `launcher: SEMDISPATCH 51 ok` → `eco: app MMS it 03` → `app MMS: mms: conversations n=1 [appdata]`、`app MMS: mms: outsider CONTACTS not found [appdata]`、`app MMS: mms: first frame [appdata]`。同档 QMP 可见一行 `555-0101`、`Test SMS 1ddb4fcdd7c6d93a`。
 
 宿主 `fsmgr` 86 测包含带私树重挂时公共布局与偏好读写、根隐藏和跨属主缺席；`svcmgr` 97 测含原清单只授 Sandbox 和生产静默。此回执不证明应用编辑后跨靴回读；实机 `NOT_PROVEN`。
+
+128 MiB `smoke-tier-consume.py` 桌面回归另定位到 7.6 的 PI J17 自检。`7801450d7` 原装双靴通过，`eab311e0f` 已报 `eco: launcher spawn`；三件 GUI ELF 的程序头表都止于 568 B，未越 4096 B 首窗。临时分诊证实是 `spawn_nomem_take` 命中：4096 个样本端点留在常驻测试表，J17 前后实测多占 4612 页。改用局部表，65 个活端点必有一对落在相同的 64 位预筛位图槽中；只迁移其中一个端点，三表 × 60 键无条件对拍，最后清表并断言零在用槽。实测留存降至 0 页，原装双靴恢复 `WMSUB ok`、`LAUNCH ok` 与三条一致的 G1/E2 投影，未调整内存或装载窗口。
+
+按 7.6 完整卷复查时，DTB 自检 M10 的动态物理页恰可落在 dtc 样件固定的 initrd 区间内；此时生产解析器按约只丢弃 initrd。原样件改为核对真实相交关系，再以移到下一页的区间无条件验证合法臂和越窗拒绝臂；生产解析器不动。`smoke-app-scaffold.py` 原装 GUI 靴 `ktest done` 后通过两级语义选择及 `SCAFFOLD stable`；无屏腿也通过。
+
+5.8 验收漂移修正：`tools/smoke-app-grants.py` 不再假定 MMS 无文件授权；先核实 CONTACTS 和 MMS 仅申请 `fs = ["$appdata"]`，再把副本中的 MMS 改为申请 `rootfs`。原 CI 直靴与 `--efi` 的 EFI/pflash 三靴共用同一验收：原包 `APPUI ok n=9`，两份单包变体分别只见 `eco: app MMS fs denied`、`eco: app TERMINAL content denied`，均为 `APPUI ok n=8`。
