@@ -2752,6 +2752,11 @@ test-host: check-contributor-links
     #（selftest_guard 零豁免）；真实回执另由 host-tests.yml 镜像来源记录步直跑。
     python3 tools/test-watch-shell.py --self-test
     python3 tools/test-watch-shell.py
+    # Slice 2.7: watch semantic projection stays caller-buffered and bounded;
+    # capability/screen-off gates, no truncation, and cross-form heap reuse are
+    # checked by host mutation tests. Hardware/guest legs remain NOT_PROVEN.
+    python3 -B tools/test-watch-semantic-budget.py --self-test
+    python3 -B tools/test-watch-semantic-budget.py
     # Watch receipt v2：CLI marker 唯一/顺序 + packaged/GUI/功耗状态分层；无镜像自检固定 packaged=NOT_RUN。
     python3 -B tools/smoke-forms.py --self-test
     # Watch CPIO 包体合同：实际 catalog 精确核 core regular anchors、禁 launcher/app/Noto；GUI/功耗独立分层。

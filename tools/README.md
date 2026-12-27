@@ -210,6 +210,22 @@ python3 -B tools/test-admission-path.py
 
 `python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要，并以 `--self-test` 检验 WATCHENTER/WATCHEXIT 唯一性、完整行与顺序。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v2` 分层记录 `packaged=PASS_STATIC`、`cli_measured=PASS_HEAP_MARKERS_ONLY`、`cli_scope=heap_markers_only`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`；无镜像 self-test 回执 `packaged=NOT_RUN`。GUI shell/GUI ready 与整机 POWER_OFF 60s telemetry 仍未测。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
 
+### Watch 语义树低预算合同（方向 2.7）
+
+```sh
+python3 -B tools/test-watch-semantic-budget.py --self-test
+python3 -B tools/test-watch-semantic-budget.py
+```
+
+`test-watch-semantic-budget.py` 复用现有 `berry.semantic-tree.v1` / TREE_QUERY v1
+记录面，回执 `berry.watch-semantic-budget.v1`。手表投影最多 4 条 P0 记录（每条
+52B），caller scratch 与 wire 输出的单次预算为 512B；调用方能力未授、`screen_off`
+或任一容量/预算越界均整次拒绝，输出缓冲保持原值，不截断、不建立常驻采集器。静态
+自检还核对 `watch-small`/`dynamic-heap-off`、1MiB 壳堆、launcher/手机应用/回落字库
+禁入和 TREE_QUERY 现有 ABI 锚，并以 host mutation 覆盖 under/at/over、短缓冲、熄屏、
+能力拒绝与桌面 40 条大缓冲复用负例。回执固定 `host_contract=PROVEN`、`runtime_guest=NOT_PROVEN`、
+`hardware=NOT_PROVEN`；不把宿主合同或模拟器结果写成手表真机功耗证据。
+
 ### Watch CPIO 包体合同（方向 1/4）
 
 ```sh
