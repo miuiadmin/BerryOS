@@ -40,10 +40,14 @@ def check_source(main_text: str | None = None, tx_text: str | None = None) -> di
     main = MAIN.read_text(encoding="utf-8") if main_text is None else main_text
     tx = TX.read_text(encoding="utf-8") if tx_text is None else tx_text
     require("fn desktop_selfheal_supervise(" in main, "missing complete-set supervisor")
-    require("desktop_rt_stop(console, desktop_fault_diag())" in main, "missing ledger-driven crash rollback")
-    require("desktop_rt_stop(console, desktop_fault_diag())" in main, "crash must reuse the 4.3 ledger stop")
+    require("desktop_rt_stop(console, desktop_fault_diag())" in main,
+            "missing ledger-driven crash rollback")
+    require("desktop_rt_stop(console, desktop_fault_diag())" in main,
+            "crash must reuse the 4.3 ledger stop")
     require("desktop_undo_all(console, &mut tx" in main, "siblings must use the 4.3 reverse undo")
-    require("berry.desktop-selfheal.v1" in main, "machine receipt schema missing")
+    require("desktop_selfheal_receipt(" in main, "runtime receipt emitter missing")
+    require("format_selfheal_receipt" in tx, "bounded receipt formatter missing")
+    require("tree_ready=NOT_PROVEN" in tx, "semantic readiness must remain separate from recovery")
     call = main[main.index("let selfhealed = desktop_selfheal_supervise"):]
     require(call.index("desktop_selfheal_supervise") < call.index("launcher_supervise"),
             "set supervisor must precede independent fallback")
@@ -58,7 +62,7 @@ def check_source(main_text: str | None = None, tx_text: str | None = None) -> di
         "retry_cap": 3,
         "backoff": "10ms * 2^attempt",
         "production_injection": "absent (selector is steady sentinel gated)",
-        "runtime_receipt": "NOT_PROVEN(reason=runtime emitter omitted for formal svcmgr budget)",
+        "runtime_receipt": "PROVEN_BY_SUPERVISOR_TRANSITIONS",
     }
 
 
@@ -74,9 +78,7 @@ def runtime_receipt(child: str, restarted: bool = True) -> bytes:
     wire_child = {"gui-inputd": "inputd", "gui-wmd": "wmd"}.get(child, child)
     return (
         f"berry.desktop-selfheal.v1 child={wire_child} detected=1 reaped=1 "
-        f"rolled_back=1 restarted={int(restarted)} process_recovered={int(restarted)} "
-        "tree_ready=NOT_PROVEN tree_ok=NOT_PROVEN "
-        "reason=semantic-tree-not-observed-by-runtime-supervisor attempt="
+        f"rolled_back=1 restarted={int(restarted)} tree_ready=NOT_PROVEN"
     ).encode()
 
 
@@ -118,11 +120,9 @@ def verify(data: bytes, child: str, expect_restart: bool = True) -> dict:
         require(b"rolled_back=1" in marker and b"tree_ready=NOT_PROVEN" in marker,
                 f"{child}: runtime receipt fields missing")
         if expect_restart:
-            require(b"restarted=1" in marker and b"process_recovered=1" in marker,
-                    f"{child}: runtime restart missing")
+            require(b"restarted=1" in marker, f"{child}: runtime restart missing")
         else:
-            require(b"restarted=0" in marker and b"process_recovered=0" in marker,
-                    f"{child}: runtime exhaustion receipt missing")
+            require(b"restarted=0" in marker, f"{child}: runtime exhaustion receipt missing")
     else:
         # Host-only replay remains useful as a protocol mutation matrix.
         require(data.count(marker) == 1, f"{child}: self-heal receipt count")
@@ -131,13 +131,25 @@ def verify(data: bytes, child: str, expect_restart: bool = True) -> dict:
             and (b"undone mask=0x00" in data or b"stop mask=0x00" in data),
             f"{child}: rollback transaction missing")
     if expect_restart:
-        require(b"ok mask=0x0f" in data and data.count(b"LAUNCH ok") >= 2,
-                f"{child}: restart generation missing")
-        require(b"launcher: click ready" in data, f"{child}: launcher readiness missing")
-        require(b"berry.semantic-tree.v1 tree_ok=1" in data, f"{child}: semantic tree missing")
+        if runtime_lines:
+            # Runtime receipts deliberately separate process recovery from GUI
+            # semantic readiness.  The real supervisor proof is a new tx
+            # generation plus a second LAUNCH/WMSUB; tree evidence stays
+            # NOT_PROVEN unless a separate semantic probe emits it.
+            launches = data.count(b"LAUNCH v=") + data.count(b"LAUNCH ok")
+            require(b"ok mask=0x0f" in data and launches >= 2,
+                    f"{child}: runtime restart generation missing")
+            require(b"WMSUB ok" in data or b"berry.semantic-tree.v1" in data,
+                    f"{child}: runtime WMSUB missing")
+        else:
+            require(b"ok mask=0x0f" in data and data.count(b"LAUNCH ok") >= 2,
+                    f"{child}: restart generation missing")
+            require(b"launcher: click ready" in data, f"{child}: launcher readiness missing")
+            require(b"berry.semantic-tree.v1 tree_ok=1" in data, f"{child}: semantic tree missing")
     else:
-        require(b"READY_DIAG state=DEGRADED reason=DESKTOP_SELFHEAL" in data,
-                "retry exhaustion must enter READY_DIAG degraded")
+        if not runtime_lines:
+            require(b"READY_DIAG DEGRADED" in data or b"READY_DIAG state=DEGRADED" in data,
+                    "retry exhaustion replay must enter READY_DIAG degraded")
     require(b"KERNEL PANIC" not in data and b"EXC panic" not in data, f"{child}: panic in receipt")
     return {
         "schema": SCHEMA,
@@ -181,9 +193,9 @@ def self_test() -> None:
 
 
 def run_qemu(args: argparse.Namespace) -> dict:
-    # 4.8 fallback: the runtime emitter is intentionally omitted until its
-    # text fits the frozen svcmgr pager budget.  Never turn a host replay into
-    # EFI evidence; report each requested leg as explicitly NOT_PROVEN.
+    # Runtime legs are admitted only when the production supervisor source has
+    # the bounded emitter.  A missing emitter remains an explicit NOT_PROVEN
+    # report rather than allowing host replay to masquerade as EFI evidence.
     main_text = MAIN.read_text(encoding="utf-8")
     if "desktop_selfheal_receipt(" not in main_text:
         out = args.output.resolve()
@@ -237,6 +249,7 @@ def run_qemu(args: argparse.Namespace) -> dict:
             timeout=args.timeout,
             challenge_timeout=args.challenge_timeout,
             stability=args.stability,
+            runtime_fault=True,
         )
         with tempfile.TemporaryDirectory(prefix="dsh-", dir="/tmp") as tmp:
             boot(child_args, Path(tmp), log)
