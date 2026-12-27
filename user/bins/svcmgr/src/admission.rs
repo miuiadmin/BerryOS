@@ -159,6 +159,9 @@ mod tests {
             if m.fs == Some("rootfs") {
                 assert!(matches!(grant, FsGrant::Main | FsGrant::TerminalMain));
                 permitted.push((m.id.to_owned(), m.entry.to_owned(), grant));
+            } else if m.fs == Some("$appdata") {
+                // 方向 5.8：CONTACTS/MMS 声明 $appdata 私树（只读零页 Sandbox 授权）。
+                assert_eq!(grant, FsGrant::Sandbox);
             } else {
                 assert_eq!((m.fs, grant), (None, FsGrant::Absent));
                 assert_eq!(boot_fs(m.id, m.entry, Some("rootfs")), None);
