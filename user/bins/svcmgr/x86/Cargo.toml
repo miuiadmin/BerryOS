@@ -1,0 +1,21 @@
+[package]
+name = "berry-svcmgr-x86"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Isolate the musl CRT and experimental transport from the ARM64 flat image.
+[workspace]
+
+[dependencies]
+svcmgr = { path = ".." }
+berry-libc = { path = "../../../berry-libc" }
+berry-sys = { path = "../../../berry-sys", features = ["x86-guest-ipc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

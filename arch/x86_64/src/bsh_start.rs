@@ -1,5 +1,8 @@
-//! Non-shipping, one active user context per EFI kernel. Input and output require separate kernel grants.
+//! Fixed-window EFI preview. Only one user window is accessible at any instant.
 use super::*;
+#[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+#[path = "bsh_supervisor.rs"]
+pub(super) mod supervisor;
 use berry_loader::{
     x86_image::{Image, Permission},
     x86_tls,
@@ -210,6 +213,13 @@ pub(super) unsafe fn ipc_req(
     if rip != stub + 7 {
         return Some(-13);
     }
+    ipc_checked(ptr, rip)
+}
+
+// Caller authenticated the IPC stub in the current window. Preserve the same
+// owner, buffer and permission checks for init as for the foreground shell.
+#[cfg(feature = "bsh-ipc")]
+unsafe fn ipc_checked(ptr: usize, rip: u64) -> Option<i32> {
     let (owner, base, end, table) = ipc_owner(rip)?;
     let leaf = |i: usize| table.add(i).read_volatile();
     if !bsh_channel::writable(ptr, core::mem::size_of::<x86_wire::X86IpcRequest>(), base, end, leaf) {
@@ -327,10 +337,12 @@ pub(super) unsafe fn ipc_req(
             } else if x == x86_wire::IPC_CHANNEL_RECV {
                 let cap = req.aux as usize;
                 if ch.pending == 0 { -11 }
-                else if cap < ch.len as usize || !bsh_channel::writable(req.buf as usize, ch.len as usize, base, end, leaf) { -14 }
+                else if cap < ch.len as usize || (ch.len != 0 && !bsh_channel::writable(req.buf as usize, ch.len as usize, base, end, leaf)) { -14 }
                 else {
                     let len = ch.len as usize;
-                    core::ptr::copy_nonoverlapping(ch.bytes.as_ptr(), req.buf as *mut u8, len);
+                    if len != 0 {
+                        core::ptr::copy_nonoverlapping(ch.bytes.as_ptr(), req.buf as *mut u8, len);
+                    }
                     ch.pending = 0;
                     len as i32
                 }
@@ -344,7 +356,7 @@ pub(super) unsafe fn ipc_req(
         _ => -95,
     };
     let out = ptr as *mut x86_wire::X86IpcRequest;
-    (*out).status = result as i64;
+    core::ptr::addr_of_mut!((*out).status).write_unaligned(result as i64);
     Some(result)
 }
 
@@ -378,6 +390,7 @@ pub(super) struct ChildSpec {
     pub(super) exit: usize,
     pub(super) send: usize,
     pub(super) recv: usize,
+    ipc: usize,
     // Window geometry: [base, end) with TLS/top/stack/guard derived.
     pub(super) base: usize,
     pub(super) end: usize,
@@ -393,7 +406,7 @@ pub(super) struct ChildSpec {
 impl ChildSpec {
     const EMPTY: ChildSpec = ChildSpec {
         name_len: 0, name: [0; CHILD_NAME_MAX], len: 0,
-        entry: 0, exit: 0, send: 0, recv: 0, base: 0, end: 0, tls: 0, top: 0, stack: 0,
+        entry: 0, exit: 0, send: 0, recv: 0, ipc: 0, base: 0, end: 0, tls: 0, top: 0, stack: 0,
         guard: 0, pt_off: 0, l2_n: 0,
     };
     /// Window i sits at 8 + 8*i MiB (6 MiB of user window plus a 2 MiB guard
@@ -767,12 +780,11 @@ unsafe fn child_tls_init(file: &[u8], spec: &ChildSpec) -> Option<u64> {
 
 
 #[cfg(feature = "bsh-exec")]
-fn child_stack(page: &mut [u8; PAGE], spec: &ChildSpec) -> usize {
+fn child_stack(page: &mut [u8; PAGE], spec: &ChildSpec, blob: &[u8]) -> usize {
     // SysV-style initial stack over the spawn blob: argc, argv pointers into
     // the string block, NULL, empty envp, AT_PAGESZ, AT_ENTRY, AT_NULL. The
     // crt0 takes argv from the bootstrap channel, so this frame only has to be
     // self-consistent; it is built the same way for every item count.
-    let blob = spawn_blob();
     let items: [&[u8]; SPAWN_ARGS] = {
         let mut items: [&[u8]; SPAWN_ARGS] = [&[]; SPAWN_ARGS];
         for (slot, item) in items.iter_mut().zip(blob[..blob.len() - 1].split(|&b| b == 0)) {
@@ -815,11 +827,10 @@ fn child_flags(image: &Image<'_>, spec: &ChildSpec, va: usize) -> u64 {
     }
 }
 
-/// Stage and run the pinned child ELF in its own window. Installs and revokes
-/// the child's CPL3 mapping around the run; IRQs stay masked throughout.
+/// Stage a pinned child, without granting CPL3 access. The caller must own an
+/// inactive window with supervisor identity mappings. Shared by both runners.
 #[cfg(feature = "bsh-exec")]
-unsafe fn execute_child() -> Option<i64> {
-    let index = CURRENT.load(Ordering::Acquire);
+unsafe fn stage_child(index: usize, argv: &[u8]) -> Option<(u64, usize)> {
     let spec = &specs()[index];
     // Single source of truth: the bytes pinned from the staged archive. The
     // archive manifest stays a length/address oracle only (pinned()).
@@ -847,9 +858,6 @@ unsafe fn execute_child() -> Option<i64> {
             return None;
         }
     }
-    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
-    let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
-    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
     let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>().add(spec.pt_off);
     core::ptr::write_bytes(spec.base as *mut u8, 0, spec.end - spec.base);
     for (i, va) in (spec.base..spec.end).step_by(PAGE).enumerate() {
@@ -860,6 +868,14 @@ unsafe fn execute_child() -> Option<i64> {
         table.add(i).write_volatile(if bits == 0 { 0 } else { va as u64 | bits });
     }
     // Verify the mapped stub bytes only after staging the image pages.
+    if spec.ipc != 0 {
+        let ipc = spec.ipc;
+        if child_flags(&image, spec, ipc & !(PAGE - 1)) != 5
+            || child_flags(&image, spec, (ipc + 7) & !(PAGE - 1)) != 5
+            || core::slice::from_raw_parts(ipc as *const u8, 8)
+                != [0xb8, 0x65, 0, 0x52, 0x21, 0x0f, 5, 0xc3]
+        { return None; }
+    }
     for (va, want) in [(spec.exit, xchild::EXIT_BYTES.as_slice()),
                        (spec.send, xchild::SEND_BYTES.as_slice()),
                        (spec.recv, xchild::RECV_BYTES.as_slice())] {
@@ -868,7 +884,19 @@ unsafe fn execute_child() -> Option<i64> {
         }
     }
     let tp = child_tls_init(file, spec)?;
-    let sp = child_stack(&mut *((spec.top - PAGE) as *mut [u8; PAGE]), spec);
+    let sp = child_stack(&mut *((spec.top - PAGE) as *mut [u8; PAGE]), spec, argv);
+    Some((tp, sp))
+}
+
+#[cfg(feature = "bsh-exec")]
+unsafe fn execute_child() -> Option<i64> {
+    let index = CURRENT.load(Ordering::Acquire);
+    let spec = &specs()[index];
+    let (tp, sp) = stage_child(index, spawn_blob())?;
+    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+    let l3 = core::ptr::addr_of_mut!(pdpt).cast::<u64>();
+    let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+    let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>().add(spec.pt_off);
     // Install the child's FS base before the first user instruction: the
     // crt0 reads fs:[0] immediately. run_child restores the parent's FS.
     wrmsr(FS, tp);
@@ -1770,6 +1798,12 @@ pub(super) unsafe fn spawn(nr: u64, name: usize, rip: u64, len: usize) -> Option
     if rip != stub as u64 + 7 {
         return Some(-13);
     }
+    #[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+    if supervisor::init_index().is_some() {
+        // These service windows aren't shell commands. A synchronous respawn
+        // without processargs would strand the foreground shell in park().
+        return Some(-13);
+    }
     // argv blob (argv0\0arg\0…\0): same caps as the ARM64 processargs path.
     if len < 2 || len > SPAWN_MAX {
         return Some(-2);
@@ -1889,6 +1923,13 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             {
                 continue;
             }
+            #[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+            if matches!(item.name, "etc/product-form" | "etc/product-contract" | "etc/desktop-layer-install") {
+                if item.data.len() > 128 || entries[..entry_count - 1].iter().any(|e| e.name() == item.name.as_bytes()) {
+                    return None;
+                }
+                continue;
+            }
             #[cfg(feature = "bsh-exec")]
             if item.name == MANIFEST && manifest.is_none() && item.data.len() <= MANIFEST_MAX {
                 manifest = Some(item.data);
@@ -1935,6 +1976,10 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             spec.exit = row.exit;
             spec.send = row.send;
             spec.recv = row.recv;
+            if row.name() == b"svcmgr" && !(spec.base..spec.base + row.len).contains(&row.ipc) {
+                return None;
+            }
+            spec.ipc = row.ipc;
             unsafe { (*core::ptr::addr_of_mut!(CHILD_SPECS))[index] = spec };
             CHILD_FILES[index].store(data.as_ptr() as *mut u8, Ordering::Release);
             CHILD_LENS[index].store(data.len(), Ordering::Release);
@@ -2050,6 +2095,7 @@ struct ManifestRow {
     exit: usize,
     send: usize,
     recv: usize,
+    ipc: usize,
 }
 
 #[cfg(feature = "bsh-exec")]
@@ -2063,7 +2109,7 @@ impl ManifestRow {
 #[cfg(feature = "bsh-exec")]
 fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
     const EMPTY: ManifestRow = ManifestRow {
-        id: [0; CHILD_NAME_MAX + 1], name_len: 0, len: 0, entry: 0, exit: 0, send: 0, recv: 0,
+        id: [0; CHILD_NAME_MAX + 1], name_len: 0, len: 0, entry: 0, exit: 0, send: 0, recv: 0, ipc: 0,
     };
     let mut rows = [EMPTY; CHILD_CAP];
     let mut count = 0;
@@ -2083,7 +2129,8 @@ fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
             return None;
         }
         let tokens = [fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next()];
-        if fields.next().is_some() || tokens[5].is_some() || rows[..count].iter().any(|row| row.name() == name.as_bytes()) {
+        if fields.next().is_some() || tokens[5].is_some() != (name == "svcmgr")
+            || rows[..count].iter().any(|row| row.name() == name.as_bytes()) {
             return None;
         }
         let hex = |t: Option<&str>| usize::from_str_radix(t?, 16).ok();
@@ -2097,6 +2144,7 @@ fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
         row.exit = exit;
         row.send = send;
         row.recv = recv;
+        row.ipc = if name == "svcmgr" { hex(tokens[5])? } else { 0 };
         count += 1;
     }
     (count != 0).then_some((rows, count))
@@ -2359,6 +2407,8 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
                 return None;
             }
         }
+        #[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+        supervisor::boot();
         #[cfg(feature = "bsh-stdio")]
         let session = bsh_channel::Session::new();
         #[cfg(feature = "bsh-stdio")]
@@ -2476,7 +2526,7 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
     let windows_top = END;
     if base != BASE
         || !(kernel_hi <= BASE || kernel_lo >= windows_top)
-        || pa < END
+        || pa < windows_top
         || pa % PAGE != 0
         || len == 0
         || len > ARCHIVE_MAX

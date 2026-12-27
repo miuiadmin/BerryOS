@@ -79,21 +79,22 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8）
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b/c）
 
 ```sh
+just image-product x86-desktop
+just verify-product-image x86-desktop
 python3 -B tools/smoke-x86-desktop.py --self-test
 python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 ```
 
-`smoke-x86-desktop.py` 读取 `products/x86-desktop` 产物，使用 OVMF/q35/TCG
-启动 GPT 盘，通过 QMP `screendump` 保存 PPM、串口提取 GUI/SEMTREE 行，并把
-`FRAME_SOURCE=gop` 与 `INPUT_SOURCE=ps2-window-console` 作为既有 x86 路径的
-事实戳。清单必须闭合登记 `guifbd`、`gui-inputd`、`gui-wmd`、`berry-launcher`；
-缺少 launcher、窗口、SEMTREE 或非空帧时回执为 `NOT_PROVEN`，不会将 host 自测
-或静态清单当作 GUI 运行期通过。QEMU、固件与像素证据均限仿真环境，VMware、
-VirtualBox、真机与运行期 VMO/帧通知完整链另行取证。
+`berry.x86-desktop.v2` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（仅
+`svcmgr` 的第七列为 IPC 桩）。`--verify` 按原盘、串口与 PPM 重算；指定其他盘时
+两次均传 `--image PATH`。OVMF/q35/TCG 下 `supervisor_rollback=PASS` 要求四件独立
+bootstrap、真实诊断与 EOF、逆序回收、撤权、P1 `UNREADY` 和回到 bsh 后的随机 PS/2
+回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
+`status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 
 ### x86 运行期原语（方向 12.9a）
 
@@ -112,10 +113,10 @@ VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop
 会在 OVMF/q35/TCG 启动时各执行一次。实靴串口应含恰两类证据行：
 `VMO ok create/map/read/write` 与 `IPC ok create/send/recv/wait`。
 
-本片的 `tools/smoke-x86-desktop.py` 回执即使有上述原语也仍可为
-`NOT_PROVEN`：svcmgr GUI 四件实际拉起、多子非阻塞 spawn/wait/reap、用户可写
-双缓冲/flip 通知、gui-inputd 事件注入、SEMTREE 与非空 QMP 截屏属于 12.9b/c，
-不能用静态 manifest、`GUI_SERVICES` inventory 或 host self-test 代替。
+12.9b/c：首窗 `svcmgr` 复用 IPC、P1、`gui_preload_allowed` 与 `StartTxn`，
+从 GOP 几何 VMO 读取字节 stride，异步启动四个原有 ELF，从各自输出通道收件。
+当前只授 stdout，三件停在 tier receipt，launcher 缺 WM 客户端；GUI 事件、
+可写帧/flip、`LAUNCH ok` 和 SEMTREE 均为 `NOT_PROVEN`，没有用清单或静态回显代替。
 
 ### SDK 组件版本单源一致性（方向 11）
 

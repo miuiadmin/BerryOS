@@ -49,8 +49,8 @@ arch/x86_64/src/bsh_start.rs::ENV_BUF	arch
 arch/x86_64/src/bsh_start.rs::FB_TABLES	page-table
 arch/x86_64/src/bsh_start.rs::FB_VMO	boot
 arch/x86_64/src/bsh_start.rs::IPC_CHANNELS	ipc
-arch/x86_64/src/bsh_start.rs::IPC_VMO_BYTES	ipc
 arch/x86_64/src/bsh_start.rs::IPC_VMOS	ipc
+arch/x86_64/src/bsh_start.rs::IPC_VMO_BYTES	ipc
 arch/x86_64/src/bsh_start.rs::PARENT_R12	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R13	arch
 arch/x86_64/src/bsh_start.rs::PARENT_R14	arch
@@ -72,6 +72,7 @@ arch/x86_64/src/bsh_start.rs::bsh_pt	arch
 arch/x86_64/src/bsh_start.rs::child_pt	arch
 arch/x86_64/src/bsh_start.rs::sys_user_rsp	arch
 arch/x86_64/src/bsh_start.rs::sysret_main_rsp	arch
+arch/x86_64/src/bsh_supervisor.rs::BOOT_TASKS	arch
 arch/x86_64/src/bsh_uart.rs::RX_RING	arch
 arch/x86_64/src/efi_window.rs::CSI_BUF	arch
 arch/x86_64/src/efi_window.rs::HISTORY	arch

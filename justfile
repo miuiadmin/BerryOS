@@ -3764,15 +3764,15 @@ image-product product:
         i=$((i + 1))
       done
       if [ "$product" = x86-desktop ]; then
-        # Desktop uses the same x86 child-window/manifest path as the shell
-        # preview, but the five GUI children are real musl ELFs.  No new ABI
-        # number is introduced: they use the existing x86 guest stdio/exit
-        # stubs and the kernel's existing PS/2/GOP handoff.
-        gui_names="guifbd gui-inputd gui-wmd berry-launcher"
+        # Four unmodified GUI services + a fifth, distinct CPL3 init window.
+        # Only svcmgr has a pinned IPC entry and consumes the signed-layer P1.
+        gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr"
         i=0
         for name in $gui_names; do
+          bin="$name"
           case "$name" in
             gui-inputd) manifest_path=drivers/bins/gui-inputd/Cargo.toml ;;
+            svcmgr) manifest_path=user/bins/svcmgr/x86/Cargo.toml; bin=berry-svcmgr-x86 ;;
             *) manifest_path="user/bins/$name/Cargo.toml" ;;
           esac
           gui_td="$td/gui-$name"
@@ -3787,16 +3787,17 @@ image-product product:
           done
           touch "${manifest_path%/Cargo.toml}/src/main.rs"
           RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
-              cargo build --bin "$name" --release --locked --manifest-path "$manifest_path" \
+              cargo build --bin "$bin" --release --locked --manifest-path "$manifest_path" \
               --target "$t" --features berry-libc/x86-guest-stdio
-          test -f "$gui_td/$t/release/$name" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
+          test -f "$gui_td/$t/release/$bin" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
           i=$((i + 1))
         done
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
             "guifbd=$td/gui-guifbd/$t/release/guifbd:$td/gui-guifbd/guifbd.map" \
             "gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd:$td/gui-gui-inputd/gui-inputd.map" \
             "gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd:$td/gui-gui-wmd/gui-wmd.map" \
-            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map"
+            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map" \
+            "svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86:$td/gui-svcmgr/svcmgr.map"
       else
         # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
@@ -3827,13 +3828,16 @@ image-product product:
       # additive rather than replacing the rootfs assembled above.
       # Existing x86-headless recipe anchor: "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
       if [ "$product" = x86-desktop ]; then
-        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+        python3 tools/mkcpio.py "$plan_dir/base.cpio" "bin/bsh=$bsh_elf" \
+             "bin/svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86" \
              "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
              "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
              "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
              "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
              "etc/motd=$motd" "etc/profile.bsh=$profile"
+        python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
+            "$plan_dir/emit" "$plan_dir/base.cpio" "$plan_dir/rootfs.cpio"
       elif [ -n "$dev_loop_entry" ]; then
         python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \

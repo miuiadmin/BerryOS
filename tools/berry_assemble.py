@@ -1728,6 +1728,11 @@ def do_product(product_id: str, out_dir: str, repo_root: str = ".",
     plan_path = out / "resolved-plan.json"
     plan_path.write_text(resolved_plan_json(prod, tier, board, release),
                          encoding="utf-8")
+    # Fixed-window x86 has its own rootfs; --emit's ARM manifest walk cannot
+    # validate that tree. Emit the same stamps from the resolved product here,
+    # then --inject-product checks their bytes against this plan before packing.
+    if prod.arch == "x86_64" and prod.form == "desktop":
+        _emit_product_files(prod, out / "emit")
     locked = f" sha256={release['sha256'][:12]}" if release["sha256"] else ""
     print(f"resolved-plan: {plan_path}"
           f"（product={prod.name} form={prod.form} tier={tier.tier}"
@@ -2189,6 +2194,15 @@ def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
         raise Reject(f"product cpio injection failed: {exc}") from exc
 
 
+def _emit_product_files(prod: Product, out_dir: Path) -> None:
+    for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
+                                   prod.services, prod.capabilities,
+                                   prod.desktop_layer_install).items():
+        target = out_dir / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
 def do_emit(path: str, out_dir: str, pr: int,
             base_manifest: str, user_dir: str) -> None:
     """--emit 最小产件面（G5 产品链最后一毫米——42 号 risks「产品链接线
@@ -2208,12 +2222,7 @@ def do_emit(path: str, out_dir: str, pr: int,
     for line in build_plan(prod, items, n_base, pr, level, user_disp):
         print(line)
     if prod.form and prod.arch == "aarch64":
-        for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
-                                       prod.services, prod.capabilities,
-                                       prod.desktop_layer_install).items():
-            target = Path(out_dir) / key
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+        _emit_product_files(prod, Path(out_dir))
     if not prod.params:
         print("berry-assemble: emit 空 params 零产件（缺省零扰动——"
               "不产 etc/boot-params.toml，内核侧静默缺省态）")

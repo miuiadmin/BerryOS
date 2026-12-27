@@ -92,6 +92,16 @@ pub const IPC_CHANNEL_RECV: u32 = 7;
 #[allow(dead_code)]
 pub const IPC_WAIT_ONE: u32 = 8;
 
+// Experimental, inside IPC only (no additional syscall stub). The init window
+// can start a pinned argv blob with one borrowed output channel: op = the
+// existing PROCESS_SPAWN word, buf/n = argv/len, aux = output, out = process.
+// WAIT_ONE polls either the channel or the process. These two process operations
+// mirror the public v1 numbers; HANDLE_CLOSE releases the reaped process/channel.
+#[allow(dead_code)]
+pub const PROCESS_GET_EXIT_CODE: u32 = TAG | 0x3A;
+#[allow(dead_code)]
+pub const PROCESS_TERMINATE: u32 = TAG | 0x3B;
+
 /// Single-pointer x86 IPC request. `n` is the operation-specific handle or
 /// size, `buf` is the caller buffer/VA, `aux` is an offset/rights/length, and
 /// `out` is either a caller output pointer or a result value. The kernel

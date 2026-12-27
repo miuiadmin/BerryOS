@@ -2291,6 +2291,16 @@ pub fn x86_guest_fb(test: bool) -> Result<X86FbInfo, i32> {
     if status == 0 { Ok(info) } else { Err(status) }
 }
 
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+pub use x86_wire::{HANDLE_CLOSE as IPC_CLOSE, PROCESS_GET_EXIT_CODE as IPC_EXIT_CODE,
+    PROCESS_SPAWN as IPC_SPAWN, PROCESS_TERMINATE as IPC_TERMINATE};
+
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+const _: () = {
+    assert!(IPC_EXIT_CODE == x86_wire::TAG | nr::PROCESS_GET_EXIT_CODE as u32);
+    assert!(IPC_TERMINATE == x86_wire::TAG | nr::PROCESS_TERMINATE as u32);
+};
+
 // —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试
 //    只用 core）。跑法 `cargo test --manifest-path user/berry-sys/Cargo.toml
 //    --target <宿主三元组>`——须显式 host target（仓内 `.cargo/config.toml`

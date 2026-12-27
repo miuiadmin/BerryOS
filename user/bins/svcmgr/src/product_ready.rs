@@ -204,4 +204,28 @@ mod tests {
         let bare = Observed { devmgr: false, ..obs };
         assert!(run(b"server-headless", 0x406d, 2, bare).contains("target=devmgr "));
     }
+
+    #[test]
+    fn desktop_preload_needs_bound_required_probes_not_optional_or_inventory() {
+        let mut body = *b"P1\0\0\xff\xff\x01bp";
+        for missing in [0, 4, 7, 8, 9, 11, 12, 14] {
+            body[2..4].copy_from_slice(&(u16::MAX ^ (1 << missing)).to_le_bytes());
+            let mut hash = berry_crypto::sha256::Sha256::new();
+            hash.update(b"desktop\n");
+            hash.update(&body);
+            let mut data = [hash.finalize().as_slice(), &body].concat();
+            assert_eq!(desktop_required(b"desktop", &data), missing == 0);
+            assert!(!desktop_required(b"server-headless", &data));
+            data[0] ^= 1;
+            assert!(!desktop_required(b"desktop", &data));
+        }
+    }
+}
+
+/// The x86 init image has only the fixed-window desktop backend. Require the
+/// bound P1 probes (including appd: a shell slot alone is not berry-launcher).
+#[cfg(any(test, all(target_arch = "x86_64", target_env = "musl")))]
+pub fn desktop_required(form: &[u8], bytes: &[u8]) -> bool {
+    const MASK: u16 = (1 << 4) | (7 << 7) | (3 << 11) | (1 << 14);
+    form == b"desktop" && contract(form, bytes).is_some_and(|(required, _, _, _)| required & MASK == MASK)
 }
