@@ -81,6 +81,10 @@ fn scan(elf: &[u8]) -> Option<BTreeSet<&str>> {
         if u64_le(h, 56) != SYM as u64 || syms.len() % SYM != 0 || syms.get(..SYM)? != [0; SYM] {
             return None;
         }
+        // Presence of a validated SHT_SYMTAB is sufficient even when all
+        // entries are null/undefined; the inline ownership scanner handles
+        // missing STT_FUNC ranges fail-closed for SDK payloads.
+        found_symtab |= kind == SHT_SYMTAB;
         let link = u32_le(h, 40) as usize;
         let strhdr = headers.chunks_exact(SHDR).nth(link)?;
         if u32_le(strhdr, 4) != SHT_STRTAB {
@@ -99,7 +103,6 @@ fn scan(elf: &[u8]) -> Option<BTreeSet<&str>> {
             if *tail.first()? == 0 {
                 continue; // anonymous section/file symbols are not imports
             }
-            found_symtab |= kind == SHT_SYMTAB;
             if shndx == SHN_UNDEF {
                 let end = tail.iter().position(|&b| b == 0)?;
                 budget = budget.checked_sub(end)?;
