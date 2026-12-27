@@ -943,6 +943,8 @@ test-host: check-contributor-links
     python3 -B tools/smoke-bui-reload.py --self-test
     # 方向 6.4：x86 dev-loop ARQ/AAK/FAT16 mutation matrix。
     python3 -B tools/test-dev-loop.py --self-test
+    # 方向 6.6：native RustStaticElf controlled warm-restart/rootfs-reemit matrix。
+    python3 -B tools/smoke-dev-loop-service.py --self-test
     python3 -B tools/test-test-plan.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}

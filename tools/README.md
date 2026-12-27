@@ -1,5 +1,22 @@
 # BerryOS 工具说明
 
+### Native service dev-loop（方向 6.6）
+
+`berry dev-loop --service <child-ELF> --arch aarch64` 是宿主驱动的原生服务
+开发内环：每代把新 `RustStaticElf` 作为 rootfs 工件重发，再经 console 发出
+6.3 的受控温重启请求；服务进程从不原地换码。健康回执必须同时有恢复 ACK、
+独立探针和新行为断言，结构化回执固定为
+`berry.dev-loop-e2e.v1`、`layer=native-service`、`transport=rootfs-reemit`。
+坏 ELF 在宿主准入与客机 `svcmgr` 两侧均响亮拒绝，旧服务保持运行。
+
+```sh
+python3 -B tools/smoke-dev-loop-service.py --self-test
+python3 -B tools/smoke-dev-loop-service.py --output out/logs/dev-loop-service
+```
+
+本片只在非生产哨兵镜像中验证 6.3 的 `warm-count` 静态服务；真实设备与任意
+第三方服务仍记 `NOT_PROVEN`。
+
 ### svcmgr release 镜像预算（固定 pager 钉位）
 
 ```sh
