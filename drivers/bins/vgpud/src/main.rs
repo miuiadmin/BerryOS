@@ -219,14 +219,14 @@ fn negotiate(regs: *mut u32) {
     wr(regs, vio::mmio::STATUS, vio::ST_ACKNOWLEDGE | vio::ST_DRIVER);
     wr(regs, vio::mmio::DEV_FEAT_SEL, 1);
     let f1 = rd(regs, vio::mmio::DEV_FEAT);
-    if f1 & vio::FEAT_VERSION_1 == 0 {
+    let Some([low, high]) = vio::gpu::scanout_features(0, f1) else {
         println!("vgpu: VERSION_1 absent f1={:#x}", f1);
         trap();
-    }
+    };
     wr(regs, vio::mmio::DRV_FEAT_SEL, 0);
-    wr(regs, vio::mmio::DRV_FEAT, 0);
+    wr(regs, vio::mmio::DRV_FEAT, low);
     wr(regs, vio::mmio::DRV_FEAT_SEL, 1);
-    wr(regs, vio::mmio::DRV_FEAT, vio::FEAT_VERSION_1);
+    wr(regs, vio::mmio::DRV_FEAT, high);
     wr(
         regs,
         vio::mmio::STATUS,

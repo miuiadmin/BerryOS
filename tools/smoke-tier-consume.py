@@ -120,8 +120,8 @@ def replace_archive_entry(blob: bytes, name: bytes, replacement: Path, upsert: b
     return build_archive_with_modes(out)
 
 
-def build_panelarb_gfxdemo(work: Path) -> Path:
-    """Build only the disposable 60-second gfxdemo workload binary."""
+def build_gfxdemo(work: Path, feature: str) -> Path:
+    """Build a disposable gfxdemo client without changing the shipped ELF."""
     target = "aarch64-unknown-linux-musl"
     flags = [
         "-C", f"linker={ROOT / 'tools' / 'berry-ld'}",
@@ -130,21 +130,21 @@ def build_panelarb_gfxdemo(work: Path) -> Path:
     ]
     env = dict(
         os.environ,
-        CARGO_TARGET_DIR=str(work / "target"),
+        CARGO_TARGET_DIR=str(work / "cargo-target"),
         CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
     )
     subprocess.run(
         [
             "cargo", "build", "--locked", "--release", "--target", target,
-            "--features", "panelarb-soak",
+            "--features", feature,
             "--manifest-path", str(ROOT / "user/bins/gfxdemo/Cargo.toml"),
         ],
         cwd=ROOT,
         env=env,
         check=True,
     )
-    binary = work / "target" / target / "release" / "gfxdemo"
-    require(binary.is_file(), f"missing panelarb workload binary: {binary}")
+    binary = work / "cargo-target" / target / "release" / "gfxdemo"
+    require(binary.is_file(), f"missing {feature} workload binary: {binary}")
     return binary
 
 
@@ -191,7 +191,9 @@ def host_self_test() -> int:
         source = (ROOT / rel).read_text(encoding="utf-8")
         check(f"{rel} reads projection", "read_tier_projection" in source)
         check(f"{rel} emits extended eco line", "eco: tier policy applied" in source and "freeze_bg_strict" in source)
-        check(f"{rel} parks on S0", "if !tier.gui_enabled()" in source and "no-screen tier; park" in source)
+        gate = "if !tier.gui_enabled()" if "gui-inputd" in rel else "let Some((gfx, tier)) = tier.for_gfx() else"
+        check(f"{rel} parks on S0", gate in source and "no-screen tier; park" in source
+              and "if !self.gui_enabled()" in policy)
         check(f"{rel} has no raw caps reader", "berry_caps_read" not in source)
     guifbd = (ROOT / "user/bins/guifbd/src/guest.rs").read_text(encoding="utf-8")
     wmd = (ROOT / "user/bins/gui-wmd/src/main.rs").read_text(encoding="utf-8")
@@ -299,7 +301,8 @@ def parse_serial(path: Path, *, expect_gui: bool, expected: tuple[int, ...] | No
     return parse_evidence(serial_text(path), expect_gui=expect_gui, expected=expected)
 
 
-def boot(args, rootfs: Path, log: Path, *, desktop: bool, markers: tuple[str, ...]) -> str:
+def boot(args, rootfs: Path, log: Path, *, desktop: bool, markers: tuple[str, ...],
+         qemu_args: tuple[str, ...] = ()) -> str:
     require(shutil.which(args.qemu) is not None, f"NOT_RUN: missing QEMU: {args.qemu}")
     for path in (args.kernel, args.code, rootfs):
         require(path.is_file(), f"NOT_RUN: missing artifact: {path}")
@@ -309,6 +312,7 @@ def boot(args, rootfs: Path, log: Path, *, desktop: bool, markers: tuple[str, ..
         write_store(variables, 64, True)
         command = FORM["_qemu_command"](image, desktop=desktop, qemu=args.qemu,
                                          aavmf_code=args.code, vars_fd=variables)
+        command.extend(qemu_args)
         with subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
                               stderr=subprocess.STDOUT) as vm:
             deadline = time.monotonic() + args.timeout
@@ -345,10 +349,10 @@ def build_pressure_probe(work: Path) -> Path:
     shutil.copyfile(TOOLS / "fixtures/berry-tier-pressure.rs", work / "src/main.rs")
     flags = ["-C", f'linker={TOOLS / "berry-ld"}', "-C", "linker-flavor=ld.lld",
              "-C", "link-arg=-zmax-page-size=4096"]
-    env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo-target"), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
     subprocess.run(["cargo", "build", "--release", "--offline", "--target", target],
                    cwd=work, env=env, check=True)
-    return work / "target" / target / "release/tier-pressure"
+    return work / "cargo-target" / target / "release/tier-pressure"
 
 
 def diagnostics(args, headless: Path, desktop: Path, baseline: int) -> dict:
@@ -446,7 +450,7 @@ def main() -> int:
         if desktop and args.panelarb_workload and (log is None or args.diagnostics):
             require(soak_tmp is not None, "PANELARB workload temp directory missing")
             if soak_binary is None:
-                soak_binary = build_panelarb_gfxdemo(Path(soak_tmp.name))
+                soak_binary = build_gfxdemo(Path(soak_tmp.name), "panelarb-soak")
             soaked = Path(soak_tmp.name) / "desktop-panelarb.cpio"
             soaked.write_bytes(
                 replace_archive_entry(archives[leg].read_bytes(), b"bin/gfxdemo", soak_binary, upsert=True)

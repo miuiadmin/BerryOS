@@ -607,10 +607,10 @@ fn main() {
         tier.freeze_bg_strict as u8,
         tier.sched_deep_idle as u8
     );
-    if !tier.gui_enabled() {
+    let Some((gfx, tier)) = tier.for_gfx() else {
         eprintln!("gui-wmd: no-screen tier; park");
         berry_libc::park();
-    }
+    };
 
     // —— 启动序①：收割四端（extras 4 枚恰 8/8——Q12 冻结面）。0 值 =
     // 协议破缺（EFI 链 svcmgr arm Ok 恒随行）：eprintln + park 兜底。
@@ -653,6 +653,10 @@ fn main() {
     // WAIT(0) 恒立即答；epoch = 启动单调钟派生 u8——无持久化下唯一跨
     // 启动区分源）。
     let mut table = WmTable::new(info.display_w as u16, info.display_h as u16, now_ns());
+    table.set_gfx_backend(gfx);
+    println!("eco: gfx consumer=gui-wmd gen={} gpu_kind={} G={} E={} anim_ms={}",
+        tier.receipt.gen, gfx.gpu_kind(), gfx.gpu_tier() as u8,
+        tier.effects.tier as u8, tier.effects.transition_duration_ms);
     // 控制通道登记（GUI 根修第二轮）：带角色挂接与会话寻址只许从 wm_srv
     // （svcmgr 的 dup 源）到达。
     table.set_control_channel(wm_srv);

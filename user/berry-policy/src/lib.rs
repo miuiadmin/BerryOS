@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use berry_sys::{berry_tier_receipt, Handle, TierReceipt};
+pub use berry_tierface::GfxBackend;
 use berry_tierface::{
     spring_allowed, AnimStyle, BlurMode, EffectsPolicy, EffectsTier, GpuTier,
     EFFECTS_FLAG_NO_BLUR,
@@ -49,6 +50,22 @@ impl TierProjection {
             && self.receipt.screen_tier <= 4
             && self.receipt.gpu_tier >= 1
             && self.receipt.gpu_tier <= 4
+    }
+
+    /// Both current scanouts use CPU pixels. Intersect the receipt with the
+    /// installed renderer without changing the kernel snapshot or its caps.
+    pub const fn for_gfx(mut self) -> Option<(GfxBackend, Self)> {
+        if !self.gui_enabled() {
+            return None;
+        }
+        let backend = GfxBackend::Raster2d;
+        if self.receipt.gpu_tier > backend.gpu_tier() as u8 {
+            self.effects = effects_from_receipt(&TierReceipt {
+                gpu_tier: backend.gpu_tier() as u8,
+                ..self.receipt
+            });
+        }
+        Some((backend, self))
     }
 }
 
@@ -259,6 +276,25 @@ mod tests {
         let p = effects_from_receipt(&receipt(4, 1, 4));
         assert_eq!(p.tier, EffectsTier::E2SimpleFadeSlide);
         assert!(!p.spring_physics);
+    }
+
+    #[test]
+    fn gfx_requires_display_and_intersects_the_provider_with_pressure() {
+        for (s, g) in [(0, 1), (4, 0), (5, 1), (4, 5)] {
+            assert!(TierProjection::from_receipt(receipt(s, g, 2)).for_gfx().is_none());
+        }
+        for gpu in 1..=4 {
+            for effects in 0..=4 {
+                let r = receipt(4, gpu, effects);
+                let (backend, p) = TierProjection::from_receipt(r).for_gfx().unwrap();
+                assert_eq!(p.receipt, r);
+                assert_eq!(backend.gpu_tier(), GpuTier::G1SwRaster);
+                assert!(!backend.supports_3d());
+                assert_eq!(p.effects.tier as u8, effects.min(2));
+                assert_eq!(p.effects.transition_duration_ms, if effects < 2 { 0 } else { 150 });
+                assert!(!p.effects.spring_physics && p.effects.glass_passes == 0);
+            }
+        }
     }
 
     #[test]

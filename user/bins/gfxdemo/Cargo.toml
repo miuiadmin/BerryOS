@@ -29,6 +29,7 @@ berry-ui = { path = "../../berry-ui" }
 [features]
 frame-probe = [] # dedicated workload, distinct from the k6p latency test
 panelarb-soak = [] # 60s periodic submit leg for TierReceipt PANELARB cadence
+gfx-honesty = [] # disposable EFI client: required features and clamped boost
 
 [profile.release]
 opt-level = "z"

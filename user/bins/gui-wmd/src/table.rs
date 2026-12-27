@@ -251,6 +251,8 @@ pub struct WmTable {
     insets: gp::WmInsets,
     /// 界面样式（主题档、显示密度、字号比例、圆角系数；[`gp::OP_WM_STYLE`] 设置，全体图形进程共用）。
     style: gp::WmStyle,
+    /// Only a provider selected from a live TierReceipt may admit features.
+    gfx: Option<berry_policy::GfxBackend>,
 }
 
 impl WmTable {
@@ -301,7 +303,12 @@ impl WmTable {
             insets: gp::WM_INSETS_ZERO,
             // 缺省样式：亮色、比例都是 1000、密度随显示尺寸（启动器起机时把设置文件里的值推进来）。
             style: gp::WmStyle::at_density(gp::display_spec(u32::from(disp_w), u32::from(disp_h)).density),
+            gfx: None,
         }
+    }
+
+    pub fn set_gfx_backend(&mut self, backend: berry_policy::GfxBackend) {
+        self.gfx = Some(backend);
     }
 
     /// 当前界面样式。
@@ -1633,10 +1640,10 @@ impl WmTable {
     }
 
     /// wm 域分发（wm_srv 面 + K1 I1 起 apps 通道同分派——应答参数化回
-    /// `ch`）：0x60..=0x70 十七枚中十五枚入本表（原九 op + DETACH 0x6A +
+    /// `ch`）：0x60..=0x72 十九枚中十七枚入本表（原九 op + DETACH 0x6A +
     /// SESSION 0x6C + SNAPSHOT 0x6D + INSETS 0x6E + BAR_STYLE 0x6F +
-    /// SCROLL_TOP 0x70；ATTACH 0x69 与带角色的 ATTACH_ROLE 0x6B 不入——on_wm
-    /// 分发层随行恰 1 执法开口在零随行门之前）；0x71..=0x7F 未定形 1B
+    /// SCROLL_TOP 0x70 + STYLE 0x71 + GFX_FEATURE 0x72；ATTACH 0x69 与带角色的 ATTACH_ROLE 0x6B 不入——on_wm
+    /// 分发层随行恰 1 执法开口在零随行门之前）；0x73..=0x7F 未定形 1B
     /// ST_BAD；wm 域 op **零随行 handle**——非空即拒面 close（0x69/0x6B 的
     /// 恰 1 随行是唯一豁免，且豁免在 on_wm 层）。
     pub fn handle_wm<P: Port>(&mut self, p: &mut P, ch: Handle, msg: &[u8], hs: &[Handle]) {
@@ -1716,6 +1723,17 @@ impl WmTable {
                 Some(Some(style)) => self.set_style(p, ch, style),
                 None => Self::st_rep(p, ch, gp::ST_BAD),
             },
+            Some(&gp::OP_WM_GFX_FEATURE) => {
+                // Never try a hardware probe or silently substitute a software
+                // context for a required feature. No surface/handle is created.
+                let status = match (gp::parse_wm_gfx_feature_req(msg), self.gfx) {
+                    (None, _) => gp::ST_BAD,
+                    (Some(gp::WmGfxFeature::Raster2d), Some(_)) => gp::ST_OK,
+                    (Some(gp::WmGfxFeature::Context3d), Some(gfx)) if gfx.supports_3d() => gp::ST_OK,
+                    _ => gp::ST_UNSUPPORTED,
+                };
+                Self::st_rep(p, ch, status);
+            }
             _ => Self::st_rep(p, ch, gp::ST_BAD),
         }
     }
