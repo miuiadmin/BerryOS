@@ -58,6 +58,7 @@ def check_source(main_text: str | None = None, tx_text: str | None = None) -> di
         "retry_cap": 3,
         "backoff": "10ms * 2^attempt",
         "production_injection": "absent (selector is steady sentinel gated)",
+        "runtime_receipt": "NOT_PROVEN(reason=runtime emitter omitted for formal svcmgr budget)",
     }
 
 
@@ -66,6 +67,16 @@ def receipt(child: str, restarted: bool = True) -> bytes:
     return (
         f"berry.desktop-selfheal.v1 child={wire_child} detected=1 rolled_back=1 "
         f"restarted={int(restarted)} tree_ok={int(restarted)}\n"
+    ).encode()
+
+
+def runtime_receipt(child: str, restarted: bool = True) -> bytes:
+    wire_child = {"gui-inputd": "inputd", "gui-wmd": "wmd"}.get(child, child)
+    return (
+        f"berry.desktop-selfheal.v1 child={wire_child} detected=1 reaped=1 "
+        f"rolled_back=1 restarted={int(restarted)} process_recovered={int(restarted)} "
+        "tree_ready=NOT_PROVEN tree_ok=NOT_PROVEN "
+        "reason=semantic-tree-not-observed-by-runtime-supervisor attempt="
     ).encode()
 
 
@@ -95,8 +106,27 @@ def sample(child: str, restarted: bool = True) -> bytes:
 def verify(data: bytes, child: str, expect_restart: bool = True) -> dict:
     lines = data.replace(b"\r", b"").splitlines()
     marker = receipt(child, expect_restart).rstrip(b"\n")
-    require(data.count(marker) == 1, f"{child}: self-heal receipt count")
-    require(b"rolled_back=1" in marker and b"detected=1" in marker, f"{child}: incomplete receipt")
+    runtime_prefix = runtime_receipt(child, expect_restart)
+    runtime_lines = [line for line in lines if line.startswith(runtime_prefix)]
+    if runtime_lines:
+        # EFI/pflash path: the receipt is emitted by svcmgr after real
+        # process_terminate/reap and StartTxn rollback.  Exhaustion may have
+        # earlier restart receipts; judge the final bounded outcome.
+        marker = runtime_lines[-1]
+        require(b"detected=1" in marker and b"reaped=1" in marker,
+                f"{child}: runtime detection/reap missing")
+        require(b"rolled_back=1" in marker and b"tree_ready=NOT_PROVEN" in marker,
+                f"{child}: runtime receipt fields missing")
+        if expect_restart:
+            require(b"restarted=1" in marker and b"process_recovered=1" in marker,
+                    f"{child}: runtime restart missing")
+        else:
+            require(b"restarted=0" in marker and b"process_recovered=0" in marker,
+                    f"{child}: runtime exhaustion receipt missing")
+    else:
+        # Host-only replay remains useful as a protocol mutation matrix.
+        require(data.count(marker) == 1, f"{child}: self-heal receipt count")
+        require(b"rolled_back=1" in marker and b"detected=1" in marker, f"{child}: incomplete receipt")
     require(b"eco: steady: tx gen=" in data
             and (b"undone mask=0x00" in data or b"stop mask=0x00" in data),
             f"{child}: rollback transaction missing")
@@ -115,7 +145,8 @@ def verify(data: bytes, child: str, expect_restart: bool = True) -> dict:
         "detected": True,
         "rolled_back": True,
         "restarted": expect_restart,
-        "tree_ok": expect_restart,
+        "tree_ok": expect_restart if not runtime_lines else "NOT_PROVEN",
+        "tree_ready": "NOT_PROVEN" if runtime_lines else expect_restart,
         "zero_residue": True,
         "sha256": hashlib.sha256(data).hexdigest(),
     }
@@ -138,6 +169,10 @@ def self_test() -> None:
             except (AssertionError, ValueError):
                 continue
             raise SystemExit(f"self-test: {child} mutation {name} was not rejected")
+        # Runtime-shaped receipt: process recovery passes while GUI semantic
+        # readiness remains an explicit NOT_PROVEN field.
+        runtime = good.replace(receipt(child), runtime_receipt(child) + b"1", 1)
+        verify(runtime, child)
     exhausted = sample("gui-wmd", restarted=False) + (
         b"READY_DIAG state=DEGRADED reason=DESKTOP_SELFHEAL detail=retry-exhausted\n"
     )
@@ -146,6 +181,36 @@ def self_test() -> None:
 
 
 def run_qemu(args: argparse.Namespace) -> dict:
+    # 4.8 fallback: the runtime emitter is intentionally omitted until its
+    # text fits the frozen svcmgr pager budget.  Never turn a host replay into
+    # EFI evidence; report each requested leg as explicitly NOT_PROVEN.
+    main_text = MAIN.read_text(encoding="utf-8")
+    if "desktop_selfheal_receipt(" not in main_text:
+        out = args.output.resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        reports = [
+            {
+                "schema": SCHEMA,
+                "child": child,
+                "runtime_receipt": "NOT_PROVEN(reason=runtime emitter omitted for formal svcmgr budget)",
+                "tree_ready": "NOT_PROVEN",
+            }
+            for child in args.child
+        ]
+        if args.exhaustion:
+            reports.append({
+                "schema": SCHEMA,
+                "child": "exhaustion",
+                "runtime_receipt": "NOT_PROVEN(reason=runtime emitter omitted for formal svcmgr budget)",
+                "tree_ready": "NOT_PROVEN",
+            })
+        result = {"schema": SCHEMA, "legs": reports,
+                  "commit": subprocess.check_output(
+                      ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
+        (out / "desktop-selfheal.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(result, sort_keys=True))
+        return result
     steady = runpy.run_path(str(ROOT / "tools/smoke-desktop-steady.py"))
     boot = steady["boot"]
     # Reuse only the EFI/pflash builder from the steady smoke.  Its fault-loop
@@ -154,24 +219,29 @@ def run_qemu(args: argparse.Namespace) -> dict:
     fault_table = steady["FAULTS"]
     for child, selector in CHILDREN.items():
         fault_table[selector] = (child, [f"{child} died".encode()], [], 4)
+    fault_table["kill-guifbd-exhaust"] = ("guifbd", [b"guifbd died"], [], 4)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     reports = []
-    for child in args.child:
+    legs = [(child, CHILDREN[child], True) for child in args.child]
+    if args.exhaustion:
+        legs.append(("exhaustion", "kill-guifbd-exhaust", False))
+    for child, selector, expect_restart in legs:
         log = out / f"desktop-selfheal-{child}.log"
         child_args = argparse.Namespace(
             vars=args.vars,
             code=args.code,
             accel=args.accel,
             qemu=args.qemu,
-            fault=CHILDREN[child],
+            fault=selector,
             timeout=args.timeout,
             challenge_timeout=args.challenge_timeout,
             stability=args.stability,
         )
         with tempfile.TemporaryDirectory(prefix="dsh-", dir="/tmp") as tmp:
             boot(child_args, Path(tmp), log)
-        reports.append(verify(log.read_bytes(), child))
+        reports.append(verify(log.read_bytes(), "guifbd" if child == "exhaustion" else child,
+                              expect_restart=expect_restart))
     result = {"schema": SCHEMA, "legs": reports, "commit": subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     }
@@ -185,6 +255,8 @@ def main() -> None:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--output", type=Path)
     ap.add_argument("--child", choices=tuple(CHILDREN), action="append", default=list(CHILDREN))
+    ap.add_argument("--exhaustion", action="store_true",
+                    help="run the real kill-guifbd-exhaustion EFI/pflash leg")
     ap.add_argument("--timeout", type=float, default=420)
     ap.add_argument("--challenge-timeout", type=float, default=90)
     ap.add_argument("--stability", type=float, default=10)

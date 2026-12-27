@@ -79,7 +79,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b/c）
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b–d）
 
 ```sh
 just image-product x86-desktop
@@ -89,11 +89,13 @@ python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 ```
 
-`berry.x86-desktop.v2` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（仅
-`svcmgr` 的第七列为 IPC 桩）。`--verify` 按原盘、串口与 PPM 重算；指定其他盘时
-两次均传 `--image PATH`。OVMF/q35/TCG 下 `supervisor_rollback=PASS` 要求四件独立
-bootstrap、真实诊断与 EOF、逆序回收、撤权、P1 `UNREADY` 和回到 bsh 后的随机 PS/2
-回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
+`berry.x86-desktop.v3` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面五窗
+第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
+PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
+要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
+窗口表订阅和 60 Hz 软面板。`supervisor_rollback=PASS` 还要求输入和帧失败证据、
+两路关闭、四件逆序回收含 WM DETACH、撤权、P1 `UNREADY`、bsh VMO/channel 与 PS/2
+随机回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 
 ### x86 运行期原语（方向 12.9a）
@@ -115,8 +117,11 @@ VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop
 
 12.9b/c：首窗 `svcmgr` 复用 IPC、P1、`gui_preload_allowed` 与 `StartTxn`，
 从 GOP 几何 VMO 读取字节 stride，异步启动四个原有 ELF，从各自输出通道收件。
-当前只授 stdout，三件停在 tier receipt，launcher 缺 WM 客户端；GUI 事件、
-可写帧/flip、`LAUNCH ok` 和 SEMTREE 均为 `NOT_PROVEN`，没有用清单或静态回显代替。
+12.9d：`x86-guest-gui` 经同一 IPC 桩提供只读 `0x83` op=10，原 `0x52/0x53`
+承载逐窗授权的双向通道。`guifbd` 私有 GOP 映射不改变 bsh 只读别名。当前
+`launcher: vmo create`：1280×800 帧需 4,096,000 B，12.9a 单页仅 4,096 B，缺帧
+VMAR；`gui-inputd` 未获 virtio-mmio 窗，PS/2 仍归控制台。`LAUNCH ok`、flip、
+GUI 输入和 SEMTREE 均 `NOT_PROVEN`，生产盘不注入 GUI8 哨兵。
 
 ### SDK 组件版本单源一致性（方向 11）
 
@@ -236,6 +241,20 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 `watch_cpio_package.py` 复用实际 CPIO catalog，对 Watch 包体做精确 name/type 合同：`bin/devmgr`、`bin/fsmgr`、`bin/vblk`、`bin/berry-verify`、`bin/berry-power`、`bin/berry-thermal`、`bin/bsh`、`bin/berryctl`、`bin/ps`、`bin/uubox` 必须是 regular 文件；`bin/berry-launcher`、三份 Noto fallback、任何 `app/*.bap` 及其前缀伪造名必须缺席；非核心命令 alias symlink 不能满足核心锚。回执 schema=`berry.watch-cpio.v1`，`scope=package-static`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`。本门只证明实际包体成员名/类型，不证明 GUI ready、独立图形表壳、功耗或真机行为。
 
 `smoke-forms.py` 在真实 `rootfs-watch.cpio` catalog 读取后调用同一函数；无镜像 self-test 保持 `packaged=NOT_RUN`。`bsh` 仍是 CLI 入口，GUI/POWER 证据继续由独立分层门负责。
+
+### 参考产品 READY 启动快照（方向 1.6）
+
+```sh
+export CARGO_TARGET_DIR=cargo-target
+python3 -B tools/smoke-form-ready-matrix.py --self-test
+python3 -B tools/smoke-form-ready-matrix.py --forms phone tablet r11s-phone --output out/logs/form-ready-matrix --write-doc
+just verify-product-image qemu-virt-phone
+just verify-product-image qemu-virt-tablet
+```
+
+`phone`/`tablet` 分别调用 `just image-product qemu-virt-phone` / `qemu-virt-tablet`，正选两份 rootfs、独立编译 `phone-shell` / `tablet-shell`。`r11s-phone` 只读 L1 计划，始终 `NOT_RUN`。可用 `AAVMF_CODE`、`AAVMF_VARS` 指定固件。两靴用 QEMU/TCG `-icount shift=0,sleep=off`，共享互斥网络夹具（本机 18080/18081），每次使用新 pflash 变量盘和数据盘；不并行启动其它占用该夹具的冒烟。
+
+`berry.form-ready-matrix.v1` 对拍唯一 `READY_DIAG`、`sysinfo` 身份与 `berryctl ready` 原样应答，并核对完整 vnet 自检、ABS 校准、窗口订阅、输入轮询、形态壳与 APP_LIST 数量、首帧 ACK。两条实靴缺上述证据或出现 `UNREADY` 时退出非零并保留回执；`--no-build`/`--no-boot` 只记录 `NOT_RUN`。当前触控拓扑未接外部键鼠，首个可选缺项为 `input:keyboard`。`--write-doc` 只写本次选中行；去掉 `--forms` 才跑全表。时间含 TCP/LSN 自检，启动时限、真机触摸和完整 GUI 验收均 `NOT_PROVEN`。
 
 ### Cross-form projection smoke（方向 5.4）
 
@@ -498,7 +517,34 @@ just image
 python3 -B tools/smoke-fixture-gen.py --output out/logs/fixture-gen
 ```
 
-smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 无 fs 授权、仅用内置种子，消费 `NOT_PROVEN`。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
+smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 的 `$appdata` 实读与跨域负例另跑 `smoke-app-private-data.py`（[10.7 记录](../docs/rounds/2026-12-27-fat-private-tree-boot.md)）。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
+
+### 节点动作矩阵（5.9）
+
+`berry semantic-action --request request.json --context context.json --frame frame.bin --json` 只规划一个节点动作，既不连接会话也不发坐标。以下为两份独立的宿主 JSON 示例，把摘要换成 `frame.bin`（LE u64 帧号 + 最多 40 条 P0）的 SHA-256。完整字段与拒绝条件见 [AI 工程面 §6.3](../docs/AI工程面设计-v1.0.md#63-节点动作矩阵59宿主合同)。
+
+```json
+{"schema":"berry.semantic-action.v1","seq":4,"frame_id":41,"node_id":17,"action":{"kind":"input","text":"搜索"}}
+```
+
+```json
+{"schema":"berry.semantic-action-context.v1","form":"desktop","screen_on":true,"production":false,"gui8":true,"node_id":17,"capability":"text-edit","frame_sha256":"<64 lowercase hex>"}
+```
+
+滑动时两边都选当前页节点，换 `action` 为 `{"kind":"swipe","direction":"left"}` 或 `right`，并提供该节点的 `swipe` 能力。缺授权、坏帧或载荷违规退 7，文件错误退 6；成功仅为 `planned`。下列第一组执行真实 CLI 变异矩阵和宿主 BerryUI 输入框/分页器测试；第二组沿用上节 5.5 的构建前提，三条客机命令**相互独立**。
+
+```sh
+export CARGO_TARGET_DIR=cargo-target
+python3 -B tools/test-semantic-actions.py --self-test
+cargo nextest run --locked --offline --manifest-path tools/berry/Cargo.toml --target "$(rustc --print host-tuple)" -E 'test(semantic_action::)'
+
+python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
+export AAVMF_VARS=/opt/homebrew/share/qemu/edk2-aarch64-vars.fd
+python3 -B tools/smoke-treeq-wire.py --text-edit --search-node 0 --output out/logs/treeq-search
+python3 -B tools/smoke-treeq-wire.py --adjust --output out/logs/treeq-adjust
+```
+
+GUI8 对照只验原始语义点击及取屏。后两条是**无 `GUI8.SMK`** 的签名诊断双靴，分别验证搜索输入格和调页的错签拒绝及正签 P0 回读。`SEMDISPATCH` 未接 TextEdit/Swipe，Adjust 和 RFB 手势都不替代 Swipe，故 GUI8 新动作 `NOT_PROVEN`。
 
 ### x86 dev-loop E2E（6.4）
 

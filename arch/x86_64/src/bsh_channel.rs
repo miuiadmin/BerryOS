@@ -192,8 +192,8 @@ impl Session {
         self.receive_named_with(h, args, payload, &[OUT as u32], base, stack)
     }
 
-    /// Same bootstrap receive with an explicit handle set (1 or 2 entries:
-    /// the pipe-enabled child gets [OUT, IN]).
+    /// Same bootstrap receive with an explicit processargs handle set. The
+    /// shell still supplies at most [OUT, IN]; init can supply all eight.
     pub fn receive_named_with(
         &self,
         h: u64,
@@ -203,7 +203,7 @@ impl Session {
         base: usize,
         stack: &mut [u8],
     ) -> i32 {
-        if handles.is_empty() || handles.len() > 2 {
+        if handles.is_empty() || handles.len() > 8 {
             return INVALID;
         }
         let raw = self.0.load(Relaxed);
@@ -223,10 +223,11 @@ impl Session {
         args: [usize; 4], payload: &[u8], handles: &[u32], base: usize, stack: &mut [u8],
     ) -> i32 {
         if payload.len() > 256 || handles.len() > 8 { return INVALID; }
+        // An empty handle array may be null (notably libc read on stdin).
         let fields = [
             (args[0], payload.len(), 1),
             (args[1], 8, 8),
-            (args[2], handles.len() * 4, 4),
+            (if handles.is_empty() { base } else { args[2] }, handles.len() * 4, 4),
             (args[3], 8, 8),
         ];
         let [bytes, nb, handles_at, nh] = match outputs(base, stack.len(), fields) {

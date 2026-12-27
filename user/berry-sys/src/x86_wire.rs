@@ -102,6 +102,21 @@ pub const PROCESS_GET_EXIT_CODE: u32 = TAG | 0x3A;
 #[allow(dead_code)]
 pub const PROCESS_TERMINATE: u32 = TAG | 0x3B;
 
+// Existing v1 numbers inside IPC, never new syscall entry points. The caller
+// pins these against abi_gen. Only POLICY_BIND's read-only op 10 is available.
+#[allow(dead_code)]
+pub const HANDLE_DUPLICATE: u32 = TAG | 0x02;
+#[allow(dead_code)]
+pub const OBJECT_WAIT_MANY: u32 = TAG | 0x05;
+#[allow(dead_code)]
+pub const CHANNEL_CREATE: u32 = TAG | 0x51;
+#[allow(dead_code)]
+pub const POLICY_BIND: u32 = TAG | 0x83;
+#[allow(dead_code)]
+pub const TIER_RECEIPT: u64 = 10;
+#[allow(dead_code)]
+pub const TRANSFER: u64 = 1 << 5;
+
 /// Single-pointer x86 IPC request. `n` is the operation-specific handle or
 /// size, `buf` is the caller buffer/VA, `aux` is an offset/rights/length, and
 /// `out` is either a caller output pointer or a result value. The kernel

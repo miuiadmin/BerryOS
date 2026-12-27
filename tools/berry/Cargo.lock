@@ -194,6 +194,7 @@ dependencies = [
  "berry-dmface",
  "berry-fatfs",
  "berry-gfx",
+ "berry-guiproto",
  "berry-rspproto",
  "berry-svcctl",
  "berry-telface",

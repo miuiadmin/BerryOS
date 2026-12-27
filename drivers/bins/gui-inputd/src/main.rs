@@ -372,7 +372,11 @@ mod guest {
         // touch on this reference board. Keyboard/mouse alone cannot do so.
         if std::env::args().nth(1).as_deref() == Some("--boot-ack") {
             let h = berry_libc::io::stdin_h();
-            let ready = u8::from(cal.is_some() && pointer.is_some());
+            // Private boot ACK: calibrated absolute input, keyboard, relative
+            // pointer. Never count the same virtio-tablet as an external mouse.
+            let ready = u8::from(cal.is_some() && pointer.is_some())
+                | (u8::from(kb_ok.is_some()) << 1)
+                | (u8::from(cal.is_none() && pointer.is_some()) << 2);
             let _ = berry_channel_send(h, &ready, 1, core::ptr::null(), 0);
             let _ = berry_handle_close(h);
         }
@@ -392,14 +396,14 @@ mod guest {
     /// 按类分流——net/block 槽合法同席不算）。分类探测 = config `EV_BITS` 位图
     /// （`has_abs_xy` / `has_rel_xy`）：绝对轴在场 = 平板、相对轴在场 = 相对鼠标、
     /// 都不在 = 键盘（`classify_input_device` 单源）；认领计划归 `plan_inputs`
-    /// （指针源取首台平板，没有平板取首台相对鼠标；键盘至多 1）。
-    ///
-    /// 执法面（ADR #111：`n_tablet == 1` 硬门禁已解除）：**三类全缺席才优雅
-    /// 退出**；legacy 槽（非 modern v2）剔出认领——诊断行，不连坐其它设备；
-    /// 计划没选上的同类槽不认领（诊断行——设备留在那里，不复位、不建队）。
-    /// **None = 优雅退出**（诊断行 + park，§5.2-5）；坏 magic = 窗口破坏（系统
-    /// 级）→ trap loud（vnet 同口径）。
+    /// ADR #111：首台平板优先，其次相对鼠标；键盘至多 1。legacy 和未选槽不认领，
+    /// 三类全缺席才诊断 + park；已授窗口坏 magic → trap（§5.2-5）。
     fn find_input_devices() -> Option<InputPlan> {
+        // q35: never probe the unmapped ARM window or claim console input.
+        if cfg!(target_arch = "x86_64") {
+            eprintln!("gui-inputd: no virtio-mmio grant; PS/2 is console-only; park");
+            return None;
+        }
         // SAFETY: 窗口经 spawn 映射（Device-nGnRnE）；逐字 volatile；只读
         // ID 头（写面在协商序内；分类探测的 config 写在 did=18 命中的槽上）。
         let base = VIRTIO_MMIO_VA as *const u32;

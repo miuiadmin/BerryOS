@@ -27,6 +27,10 @@ license = "Apache-2.0"
 [lib]
 path = "src/adjust.rs"
 
+[features]
+phone-shell = []
+tablet-shell = []
+
 [dependencies]
 berry-crypto = { path = "../../berry-crypto" }
 berry-guiproto = { path = "../../berry-guiproto" }

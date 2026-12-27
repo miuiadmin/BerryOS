@@ -114,7 +114,12 @@ mod openanim;
 mod settings_io;
 mod switcher;
 mod syspages;
+#[cfg(feature = "tablet-shell")]
+mod tablet;
 mod wallcache;
+
+#[cfg(all(feature = "phone-shell", feature = "tablet-shell"))]
+compile_error!("select exactly one touch shell");
 
 use berry_appshell as appshell;
 
@@ -333,7 +338,13 @@ fn main() {
     // （appshell scene::status_sizes）与 guifbd guest.rs 的 `band_geometry` 都从这里取——
     // 2026-12-03 横屏适配之前是三处各写一份常量互指。
     let (disp_w, disp_h) = (info.disp_w as u32, info.disp_h as u32);
-    let spec = berry_guiproto::display_spec(disp_w, disp_h);
+    // No DPI in the reference GOP handoff. A tablet uses the neutral 1x
+    // fallback rather than projecting its short side onto a phone width.
+    let spec = if cfg!(feature = "tablet-shell") {
+        gp::display_spec_at(disp_w, disp_h, gp::Density::ONE)
+    } else {
+        gp::display_spec(disp_w, disp_h)
+    };
     let sys_h: u16 = u16::try_from(spec.status_h()).unwrap_or(117);
     let nav_h: u16 = u16::try_from(spec.nav_h()).unwrap_or(44);
     elog!(

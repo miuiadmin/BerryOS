@@ -5,7 +5,8 @@
 `<name> <len> <entry> <exit> <send> <recv>`（十进制长度、无前缀十六进制地址），内核
 `bsh_start::pinned()` 以此建运行时注册表（上限 6 = child_pt/l2 窗表），并要求归档
 `bin/*` 与清单互为闭集；`entry` 须等于 ELF 头 e_entry，三桩地址须落在
-`[base, base+len)`，spawn 时再核页权限与桩字节模式。仅 svcmgr 追加 IPC 桩地址。
+`[base, base+len)`，spawn 时再核页权限与桩字节模式。桌面组各自追加 IPC 桩地址；
+进程控制权仍只给 svcmgr。
 
 用法：
   x86-exec-manifest.py OUT name=<elf>:<map> ...         # 生成（地址取自 lld -Map）
@@ -49,7 +50,7 @@ def row(pair: str) -> str:
     if symbol(rows, "_start") != entry:
         raise ValueError(f"{spec}: 映射 _start ≠ ELF 头 e_entry")
     addrs = [symbol(rows, n) for n, _ in STUBS]
-    if spec == "svcmgr":
+    if spec in ("svcmgr", "guifbd", "gui-inputd", "gui-wmd", "berry-launcher"):
         addrs.append(symbol(rows, "__berry_x86_ipc"))
     if not all(entry <= a < entry + len(data) for a in addrs):
         raise ValueError(f"{spec}: 桩地址越出映像跨度")

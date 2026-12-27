@@ -196,6 +196,18 @@ def syscall_table(root):
     return calls, status, unsupported
 
 
+# Additional fixed-window paths, not general support on every x86 image.
+GUI_SYS = {
+    'berry_tier_receipt': 'self only, op=10',
+    'berry_tier_receipt_read': 'self only, op=10',
+    'berry_vmo_read': 'fbinfo only',
+    'berry_channel_create': 'bounded pairs only',
+    'berry_handle_close': 'boot handles only',
+    'berry_handle_duplicate': 'channel transfer-only alias',
+    'berry_object_wait_many': 'cooperative channel wait',
+}
+
+
 def sys_state(symbol, target, body, calls, unsupported):
     # v3 op wrappers share one number; do not invent a new syscall per wrapper.
     if symbol.startswith('berry_') and symbol != 'berry_lock_svc_trampoline':
@@ -222,10 +234,12 @@ def sys_state(symbol, target, body, calls, unsupported):
     if target == 'x86_64':
         if symbol == 'svc_trampoline_range':
             return 'stub_success', None, 'returns (0, 0); no SVC trampoline'
-        if symbol == 'berry_process_exit' or 'x86_guest::' in body:
+        if symbol in GUI_SYS:
+            note += '; x86-guest-gui only: ' + GUI_SYS[symbol]
+        elif symbol == 'berry_process_exit' or 'x86_guest::' in body:
             note = (note + '; ' if note else '') + 'requires matching x86-guest feature'
         elif symbol.startswith('berry_'):
-            # sys() has no general x86 dispatch; only PROCESS_EXIT escapes it.
+            # sys() still has no general x86 dispatch.
             detail = f'BERRY_ERR_NOT_SUPPORTED ({unsupported}, ENOTSUP); not libc errno'
             if symbol == 'berry_thread_exit':
                 detail += '; ignored, spins forever'
@@ -339,8 +353,14 @@ def source_rows(root):
         raise ValueError('berry-sys Status width differs from abi.toml')
     dispatch = re.search(r'(?ms)^unsafe fn sys\(.*?^}', masked[SYS])
     if not dispatch or not all(s in dispatch[0] for s in ('__berry_svc_trampoline(',
-            'if n == nr::PROCESS_EXIT', 'x86_guest::__berry_x86_process_exit(', 'BERRY_ERR_NOT_SUPPORTED')):
+            'if n == nr::PROCESS_EXIT', 'x86_guest::__berry_x86_process_exit(', 'BERRY_ERR_NOT_SUPPORTED',
+            'x86_gui_sys(')):
         raise ValueError('berry-sys dispatch backends changed; review target classification')
+    gui = re.search(r'(?ms)^fn x86_gui_sys\(.*?match n \{(.*?)^    }', masked[SYS])
+    expected = {s.removeprefix('berry_').upper() for s in GUI_SYS if not s.startswith('berry_tier_')}
+    if not gui or 'POLICY_BIND_NR if args[1] as u64 == w::TIER_RECEIPT' not in gui[1] or (
+            set(re.findall(r'nr::(\w+)', gui[1])) != expected | {'OBJECT_WAIT_ONE', 'CLOCK_READ'}):
+        raise ValueError('x86 GUI dispatch changed; review bounded paths')
     for name, value in re.findall(r'(?m)^const (\w+)_NR: usize = (0x\w+);', masked[SYS]):
         if calls['berry_' + name.lower()][0] != int(value, 16):
             raise ValueError(f'{name}_NR differs from abi.toml')

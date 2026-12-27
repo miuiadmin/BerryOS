@@ -167,7 +167,7 @@ except ModuleNotFoundError:  # CLT python3=3.9 无 tomllib（mkapp/gen_abi 同�
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mkcpio import LINK_PREFIX, load_manifest_full, validate_symlinks  # noqa: E402（V13 数据化接口复用——单加载器纪律）
-from rootfs_variant import VARIANTS as _VARIANTS, derive as _variant_derive  # noqa: E402（禁带闭包按变体投影后的终表判）
+from rootfs_variant import LAUNCHER, VARIANTS as _VARIANTS, derive as _variant_derive  # noqa: E402（禁带闭包按变体投影后的终表判）
 
 ROOT = os.path.dirname(os.path.abspath(__file__))            # .../tools
 REPO = os.path.dirname(ROOT)
@@ -1818,6 +1818,11 @@ def validate_platform_revision(pr: int) -> int:
     return pr
 
 
+def _reference_touch(board, form, name):
+    # Other products (including other qemu-virt plans) don't inherit our shell.
+    return board == "qemu-virt" and form in ("phone", "tablet") and name == f"berryos-qemu-{form}"
+
+
 def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
     """步④ rootfs 条目解析：基座（V13 表）⊕ preset（app/ 条目筛选）⊕
     override 替换（G1）⊕ trust 锚条目（G2）。
@@ -1838,6 +1843,12 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
     """
     try:
         base, symlinks = load_manifest_full(base_manifest)
+        if _reference_touch(prod.board, prod.form, prod.name):
+            # --emit must check the same positive projection and isolated
+            # launcher artifact that the product's mkcpio recipe consumes.
+            base, symlinks = _variant_derive(base, symlinks, _VARIANTS[prod.form])
+            if set(prod.preset) != {n for n in base if n.startswith("app/")}:
+                raise Reject("product.apps.preset: touch variant/plan mismatch")
     except SystemExit as e:  # mkcpio 拒面是 SystemExit——转本工具 Reject 单一口径
         raise Reject(f"基座条目表加载失败：{e}")
     base_apps = {n: p for n, p in base.items() if n.startswith("app/")}
@@ -1874,7 +1885,7 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
 
         # 禁带闭包按**变体投影后的终表**判：无头/手表产品的真实 rootfs 由
         # tools/rootfs_variant.py 从基座表派生（正选锚点），基座表里未被正选的
-        # GUI 件不是残留；GUI 形态（phone/tablet/desktop）不投影，全表即终表。
+        # GUI 件不是残留；参考 phone/tablet 在上方验证构建树之前已投影。
         variant = {"server-headless": "server-headless", "watch": "watch"}.get(prod.form)
         if variant:
             shipped, shipped_links = _variant_derive(dict(final), dict(symlinks), _VARIANTS[variant])
@@ -2095,6 +2106,7 @@ PROBE_KEYS = (
     ("berry-launcher",), ("berry-power", "power:arbiter"), ("svcmgr",),
     (),  # P1 unknown; never satisfied by a known probe
     ("berry-thermal", "thermal:arbiter"), ("input:touch",), ("input:crown",),
+    ("input:keyboard",), ("input:pointer",),
 )
 
 
@@ -2180,6 +2192,16 @@ def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
             additions.append((BOOT_PARAMS_ENTRY.encode(), emit / BOOT_PARAMS_ENTRY))
         blob, _ = add_entries(rootfs.read_bytes(), additions)
         entries = parse_entries_typed(blob)
+        if _reference_touch(p["board"], p["form"], p["name"]):
+            names = {name.encode() for name in _VARIANTS[p["form"]].anchors} | {b".berryver"}
+            names.update(name for name, _ in additions)
+            if sorted(k for k, _, _ in entries) != sorted(names) or any(m != MODE_REG for _, _, m in entries):
+                raise Reject("touch product INITRD does not match the selected variant")
+            # P2 uses the same launcher probe for both slots. Bind the real
+            # binary as well: the other form's ACK must never qualify here.
+            shell = Path(DEFAULT_USER_DIR) / "cargo-target" / p["form"] / LAUNCHER
+            if [v for k, v, _ in entries if k == b"bin/berry-launcher"] != [shell.read_bytes()]:
+                raise Reject("touch product launcher does not match the selected shell")
         for key, wanted in expected.items():
             if [(v, mode) for k, v, mode in entries if k == key.encode()] != [(wanted, MODE_REG)]:
                 raise Reject(f"resolved-plan.json / {key} mismatch")

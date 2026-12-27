@@ -3,10 +3,12 @@
 //! An accepted spawn is not a handshake. EOF before a handshake (including
 //! libc::park) fails the generation; P1 remains authoritative after rollback.
 
+use berry_guiproto as gp;
 use berry_libc::io::{console_write, stdin_h};
 use berry_sys::{
-    berry_channel_recv, x86_ipc, X86IpcRequest as Request, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV,
-    IPC_CLOSE, IPC_EXIT_CODE, IPC_SPAWN, IPC_TERMINATE, IPC_VMO_READ, IPC_WAIT_ONE,
+    berry_channel_create, berry_channel_recv, berry_channel_send, berry_handle_close, x86_ipc,
+    Handle, X86IpcRequest as Request, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV, IPC_CLOSE,
+    IPC_EXIT_CODE, IPC_SPAWN, IPC_TERMINATE, IPC_VMO_READ, IPC_WAIT_ONE,
 };
 use svcmgr::{
     desktop_tx::{Child, GiftState, StartTxn, START_ORDER},
@@ -46,7 +48,7 @@ struct Service {
 }
 
 impl Service {
-    fn start(child: Child) -> Result<Self, i32> {
+    fn start(child: Child, gifts: &[Handle]) -> Result<Self, i32> {
         let name = program(child).as_bytes();
         let mut argv = [0; 17];
         argv[..name.len()].copy_from_slice(name);
@@ -56,6 +58,9 @@ impl Service {
             buf: argv.as_ptr() as u64,
             n: (name.len() + 1) as u64,
             aux: output,
+            // In: stdin followed by processargs extras. Out: process handle.
+            flags: gifts.len() as u32,
+            out: gifts.as_ptr() as u64,
             ..Request::default()
         };
         let rc = x86_ipc(&mut req);
@@ -116,22 +121,122 @@ impl Service {
     }
 }
 
-fn supervise() {
+fn pair() -> Result<[Handle; 2], i32> {
+    let (mut a, mut b) = (0, 0);
+    match berry_channel_create(0, &mut a, &mut b) {
+        0 => Ok([a, b]),
+        err => Err(err),
+    }
+}
+
+fn send(h: Handle, bytes: &[u8], hs: &[Handle]) -> Result<(), i32> {
+    match berry_channel_send(h, bytes.as_ptr(), bytes.len(), hs.as_ptr(), hs.len()) {
+        0 => Ok(()),
+        err => Err(err),
+    }
+}
+
+// As in the ARM64 launcher arm, only init owns the control endpoint. The
+// acknowledgment must come back via the new private client, with an identity
+// alias. Drain all stdout concurrently: a blocked writer cannot service RPCs.
+fn shell_client(ctl: Handle, services: &mut [Service]) -> Result<(Handle, u32), i32> {
+    let [cli, srv] = pair()?;
+    let mut req = [0; gp::WM_ATTACH_ROLE_REQ_LEN];
+    let n = gp::encode_wm_attach_role_req(&mut req, gp::WM_ROLE_SHELL).ok_or(-22)?;
+    send(ctl, &req[..n], &[srv])?;
+    for _ in 0..128 {
+        for service in &mut *services {
+            if service.process != 0 {
+                service.poll()?;
+            }
+        }
+        let mut rep = [0; gp::WM_ATTACH_ROLE_REP_LEN];
+        let (mut nb, mut nh, mut alias) = (rep.len(), 1, 0);
+        match berry_channel_recv(cli, rep.as_mut_ptr(), &mut nb, &mut alias, &mut nh) {
+            -11 => continue,
+            0 if nh == 1 && alias != 0 => {
+                if berry_handle_close(alias) != 0 {
+                    return Err(-9);
+                }
+                let Some(Ok(sid)) = gp::parse_wm_attach_role_rep(&rep[..nb]) else {
+                    return Err(-22);
+                };
+                println!("svcmgr: WM shell attached sid={sid}");
+                // The one-generation x86 table preserves IDs on transfer.
+                // srv is now only an identifier: init has no authority on it.
+                return Ok((cli, srv));
+            }
+            0 => return Err(-22),
+            err => return Err(err),
+        }
+    }
+    Err(-110)
+}
+
+fn detach(ctl: Handle, server_id: u32, wmd: &mut Service) -> Result<(), i32> {
+    let mut req = [0; gp::WM_DETACH_REQ_LEN];
+    let n = gp::encode_wm_detach_req(&mut req, server_id);
+    send(ctl, &req[..n], &[])?;
+    for _ in 0..64 {
+        wmd.poll()?;
+        let mut rep = [0; 16];
+        let (mut nb, mut nh) = (rep.len(), 0);
+        match berry_channel_recv(
+            ctl,
+            rep.as_mut_ptr(),
+            &mut nb,
+            core::ptr::null_mut(),
+            &mut nh,
+        ) {
+            -11 => continue,
+            0 if nh == 0 && gp::parse_status_rep(&rep[..nb]) == Some(gp::ST_OK) => return Ok(()),
+            0 => return Err(-22),
+            err => return Err(err),
+        }
+    }
+    Err(-110)
+}
+
+fn supervise(info: Handle) -> Result<(), i32> {
+    // No fsmgr, appd or input bridge on this port yet. Leave their launcher
+    // gifts absent rather than handing out nonfunctional placeholders.
+    let [handoff, stdin] = pair()?;
+    let [_console, pipe] = pair()?;
+    let [present, present_srv] = pair()?;
+    let [hdi, hdi_srv] = pair()?;
+    let [_input, input_srv] = pair()?;
+    let [push, push_srv] = pair()?;
+    let [ctl, wm_srv] = pair()?;
+    send(handoff, b"n", &[])?; // guifbd: GOP only, no virtio-mmio grant
     let mut tx = StartTxn::begin(1);
     let mut services = [Service::default(); 4];
+    let mut shell = None;
     for child in START_ORDER {
-        match Service::start(child) {
+        let start = match child {
+            Child::Guifbd => Service::start(child, &[stdin, info, pipe, present_srv, hdi_srv]),
+            Child::Inputd => Service::start(child, &[0, input_srv, push]),
+            Child::Wmd => Service::start(child, &[0, wm_srv, push_srv, present, hdi]),
+            Child::Launcher => shell_client(ctl, &mut services).and_then(|(client, server_id)| {
+                shell = Some(server_id);
+                let result = Service::start(child, &[0, client]);
+                if result.is_err() {
+                    let _ = berry_handle_close(client);
+                }
+                result
+            }),
+        };
+        match start {
             Ok(service) => {
                 services[child.idx()] = service;
                 if tx.note_started(child).is_err() {
-                    return;
+                    return Err(-22);
                 }
                 println!("svcmgr: spawn {} hp={}", program(child), service.process);
             }
             Err(rc) => {
                 println!("svcmgr: spawn failed {} rc={rc}", program(child));
                 if tx.note_spawn_failed(child, GiftState::Fresh).is_err() {
-                    return;
+                    return Err(-22);
                 }
                 break;
             }
@@ -139,16 +244,16 @@ fn supervise() {
     }
     if tx.complete() {
         // Poll the cohort, not one synchronous spawn at a time. This bounded
-        // boot probe is not steady-state supervision: no handshake is wired
-        // yet, so even a live group must roll back rather than claim READY.
-        'probe: for _ in 0..64 {
+        // boot probe is not steady-state supervision. An accepted WM client
+        // cannot stand in for the missing input device or a presented frame.
+        'probe: for _ in 0..192 {
             for service in &mut services {
                 if let Err(err) = service.poll() {
                     println!("svcmgr: output wait failed rc={err}");
                     break 'probe;
                 }
             }
-            if services.iter().all(|s| s.eof) {
+            if services[Child::Launcher.idx()].eof {
                 break;
             }
         }
@@ -156,24 +261,33 @@ fn supervise() {
         println!("svcmgr: preload unready closed={closed}");
         // The fourth stage includes the final live-group check, as on ARM64.
         if tx.note_live_failed(Child::Launcher).is_err() {
-            return;
+            return Err(-22);
         }
     }
     while let Some(child) = tx.peek_undo() {
+        if child == Child::Wmd {
+            if let Some(server_id) = shell.take() {
+                match detach(ctl, server_id, &mut services[child.idx()]) {
+                    Ok(()) => println!("svcmgr: WM shell detached"),
+                    Err(rc) => println!("svcmgr: WM detach failed rc={rc}"),
+                }
+            }
+        }
         match services[child.idx()].stop() {
             Ok(code) => println!("svcmgr: reap {} code={code}", program(child)),
             Err(rc) => {
                 println!("svcmgr: rollback failed {} rc={rc}", program(child));
-                return; // init exit revokes every remaining per-generation grant
+                return Err(rc); // init exit revokes every remaining per-generation grant
             }
         }
         if tx.note_undone(child).is_err() {
-            return;
+            return Err(-22);
         }
     }
     if tx.undo_finished() {
         println!("svcmgr: preload rolled back");
     }
+    Ok(())
 }
 
 fn screen(info: u32) -> bool {
@@ -211,7 +325,9 @@ fn main() {
     let contract = &bytes[..nb];
     let screen = nh == 1 && screen(info);
     if desktop_required(form.as_bytes(), contract) && gui_preload_allowed(u8::from(screen)) {
-        supervise();
+        if let Err(rc) = supervise(info) {
+            println!("svcmgr: preload failed rc={rc}");
+        }
     }
     let (mut env, mut line) = ([0; 230], [0; 256]);
     let observed = Observed {

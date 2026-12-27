@@ -1711,6 +1711,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     let mut thermal = BootAck::default();
     let mut touch = BootAck::default();
     let mut face = BootAck::default();
+    let mut launcher = BootAck::default();
     // ---- P6 A-5：vblk（常驻块设备服务）预拉起——先于 fsmgr ----
     // A-4 时 vblk 在主走查 arm 拉起（mkcpio 名序靠后，仅 svcmgr 自验消费）；
     // A-5 起 fsmgr 的 FAT 层要 blk 服务端端（extras[2]），而 fsmgr 预拉在
@@ -1884,7 +1885,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             &[]
         };
         match spawn_probed(
-            light_shell.is_some(), &mut power,
+            configured, &mut power,
             SpawnSpec {
                 name: b"bin/berry-power",
                 data_off,
@@ -1919,7 +1920,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     }
     if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berry-thermal") {
         match spawn_probed(
-            light_shell.is_some(), &mut thermal,
+            configured, &mut thermal,
             SpawnSpec {
                 name: b"bin/berry-thermal",
                 data_off,
@@ -2327,7 +2328,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         // stdin 面：gift[2] 前要求 gift[1] 在位（berry-exec assert）——占位
         // dummy（空 feeder + 立即 EOF；inputd 服务永不读 stdin，vnet 同款）。
         match spawn_probed(
-            light_shell.is_some(), &mut touch,
+            configured, &mut touch,
             SpawnSpec {
                 name: b"bin/gui-inputd",
                 data_off,
@@ -2704,7 +2705,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             0
         };
-        let took = if launcher_assemble(console, lg_fs).is_ok() {
+        let took = if launcher_assemble(console, lg_fs, configured.then_some(&mut launcher)).is_ok() {
             // GUI 形 fs 常驻别名（NET_A 先例——**不随 bsh 关**）：app 域
             // serve 的 fs 授能源（app_launch fs_a 参数）+ 监督重启 fs gift
             // 现 dup 源。fs 缺席形 fs_a_h==0 存 0 = 空占位无害。
@@ -3415,9 +3416,15 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     let net = NET_A.load(Ordering::Relaxed);
     let net_ok = configured && net != 0 && dns_rpc(net, b"localhost")
         .is_ok_and(|r| r.st == ndp::ST_OK && r.addr == [127, 0, 0, 1]);
+    // The catalog scan and its scratch borrows have ended. Answer one LIST
+    // before waiting for the shell's private ACK; never allow a boot SPAWN.
+    let app = APP_SVC.load(Ordering::Relaxed);
+    let listed = launcher.rx != 0 && app != 0
+        && berry_object_wait_one(app, SIGNAL_READABLE, now() + 1_200_000_000, &mut 0) == 0
+        && app_serve_one(console, true);
     let mut ok = svcmgr::product_ready::Confirmed {
         fs: fs_ok, net: net_ok, serial: false, power: power.confirm(), thermal: thermal.confirm(),
-        touch: touch.confirm(), watch: face.confirm(),
+        inputs: touch.response(), watch: face.confirm(), launcher: launcher.confirm() && listed,
     };
     // A serial product has one free gift after rootfs/fs/net. Deliver its
     // snapshot only after bsh acknowledges the real stdin/console endpoints.
@@ -3523,7 +3530,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             },
         );
         if serial {
-            ok.serial = bsh.as_ref().is_ok_and(|ch| boot_ack(reply, ch.hp));
+            ok.serial = bsh.as_ref().is_ok_and(|ch| boot_ack(reply, ch.hp) == 1);
             let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot);
             if n != 0 && bsh.is_ok() { let _ = send_retry(reply, snapshot.as_ptr(), n); }
             close_frame(reply);
@@ -5449,19 +5456,23 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
 struct BootAck { rx: Handle, hp: Handle }
 
 impl BootAck {
-    fn confirm(self) -> bool {
-        let ok = self.rx != 0 && boot_ack(self.rx, self.hp);
+    fn confirm(self) -> bool { self.response() == 1 }
+
+    fn response(self) -> u8 {
+        if self.rx == 0 { return 0; }
+        let ok = boot_ack(self.rx, self.hp);
         close_frame(self.rx);
         ok
     }
 }
 
-fn boot_ack(rx: Handle, hp: Handle) -> bool {
+fn boot_ack(rx: Handle, hp: Handle) -> u8 {
     let (mut byte, mut nb, mut nh, mut signals) = (0u8, 1usize, 0usize, 0u64);
-    berry_object_wait_one(rx, SIGNAL_READABLE, now() + 1_200_000_000, &mut signals) == 0
+    if berry_object_wait_one(rx, SIGNAL_READABLE, now() + 1_200_000_000, &mut signals) == 0
         && berry_channel_recv(rx, &mut byte, &mut nb, core::ptr::null_mut(), &mut nh) == 0
-        && nb == 1 && nh == 0 && byte == 1
+        && nb == 1 && nh == 0
         && berry_object_wait_one(hp, SIGNAL_TERMINATED, 0, &mut signals) == BERRY_ERR_AGAIN
+    { byte } else { 0 }
 }
 
 #[inline(never)]
@@ -11524,7 +11535,7 @@ fn app_reap_tail(console: Handle, t: AppSpawnTail, killed: bool, detail: bool) -
 /// [wm, fs, app]（交互相 tablet 缺席角）。
 /// 返回 `Ok(())` = 子柄在席；`Err(migrated)` = 装配失败，`migrated` 标明
 /// spawn 是否败在 env send 之后（礼物已迁走——调用方不可再关 fs gift）。
-fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
+fn launcher_assemble(console: Handle, fs_gift: Handle, ack: Option<&mut BootAck>) -> Result<(), bool> {
     let wmd_dup = WMD_CLI_DUP.load(Ordering::Relaxed);
     if wmd_dup == 0 {
         // 门闭（rootfs 形；boot/restart 调用点均已在门外——本支防御面，
@@ -11635,6 +11646,12 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
         env_lines[font_env.len()] = b"BERRY_DESKTOP_KEYS=1";
         &env_lines[..font_env.len()+1]
     } else { font_env };
+    // Boot only. Never displace keyboard/TREE_QUERY or use the app RPC
+    // endpoint as an ACK. A missing pair leaves the provider unconfirmed.
+    let mut reply = 0;
+    if ack.is_some() && app_cli != 0 && keys == 0 {
+        (reply, keys) = channel_pair_try().unwrap_or_default();
+    }
     // 切片 4.3：一次性事务故障注入（before-launcher）——偏移错一字节让
     // berry-exec 的 ELF 头前置检真实失败（Fresh 形：env send 前早退，礼物
     // 原值仍在表）。置位只在 start 事务内、消费即清；监督死亡面永不读到。
@@ -11661,7 +11678,7 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
             // 空须 stdin 槽在位——fsmgr/vnet 同款）。
             stdin_feed: if keys == 0 { Some(&[]) } else { None },
             stdin_handle: (keys != 0).then_some(keys),
-            args: &[],
+            args: if reply != 0 { &[b"--boot-ack"] } else { &[] },
             extra_gifts: lgifts,
             mmio_vmo: font.map(|(h, _)| h),
             mmio_va: if font.is_some() { fontgift::FONT_VA } else { 0 },
@@ -11682,9 +11699,11 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
     );
     if spawned.is_err() && keys != 0 { let _ = berry_handle_close(keys); }
     if spawned.is_err() && query_client != 0 { let _ = berry_handle_close(query_client); }
+    if spawned.is_err() { close_frame(reply); }
     if spawned.is_ok() { tree_probe::replace(query_client); }
     match spawned {
         Ok(child) => {
+            if let Some(ack) = ack { *ack = BootAck { rx: reply, hp: child.hp }; }
             ps_reg(b"launcher", psp::STATE_ALIVE, 0); // 常驻入账（帽 18 同刀，见 arm 注）
             // app 域服务端端定局：换新收旧（重启路旧值恒已被 supervise
             // 清零——swap-close 防御面，可达路径零触发）。
@@ -12390,7 +12409,7 @@ fn launcher_respawn(console: Handle) -> bool {
         eco_line(console, b"launcher fs");
         return false;
     }
-    match launcher_assemble(console, fs_dup) {
+    match launcher_assemble(console, fs_dup, None) {
         Ok(()) => {
             // gen-2 init 窗开闸（[5]，见 LAUNCHER_INIT_UNTIL 头注）：gen-2
             // 自此刻起持 fs dup 重入 init，死亡排液面让窗（帽 10s 到点自

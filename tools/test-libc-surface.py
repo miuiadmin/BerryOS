@@ -101,6 +101,10 @@ class TestSurface(Fixture):
         self.assertEqual(rows['aarch64', 'pthread_create']['state'], 'real')
         self.assertEqual(rows['x86_64', 'pthread_create']['errno'], 'EAGAIN')
         self.assertEqual(rows['x86_64', 'berry_vmo_create']['errno'], 'ENOTSUP')
+        for name in ('berry_tier_receipt', 'berry_channel_create', 'berry_vmo_read'):
+            self.assertEqual(rows['x86_64', name]['state'], 'real')
+            self.assertIn('x86-guest-gui only', rows['x86_64', name]['known_gotcha'])
+        self.assertEqual(rows['x86_64', 'berry_caps_read']['errno'], 'ENOTSUP')
         self.assertEqual(rows['aarch64', 'berry_vmo_create']['state'], 'real')
         self.assertEqual(rows['aarch64', 'berry_clock_read']['state'], 'missing')
         self.assertEqual(rows['aarch64', 'berry_sys::berry_clock_read']['state'], 'real')

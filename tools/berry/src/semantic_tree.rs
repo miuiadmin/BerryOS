@@ -39,7 +39,7 @@ pub(crate) fn decode(bytes: &[u8], whole_tree: bool) -> Result<Value> {
 
 /// Flat, bounded, iterative projection: no recursion while walking parents,
 /// no nested tree JSON in the report (nodes carry `children` id lists).
-fn project(records: &[A11yRegion], whole_tree: bool) -> Result<Value> {
+pub(crate) fn project(records: &[A11yRegion], whole_tree: bool) -> Result<Value> {
     let mut index = HashMap::with_capacity(records.len());
     for (position, record) in records.iter().enumerate() {
         if index.insert(record.node_id, position).is_some() {

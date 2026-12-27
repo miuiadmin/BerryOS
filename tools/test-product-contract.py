@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
 import berry_assemble as py  # noqa: E402
+import rootfs_variant as variants  # noqa: E402
 
 
 DESKTOP = r'''schema = 1
@@ -168,7 +169,7 @@ def self_test() -> int:
 
         products = (
             "qemu-virt-headless", "x86-headless", "qemu-virt-watch",
-            "qemu-virt-tablet", "qemu-virt-rich", "qcom-sdm660-r11s-phone",
+            "qemu-virt-phone", "qemu-virt-tablet", "qemu-virt-rich", "qcom-sdm660-r11s-phone",
         )
         for product_id in products:
             one = tmp / f"{product_id}-one"
@@ -186,6 +187,23 @@ def self_test() -> int:
                 raise AssertionError(f"{product_id}: resolved-plan 非确定性")
             plan = json.loads(first)
             product = plan["product"]
+            if product_id in ("qemu-virt-phone", "qemu-virt-tablet"):
+                path = ROOT / "products" / product_id / "product.toml"
+                verdict = _py_verdict(path)
+                assert verdict[0] == "OK" and verdict == _rust_verdict(binary, path, tmp), product_id
+                form = product_id.removeprefix("qemu-virt-")
+                assert (product["board"], product["form"]) == ("qemu-virt", form)
+                assert set(product["services"]["required"]) == {
+                    "berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "drv-net",
+                    "guifbd", "gui-inputd", "gui-wmd", f"{form}-shell", "svcmgr", "svc-fs"}
+                assert set(product["capabilities"]["required"]) == {
+                    "display:primary", "input:touch", "net:stack", "power:arbiter", "thermal:arbiter",
+                    "storage:block", "storage:fs"}
+                assert product["capabilities"]["optional"] == ["input:keyboard", "input:pointer"]
+                entries, links, _ = variants.plan(form, variants.DEFAULT_BASE)
+                assert not links and entries["bin/berry-launcher"] == f"cargo-target/{form}/{variants.LAUNCHER}"
+                assert set(plan["apps"]["preset"]) == {k for k in entries if k.startswith("app/")}
+                assert not (set(entries) & {"bin/berry-watch-shell", "bin/gfxdemo", "etc/desktop-package"})
             if product["form"] == "server-headless":
                 if "launcher" in product or product["services"]["forbidden_closure"]:
                     raise AssertionError(f"{product_id}: headless launcher/forbidden closure residue")

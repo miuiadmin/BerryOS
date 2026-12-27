@@ -202,6 +202,8 @@ pub struct Desktop {
     pub tabs: SysTabs,
     /// 波3-件⑤：系统页框（pages 宿主 + 两 sys 页在树态 + 设置真值镜像）。
     pub sys: SysFrame,
+    #[cfg(feature = "tablet-shell")]
+    pub panel: crate::tablet::Panel,
     /// 状态栏高与导航带高（px，供卡片多任务切换器对齐内容带 `[status_h, vp_h - nav_h)`）。
     pub status_h: u32,
     pub nav_h: u32,
@@ -454,14 +456,18 @@ pub fn build(
         },
     )?;
 
-    let mut pager = SwipePager::new(PAGES as u8);
+    let tablet = cfg!(feature = "tablet-shell");
+    let mut pager = SwipePager::new(if tablet { 1 } else { PAGES as u8 });
     pager.attach(ui, desktop_page)?;
+    #[cfg(feature = "tablet-shell")]
+    let panel = crate::tablet::Panel::mount(ui, pager.page_node(0).ok_or(UiError::NodeBad)?,
+        geom.grid_h + geom.filler)?;
 
     // 网格形状与宽高全部分辨率统一取自 `scene::desktop_geometry`：竖屏最多 4 列 × 5 行，行数随页区的高
     // （显示比例调大后少一行）；横屏列数随逻辑宽、行数随页区的高。每页的格数决定一页装得下几个应用、四页
     // 装得下多少——槽计划的游标按它走，装不下的应用不进桌面（它们在「应用」页的清单里）。
     let (grid_cols, grid_rows) = (geom.grid_cols as usize, geom.grid_rows as usize);
-    let cells = grid_cols * grid_rows;
+    let cells = if tablet { 0 } else { grid_cols * grid_rows };
     // 布局 → 槽计划；dock 常驻 app 不重复进网格（OH SmartDock 语义）——只在 big 档（dock 在屏）：紧凑档 dock 高为 0、不建 dock 面，dock app 照常进网格，否则 CONTACTS/PHOTOS/SETTINGS/TERMINAL 四个应用在横屏 800×600 下没有任何入口。剔除 dock 后非 dock app 按原相对序**紧致重排**——否则默认布局会在网格里留下 dock 取走的洞。
     let mut plan: [[SlotPlan<'_>; SLOTS_PER_PAGE]; PAGES] =
         [[SlotPlan { label: PLACEHOLDER, icon: None, app: None }; SLOTS_PER_PAGE]; PAGES];
@@ -503,8 +509,9 @@ pub fn build(
     // rehang_a11y 统一挂/摘，建树期不挂）。
     let mut page_nodes: [Option<NodeId>; PAGES] = [None; PAGES];
     for p in 0..PAGES {
-        let page = pager.page_node(p as u8).ok_or(UiError::NodeBad)?;
+        let page = pager.page_node(if tablet { 0 } else { p as u8 }).ok_or(UiError::NodeBad)?;
         page_nodes[p] = Some(page);
+        if tablet { continue; } // The tablet has a list/detail pane, not a hidden phone grid.
         let grid = ui.add(
             page,
             ViewSpec {
@@ -617,7 +624,7 @@ pub fn build(
     let dock_w = geom.dock_w;
     let dock_h = geom.dock_h;
     let dock_inset = geom.dock_inset;
-    let filler = geom.filler;
+    let filler = if tablet { 0 } else { geom.filler };
     ui.add(
         desktop_page,
         ViewSpec {
@@ -780,6 +787,8 @@ pub fn build(
     ui.set_press_map(&pm)?;
 
     let mut d = Desktop {
+        #[cfg(feature = "tablet-shell")]
+        panel,
         pager,
         slots,
         dock,

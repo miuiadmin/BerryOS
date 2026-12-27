@@ -143,7 +143,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | notes | `NOTES/NOTES.JSN` | 16 | 同一 records 封套，`{title,text}`，编号和合成 ASCII 文本；当前无 NOTES 应用 |
 | tree | `APPDEMO/TREE.JSN` | 40 | `berry.semantic-fixture.v1` 的 `regions`；根及其直接文本子节点，复用 `semantic-fixture` P0 编码检查，不是设备帧 |
 
-路径为固定大写 8.3 子名。私树准入须清单 ID 匹配且声明 `fs=["$appdata"]`，此时 `fsmgr` 才能把逻辑 `DATA/<APP_ID>` 映至 FAT `SBX/<APP_ID>`。缺清单、无 fs 或公共 `rootfs` 均记 `admission=refused`；生成文件不等于注入授权。当前 CONTACTS/MMS 只用内置种子，消费 `NOT_PROVEN`。测试靴只对 PHOTOS 另核实包内 `rootfs` 声明，向一次性公共 FAT 根放 `PHOTOS.JSN`，以两次 QMP 取屏的网格差异验证消费；启动器 `SEMTREE` 只用于定位按钮，绝不当作相册条目。生产镜像不带这些数据。[机检与取证命令](../tools/README.md#确定性测试数据57)。
+路径为固定大写 8.3 子名。私树准入须清单 ID 匹配且声明 `fs=["$appdata"]`，此时 `fsmgr` 才能把逻辑 `DATA/<APP_ID>` 映至 FAT `SBX/<APP_ID>`。缺清单、无 fs 或公共 `rootfs` 均记 `admission=refused`；生成文件不等于注入授权。CONTACTS/MMS 的私树实读与跨域负例见 [10.7 回执](rounds/2026-12-27-fat-private-tree-boot.md)。PHOTOS 另核实包内 `rootfs` 声明，向一次性公共 FAT 根放 `PHOTOS.JSN`，以两次 QMP 取屏的网格差异验证消费；启动器 `SEMTREE` 只用于定位按钮，绝不当作相册条目。生产镜像不带这些数据。[机检与取证命令](../tools/README.md#确定性测试数据57)。
 
 **离线语义树投影**：BerryUI 的 P0 `parent_id` 直接取保留树父容器 ID，父容器常无语义记录，且父槽失效时归 0——快照因此常含指向输入外的父引用并可有多根（协议面：`parent_id: 0` 为根、不得等于 `node_id`）。`berry semantic-tree --input … --json` 复用 `semantic-snapshot` 的完整 P0 解码（64 KiB 上限、残片/坏记录/自父同门拒绝），把记录投影为 `berry.semantic-tree.v1` 确定性森林：所有输入节点按原序、逐节点 `parent_id` 与按输入顺序的 `children`、根列表与去重缺失父列表、完整标签/动作/状态/几何。默认模式显式保留外部父引用、不伪造父节点；`--whole-tree` 断言无外部父（多根仍合法）。重复 ID 与父循环两模式皆拒（退出 7）；投影有界迭代式，报告平铺无深嵌套。`--expect` 整对象对拍沿用离线快照纪律（文件错误 6、对拍失败 7、不输出部分成功结果）。零设备接触：不抓帧、不注入、不唤醒会话，报告不是客机回执。
 
@@ -170,6 +170,19 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | `sleep` | `args: [毫秒数]`，1–5000 且小于步超时；须额外断言 `stable: true`，时间本身不是证据。 |
 
 标准输出为一份 JSON 回执：`schema`、规范化 `plan`、`gate`（挑战、应答与屏幕几何）、`steps`（执行前缀，每项有 `id/kind/status/evidence/reason`，含设备行、取屏序号与 SHA-256、实际目标 ID 或壳退出码）、`status: PASS|FAIL`、`failed_step`、`sha256`（将该字段置为 `""`，按结构声明序对紧凑 JSON 求 SHA-256）。`berry test plan --verify <receipt>` 不连设备，重算摘要和断言，检查证据完整性、顺序与首败截断；仅完整 PASS 退出 0，已核实的 FAIL 仍退 8。摘要检测改动，不认证提供者或未采集帧。夹具见 [desktop-smoke](../tools/fixtures/test-plans/desktop-smoke.v1.yaml) 与 [desktop-fail](../tools/fixtures/test-plans/desktop-fail.v1.yaml)。
+
+### 6.3 节点动作矩阵（5.9，宿主合同）
+
+`berry semantic-action --request request.json --context context.json --frame frame.bin --json` 一次只规划一个动作。请求 `berry.semantic-action.v1` 含正 `seq`、`node_id`（u32）、正 `frame_id`（u64）与下表的 `action`。独立 `berry.semantic-action-context.v1` 夹具绑定同一 `node_id`、整帧小写 `frame_sha256` 与单项 `capability`。只接受 `form=desktop`、`screen_on=true`、`gui8=true` 且 `production=false`；手表、无屏、熄屏、缺能力在读帧前失败。夹具不是设备凭据，不查会话、不轮询。
+
+| `action`（闭集） | 独立能力与当前 P0 节点 | 结果 |
+|---|---|---|
+| `{"kind":"input","text":"搜索"}` | `text-edit`；Text，Focus + TextEdit，且为帧内唯一焦点 | 复用 TE v1 构造器；搜索格按 P0 回读限 1–32 字节 UTF-8，拒控制字符、行/段分隔符及 `SEMDISPATCH` / `BUISWAP`；仅报字节数和 TE 帧摘要 |
+| `{"kind":"swipe","direction":"left"}` | `swipe`；Document 页容器。P0 v1 无 Swipe 位，Adjust、Activate 或页角色均不单独授予滑动权 | 仅 `left` / `right` 单页意图，不接起止坐标、距离或时长，不生成指针序列 |
+
+两份 JSON 各至多 1024 B，拒未知键、重复键、跨动作载荷及尾随对象。帧沿用 `semantic-stable` 的 LE u64 帧号 + P0，按 TREE_QUERY 限 40 × 52 B；先校验完整森林，再按唯一节点号检查可见且未禁用，坏尾、环、超限或漂移均整次失败。`berry.semantic-action-receipt.v1` 的 `dispatch=node-id` 仅指宿主规划，`status=planned`、`sent=false`、`guest_confirmed=false`。帧号与摘要只对拍夹具，不认证来源或跨会话新鲜度。
+
+**证据分层**：GUI8 `SEMDISPATCH <node_id>` 仅在 `smoke && !prod_form` 下执行 Activate；签名搜索格 TextEdit 走互斥的 `prod_form && !smoke` TREE_QUERY，签名 Adjust 是调页而非滑动。§6.2 的 RFB 按键/物理手势不作本命令后备。GUI8 节点输入与滑动分别为 `NOT_PROVEN`，详见[复验命令](../tools/README.md#节点动作矩阵59)。
 
 ## 7. 与既有文档的挂钩
 

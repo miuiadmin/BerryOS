@@ -5,8 +5,7 @@ use berry_svcctl::{product, ProductReadyState as State, ReadyDiag};
 
 // P2 appends to P1 bit order, shared with berry_assemble.PROBE_KEYS. Multiple names
 // may require the same probe. A bit with no instrumentation remains pending.
-// Boot-only lookup: pack the 19 target/capability tokens instead of retaining
-// 19 pairs of fat pointers in the resident image.
+// Boot-only lookup: pack the tokens instead of retaining pairs of fat pointers.
 const PROBES: &[u8] = b"vblk storage:block mgmt-net mgmt:net \
     mgmt-serial mgmt:serial vnet net:stack \
     screen display:primary fsmgr storage:fs \
@@ -15,9 +14,10 @@ const PROBES: &[u8] = b"vblk storage:block mgmt-net mgmt:net \
     watch-shell display:primary launcher display:primary \
     appd app:launch berry-power power:arbiter \
     svcmgr svc:base contract svc:probe \
-    berry-thermal thermal:arbiter touch input:touch crown input:crown";
+    berry-thermal thermal:arbiter touch input:touch crown input:crown \
+    keyboard input:keyboard pointer input:pointer";
 
-const PROBE_COUNT: usize = 19;
+const PROBE_COUNT: usize = 21;
 
 fn probe(index: usize) -> Option<(&'static [u8], &'static [u8])> {
     let mut fields = PROBES.split(|&b| b == b' ');
@@ -32,8 +32,10 @@ pub struct Confirmed {
     pub serial: bool,
     pub power: bool,
     pub thermal: bool,
-    pub touch: bool,
+    /// gui-inputd's private ACK: calibrated absolute, keyboard, relative.
+    pub inputs: u8,
     pub watch: bool,
+    pub launcher: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -53,25 +55,35 @@ pub struct Observed {
 }
 
 impl Observed {
+    fn inputs(self) -> u32 {
+        if !self.input || self.ok.inputs > 7 { return 0; }
+        let bits = self.ok.inputs as u32;
+        // Bit 18 is the crown, never inferred from an external device.
+        (bits & 1) << 17 | (bits & 6) << 18
+    }
+
     fn presence(self) -> u32 {
         // No network management daemon or crown provider yet. Unknown
         // claims are pending, never verified (including P1's shared bit 15).
         [self.block, false, self.shell, self.net, self.screen, self.fs, self.devmgr,
          self.display, self.input, self.wm, self.ok.watch, self.launcher, self.appd,
-         self.ok.power, true, true, self.ok.thermal, self.ok.touch, false]
-            .into_iter().rev().fold(0, |bits, on| bits << 1 | on as u32)
+         self.ok.power, true, true, self.ok.thermal]
+            .into_iter().rev().fold(self.inputs() >> 17, |bits, on| bits << 1 | on as u32)
     }
 
     fn verified(self) -> u32 {
-        // Watch ACK is downstream of WM_GETINFO, CREATE, input subscription,
-        // frame callback and buffer return. No inference from a live CHILD.
+        // Both ACKs follow WM setup, input, frame callback and buffer return.
+        // The launcher's also requires a complete nonempty APP_LIST reply.
+        // Neither shell can stand in for the other.
         let ok = self.ok;
-        let frame = ok.watch && self.screen && self.display && self.wm;
+        let launcher = ok.launcher && self.launcher && self.appd;
+        let frame = (ok.watch || launcher) && self.screen && self.display && self.wm;
+        let route = frame && self.input;
         [self.block, false, self.shell && ok.serial, self.net && ok.net, frame,
-         self.fs && ok.fs, self.devmgr, frame, self.input && ok.watch, frame,
-         frame && self.input, false, false, ok.power, true, false,
-         ok.thermal, self.input && ok.touch, false]
-            .into_iter().rev().fold(0, |bits, on| bits << 1 | on as u32)
+         self.fs && ok.fs, self.devmgr, frame, route, frame,
+         route && ok.watch, route && launcher, launcher, ok.power, true, false,
+         ok.thermal]
+            .into_iter().rev().fold(self.inputs() >> 17, |bits, on| bits << 1 | on as u32)
     }
 }
 
@@ -124,7 +136,7 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
         State::Unready if missing == 0 => (b"UNREADY", b"PROBE_FAILED", b"required",
             if parsed.is_none() { b"bad_contract" } else { b"pending" }),
         State::Unready => (b"UNREADY", match index {
-            0 | 3 | 4 | 17 | 18 => b"MISSING_REQUIRED_DEV",
+            0 | 3 | 4 | 17..=20 => b"MISSING_REQUIRED_DEV",
             1 => b"MISSING_MGMT_NET",
             2 => b"MISSING_MGMT_SERIAL",
             _ => b"MISSING_REQUIRED_SVC",
@@ -151,7 +163,7 @@ mod tests {
 
     #[test]
     fn packed_probes_preserve_all_targets() {
-        let golden: [(&[u8], &[u8]); 19] = [
+        let golden: [(&[u8], &[u8]); PROBE_COUNT] = [
             (b"vblk", b"storage:block"), (b"mgmt-net", b"mgmt:net"),
             (b"mgmt-serial", b"mgmt:serial"), (b"vnet", b"net:stack"),
             (b"screen", b"display:primary"), (b"fsmgr", b"storage:fs"),
@@ -161,7 +173,8 @@ mod tests {
             (b"appd", b"app:launch"), (b"berry-power", b"power:arbiter"),
             (b"svcmgr", b"svc:base"), (b"contract", b"svc:probe"),
             (b"berry-thermal", b"thermal:arbiter"), (b"touch", b"input:touch"),
-            (b"crown", b"input:crown"),
+            (b"crown", b"input:crown"), (b"keyboard", b"input:keyboard"),
+            (b"pointer", b"input:pointer"),
         ];
         for (i, (target, cap)) in golden.into_iter().enumerate() {
             assert_eq!(probe(i), Some((target, cap)));
@@ -229,6 +242,43 @@ mod tests {
         assert!(run(b"watch", 0xe7f1, 0x8000, obs).contains("target=watch-shell "));
         let bare = Observed { devmgr: false, ..obs };
         assert!(run(b"server-headless", 0x406d, 2, bare).contains("target=devmgr "));
+    }
+
+    #[test]
+    fn touch_products_need_real_handshakes_before_optional_degradation() {
+        let ok = Confirmed { fs: true, net: true, power: true, thermal: true, inputs: 1,
+                             launcher: true, ..Confirmed::default() };
+        let obs = Observed { screen: true, display: true, wm: true, input: true, launcher: true,
+            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true, ok };
+        for form in [b"phone".as_slice(), b"tablet"] {
+            let mut body = b"P2".to_vec();
+            body.extend(0x37bf9_u32.to_le_bytes());
+            body.extend(0x180000_u32.to_le_bytes());
+            body.extend(b"\x09qemu-virtberryos-qemu-");
+            body.extend(form);
+            let mut hash = berry_crypto::sha256::Sha256::new();
+            hash.update(form);
+            hash.update(b"\n");
+            hash.update(&body);
+            let contract = [hash.finalize().as_slice(), &body].concat();
+            let diag = |o| {
+                let mut line = [0; 256];
+                let (_, n) = snapshot(form, &contract, o, &mut [0; 230], &mut line).unwrap();
+                String::from_utf8(line[..n].to_vec()).unwrap()
+            };
+            assert!(diag(obs).contains("OPTIONAL_DEGRADED target=keyboard cap=input:keyboard policy=optional"));
+            assert!(diag(Observed { ok: Confirmed { inputs: 3, ..ok }, ..obs }).contains("target=pointer"));
+            assert!(diag(Observed { ok: Confirmed { inputs: 7, ..ok }, ..obs }).contains("state=READY "));
+            for bad in [Observed { appd: false, ..obs }, Observed { wm: false, ..obs },
+                        Observed { launcher: false, ..obs }, Observed { input: false, ..obs },
+                        Observed { ok: Confirmed { launcher: false, watch: true, ..ok }, ..obs },
+                        Observed { ok: Confirmed { inputs: 6, ..ok }, ..obs },
+                        Observed { ok: Confirmed { inputs: 255, ..ok }, ..obs },
+                        Observed { ok: Confirmed { net: false, ..ok }, ..obs }] {
+                assert!(diag(bad).contains("state=UNREADY "));
+            }
+            assert_eq!(obs.verified() & (1 << 10), 0);
+        }
     }
 
     #[test]

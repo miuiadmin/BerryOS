@@ -78,6 +78,18 @@ enum Cmd {
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
     Inspect(InspectCmd),
+    /// Validate one node-id input or swipe against a numbered P0 frame (offline only).
+    SemanticAction {
+        /// One strict berry.semantic-action.v1 JSON request.
+        #[arg(long)]
+        request: PathBuf,
+        /// Independent host fixture for the form, screen and node-scoped capability.
+        #[arg(long)]
+        context: PathBuf,
+        /// As for semantic-stable: LE u64 presentation number followed by P0 records.
+        #[arg(long)]
+        frame: PathBuf,
+    },
     /// Read an offline P0 semantic snapshot file, without contacting a device.
     SemanticSnapshot {
         /// File containing consecutive 52-byte P0 region records.
@@ -1069,6 +1081,9 @@ fn dispatch(cli: Cli) -> Result<()> {
             whole_tree,
             expect,
         }) => semantic_tree::run(&input, whole_tree, expect.as_deref(), cli.json),
+        Some(Cmd::SemanticAction { request, context, frame }) => {
+            berry::semantic_action::run(&request, &context, &frame, cli.json)
+        }
         Some(Cmd::SemanticStable {
             frame,
             expect,

@@ -51,6 +51,8 @@ x86-guest-trace = ["x86-guest-exit"]
 # x86 12.9a runtime primitive request block (VMO/channel/wait).  This is a
 # private guest transport and deliberately does not alter the public ABI table.
 x86-guest-ipc = ["x86-guest-exit"]
+# Only the fixed-window desktop cohort relays v1 calls via the audited IPC stub.
+x86-guest-gui = ["x86-guest-stdio", "x86-guest-ipc"]
 
 [dependencies]
 # 运行期压力与 TierReceipt 的 ABI 结构单源（kernel op=8/op=10 已在役）。

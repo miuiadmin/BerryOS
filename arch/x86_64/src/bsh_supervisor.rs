@@ -3,11 +3,20 @@
 //! keeps a Rust syscall frame suspended on the shared syscall stack. One
 //! runnable window at a time, no timer preemption or general process VMAR.
 use super::*;
+use berry_tierface::{
+    classify, derive_policies, GfxBackend, HardwareCaps, RuntimePressure, TierReceipt,
+};
+use efi_window::ServiceFb;
 use x86_wire::{self as wire, X86IpcRequest as Request};
+#[path = "bsh_links.rs"]
+mod links;
+use links::Links;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
 const PROCESS_BASE: u64 = 0x1_3000;
+const SELF_BASE: u32 = 0x1_5000;
+const SOFT_PANEL_HZ: u16 = 60; // software panel policy, not measured scanout
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -76,6 +85,10 @@ struct Task {
     argv: [u8; SPAWN_MAX],
     len: usize,
     output: u64,
+    gifts: [u32; 8],
+    count: usize,
+    wait: Option<[u64; 8]>,
+    display: bool,
     phase: Phase,
     code: i32,
 }
@@ -89,6 +102,10 @@ impl Task {
         argv: [0; SPAWN_MAX],
         len: 0,
         output: 0,
+        gifts: [2, 3, 0, 0, 0, 0, 0, 0],
+        count: 2,
+        wait: None,
+        display: false,
         phase: Phase::Free,
         code: 0,
     };
@@ -153,12 +170,17 @@ impl Task {
 // SAFETY: one IRQ-off boot transaction, bisected from shell execution. Keep
 // FXSAVE areas and bootstrap blobs off the 16 KiB EFI continuation stack.
 static mut BOOT_TASKS: [Task; CHILD_CAP] = [const { Task::EMPTY }; CHILD_CAP];
+static mut BOOT_LINKS: Links = Links::EMPTY;
+static mut SERVICE_FB: ServiceFb = ServiceFb::EMPTY;
 
 struct Cohort<'a> {
     init: usize,
     tasks: &'a mut [Task],
     contract: Option<&'a [u8]>,
     info: Option<u32>,
+    links: &'a mut Links,
+    display_entry: Option<u64>,
+    receipt: TierReceipt,
 }
 
 fn channel_index(handle: u64) -> Option<usize> {
@@ -168,9 +190,170 @@ fn channel_index(handle: u64) -> Option<usize> {
         .map(|i| i as usize)
 }
 
+// Same nominal projection as sched::tier at boot. One online boot CPU;
+// no memory map, battery or accelerator claims from the product manifest.
+fn boot_receipt(display: Option<FbVmo>) -> TierReceipt {
+    let mut caps = HardwareCaps::zeroed();
+    caps.nr_cpus = 1;
+    if let Some(fb) = display {
+        caps.has_display = true;
+        caps.primary_width_vp = fb.info.width;
+        caps.gpu_kind = GfxBackend::Raster2d.gpu_tier();
+        caps.panel_max_hz = SOFT_PANEL_HZ;
+    }
+    let p = classify(&caps);
+    let pressure = RuntimePressure::nominal();
+    let eff = derive_policies(p, &pressure);
+    TierReceipt {
+        gen: 0,
+        thermal_level: pressure.thermal_level,
+        battery_pct: pressure.battery_pct,
+        mem_pressure: pressure.mem_pressure,
+        cpu_tier: p.cpu as u8,
+        mem_tier: p.memory as u8,
+        gpu_tier: p.gpu as u8,
+        power_tier: p.power as u8,
+        screen_tier: p.screen as u8,
+        effects_tier: eff.effects.tier as u8,
+        max_refresh_hz: eff.screen.max_refresh_hz,
+        target_fps_cap: eff.effects.target_fps_cap,
+        freeze_bg_strict: eff.power.freeze_bg_strict as u8,
+        sched_deep_idle: eff.sched.aggressive_deep_idle as u8,
+        _rsv: 0,
+    }
+}
+
+// Syscall input and output are always in the current identity-mapped window.
+// In particular, the service's extra device mapping is never a copy buffer.
+struct User<'a>(&'a ChildSpec);
+
+impl User<'_> {
+    unsafe fn access(&self, p: u64, size: usize, write: bool) -> bool {
+        let s = self.0;
+        let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(s.pt_off);
+        ipc_access(p as usize, size, write, s.base, s.end, |i| {
+            pt.add(i).read_volatile()
+        })
+    }
+
+    unsafe fn put<T: Copy>(&self, p: u64, v: T) -> Result<(), i32> {
+        if !self.access(p, core::mem::size_of::<T>(), true) {
+            return Err(-14);
+        }
+        (p as *mut T).write_unaligned(v);
+        Ok(())
+    }
+}
+
 impl Cohort<'_> {
-    // Only init can submit IPC. A child gets a send-only stdout alias, not
-    // the init channel handle or the authority to bind another writer.
+    // Only calls from pinned IPC stubs enter here. A blocked wait retains a
+    // frame, never a kernel stack or a visible window across a context switch.
+    unsafe fn ipc(&mut self, index: usize, frame: [u64; 8]) -> Result<i32, i32> {
+        let u = User(&specs()[index]);
+        let owner = (index + 1) as u8;
+        let ptr = frame[5];
+        if !u.access(ptr, core::mem::size_of::<Request>(), true) {
+            return Err(-14);
+        }
+        let req = (ptr as *const Request).read_unaligned();
+        let init = index == self.init;
+        if req.flags != 0 && !(init && req.op == wire::PROCESS_SPAWN) {
+            return Err(-22);
+        }
+        let h = u32::try_from(req.n).map_err(|_| -9)?;
+        match req.op {
+            wire::POLICY_BIND => {
+                if req.buf != wire::TIER_RECEIPT
+                    || req.out != 0
+                    || init
+                    || h != self.tasks[index].gifts[2]
+                {
+                    return Err(-13);
+                }
+                u.put(req.aux, self.receipt)?;
+            }
+            wire::IPC_VMO_READ if self.info == Some(h) => {
+                return Ok(ipc_checked(ptr as usize, frame[6]).unwrap_or(-13));
+            }
+            wire::CHANNEL_CREATE => {
+                if h != 0 || req.buf.abs_diff(req.aux) < 4 {
+                    return Err(-22);
+                }
+                if !u.access(req.buf, 4, true) || !u.access(req.aux, 4, true) {
+                    return Err(-14);
+                }
+                let [a, b] = self.links.pair(owner)?;
+                u.put(req.buf, a)?;
+                u.put(req.aux, b)?;
+            }
+            wire::HANDLE_DUPLICATE if req.buf == wire::TRANSFER => {
+                if !u.access(req.aux, 4, true) {
+                    return Err(-14);
+                }
+                u.put(req.aux, self.links.duplicate_transfer(owner, h)?)?;
+            }
+            wire::HANDLE_CLOSE if self.links.close(owner, h).is_ok() => (),
+            wire::CLOCK_READ if h == 0 => {
+                u.put(
+                    req.buf,
+                    TIMER_TICKS.load(Ordering::Relaxed) as u64 * 10_000_000,
+                )?;
+            }
+            wire::OBJECT_WAIT_ONE | wire::OBJECT_WAIT_MANY => {
+                let mut hit = None;
+                let (deadline, idx, observed) = if req.op == wire::OBJECT_WAIT_ONE {
+                    let signals = self.links.signals(owner, h)?;
+                    if signals & req.buf != 0 {
+                        hit = Some((0usize, signals));
+                    }
+                    (req.aux, None, req.out)
+                } else {
+                    if !u.access(req.buf, 48, false) {
+                        return Err(-14);
+                    }
+                    let [hs, ss, n, deadline, idx, obs] =
+                        (req.buf as *const [u64; 6]).read_unaligned();
+                    if !(1..=16).contains(&n) {
+                        return Err(-22);
+                    }
+                    if !u.access(hs, n as usize * 4, false) || !u.access(ss, n as usize * 8, false)
+                    {
+                        return Err(-14);
+                    }
+                    for i in 0..n as usize {
+                        let h = (hs as *const u32).add(i).read_unaligned();
+                        let mask = (ss as *const u64).add(i).read_unaligned();
+                        let signals = self.links.signals(owner, h)?;
+                        if hit.is_none() && signals & mask != 0 {
+                            hit = Some((i, signals));
+                        }
+                    }
+                    (deadline, Some(idx), obs)
+                };
+                if !u.access(observed, 8, true) {
+                    return Err(-14);
+                }
+                if let Some((pos, signals)) = hit {
+                    if let Some(p) = idx {
+                        u.put(p, pos)?;
+                    }
+                    u.put(observed, signals)?;
+                } else if deadline == 0 {
+                    return Err(-11);
+                } else if deadline <= TIMER_TICKS.load(Ordering::Relaxed) as u64 * 10_000_000 {
+                    return Err(-110);
+                } else {
+                    self.tasks[index].wait = Some(frame);
+                }
+            }
+            // The process table, output channels and published process IDs
+            // remain private to init. A self receipt handle is NOT a child ID.
+            _ if init => return Ok(self.request(ptr as usize, frame[6])),
+            _ => return Err(-95),
+        }
+        Ok(0)
+    }
+
     unsafe fn request(&mut self, ptr: usize, rip: u64) -> i32 {
         let Some((owner, base, end, table)) = ipc_owner(rip) else {
             return -13;
@@ -181,18 +364,12 @@ impl Cohort<'_> {
         }
         let dst = ptr as *mut Request;
         let mut req = dst.read_unaligned();
-        if req.flags != 0 {
-            return -22;
-        }
         let channel = |h| {
             channel_index(h)
                 .filter(|&i| IPC_CHANNELS[i].live != 0 && IPC_CHANNELS[i].owner == owner)
         };
         match req.op {
             wire::IPC_CHANNEL_CREATE => return ipc_checked(ptr, rip).unwrap_or(-13),
-            wire::IPC_VMO_READ if self.info.is_some_and(|h| req.n == u64::from(h)) => {
-                return ipc_checked(ptr, rip).unwrap_or(-13);
-            }
             wire::IPC_CHANNEL_RECV | wire::IPC_WAIT_ONE if channel(req.n).is_some() => {
                 return ipc_checked(ptr, rip).unwrap_or(-13);
             }
@@ -209,11 +386,63 @@ impl Cohort<'_> {
                 let Some(index) = resolve_spawn(argv) else {
                     return -2;
                 };
-                if index == self.init {
+                if index == self.init || specs()[index].ipc == 0 {
                     return -13;
+                }
+                // Init passes stdin + up to four regular processargs extras.
+                // Validate the entire grant vector before staging or moving a
+                // right. No generic VMAR is exposed by the preview (slot 3=0).
+                let count = req.flags as usize;
+                let mut grants = [0u32; 5];
+                if !(1..=grants.len()).contains(&count)
+                    || !bsh_channel::readable(req.out as usize, count * 4, base, end, leaf)
+                {
+                    return -22;
+                }
+                core::ptr::copy_nonoverlapping(
+                    req.out as *const u8,
+                    grants.as_mut_ptr().cast::<u8>(),
+                    count * 4,
+                );
+                let display = specs()[index].name() == b"guifbd";
+                if display && (self.display_entry.is_none() || self.info != Some(grants[1])) {
+                    return -6;
+                }
+                for (pos, &h) in grants[..count].iter().enumerate() {
+                    if pos == 0 && h == 0 {
+                        continue;
+                    }
+                    if grants[..pos].contains(&h) {
+                        return -22;
+                    }
+                    if display && pos == 1 {
+                        continue;
+                    }
+                    if self.links.endpoint(owner, h).is_err() {
+                        return -9;
+                    }
                 }
                 if let Err(e) = self.tasks[index].stage(index, argv, req.aux) {
                     return e;
+                }
+                let child = (index + 1) as u8;
+                let task = &mut self.tasks[index];
+                task.display = display;
+                task.gifts[1] = grants[0];
+                task.gifts[2] = SELF_BASE + index as u32;
+                task.count = count + 3;
+                task.gifts[4..task.count].copy_from_slice(&grants[1..count]);
+                for (pos, &h) in grants[..count].iter().enumerate() {
+                    if display && pos == 1 {
+                        IPC_VMOS[(h - IPC_VMO_BASE) as usize].owner = child;
+                    } else if h != 0 {
+                        // Already checked above, with no intervening execution.
+                        let _ = self.links.transfer(owner, child, h);
+                    }
+                }
+                #[cfg(feature = "bsh-env")]
+                if specs()[index].name() == b"berry-launcher" {
+                    task.session.grant_once_env();
                 }
                 req.out = PROCESS_BASE + index as u64;
             }
@@ -238,7 +467,10 @@ impl Cohort<'_> {
                     return -9;
                 }
                 match req.op {
-                    wire::PROCESS_TERMINATE if task.phase != Phase::Exited => task.stop(-9),
+                    wire::PROCESS_TERMINATE if task.phase != Phase::Exited => {
+                        task.stop(-9);
+                        self.links.revoke((i + 1) as u8);
+                    }
                     _ if task.phase != Phase::Exited => return -11,
                     wire::PROCESS_GET_EXIT_CODE => req.out = task.code as i64 as u64,
                     wire::HANDLE_CLOSE => task.phase = Phase::Reaped,
@@ -256,14 +488,19 @@ impl Cohort<'_> {
         let [a, b, c, d, nr, arg, rip, _flags] = frame;
         let args = [a as usize, b as usize, c as usize, d as usize];
         let spec = &specs()[index];
-        if index == self.init && nr == u64::from(wire::IPC) && rip == spec.ipc as u64 + 7 {
-            return self.request(arg as usize, rip);
+        if spec.ipc != 0 && nr == u64::from(wire::IPC) && rip == spec.ipc as u64 + 7 {
+            return self.ipc(index, frame).unwrap_or_else(|e| e);
         }
+        let owner = (index + 1) as u8;
         let task = &mut self.tasks[index];
         if nr == u64::from(wire::PROCESS_EXIT) && rip == spec.exit as u64 + 7 {
             task.stop(arg as i32);
+            self.links.revoke(owner);
             return 0;
         }
+        // Both stdio stubs take a u32 Handle in EDI. SysV leaves the high
+        // half of RDI unspecified (notably when a pair was packed in a u64).
+        let arg = u64::from(arg as u32);
         if nr == u64::from(wire::CHANNEL_RECV) && rip == spec.recv as u64 + 10 {
             let stack =
                 core::slice::from_raw_parts_mut(spec.stack as *mut u8, spec.top - spec.stack);
@@ -283,7 +520,22 @@ impl Cohort<'_> {
                 }
                 return rc;
             }
-            let handles: &[u32] = if index == self.init { &[2, 3] } else { &[2] };
+            if arg != 1 {
+                return self.links.receive(owner, arg as u32, |bytes, hs| {
+                    bsh_channel::Session::copy_message(args, bytes, hs, spec.stack, stack)
+                });
+            }
+            #[cfg(feature = "bsh-env")]
+            if task.session.raw() == bsh_channel::DELIVERED_WITH_ENV {
+                return task.session.receive_env(
+                    arg,
+                    args,
+                    b"BERRY_PROD_FORM=1\0",
+                    spec.stack,
+                    stack,
+                );
+            }
+            let handles = &task.gifts[..task.count];
             let rc = task.session.receive_named_with(
                 arg,
                 args,
@@ -306,6 +558,29 @@ impl Cohort<'_> {
         }
         let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(spec.pt_off);
         let leaf = |i: usize| pt.add(i).read_volatile();
+        if arg != 2 {
+            let h = arg as u32;
+            if d > 1 {
+                return -22;
+            }
+            if !bsh_channel::readable(a as usize, b as usize, spec.base, spec.end, leaf) {
+                return -14;
+            }
+            let attached = if d == 0 {
+                None
+            } else {
+                if !bsh_channel::readable(c as usize, 4, spec.base, spec.end, leaf) {
+                    return -14;
+                }
+                Some((c as *const u32).read_unaligned())
+            };
+            let bytes = core::slice::from_raw_parts(a as *const u8, b as usize);
+            return self
+                .links
+                .send(owner, h, bytes, attached)
+                .err()
+                .unwrap_or(0);
+        }
         if index == self.init {
             return task.session.send(arg, args, |p, n| {
                 console_deliver(p, n, spec.base, spec.end, leaf)
@@ -342,6 +617,9 @@ impl Cohort<'_> {
 
     unsafe fn run(&mut self) {
         let l2 = core::ptr::addr_of_mut!(pd).cast::<u64>();
+        let service_slot = core::ptr::addr_of_mut!(pdpt)
+            .cast::<u64>()
+            .add(ServiceFb::SLOT);
         let l4 = core::ptr::addr_of!(pml4);
         // One syscall per runnable task per turn. A full output queue sleeps
         // its writer until init drains it; a stopped window never re-enters.
@@ -359,11 +637,23 @@ impl Cohort<'_> {
                     l2.add(spec.l2_n + n)
                         .write_volatile(table.add(n * 512) as u64 | 7);
                 }
+                let display = task.display;
+                if display {
+                    service_slot.write_volatile(self.display_entry.unwrap());
+                }
                 asm!("mov cr3, {}", in(reg) l4, options(nostack));
-                let frame = task.step(spec);
+                let frame = if let Some(f) = task.wait.take() {
+                    EXIT_RIP.store(spec.exit + 7, Ordering::Relaxed);
+                    f
+                } else {
+                    task.step(spec)
+                };
                 let status = self.dispatch(i, frame);
                 self.tasks[i].regs[2] = status as i64 as u64;
                 EXIT_RIP.store(0, Ordering::Relaxed);
+                if display {
+                    service_slot.write_volatile(0);
+                }
                 for n in spec.l2_n..spec.l2_n + 3 {
                     l2.add(n).write_volatile((n as u64) << 21 | 0x83);
                 }
@@ -395,6 +685,14 @@ unsafe fn fbinfo(owner: u8) -> Option<u32> {
     ]) {
         dst.copy_from_slice(&field.to_le_bytes());
     }
+    use berry_hofface::bootinfo as bi;
+    bi::wr64(page, bi::OFF_GUI_MODE, bi::GUI_SPLASH);
+    bi::wr64(page, bi::OFF_HZ, SOFT_PANEL_HZ as u64);
+    bi::wr64(
+        page,
+        bi::OFF_FLAGS,
+        bi::flags_pack(berry_hofface::BOOT_FACE_SPLASH, true, false, false),
+    );
     slots[i] = IpcVmoSlot {
         live: 1,
         owner,
@@ -420,7 +718,7 @@ pub(super) unsafe fn boot() {
     };
     let mut argv = [0; SPAWN_MAX];
     let form = entry(b"etc/product-form").unwrap_or_default();
-    if form.contains(&0) {
+    if form.contains(&0) || form.len() > SPAWN_MAX - 8 {
         return;
     }
     argv[..8].copy_from_slice(b"svcmgr\0\0");
@@ -438,6 +736,14 @@ pub(super) unsafe fn boot() {
     asm!("mov cr3, {}", in(reg) l4, options(nostack));
     let owner = (init + 1) as u8;
     let info = fbinfo(owner);
+    // A supervisor identity mapping (e.g. an overlapping BAR) always wins.
+    let slot = core::ptr::addr_of!(pdpt).cast::<u64>().add(ServiceFb::SLOT);
+    let display_entry = if info.is_some() && slot.read_volatile() == 0 {
+        (*core::ptr::addr_of_mut!(SERVICE_FB)).prepare(&*core::ptr::addr_of!(FB_TABLES))
+    } else {
+        None
+    };
+    let links = &mut *core::ptr::addr_of_mut!(BOOT_LINKS);
     let saved_fs = rdmsr(FS);
     let mut fx = Fx([0; 512]);
     asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack));
@@ -447,12 +753,16 @@ pub(super) unsafe fn boot() {
         tasks,
         contract: entry(b"etc/product-contract"),
         info,
+        links,
+        display_entry,
+        receipt: boot_receipt(FB_VMO),
     }
     .run();
     ACTIVE.store(false, Ordering::Relaxed);
     asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack));
     wrmsr(FS, saved_fs);
     // Even a failed init cannot leak grants to the next foreground session.
+    *links = Links::EMPTY;
     for task in tasks.iter_mut() {
         *task = Task::EMPTY;
     }

@@ -8,7 +8,7 @@
 
 单一事实源 = tools/rootfs-manifest.toml（平台基座自描述——加 bin 只改该表）。
 本件不持第二份条目表：加载走 mkcpio.load_manifest_full（禁第二份加载器——
-berry_assemble 同纪律），只按变体表做「基座减剔除集」的投影（仅 watch 的 bin/bsh 换堆档），写出 schema v1
+berry_assemble 同纪律），按变体表投影（watch 使用独立轻壳，phone/tablet 各自编译外壳），写出 schema v1
 清单（mkcpio --manifest 直收）。cli 按排除集继承新增组件；server-headless 与
 watch 按必需组件正选，仅表示装配清单，不表示服务器/手表已启动或续航验收。
 
@@ -72,6 +72,14 @@ SERVER_HEADLESS_ANCHORS: tuple[str, ...] = (
     "bin/ps", "bin/uubox", "bin/ls", "bin/echo", "bin/cat",
 )
 
+# Shared touch services, not a projection of either desktop or phone apps.
+TOUCH_SERVICES = (
+    "bin/bsh", "bin/berryctl", "bin/devmgr", "bin/fsmgr", "bin/vblk", "bin/vnet",
+    "bin/berry-power", "bin/berry-thermal", "bin/berry-verify", "bin/guifbd",
+    "bin/gui-wmd", "bin/gui-inputd", "bin/berry-launcher",
+    "font/BerrySansSC-Regular.otf", "symbols/BerrySymbols-Regular.bin",
+)
+
 # 独立可安装桌面环境层（按需叠加到无头服务器基座，不混入手机重型 app/*.bap
 # 与多语种回落大字库）。
 DESKTOP_ENV_LAYER: tuple[str, ...] = (
@@ -85,6 +93,15 @@ DESKTOP_ENV_LAYER: tuple[str, ...] = (
 
 
 VARIANTS: dict[str, Variant] = {
+    "phone": Variant(
+        exact=(), prefix=(), anchors_only=True, allow_gui=True,
+        anchors=TOUCH_SERVICES + ("app/CONTACTS.bap", "app/FILES.bap", "app/PHOTOS.bap",
+                                  "app/SETTINGS.bap", "app/TERMINAL.bap"),
+    ),
+    "tablet": Variant(
+        exact=(), prefix=(), anchors_only=True, allow_gui=True,
+        anchors=TOUCH_SERVICES + ("app/FILES.bap", "app/SETTINGS.bap", "app/TERMINAL.bap"),
+    ),
     "server-headless": Variant(
         exact=(), prefix=(), anchors_only=True,
         anchors=SERVER_HEADLESS_ANCHORS,
@@ -155,11 +172,17 @@ def excluded(name: str, v: Variant) -> bool:
 STANDARD_BSH = "cargo-target/aarch64-unknown-linux-musl/release/bsh"
 WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
 WATCH_SHELL = "cargo-target/watch/aarch64-unknown-linux-musl/release/berry-watch-shell"
+LAUNCHER = "aarch64-unknown-linux-musl/release/berry-launcher"
 
 
 def derive(entries: dict, symlinks: dict, v: Variant) -> tuple[dict, dict]:
-    """watch 专用构建同时提供运维 bsh 与独立轻量图形壳。"""
+    """Select isolated shell builds without replacing the shared launcher."""
     out = {n: p for n, p in entries.items() if not excluded(n, v)}
+    for form in ("phone", "tablet"):
+        if v == VARIANTS[form]:
+            if out.get("bin/berry-launcher") != f"cargo-target/{LAUNCHER}" or "bin/berry-launcher" in symlinks:
+                raise SystemExit(f"rootfs_variant: FAIL: {form} needs the standard launcher slot")
+            out["bin/berry-launcher"] = f"cargo-target/{form}/{LAUNCHER}"
     if v == VARIANTS["watch"]:
         if out.get("bin/bsh") != STANDARD_BSH or "bin/bsh" in symlinks:
             raise SystemExit("rootfs_variant: FAIL: watch requires the standard bin/bsh source")
@@ -540,7 +563,12 @@ def _selftest() -> int:
         sources = dict(base_entries)
         if name == "watch":
             sources.update({"bin/bsh": WATCH_BSH, "bin/berry-watch-shell": WATCH_SHELL})
-        leg(f"{name}：子集不变量（仅 watch 两壳专用档）",
+        if name in ("phone", "tablet"):
+            sources["bin/berry-launcher"] = f"cargo-target/{name}/{LAUNCHER}"
+            expect_exit(f"{name}: wrong launcher source", lambda: derive(
+                {**base_entries, "bin/berry-launcher": "wrong/source"}, base_links, var))
+            leg(f"{name}: explicit positive selection", set(out_entries) | set(out_links) == set(var.anchors))
+        leg(f"{name}：子集不变量（形态专用壳除外）",
             all(sources.get(k) == p
                 for k, p in out_entries.items())
             and all(base_links.get(k) == t for k, t in out_links.items()))
