@@ -132,6 +132,18 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 无头与窗口 E2E | 启动固定构建和干净测试盘，经各自输入路径点击、滑动、输入；以稳定的语义或设备输出判断，不以固定休眠或串口代替窗口输入 | `berry test plan`（§6.2）跑 ARM64 EFI 测试桌面语义点击、画面稳态与真实 bsh；dev-loop 在 x86 headless OVMF 真靴中走 `mkbui → FAT16 data disk → berryctl reload`，以 ARQ/AAK、两代语义稳态和坏/旧包拒绝作断言；跨应用、滑动、文本和 ARM64 等价性分别验收 |
 | 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；x86 headless OVMF dev-loop 另以 FAT16 数据盘驱动 guest `berryctl reload`，ARM64 开发档以 rootfs 重发驱动同一命令，二者均收 ARQ/AAK、generation/frame 与 semantic-stable 回执；失败保留旧树与能力集，不代表任意窗口重绘或原生服务热替换。断点侧见上文「断点与单步」：QEMU 上软件 BRK/单步与完整停点回执已实证，硬件 BP/观察点 `NOT_PROVEN` |
 
+**合成测试数据（`berry.fixture.v1`）**：`berry fixture gen --seed N --kind contacts,sms,photos,notes,tree --out work/` 只创建新的宿主目录，拒绝空集、重复、未知种类、超帽与已有目标。`manifest.json` 为 UTF-8 JSON `{schema,seed,files}`，`schema` 固定为 `berry.fixture.v1`，`seed` 为无符号 64 位整数。每种一条 `{kind,app_id,path,count,sha256,fs,admission}`，按下表排序；`sha256` 为原文件字节的小写十六进制摘要，`count` 为记录数（照片为未删除数），`fs` 是随 CLI 编译的应用清单声明或 `null`。各类独立用 SplitMix64，初态 `seed XOR 序号`（从 1 起），首值模 3 加 1 为默认条数；`--count` 统一指定正数但仍消费首值。无时钟、真实用户数据、凭据或设备操作。
+
+| kind | `DATA/` 下的宿主相对名 | 数量上限 | 合成 JSON 语法 |
+|---|---|---:|---|
+| contacts | `CONTACTS/CONTACTS.JSN` | 10 | `{schema:1,records:[{name,phone,star}]}`，Test 加 4 位十六进制、`555-01xx`、布尔 |
+| sms | `MMS/MMS.JSN` | 3 | 同一封套，`{thread,peer,text}`；序号从 1 起，每会话一条，合成号码与 ASCII 短文 |
+| photos | `PHOTOS/PHOTOS.JSN` | 12 | 应用原生 `{"schema":1,"del":"…","fav":"…"}`，各 12 位 `0/1`，无空白或尾换行；仅样张删除/收藏位，不生成照片资产 |
+| notes | `NOTES/NOTES.JSN` | 16 | 同一 records 封套，`{title,text}`，编号和合成 ASCII 文本；当前无 NOTES 应用 |
+| tree | `APPDEMO/TREE.JSN` | 40 | `berry.semantic-fixture.v1` 的 `regions`；根及其直接文本子节点，复用 `semantic-fixture` P0 编码检查，不是设备帧 |
+
+路径为固定大写 8.3 子名。私树准入须清单 ID 匹配且声明 `fs=["$appdata"]`，此时 `fsmgr` 才能把逻辑 `DATA/<APP_ID>` 映至 FAT `SBX/<APP_ID>`。缺清单、无 fs 或公共 `rootfs` 均记 `admission=refused`；生成文件不等于注入授权。当前 CONTACTS/MMS 只用内置种子，消费 `NOT_PROVEN`。测试靴只对 PHOTOS 另核实包内 `rootfs` 声明，向一次性公共 FAT 根放 `PHOTOS.JSN`，以两次 QMP 取屏的网格差异验证消费；启动器 `SEMTREE` 只用于定位按钮，绝不当作相册条目。生产镜像不带这些数据。[机检与取证命令](../tools/README.md#确定性测试数据57)。
+
 **离线语义树投影**：BerryUI 的 P0 `parent_id` 直接取保留树父容器 ID，父容器常无语义记录，且父槽失效时归 0——快照因此常含指向输入外的父引用并可有多根（协议面：`parent_id: 0` 为根、不得等于 `node_id`）。`berry semantic-tree --input … --json` 复用 `semantic-snapshot` 的完整 P0 解码（64 KiB 上限、残片/坏记录/自父同门拒绝），把记录投影为 `berry.semantic-tree.v1` 确定性森林：所有输入节点按原序、逐节点 `parent_id` 与按输入顺序的 `children`、根列表与去重缺失父列表、完整标签/动作/状态/几何。默认模式显式保留外部父引用、不伪造父节点；`--whole-tree` 断言无外部父（多根仍合法）。重复 ID 与父循环两模式皆拒（退出 7）；投影有界迭代式，报告平铺无深嵌套。`--expect` 整对象对拍沿用离线快照纪律（文件错误 6、对拍失败 7、不输出部分成功结果）。零设备接触：不抓帧、不注入、不唤醒会话，报告不是客机回执。
 
 **BUI1 源码契约**：`tools/mkbui.py pack` 顶层仅接收 `node` 列表（1–256 项），每项只允许必填 `kind` 和可选字符串 `label`。`semantic_id`、`action`、拼错的字段或嵌套表没有 BUI1 编码，必须报错，节点序号从 1 开始。编译成功后才在输出目录内原子替换文件；失败时不得继续把旧文件当作本次更新。调试消费端仍须重新获取权限并核对预期代数；即使内容相同也不得跳过检查。

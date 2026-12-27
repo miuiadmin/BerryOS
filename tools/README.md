@@ -373,6 +373,22 @@ python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
 
 smoke 复用 `server-with-desktop` 投影，仅在临时副本替换测试 bsh、追加 `etc/test-plan` 和 APPDEMO.bap，另造 `GUI8.SMK` FAT12 数据盘。`desktop-smoke.v1.yaml` 依次核对 P0、首页、语义目标与新点击及窗口回执、独立 QMP 像素变化及稳态、`uname` 和 `uptime`；`desktop-fail.v1.yaml` 故意期望 x86_64，在 `wrong-architecture` 停止。`--verify` 不需要原会话：PASS 退 0、真实 FAIL 退 8、缺件或损坏退非零。证据限该次虚拟机软件显示输出；不代表真机、GPU 或生产授权。
 
+### 确定性测试数据（5.7）
+
+`berry fixture gen` 在新目录写合成的 `DATA/<APP_ID>/*.JSN` 与 [berry.fixture.v1 清单](../docs/AI工程面设计-v1.0.md#61-可组合的-ai-测试流程)。种类可逗号组合；`--json` 输出清单，`--count` 覆盖默认条数。私树准入只认应用自身 `$appdata` 声明，`refused` 数据留在宿主，不把目录、清单或测试盘当成生产权限。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/cargo-target" PYTHONDONTWRITEBYTECODE=1
+H=$(rustc --print host-tuple)
+cargo nextest run --locked --offline --target "$H" --manifest-path tools/berry/Cargo.toml
+python3 -B tools/test-fixture-gen.py --self-test
+"$CARGO_TARGET_DIR/$H/debug/berry" fixture gen --seed 7 --kind contacts,sms,photos,notes,tree --out work/ --json
+just image
+python3 -B tools/smoke-fixture-gen.py --output out/logs/fixture-gen
+```
+
+smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 无 fs 授权、仅用内置种子，消费 `NOT_PROVEN`。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
+
 ### x86 dev-loop E2E（6.4）
 
 `tools/berry dev-loop --self-test` 运行 host 侧 ARQ/AAK golden 与拒绝矩阵；`tools/berry dev-loop --source DIR` 可把目录中的 `*.toml` 编辑快照映射为显式迭代；`tools/test-dev-loop.py --self-test` 另验坏 BUI 不发送、陈旧代拒绝、ACK 缺失保旧树并停环、语义漂移变红及生产形无 debug gift/marker。真靴命令为：

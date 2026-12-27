@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const SCHEMA: &str = "berry.semantic-fixture.v1";
+pub(crate) const SCHEMA: &str = "berry.semantic-fixture.v1";
 const MAX_JSON: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ struct Region {
     label: String,
 }
 
-fn encode(input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode(input: &[u8]) -> Result<Vec<u8>> {
     let fixture: Fixture = serde_json::from_slice(input)
         .map_err(|e| BerryError::protocol(format!("invalid semantic fixture JSON: {e}")))?;
     if fixture.schema != SCHEMA {

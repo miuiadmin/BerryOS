@@ -16,6 +16,7 @@ use berry::commands::{
 use berry::error::{BerryError, Result};
 use berry::{dev_loop, semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
+mod fixture;
 mod semantic_fixture;
 
 #[cfg(all(windows, not(feature = "gui")))]
@@ -70,6 +71,9 @@ enum Cmd {
     /// Run or verify a declarative test (never selects a device implicitly).
     #[command(subcommand)]
     Test(TestCmd),
+    /// Author deterministic synthetic data offline, without granting guest access.
+    #[command(subcommand)]
+    Fixture(fixture::Command),
     /// Show session state/profile/memory/QEMU pid.
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
@@ -1098,6 +1102,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             settle_ms,
             cli.json,
         ),
+        Some(Cmd::Fixture(command)) => command.run(cli.json),
         Some(Cmd::SemanticFixture { input, output }) => {
             semantic_fixture::run(&input, &output, cli.json)
         }
