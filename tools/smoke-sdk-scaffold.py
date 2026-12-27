@@ -54,6 +54,8 @@ def prepare(app, berry, *, gui=False):
     expected_files = ['Cargo.toml', 'README.md', 'manifest.toml', 'src/main.rs']
     if gui:
         expected_files.append('views/main.bui')
+        # 方向 7.6：官方 GUI 脚手架带内嵌 icon（无 icon 的包不进 launcher 列表）。
+        expected_files.append('icons/icon.png')
     require(new['id'] == identity and sorted(new['files']) == sorted(expected_files),
             'scaffold file set')
     manifest = tomllib.loads((app / 'manifest.toml').read_text(encoding='utf-8'))
