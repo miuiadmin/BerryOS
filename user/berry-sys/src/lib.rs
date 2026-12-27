@@ -647,12 +647,12 @@ core::arch::global_asm!(
     ".balign 4",
     ".global berry_svc_trampoline_start",
     ".global __berry_svc_trampoline",
-    ".global berry_svc_trampoline_end",
+    ".global berry_svc_trampoline_end\n.type __berry_svc_trampoline,@function",
     "berry_svc_trampoline_start:",
     "__berry_svc_trampoline:",
     "    svc #0",
     "    ret",
-    "berry_svc_trampoline_end:",
+    "berry_svc_trampoline_end:\n.size __berry_svc_trampoline, .-__berry_svc_trampoline",
 );
 
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
@@ -2221,6 +2221,39 @@ pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: 
     }
     #[cfg(not(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl")))]
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
+}
+
+// Private to the pinned x86 exec variant, separate from the public C ABI.
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub use x86_wire::X86FbInfo;
+
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+core::arch::global_asm!(
+    ".pushsection .text.berry_x86_fb,\"ax\",@progbits",
+    ".globl __berry_x86_guest_fb",
+    ".hidden __berry_x86_guest_fb",
+    ".type __berry_x86_guest_fb,@function",
+    "__berry_x86_guest_fb:",
+    "    movl ${word}, %eax",
+    "    syscall",
+    "    ret",
+    ".size __berry_x86_guest_fb, .-__berry_x86_guest_fb",
+    ".popsection",
+    word = const x86_wire::FB,
+    options(att_syntax),
+);
+
+/// The diagnostic, if requested, is a kernel store; the alias remains read-only
+/// and is revoked across child runs and at exit.
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_guest_fb(test: bool) -> Result<X86FbInfo, i32> {
+    extern "C" {
+        fn __berry_x86_guest_fb(test: usize, info: *mut X86FbInfo) -> i32;
+    }
+    let mut info = X86FbInfo::default();
+    // SAFETY: the synchronous stub writes exactly one validated output record.
+    let status = unsafe { __berry_x86_guest_fb(test as usize, &mut info) };
+    if status == 0 { Ok(info) } else { Err(status) }
 }
 
 // —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试

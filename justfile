@@ -946,7 +946,10 @@ test-host: check-contributor-links
     python3 -B tools/smoke-bui-reload.py --self-test
     # 方向 6.4：x86 dev-loop ARQ/AAK/FAT16 mutation matrix。
     python3 -B tools/test-dev-loop.py --self-test
+    # 方向 6.6：native RustStaticElf controlled warm-restart/rootfs-reemit matrix。
+    python3 -B tools/smoke-dev-loop-service.py --self-test
     python3 -B tools/test-test-plan.py --self-test
+    python3 -B tools/test-fixture-gen.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
@@ -2095,6 +2098,10 @@ test-host: check-contributor-links
     python3 tools/test-product-image-dispatch.py
     python3 tools/test-verify-product-image.py
     python3 tools/test-x86-headless-receipt.py
+    # 方向 12.7：GOP 几何、只读设备映射与角块差分；实靴另走 --output。
+    rustc --edition 2021 --test arch/x86_64/src/efi_gop.rs -o target-cargo/efi_gop_test
+    target-cargo/efi_gop_test
+    python3 -B tools/smoke-x86-fb.py --self-test
     # 切片 4.2：x86 bsh 视图统一冒烟（cwd/归档回读/空目录/Tab 同一张目录视图 + 键长边界）
     # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
     # python3 -B tools/smoke-x86-shell-view.py --code … --vars … --output …（需 QEMU）。

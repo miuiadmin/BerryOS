@@ -65,3 +65,19 @@ pub const CLOCK_DATE: u32 = TAG | 0x60;
 pub const BLK_INFO: u32 = TAG | 0x62;
 #[allow(dead_code)]
 pub const BLK_RW: u32 = TAG | 0x63;
+// Only in the x86 preview transport. Op 0 returns a read-only MMIO alias;
+// op 1 also asks the kernel to paint its fixed diagnostic corner. No draw API.
+#[allow(dead_code)]
+pub const FB: u32 = TAG | 0x64;
+
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct X86FbInfo {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32, // GOP pixels per scanline, not bytes
+    pub format: u32, // GOP 0 = RGBX, 1 = BGRX
+    pub size: u64,   // firmware aperture size, NOT the user mapping length
+    pub va: u64,     // RO/NX alias of the stride * height * 4 scanout bytes
+}

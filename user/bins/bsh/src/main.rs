@@ -782,6 +782,45 @@ fn date_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     }
 }
 
+/// The x86 exec parent only ever reads the MMIO alias. The kernel owns the
+/// fixed diagnostic swatch; check it through the alias, not the syscall status.
+#[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+fn fb_output(name: &str, has_args: bool, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    if has_args {
+        writeln!(out, "usage: {name}").unwrap();
+        return (Vec::new(), 2);
+    }
+    let test = name == "fbtest";
+    let fb = match berry_sys::x86_guest_fb(test) {
+        Ok(info) => info,
+        Err(code) => {
+            writeln!(out, "bsh: {name}: GOP framebuffer unavailable ({code})").unwrap();
+            return (Vec::new(), 1);
+        }
+    };
+    let (format, word) = match fb.format {
+        0 => ("RGBX", 0x0078c820u32),
+        1 => ("BGRX", 0x0020c878u32),
+        _ => return (Vec::new(), 1),
+    };
+    if !test {
+        return (format!("fbinfo: gop width={} height={} stride={} format={format} size={} access=ro\n",
+                        fb.width, fb.height, fb.stride, fb.size).into_bytes(), 0);
+    }
+    for y in fb.height - 16..fb.height {
+        for x in fb.width - 16..fb.width {
+            let offset = (y * fb.stride + x) as u64 * 4;
+            // SAFETY: the successful call grants this parent a page-aligned,
+            // read-only scanout, with validated geometry and no intervening spawn.
+            if unsafe { ((fb.va + offset) as *const u32).read_volatile() } & 0xffffff != word {
+                writeln!(out, "bsh: fbtest: GOP readback mismatch").unwrap();
+                return (Vec::new(), 1);
+            }
+        }
+    }
+    (b"fbtest: kernel bottom-right 16x16 rgb=#20c878 readback=ok\n".to_vec(), 0)
+}
+
 /// 数据盘内建（x86 virtio-blk）：`blkinfo` 容量；`blkrd <lba>` 前 32 字节 hexdump -C 形；
 /// `blkwr <lba> <text>` 整扇区写（text ≤64 ASCII，余零）。错误：no data disk / out of range / bad usage。
 #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
@@ -4672,6 +4711,10 @@ const _: () = {
 const BUILTINS: &[&str] = &[
     #[cfg(target_arch = "aarch64")]
     "sysinfo",
+    #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+    "fbinfo",
+    #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+    "fbtest",
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
     "kill", "free", "ps", "boot-events", "source", ".", "test", "[",
@@ -4691,7 +4734,9 @@ const HELP_LINES: [&str; 7] = [
     "bsh 内建：help | echo [-n] <text> | env | export K=V | run <name> [args] | cat <file>（可带前导 /）| ls | ls <dir> | mkdir <dir> | rm <path> | cd <dir>（可用 .. 与 /）| pwd",
     #[cfg(target_arch = "aarch64")]
     "…续：| clear | uname | sysinfo | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）| fbinfo | fbtest",
+    #[cfg(not(any(target_arch = "aarch64", all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))))]
     "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
     "……续：| A && B | A || B | A ; B（顺序执行）| A > file | A >> file | # 词首注释至行尾 | 'x' 全字面 | \"x\" 保空格 | exit [n]（n = 0..=255）",
@@ -5065,6 +5110,8 @@ fn render_cmd_items(
         // x86 时钟档：`date` 读内核 CMOS RTC（UTC），GNU 缺省形 / ISO / +FORMAT。
         #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
         "date" => date_output(rest, out),
+        #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
+        name @ ("fbinfo" | "fbtest") => fb_output(name, has, out),
         // x86 数据盘（virtio-blk）：blkinfo / blkrd <lba> / blkwr <lba> <text>。
         #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
         "blkinfo" => blk_output("blkinfo", rest, out),
