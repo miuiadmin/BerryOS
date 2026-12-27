@@ -5586,6 +5586,10 @@ static DESKTOP_FAULT: AtomicU32 = AtomicU32::new(0);
 /// 形——env send 前早退，礼物原值仍在调用方表）。置位与消费都在事务内，
 /// 监督死亡面的 respawn 永不读到它。
 static DESKTOP_SPAWN_FAULT: AtomicU32 = AtomicU32::new(0);
+/// Complete-set self-heal retry budget.  This is a boot-local scalar rather
+/// than a second child table or a persistent receipt queue; each actual
+/// recovery consumes one slot and exhaustion leaves the desktop degraded.
+static DESKTOP_SELFHEAL_RETRIES: AtomicU32 = AtomicU32::new(0);
 
 /// 诊断靴判别：steady 故障哨兵在卷且本靴是 steady 模式（非生产 + 图形
 /// boot form + 稳态哨兵）。普通靴 / rt 自检窗 / 生产形恒 false。
@@ -5605,6 +5609,44 @@ fn desktop_fault_take(stage: Child) -> bool {
     DESKTOP_FAULT
         .compare_exchange(want, 0, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
+}
+
+/// Consume (or, for the bounded exhaustion fixture, retain) a runtime fault
+/// selector.  The selector is only effective behind the existing steady,
+/// non-production sentinel gate; production never reaches this helper.
+fn desktop_runtime_fault_take(stage: Child) -> bool {
+    if !desktop_fault_diag() {
+        return false;
+    }
+    let Some(want) = desktop_tx::runtime_fault_point_of(stage) else { return false };
+    let raw = DESKTOP_FAULT.load(Ordering::Relaxed);
+    if raw != want as u32 + 1 {
+        return false;
+    }
+    if want.is_exhaustion() {
+        return true;
+    }
+    DESKTOP_FAULT
+        .compare_exchange(raw, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Inject one real child termination into the already armed non-production
+/// fixture.  The complete-set supervisor observes SIGNAL_TERMINATED on the
+/// following poll and performs the actual reap/undo/restart transaction.
+fn desktop_runtime_fault_inject() {
+    for child in desktop_tx::START_ORDER {
+        if !desktop_runtime_fault_take(child) {
+            continue;
+        }
+        let slot = desktop_rt_children()[child.idx()];
+        let Some(ch) = (unsafe { (&*slot).as_ref() }) else { return };
+        let rc = berry_process_terminate(ch.hp, 9);
+        if rc != 0 && rc != BERRY_ERR_BAD_STATE {
+            trap();
+        }
+        return;
+    }
 }
 
 /// 诊断行开关：仅带故障选择器的诊断靴置 1（steady arm 内）。普通稳态靴与
@@ -12278,8 +12320,21 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     app_spawn_ack_send(console, svc, id, &frame[..n], ack_h);
 }
 
+fn desktop_selfheal_receipt(
+    console: Handle,
+    child: Child,
+    restarted: bool,
+) {
+    let mut line = [0u8; desktop_tx::SELFHEAL_RECEIPT_MAX];
+    let n = desktop_tx::format_selfheal_receipt(
+        &mut line,
+        child,
+        restarted,
+    );
+    let _ = send_retry(console, line.as_ptr(), n);
+}
+
 fn desktop_selfheal_degraded(console: Handle) {
-    // Receipt schema: berry.desktop-selfheal.v1 (host evidence adapter).
     let _ = console;
 }
 
@@ -12290,25 +12345,39 @@ fn desktop_selfheal_degraded(console: Handle) {
 /// supervisors in the same loop iteration.
 #[inline(never)]
 fn desktop_selfheal_supervise(console: Handle) -> bool {
-    let child = desktop_tx::START_ORDER[(DESKTOP_TXN_GEN.load(Ordering::Relaxed) as usize) & 3];
-    let slot = desktop_rt_children()[child.idx()];
-    let Some(c) = (unsafe { (&*slot).as_ref() }) else { return false };
-    let mut obs = 0u64;
-    let status = berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut obs);
-    if status == BERRY_ERR_AGAIN { return true; }
-    if status != 0 || obs & SIGNAL_TERMINATED == 0 { trap(); }
-
-    // `desktop_rt_stop` is the existing 4.3 StartTxn/undo path.  It handles a
-    // child that already has TERMINATED set via park_terminate's idempotent
-    // -EBADSTATE branch, then reaps all four in the normal reverse order.
+    // The selector is a non-production fixture only.  Real unexpected deaths
+    // still enter the same poll below; no selector is consulted on production
+    // boots.
+    desktop_runtime_fault_inject();
+    let mut crashed = None;
+    for child in desktop_tx::START_ORDER {
+        let slot = desktop_rt_children()[child.idx()];
+        let Some(c) = (unsafe { (&*slot).as_ref() }) else { return false };
+        let mut obs = 0u64;
+        let status = berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut obs);
+        if status == BERRY_ERR_AGAIN {
+            continue;
+        }
+        if status != 0 || obs & SIGNAL_TERMINATED == 0 {
+            trap();
+        }
+        crashed = Some(child);
+        break;
+    }
+    let Some(child) = crashed else { return true };
     if !desktop_rt_stop(console, desktop_fault_diag()) {
         desktop_selfheal_degraded(console);
         return true;
     }
 
-    if desktop_rt_start(console, desktop_fault_diag()) {
+    if DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) < 3
+        && desktop_rt_start(console, desktop_fault_diag())
+    {
+        DESKTOP_SELFHEAL_RETRIES.fetch_add(1, Ordering::Relaxed);
+        desktop_selfheal_receipt(console, child, true);
         return true;
     }
+    desktop_selfheal_receipt(console, child, false);
     desktop_selfheal_degraded(console);
     true
 }

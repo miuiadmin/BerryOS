@@ -16,6 +16,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
 const PROCESS_BASE: u64 = 0x1_3000;
 const SELF_BASE: u32 = 0x1_5000;
+const KEYBOARD_OWNER: u8 = 254; // outside all task IDs and Links::IN_FLIGHT
 const SOFT_PANEL_HZ: u16 = 60; // software panel policy, not measured scanout
 
 pub(crate) fn active() -> bool {
@@ -179,6 +180,7 @@ struct Cohort<'a> {
     contract: Option<&'a [u8]>,
     info: Option<u32>,
     links: &'a mut Links,
+    keyboard: Option<u32>,
     display_entry: Option<u64>,
     receipt: TierReceipt,
 }
@@ -274,6 +276,44 @@ impl Cohort<'_> {
             }
             wire::IPC_VMO_READ if self.info == Some(h) => {
                 return Ok(ipc_checked(ptr as usize, frame[6]).unwrap_or(-13));
+            }
+            wire::IPC_VMO_CREATE | wire::IPC_VMO_MAP => {
+                // Pin authority to the staged window, NOT just the numeric
+                // VMAR gift. In particular a launcher may not create a frame.
+                if !self.tasks[index].display {
+                    return Err(-13);
+                }
+                let fb = &mut *core::ptr::addr_of_mut!(SERVICE_FB);
+                if req.op == wire::IPC_VMO_CREATE {
+                    if req.buf != 0 || req.aux != 0 {
+                        return Err(-22);
+                    }
+                    let holes = specs().iter().enumerate().filter_map(|(i, s)| {
+                        if i == index || self.tasks[i].phase != Phase::Running {
+                            return None;
+                        }
+                        // Zeroed in stage_child; the cohort has no operation
+                        // that can grow, refill or re-stage a donor window.
+                        let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(s.pt_off);
+                        Some((
+                            s.base,
+                            core::slice::from_raw_parts(pt, (s.guard - s.base) / PAGE),
+                        ))
+                    });
+                    let mut reply = req;
+                    reply.out = u64::from(fb.create(h as usize, holes)?);
+                    reply.status = 0;
+                    u.put(ptr, reply)?;
+                } else {
+                    // IPC_VMO_MAP always uses the current root, never a
+                    // caller-selected address space. Reload CR3 on re-entry.
+                    fb.map(self.tasks[index].gifts[3], h, req.buf, req.aux)?;
+                    serial_puts(b"X86 guifbd frame mapped rw-nx bytes=");
+                    put_dec(fb.size() as u32);
+                    serial_puts(b" va=0x");
+                    put_hex32(req.buf as u32);
+                    serial_puts(b"\n");
+                }
             }
             wire::CHANNEL_CREATE => {
                 if h != 0 || req.buf.abs_diff(req.aux) < 4 {
@@ -391,7 +431,7 @@ impl Cohort<'_> {
                 }
                 // Init passes stdin + up to four regular processargs extras.
                 // Validate the entire grant vector before staging or moving a
-                // right. No generic VMAR is exposed by the preview (slot 3=0).
+                // right. Only guifbd gets a frame-only VMAR in slot 3.
                 let count = req.flags as usize;
                 let mut grants = [0u32; 5];
                 if !(1..=grants.len()).contains(&count)
@@ -405,6 +445,10 @@ impl Cohort<'_> {
                     count * 4,
                 );
                 let display = specs()[index].name() == b"guifbd";
+                let input = specs()[index].name() == b"gui-inputd";
+                if input && grants[0] != 0 {
+                    return -13; // stdin is reserved for the real PS/2 source
+                }
                 if display && (self.display_entry.is_none() || self.info != Some(grants[1])) {
                     return -6;
                 }
@@ -430,6 +474,19 @@ impl Cohort<'_> {
                 task.display = display;
                 task.gifts[1] = grants[0];
                 task.gifts[2] = SELF_BASE + index as u32;
+                if display {
+                    task.gifts[3] = ServiceFb::VMAR;
+                }
+                if input && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) && efi_keyboard::start() {
+                    // Only the keyboard backend can write this stdin. bsh
+                    // reinitializes the controller in IRQ mode after teardown.
+                    if let Ok([tx, rx]) = self.links.pair(KEYBOARD_OWNER) {
+                        if self.links.transfer(KEYBOARD_OWNER, child, rx).is_ok() {
+                            self.keyboard = Some(tx);
+                            task.gifts[1] = rx;
+                        }
+                    }
+                }
                 task.count = count + 3;
                 task.gifts[4..task.count].copy_from_slice(&grants[1..count]);
                 for (pos, &h) in grants[..count].iter().enumerate() {
@@ -583,6 +640,14 @@ impl Cohort<'_> {
         }
         if index == self.init {
             return task.session.send(arg, args, |p, n| {
+                // Don't overwrite guifbd's scanout with the serial mirror.
+                if self.display_entry.is_some() {
+                    if !bsh_channel::readable(p, n, spec.base, spec.end, leaf) {
+                        return Err(-14);
+                    }
+                    serial_puts(core::slice::from_raw_parts(p as *const u8, n));
+                    return Ok(());
+                }
                 console_deliver(p, n, spec.base, spec.end, leaf)
             });
         }
@@ -624,6 +689,24 @@ impl Cohort<'_> {
         // One syscall per runnable task per turn. A full output queue sleeps
         // its writer until init drains it; a stopped window never re-enters.
         for _ in 0..4096 {
+            // Only accept IRQ0 between turns with all CPL3 windows withdrawn.
+            // A waiting init gives PS/2 time to arrive without a busy loop.
+            let waiting = self.tasks[self.init].wait.is_some();
+            if waiting {
+                asm!("sti", "hlt", "cli", options(nostack));
+            } else {
+                asm!("sti", "nop", "cli", options(nostack));
+            }
+            if let Some(tx) = self
+                .keyboard
+                .filter(|&h| waiting && self.links.signals(KEYBOARD_OWNER, h) == Ok(2))
+            {
+                if let Some(byte) = efi_keyboard::poll().filter(|&b| {
+                    !matches!(b, efi_keyboard::PGUP_SENTINEL | efi_keyboard::PGDN_SENTINEL)
+                }) {
+                    let _ = self.links.send(KEYBOARD_OWNER, tx, &[byte], None);
+                }
+            }
             for (i, spec) in specs().iter().enumerate() {
                 let task = &mut self.tasks[i];
                 if task.phase != Phase::Running {
@@ -747,6 +830,8 @@ pub(super) unsafe fn boot() {
     let saved_fs = rdmsr(FS);
     let mut fx = Fx([0; 512]);
     asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack));
+    pic_init(); // PIT only, no user-mode interrupts or preemption
+    pit_init();
     ACTIVE.store(true, Ordering::Relaxed);
     Cohort {
         init,
@@ -754,11 +839,17 @@ pub(super) unsafe fn boot() {
         contract: entry(b"etc/product-contract"),
         info,
         links,
+        keyboard: None,
         display_entry,
         receipt: boot_receipt(FB_VMO),
     }
     .run();
     ACTIVE.store(false, Ordering::Relaxed);
+    outb(PIC1_DATA, 0xff);
+    if display_entry.is_some() {
+        (*core::ptr::addr_of_mut!(SERVICE_FB)).revoke();
+        efi_window::put(12); // clear the former scanout before returning to bsh
+    }
     asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack));
     wrmsr(FS, saved_fs);
     // Even a failed init cannot leak grants to the next foreground session.

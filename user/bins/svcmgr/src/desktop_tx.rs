@@ -529,6 +529,40 @@ pub fn format_step_body(out: &mut [u8; 24], kind: &[u8], name: &[u8]) -> usize {
     kind.len() + 1 + name.len()
 }
 
+// Runtime self-heal receipt.  The line is deliberately bounded to one channel
+// frame and is built in the caller's stack buffer; it does not add a permanent
+// supervisor window or an ABI field.  `tree_ready`/`tree_ok` stay explicit
+// NOT_PROVEN because process recovery is not a semantic-tree observation.
+pub const SELFHEAL_RECEIPT_MAX: usize = 256;
+
+/// Emit the machine receipt from observed supervisor transitions only.
+/// `tree_ready` and `tree_ok` are intentionally not derived from any process
+/// bit; callers must keep them NOT_PROVEN until a separate semantic-tree probe
+/// supplies evidence.
+pub fn format_selfheal_receipt(
+    out: &mut [u8; SELFHEAL_RECEIPT_MAX],
+    child: Child,
+    restarted: bool,
+) -> usize {
+    let mut n = 0;
+    let head = b"berry.desktop-selfheal.v1 child=";
+    out[..head.len()].copy_from_slice(head);
+    n += head.len();
+    out[n..n + child.tag().len()].copy_from_slice(child.tag());
+    n += child.tag().len();
+    // The caller reaches this formatter only after a real TERMINATED poll,
+    // reap and reverse undo.  Keeping the transition fields literal avoids a
+    // second state machine and leaves tree readiness independent.
+    let tail = b" detected=1 reaped=1 rolled_back=1 restarted=0 tree_ready=NOT_PROVEN\n";
+    out[n..n + tail.len()].copy_from_slice(tail);
+    if restarted {
+        // The two flags are adjacent fixed-width values in the bounded tail.
+        out[n + 45] = b'1';
+    }
+    n += tail.len();
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

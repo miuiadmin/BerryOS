@@ -4899,11 +4899,12 @@ pub(crate) fn main() {
     let mut blog: Option<BootLog> = None;
     if face_on && info.splash_wanted() {
         match Splash::new(info.form(), w, h, stride / 4, info.frame0_in_buffer(), now_ns()) {
-            Some(mut sp) => {
-                // splash 形首帧：`logo_drawn` 置且 FBW 没跑 = 缓冲里就是 BerryBoot
-                // 的第 0 帧，一个像素不动画直接传；否则（老 BerryBoot、写帧失败
-                // 回退、ktest 形跑过 FBW 把缓冲清了）= 自合成第 0 帧（黑底、
-                // wordmark、空胶囊、0%）。
+            Some(sp) => {
+                // BerryBoot 第 0 帧不在缓冲时自合成黑底、wordmark、空胶囊和 0%。
+                // x86 在下方取得启动通道后直接绘入第一个用户 VMO。
+                #[cfg(not(target_arch = "x86_64"))]
+                let mut sp = sp;
+                #[cfg(not(target_arch = "x86_64"))]
                 let _ = sp.paint_frame0(fb_bytes(stride, h));
                 splash = Some(sp);
             }
@@ -4978,6 +4979,8 @@ pub(crate) fn main() {
         eprintln!("guifbd: no fb pipe gift");
         berry_libc::park();
     }
+    #[cfg(target_arch = "x86_64")]
+    let mut frames = gui.then(|| x86_frames::Frames::start(splash.take(), w, h, stride, fmt, hpipe));
     let mut srv = Srv::new(con, w, h, stride, fmt, gui, tier, vgpu, panel_cfg, boot_hz, band_cache, splash, blog);
     // —— 四路 serve：wm→present→hdi→console 确定性轮询（第二轮后半起 wm 排最前：契约 S10——
     // 通道里已有的 Table 通知先排到、拉表先发出，present 的帧才轮到；表可能滞后时入途的帧走
@@ -5004,7 +5007,14 @@ pub(crate) fn main() {
         if srv.poll_hdi(hhdi) {
             continue;
         }
-        if srv.poll_console(hpipe) {
+        #[cfg(target_arch = "x86_64")]
+        let activity = match &mut frames {
+            Some(pair) => pair.poll(hpipe),
+            None => srv.poll_console(hpipe),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let activity = srv.poll_console(hpipe);
+        if activity {
             continue;
         }
         let t = now_ns();
@@ -5089,3 +5099,7 @@ fn trap() -> ! {
         core::hint::spin_loop();
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[path = "x86_frames.rs"]
+mod x86_frames;

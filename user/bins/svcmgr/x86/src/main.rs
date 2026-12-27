@@ -6,9 +6,10 @@
 use berry_guiproto as gp;
 use berry_libc::io::{console_write, stdin_h};
 use berry_sys::{
-    berry_channel_create, berry_channel_recv, berry_channel_send, berry_handle_close, x86_ipc,
-    Handle, X86IpcRequest as Request, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV, IPC_CLOSE,
-    IPC_EXIT_CODE, IPC_SPAWN, IPC_TERMINATE, IPC_VMO_READ, IPC_WAIT_ONE,
+    berry_channel_create, berry_channel_recv, berry_channel_send, berry_clock_read,
+    berry_handle_close, berry_object_wait_one, x86_ipc, Handle, X86IpcRequest as Request,
+    CLOCK_MONOTONIC, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV, IPC_CLOSE, IPC_EXIT_CODE, IPC_SPAWN,
+    IPC_TERMINATE, IPC_VMO_READ, IPC_WAIT_ONE, SIGNAL_READABLE,
 };
 use svcmgr::{
     desktop_tx::{Child, GiftState, StartTxn, START_ORDER},
@@ -197,14 +198,103 @@ fn detach(ctl: Handle, server_id: u32, wmd: &mut Service) -> Result<(), i32> {
     Err(-110)
 }
 
+// This is feedback for the boot face, never a WM client frame callback.
+fn boot_frame(console: Handle, display: &mut Service, seq: u32) -> Result<(), i32> {
+    for _ in 0..64 {
+        display.poll()?;
+        let mut rep = [0; 16];
+        let (mut nb, mut nh) = (rep.len(), 0);
+        match berry_channel_recv(
+            console,
+            rep.as_mut_ptr(),
+            &mut nb,
+            core::ptr::null_mut(),
+            &mut nh,
+        ) {
+            -11 => continue,
+            0 if nh == 0 => {
+                let done = gp::parse_frame_done_rep(&rep[..nb]).ok_or(-22)?;
+                if done.status != gp::FRAME_PRESENTED || done.present_seq != seq {
+                    return Err(-22);
+                }
+                println!(
+                    "svcmgr: boot frame presented seq={seq} ns={}",
+                    done.presented_ns
+                );
+                return Ok(());
+            }
+            _ => return Err(-22),
+        }
+    }
+    Err(-110)
+}
+
+// On launcher failure, show the real fallback and let the user dismiss it.
+// No controller -> no event; timeout still runs the same reverse rollback.
+fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<(), i32> {
+    let display = &mut services[Child::Guifbd.idx()];
+    boot_frame(console, display, 1)?;
+    send(
+        console,
+        b"Launcher output closed. Press Enter to return to bsh.",
+        &[],
+    )?;
+    boot_frame(console, display, 2)?;
+    if services[Child::Inputd.idx()].eof {
+        return Err(-6);
+    }
+    let mut req = [0; 4];
+    let n = gp::encode_input_poll_req(&mut req, 1);
+    send(input, &req[..n], &[])?;
+    println!("svcmgr: awaiting INPUT_POLL");
+    let (mut now, mut observed) = (0, 0);
+    if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+        return Err(-6);
+    }
+    let rc = berry_object_wait_one(input, SIGNAL_READABLE, now + 2_000_000_000, &mut observed);
+    if rc != 0 {
+        return Err(rc);
+    }
+    let mut rep = [0; gp::INPUT_REP_MAX];
+    let (mut nb, mut nh) = (rep.len(), 0);
+    if berry_channel_recv(
+        input,
+        rep.as_mut_ptr(),
+        &mut nb,
+        core::ptr::null_mut(),
+        &mut nh,
+    ) != 0
+        || nh != 0
+    {
+        return Err(-22);
+    }
+    let events = gp::parse_input_events_rep(&rep[..nb])
+        .and_then(Result::ok)
+        .ok_or(-22)?;
+    let ev = events.event(0).ok_or(-22)?;
+    if events.count() != 1
+        || ev.device_id != gp::DEV_KEYBOARD
+        || ev.phase != gp::PHASE_DOWN
+        || ev.x != u32::from(b'\n')
+        || ev.timestamp_ns < now
+    {
+        return Err(-22);
+    }
+    println!(
+        "svcmgr: INPUT_POLL DEV_KEYBOARD enter ns={}",
+        ev.timestamp_ns
+    );
+    Ok(())
+}
+
 fn supervise(info: Handle) -> Result<(), i32> {
-    // No fsmgr, appd or input bridge on this port yet. Leave their launcher
-    // gifts absent rather than handing out nonfunctional placeholders.
+    // No fsmgr, appd or launcher frame VMAR on this port. The boot fallback
+    // consumes the input endpoint instead of granting it to an unready shell.
     let [handoff, stdin] = pair()?;
-    let [_console, pipe] = pair()?;
+    let [console, pipe] = pair()?;
     let [present, present_srv] = pair()?;
     let [hdi, hdi_srv] = pair()?;
-    let [_input, input_srv] = pair()?;
+    let [input, input_srv] = pair()?;
     let [push, push_srv] = pair()?;
     let [ctl, wm_srv] = pair()?;
     send(handoff, b"n", &[])?; // guifbd: GOP only, no virtio-mmio grant
@@ -259,6 +349,11 @@ fn supervise(info: Handle) -> Result<(), i32> {
         }
         let closed = services.iter().filter(|s| s.eof).count();
         println!("svcmgr: preload unready closed={closed}");
+        if services[Child::Launcher.idx()].eof {
+            if let Err(rc) = fallback(console, input, &mut services) {
+                println!("svcmgr: fallback ended rc={rc}");
+            }
+        }
         // The fourth stage includes the final live-group check, as on ARM64.
         if tx.note_live_failed(Child::Launcher).is_err() {
             return Err(-22);

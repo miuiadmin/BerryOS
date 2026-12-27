@@ -121,18 +121,31 @@ impl FbTables {
 pub(crate) struct ServiceFb {
     pd: [u64; 512],
     pt: [u64; 1024],
+    // Ordinary RAM, never a writable alias of the shell's device VMO.
+    frames: [[u64; 1024]; 2],
+    backing: [usize; 2],
+    created: usize,
+    bytes: usize,
 }
 
 #[cfg(any(all(feature = "bsh-ipc", feature = "bsh-archive"), test))]
 impl ServiceFb {
-    pub(crate) const EMPTY: Self = Self { pd: [0; 512], pt: [0; 1024] };
+    pub(crate) const EMPTY: Self = Self {
+        pd: [0; 512], pt: [0; 1024], frames: [[0; 1024]; 2],
+        backing: [0; 2], created: 0, bytes: 0,
+    };
     const VA: usize = 0x7100_0000;
     pub(crate) const SLOT: usize = Self::VA >> 30;
+    pub(crate) const VMAR: u32 = 0x1_6000;
+    const RW_NX: u64 = FbTables::RO | 2;
 
     pub(crate) fn prepare(&mut self, ro: &FbTables) -> Option<u64> {
-        if ro.pt[0] == 0 || ro.pt[self.pt.len()] != 0 { return None; }
+        if self.bytes != 0 || ro.pt[0] == 0 || ro.pt[self.pt.len()] != 0 { return None; }
         for (dst, &src) in self.pt.iter_mut().zip(&ro.pt) {
-            if src != 0 { *dst = src | 2; }
+            if src != 0 {
+                *dst = src | 2;
+                self.bytes += 4096;
+            }
         }
         for i in 0..2 {
             if self.pt[i * 512] != 0 {
@@ -142,11 +155,117 @@ impl ServiceFb {
         }
         Some(self.pd.as_ptr() as u64 | FbTables::RO | 2)
     }
+
+    pub(crate) fn size(&self) -> usize {
+        self.bytes
+    }
+
+    // The fixed-window loader zeroes each whole window once. Borrow only the
+    // unused tail BELOW its guard, never text, stack, TLS or a live user page.
+    // The caller supplies already staged, distinct, non-display windows. Their
+    // PTEs are immutable until the cohort is destroyed; no restaging or reuse.
+    // Like the shell's IPC_VMO_CREATE, commit eagerly before publishing a
+    // handle. Failure consumes no slot. No partial commits or resizing.
+    pub(crate) fn create<'a>(&mut self, len: usize,
+        mut holes: impl Iterator<Item = (usize, &'a [u64])>) -> Result<u32, i32> {
+        if len == 0 || len != self.bytes { return Err(-22); }
+        if self.created == self.backing.len() { return Err(-12); }
+        let pa = holes.find_map(|(base, pt)| {
+            let start = pt.len().checked_sub(self.bytes / 4096)?;
+            let pa = base.checked_add(start * 4096)?;
+            (pa != 0 && pa % 4096 == 0 && pa.checked_add(len).is_some()
+                && self.backing.iter().all(|&other| other == 0 || other.abs_diff(pa) >= len)
+                && pt[start..].iter().all(|&pte| pte == 0)).then_some(pa)
+        }).ok_or(-12)?;
+        self.backing[self.created] = pa;
+        self.created += 1;
+        Ok(Self::VMAR + self.created as u32)
+    }
+
+    pub(crate) fn map(&mut self, root: u32, h: u32, va: u64, rights: u64) -> Result<(), i32> {
+        let i = h.wrapping_sub(Self::VMAR + 1) as usize;
+        if root != Self::VMAR || i >= self.created { return Err(-9); }
+        let pa = self.backing[i];
+        // A dedicated 4 MiB aperture per object, not a caller-selected VA.
+        if rights != 3 || va != (Self::VA + ((i + 1) << 22)) as u64 { return Err(-22); }
+        let pde = (va as usize >> 21) & 511;
+        if self.pd[pde] != 0 || self.pd[pde + 1] != 0 { return Err(-22); }
+        for p in 0..self.bytes / 4096 {
+            self.frames[i][p] = (pa + p * 4096) as u64 | Self::RW_NX;
+        }
+        for n in 0..self.bytes.div_ceil(1 << 21) {
+            self.pd[pde + n] = core::ptr::addr_of!(self.frames[i][512 * n]) as u64 | Self::RW_NX;
+        }
+        Ok(())
+    }
+
+    /// SAFETY: all child windows and this PDPT entry have been withdrawn and
+    /// CR3 reloaded; the supervisor identity map covers both borrowed tails.
+    pub(crate) unsafe fn revoke(&mut self) {
+        for pa in self.backing {
+            if pa != 0 { core::ptr::write_bytes(pa as *mut u8, 0, self.bytes); }
+        }
+        *self = Self::EMPTY;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_pair_requires_disjoint_holes_whole_commit_and_fixed_rw_nx() {
+        let mut ro = FbTables::EMPTY;
+        let mut fb = ServiceFb::EMPTY;
+        let win = Window { base: 0xc000_0000, width: 1280, height: 800, stride: 1280 };
+        ro.prepare(win, 4096000).unwrap();
+        fb.prepare(&ro).unwrap();
+        let root = ServiceFb::VMAR;
+        let va = 0x7140_0000;
+        assert_eq!(fb.size(), 4096000);
+        assert_eq!(fb.map(root, root + 1, va, 3), Err(-9));
+        let mut pt = [0; 1000];
+        pt[999] = 5;
+        assert_eq!(fb.create(4096000, [(0x1000000, &pt[..])].into_iter()), Err(-12));
+        pt[999] = 0;
+        let holes = [(0x1000000, &pt[..]), (0x1800000, &pt[..])];
+        assert_eq!(fb.create(4096, holes.into_iter()), Err(-22));
+        let a = fb.create(4096000, holes.into_iter()).unwrap();
+        assert_eq!(fb.create(4096000, holes[..1].iter().copied()), Err(-12));
+        assert_eq!(fb.create(4096000, [(0x1001000, &pt[..])].into_iter()), Err(-12));
+        let b = fb.create(4096000, holes.into_iter()).unwrap();
+        assert_eq!(fb.create(4096000, holes.into_iter()), Err(-12));
+        assert_eq!(fb.map(0, a, va, 3), Err(-9));
+        assert_eq!(fb.map(root, b, va, 3), Err(-22));
+        for (bad, rights) in [(0x7100_0000, 3), (va + 1, 3), (u64::MAX, 3), (va, 2), (va, 7)] {
+            assert_eq!(fb.map(root, a, bad, rights), Err(-22));
+        }
+        fb.map(root, a, va, 3).unwrap();
+        assert_eq!(fb.map(root, a, va, 3), Err(-22));
+        fb.map(root, b, 0x7180_0000, 3).unwrap();
+        for (i, (pa, _)) in holes.into_iter().enumerate() {
+            for p in 0..1000 {
+                assert_eq!(fb.frames[i][p], (pa + p * 4096) as u64 | (1 << 63) | 7);
+            }
+            assert!(fb.frames[i][1000..].iter().all(|&p| p == 0));
+        }
+    }
+
+    #[test]
+    fn teardown_scrubs_pages_and_revokes_frame_handles() {
+        let mut fb = ServiceFb::EMPTY;
+        let mut ram = Pages([u64::MAX; 1024]);
+        let base = ram.0.as_mut_ptr() as usize;
+        fb.bytes = 4096;
+        let h = fb.create(4096, [(base, &[0u64, 0][..])].into_iter()).unwrap();
+        fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3).unwrap();
+        // SAFETY: the aligned storage is exclusively owned by this test.
+        unsafe { fb.revoke() };
+        assert!(ram.0[..512].iter().all(|&v| v == u64::MAX));
+        assert!(ram.0[512..].iter().all(|&v| v == 0));
+        assert!(fb.pd.iter().all(|&x| x == 0));
+        assert_eq!(fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3), Err(-9));
+    }
 
     #[test]
     fn service_mapping_is_bounded_and_does_not_upgrade_shell() {

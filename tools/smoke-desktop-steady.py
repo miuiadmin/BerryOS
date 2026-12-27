@@ -431,6 +431,7 @@ def boot(args, tmp, log):
         cmd[j] = 'stdio'
     log.write_bytes(b'')
     fault = getattr(args, 'fault', None)
+    runtime_fault = bool(getattr(args, 'runtime_fault', False))
     # Diagnostic boot: the serial becomes bidirectional so the host can drive
     # the original bsh (H_BSH_STDIN) with random challenges.
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE if fault else subprocess.DEVNULL,
@@ -493,11 +494,11 @@ def boot(args, tmp, log):
 
         while time.monotonic() < deadline:
             data = log.read_bytes().replace(b'\r', b'')
-            if fault:
+            if fault and not runtime_fault:
                 challenges_step(data)
             if FLOW_DONE + b'\n' in data:
                 break
-            failed = (fault_boot_failed(data, FAULTS[fault][1]) if fault
+            failed = (fault_boot_failed(data, FAULTS[fault][1]) if fault and not runtime_fault
                       else any(x != DETACH_RECONCILED for ln in data.splitlines() for x in fail_hits(ln)))
             if failed:
                 break
@@ -505,7 +506,7 @@ def boot(args, tmp, log):
             time.sleep(.25)
         else:
             raise TimeoutError(f'未见 steady done: {log}')
-        if fault:
+        if fault and not runtime_fault:
             require(first is not None, f'{log}: rollback-window challenge not reached')
             # The dedicated endpoint is one transaction wide and closes at
             # `steady: done`; bsh keeps serving its prompt.  Finish the second
@@ -538,7 +539,7 @@ def boot(args, tmp, log):
         'firmware_code_sha256': _sha256(Path(args.code)),
         'firmware_vars_sha256': _sha256(nvram),
     }
-    if getattr(args, 'fault', None):
+    if getattr(args, 'fault', None) and not getattr(args, 'runtime_fault', False):
         artifacts.update(challenges=challenges, challenge_attempts=len(attempts))
     return artifacts
 
