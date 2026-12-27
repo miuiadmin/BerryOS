@@ -5,3 +5,5 @@
 export SHELL=/bin/bsh
 export FORM=desktop
 echo X86-DESKTOP FRAME_SOURCE=gop INPUT_SOURCE=ps2-window-console
+vmotest
+ipctest

@@ -3704,12 +3704,14 @@ image-product product:
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
           --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
           --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk \
-          --features x86-guest-trace
+          --features x86-guest-trace --features x86-guest-ipc
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
       # 方向 5.6：trace 请求桩为独立审计集，与 ramfs 桩并跑（不是替代）。
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-trace
+      # 12.9a：VMO/channel request-block 桩单独审计（pipe 变体不含 direct spawn）。
+      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ipc
       # 首批真实外部命令（user/bins/xcoreutils：true/false/sysinfo）：各链互异镜像
       # 基址 8+8i MiB（6MiB 窗 + 2MiB 守卫）。内核 bsh-exec 不烘焙任何子 ELF 元数据
       # ——归档内 etc/x86-exec.manifest（tools/x86-exec-manifest.py 自 lld -Map 生成）
@@ -3779,7 +3781,7 @@ image-product product:
             "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \

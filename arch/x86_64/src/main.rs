@@ -1543,8 +1543,12 @@ fn x86_syscall_dispatch_inner(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] 
         }
     }
     #[cfg(feature = "bsh-start")]
-    if bsh_start::active() {
-        // Window-swap spawn: the parent blocks in its stub while one pinned
+        if bsh_start::active() {
+            #[cfg(feature = "bsh-ipc")]
+            if let Some(reply) = unsafe { bsh_start::ipc_req(nr, arg as usize, rip) } {
+                return Dispatch::reply(reply as i64 as u64);
+            }
+            // Window-swap spawn: the parent blocks in its stub while one pinned
         // child ELF runs in a second isolated user window.
         #[cfg(feature = "bsh-clock")]
         if let Some(reply) = unsafe { bsh_start::clock(nr, arg as usize, rip, tail.read()) } {
