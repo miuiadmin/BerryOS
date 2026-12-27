@@ -25,6 +25,21 @@ python3 -B tools/check-version-sources.py
 
 `check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；image、x86-image 与 tag attach 均直接复跑该门并把 JSON 写入 runner 临时目录/step summary；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
 
+### x86 EFI GOP 只读帧缓冲（方向 12.7）
+
+```sh
+python3 -B tools/smoke-x86-fb.py --self-test
+just image-product x86-headless
+python3 -B tools/smoke-x86-fb.py --output out/logs/x86-fb
+```
+
+指定新输出目录；固件可用 `OVMF_CODE`/`OVMF_VARS` 指定。工具复用普通 x86 产品盘、
+既有 q35/TCG 启动器和 QMP 输入路径。无显卡靴两命令均须报 `-6`；有 GOP 靴以
+`fbinfo` 获取分辨率、每行像素数、RGBX/BGRX、字节容量，并查验只读 NX 页表。
+`fbtest` 仅请求内核固定绘制右下 16×16 `#20c878`，CPL3 只读回；对拍 `before.ppm`、
+`after.ppm` 与邻边，退出重开会话查验撤映。`receipt.json`（`berry.x86-fb.v1`）
+记录双靴日志及截图摘要；仅仿真证据，x86 桌面形、输入与 GUI 服务、实机仍 `NOT_PROVEN`。
+
 ### x86 Parallels Desktop 无头启动实证（方向 12.6）
 
 ```sh
