@@ -1992,10 +1992,14 @@ def qemu_command(
         "-device",
         "ramfb",
         "-fw_cfg",
-        "name=opt/berry/display,string=800x600@60",
+        f"name=opt/berry/display,string={getattr(args, 'display_mode', '800x600@60')}",
         "-qmp",
         f"unix:{sock_path},server=on,wait=off",
     ]
+    if getattr(args, "keyboard", False):
+        cmd += ["-device", "virtio-keyboard-device,id=kbd0"]
+    if getattr(args, "demo_off", False):
+        cmd += ["-fw_cfg", "name=opt/berry/demo-face,string=off"]
     # VNC 直通注入臂（--input-path vnc）：QEMU 另挂 -vnc 127.0.0.1:0——
     # 从 5900 起自动避让在用口，实口经 QMP query-vnc 探明（不猜）。TCP
     # 形态是判例驳斥快照实验陷阱段结论（unix vnc.sock 异常关闭，TCP 口

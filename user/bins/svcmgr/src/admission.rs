@@ -156,7 +156,10 @@ mod tests {
             assert!(!seen.contains(&id));
             seen.push(id);
             let grant = boot_fs(m.id, m.entry, m.fs).unwrap();
-            if m.fs == Some("rootfs") {
+            if matches!(id, "CONTACTS" | "MMS") {
+                assert_eq!((m.fs, grant), (Some("$appdata"), FsGrant::Sandbox));
+                assert_eq!(boot_fs(m.id, m.entry, Some("rootfs")), None);
+            } else if m.fs == Some("rootfs") {
                 assert!(matches!(grant, FsGrant::Main | FsGrant::TerminalMain));
                 permitted.push((m.id.to_owned(), m.entry.to_owned(), grant));
             } else if m.fs == Some("$appdata") {
