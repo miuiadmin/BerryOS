@@ -84,9 +84,13 @@ def prepare(app, berry, *, gui=False):
     (stage / 'bin').mkdir(parents=True)
     if gui:
         (stage / 'views').mkdir(parents=True)
+        (stage / 'icons').mkdir(parents=True)
     shutil.copyfile(app / 'manifest.toml', stage / 'manifest.toml')
     if gui:
         shutil.copyfile(app / 'views/main.bui', stage / 'views/main.bui')
+        # The template declares icons/icon.byi; mkapp generates it from the
+        # source PNG only when the staging tree carries the source icon.
+        shutil.copyfile(app / 'icons/icon.png', stage / 'icons/icon.png')
     binary = stage / 'bin' / slug
     shutil.copyfile(app / 'target' / TARGET / 'release' / slug, binary)
     package = app / (identity + '.bap')
