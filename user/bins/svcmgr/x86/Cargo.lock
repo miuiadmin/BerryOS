@@ -128,6 +128,7 @@ dependencies = [
 name = "berry-svcmgr-x86"
 version = "0.2.0"
 dependencies = [
+ "berry-guiproto",
  "berry-libc",
  "berry-sys",
  "svcmgr",

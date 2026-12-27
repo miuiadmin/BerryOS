@@ -39,8 +39,10 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v2"
+SCHEMA = "berry.x86-desktop.v3"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
+NO_INPUT = "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park"
+VMO_FAILURE = "launcher: vmo create"
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
 
 
@@ -59,7 +61,7 @@ def _manifest_names(text: str) -> list[str]:
     rows: list[str] = []
     for line in text.splitlines():
         fields = line.split()
-        if not fields or len(fields) != (7 if fields[0] == "svcmgr" else 6):
+        if len(fields) != 7 or not int(fields[6], 16):
             raise SmokeError(f"清单行形错误: {line!r}")
         name, length = fields[0], fields[1]
         if not name or len(name) > 16 or name == "bsh" or name in rows:
@@ -79,6 +81,8 @@ def _artifact(image: Path) -> dict:
     files = {name.decode("ascii"): data for name, data, _mode in entries}
     if len(files) != len(entries):
         raise SmokeError("duplicate rootfs entry")
+    if files.keys() & {"etc/dev-loop-debug", "etc/desktop-steady", "etc/desktop-fault", "GUI8.SMK"}:
+        raise SmokeError("unexpected test sentinel on desktop disk")
     text = files.get("etc/x86-exec.manifest", b"").decode("ascii")
     names = _manifest_names(text)
     if names != [*GUI_CHILDREN, "svcmgr"]:
@@ -119,25 +123,66 @@ def _marker_state(serial: str) -> dict[str, object]:
     ready = dict(word.split("=", 1) for word in diag[0].split()[1:] if "=" in word) if len(diag) == 1 else {}
     children = {}
     for name in GUI_CHILDREN:
-        reason = ("LAUNCH wm absent (no wm client gift)" if name == "berry-launcher"
-                  else f"{name}: tier receipt unavailable; park")
+        reason = next((line for line in boot if line.startswith(f"{name}: ") and line.endswith("park")
+                       or name == "berry-launcher" and line in (VMO_FAILURE, "LAUNCH wm absent (no wm client gift)")), None)
         children[name] = dict(process=int(dict(spawns).get(name, 0)), gifts=int(dict(gifts).get(name, 0)),
-                              diagnostic=reason if reason in boot else None,
+                              diagnostic=reason,
                               reap_code=int(dict(reaps)[name]) if name in dict(reaps) else None)
     launched = [n for n, _ in spawns] == list(GUI_CHILDREN) and len({hp for _, hp in spawns}) == 4
     started = launched and [n for n, _ in gifts] == ["svcmgr", *GUI_CHILDREN]
     rollback = ([n for n, _ in reaps] == list(reversed(GUI_CHILDREN))
-                and "svcmgr: preload rolled back" in boot and "X86 init grants revoked" in boot)
+                and "svcmgr: preload rolled back" in boot and "X86 init grants revoked" in boot
+                and boot.index("svcmgr: preload rolled back") < boot.index("X86 init grants revoked"))
     fb = next((line for line in boot if re.fullmatch(
         r"svcmgr: GOP fbinfo [1-9]\d*x[1-9]\d* stride=[1-9]\d* fmt=[01]", line)), None)
+    policies = [line for line in boot if line.startswith("eco: tier policy applied ")]
+    tier = (len(policies) == 3 and len(set(policies)) == 1 and bool(re.fullmatch(
+        r"eco: tier policy applied cpu=\d+ mem=\d+ gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0",
+        policies[0])) and not any("tier receipt unavailable" in line for line in boot)
+        and "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150" in boot
+        and "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150" in boot
+        and any(line == NO_INPUT or line.startswith("gui-inputd: up ") for line in boot))
+    attach = [line for line in boot if re.fullmatch(r"svcmgr: WM shell attached sid=[1-9]\d*", line)]
+    launch = [m for line in boot if (m := re.fullmatch(
+        r"LAUNCH v=1 wmax=[1-9]\d* ([1-9]\d*)x([1-9]\d*) input=(\d+)", line))]
+    wm = (started and fb is not None and len(attach) == len(launch) == 1 and "gui-wmd: up" in boot
+          and fb.split()[3] == f"{launch[0][1]}x{launch[0][2]}"
+          and "X86 bootstrap berry-launcher gifts=5" in boot
+          and boot.index("gui-wmd: up") < boot.index(attach[0])
+          < boot.index("X86 bootstrap berry-launcher gifts=5") < boot.index(launch[0][0]))
+    windows = [line for line in boot if re.fullmatch(
+        r"gui-wmd: win \+ id=[1-9]\d* layer=[01] [1-9]\d*x[1-9]\d*\+\d+\+\d+", line)]
+    subscribed = "launcher: table subscribed" in boot
+    panel = "PANEL ok hz=60 ns=16666667" in boot
+    negotiation = (wm and tier and [int(g) for _, g in gifts] == [2, 8, 6, 8, 5]
+                   and len(windows) == 3 and len({w.split()[3] for w in windows}) == 3
+                   and subscribed and panel and boot.index(launch[0][0]) < boot.index(windows[0])
+                   and boot.index(windows[-1]) < boot.index("launcher: table subscribed")
+                   < boot.index("PANEL ok hz=60 ns=16666667"))
+    frame_gap = None
+    if negotiation and VMO_FAILURE in boot and boot.index(VMO_FAILURE) > boot.index("PANEL ok hz=60 ns=16666667"):
+        size = int(launch[0][1]) * int(launch[0][2]) * 4
+        frame_gap = dict(diagnostic=VMO_FAILURE, required_bytes=(size + 4095) & ~4095,
+                         ipc_vmo_limit_bytes=4096, frame_vmar=False)
     return {
         "frame_source": fb is not None, "gop_vmo": fb,
         "input_source": "X86 bsh console=ps2+gop" in boot,
         "input_service": any(line.startswith("gui-inputd: up ") for line in boot),
+        "tier_policies": policies, "tier_receipt": tier,
+        "wm_shell_attach": attach, "wm_client_accepted": wm,
+        "wm_getinfo": launch[0][0] if len(launch) == 1 else None, "windows": windows,
+        "table_subscribed": subscribed, "panel_60": panel, "negotiation": negotiation,
+        "frame_vmo_gap": frame_gap,
         "launcher_start": "LAUNCH ok" in boot,
         "semtree": _semtree(boot),
         "gui_children": children, "four_bootstraps": started,
-        "closed_four": "svcmgr: preload unready closed=4" in boot,
+        "closed_two": "svcmgr: preload unready closed=2" in boot,
+        "wm_detached": ("svcmgr: WM shell detached" in boot
+                        and "svcmgr: reap berry-launcher code=-9" in boot and "svcmgr: reap gui-wmd code=-9" in boot
+                        and boot.index("svcmgr: reap berry-launcher code=-9") < boot.index("svcmgr: WM shell detached")
+                        < boot.index("svcmgr: reap gui-wmd code=-9")),
+        "shell_ipc": (lines.count("VMO ok create/map/read/write") == 2
+                      and lines.count("IPC ok create/send/recv/wait") == 1),
         "rollback": rollback, "ready_diag": ready,
         "shell_restored": "X86 bsh pages ready" in lines and "bsh> " in serial,
         "lines": len(lines),
@@ -171,9 +216,9 @@ def _firmware(value: str | None, names: tuple[str, ...]) -> Path | None:
 
 
 def _self_test() -> int:
-    rows = "\n".join(f"{name} 64 1000 1010 1020 1030" for name in GUI_CHILDREN) + "\n"
+    rows = "\n".join(f"{name} 64 1000 1010 1020 1030 1040" for name in GUI_CHILDREN) + "\n"
     assert _manifest_names(rows + "svcmgr 64 1000 1010 1020 1030 1040\n") == [*GUI_CHILDREN, "svcmgr"]
-    for bad in (rows + rows, rows + "svcmgr 64 1000 1010 1020 1030\n"):
+    for bad in (rows + rows, rows + "svcmgr 64 1000 1010 1020 1030\n", rows.replace(" 1040", "", 1)):
         try:
             _manifest_names(bad)
         except SmokeError:
@@ -187,6 +232,25 @@ def _self_test() -> int:
     assert _marker_state(cohort)["four_bootstraps"]
     assert not _marker_state(cohort.replace("hp=1", "hp=2"))["four_bootstraps"]
     assert not _marker_state(cohort.replace("X86 bootstrap guifbd", "guifbd"))["four_bootstraps"]
+    assert not _marker_state(cohort)["negotiation"]
+    policy = "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0\n"
+    negotiated = "X86 bootstrap svcmgr gifts=2\nsvcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n"
+    negotiated += "".join(f"X86 bootstrap {name} gifts={g}\nsvcmgr: spawn {name} hp={i}\n"
+                          for i, (name, g) in enumerate(zip(GUI_CHILDREN, (8, 6, 8)), 1))
+    negotiated += policy * 3 + NO_INPUT + "\n" + (
+        "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\n"
+        "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\ngui-wmd: up\n"
+        "svcmgr: WM shell attached sid=1\nX86 bootstrap berry-launcher gifts=5\n"
+        "svcmgr: spawn berry-launcher hp=4\nLAUNCH v=1 wmax=15 1280x800 input=0\n")
+    negotiated += "".join(f"gui-wmd: win + id={i} layer=1 1280x54+0+0\n" for i in range(1, 4))
+    negotiated += "launcher: table subscribed\nPANEL ok hz=60 ns=16666667\n" + VMO_FAILURE + "\n"
+    state = _marker_state(negotiated)
+    assert state["negotiation"] and state["frame_vmo_gap"]["required_bytes"] == 4096000
+    assert not any(state[k] for k in ("input_service", "launcher_start", "semtree"))
+    for dropped in (policy, "effects=2", "WM shell attached", "LAUNCH v=1", "gifts=5", "id=2",
+                    "table subscribed", "PANEL ok", "1280x800", "consumer=guifbd", "consumer=gui-wmd"):
+        assert not _marker_state(negotiated.replace(dropped, "", 1))["negotiation"], dropped
+    assert not _marker_state("X86 bsh pages ready\n" + negotiated)["negotiation"]
     tree = "LAUNCH ok\nlauncher: SEMTREE 0 " + "ab" * 52 + "\nlauncher: SEMTREE end n=1 p=1\n"
     assert _marker_state(tree)["semtree"] and _marker_state(tree)["launcher_start"]
     assert not _marker_state(tree.replace("n=1", "n=2"))["semtree"]
@@ -221,18 +285,33 @@ def _receipt(out: Path, artifact: dict) -> dict:
     # A nonblank post-rollback console is not a launcher frame. The supervisor
     # leg independently proves the bounded failure path, not a working desktop.
     diag = state["ready_diag"]
-    failed_preload = (state["four_bootstraps"] and state["closed_four"] and state["rollback"]
-                      and state["frame_source"] and state["shell_restored"] and state["ps2_shell_roundtrip"]
-                      and all(c["diagnostic"] and c["reap_code"] == -9 for c in state["gui_children"].values())
+    no_input = state["gui_children"]["gui-inputd"]["diagnostic"] == NO_INPUT
+    gap = state["frame_vmo_gap"]
+    failed_preload = (state["negotiation"] and state["closed_two"] and state["rollback"] and state["wm_detached"]
+                      and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
+                      and state["input_source"] and no_input and gap and not state["launcher_start"]
+                      and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                       and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
                       and diag.get("policy") == "required" and diag.get("form") == "desktop")
-    proven = (state["four_bootstraps"] and state["launcher_start"] and state["semtree"]
+    proven = (state["negotiation"] and state["launcher_start"] and state["semtree"] and not gap and not no_input
               and state["frame_source"] and state["input_service"] and state["frame_nonblank"]
               and not state["rollback"] and not state["shell_restored"])
     state["launcher_frame"] = bool(proven)
+    reasons = []
+    if no_input:
+        reasons.append(NO_INPUT)
+    if gap:
+        reasons.append(f"{VMO_FAILURE}: {gap['required_bytes']} B required, 12.9a VMO limit 4096 B, no frame VMAR; "
+                       "no FRAME_CALLBACK / LAUNCH ok")
+    if not state["semtree"]:
+        reasons.append("No presented SEMTREE sample; the production disk has no GUI8 test sentinel or input bridge")
+    if state["shell_restored"]:
+        reasons.append("Post-rollback QMP frame belongs to bsh, not launcher")
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
+                tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 supervisor_rollback="PASS" if failed_preload else "NOT_PROVEN", evidence=state,
-                not_proven=[key for key in ("four_bootstraps", "frame_source", "input_service", "launcher_start",
+                not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
+                                            "negotiation", "input_service", "launcher_start",
                                             "semtree", "frame_nonblank", "launcher_frame") if not state[key]])
 
 
@@ -240,7 +319,7 @@ def _verify(out: Path, image: Path) -> int:
     data = json.loads(_read(out / "receipt.json"))
     if data != _receipt(out, _artifact(image)):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
-    print(f"smoke-x86-desktop: {data['status']} supervisor_rollback={data['supervisor_rollback']}")
+    print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']}")
     return 0
 
 
@@ -306,7 +385,8 @@ def _run(args: argparse.Namespace) -> int:
             proc.wait()
     receipt = _receipt(out, artifact)
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"smoke-x86-desktop: {receipt['status']} supervisor_rollback={receipt['supervisor_rollback']} ({out})")
+    print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
+          f"supervisor_rollback={receipt['supervisor_rollback']} ({out})")
     return 0
 
 

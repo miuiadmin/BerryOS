@@ -2116,6 +2116,8 @@ test-host: check-contributor-links
     # 方向 12.7：GOP 几何、只读设备映射与角块差分；实靴另走 --output。
     rustc --edition 2021 --test arch/x86_64/src/efi_gop.rs -o target-cargo/efi_gop_test
     target-cargo/efi_gop_test
+    rustc --edition 2021 --test arch/x86_64/src/bsh_links.rs -o target-cargo/bsh_links_test
+    target-cargo/bsh_links_test
     python3 -B tools/smoke-x86-fb.py --self-test
     # 切片 4.2：x86 bsh 视图统一冒烟（cwd/归档回读/空目录/Tab 同一张目录视图 + 键长边界）
     # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
@@ -3764,8 +3766,8 @@ image-product product:
         i=$((i + 1))
       done
       if [ "$product" = x86-desktop ]; then
-        # Four unmodified GUI services + a fifth, distinct CPL3 init window.
-        # Only svcmgr has a pinned IPC entry and consumes the signed-layer P1.
+        # Common GUI programs, each with a pinned IPC stub. Only CPL3 init
+        # consumes the signed-layer P1 and has spawn/reap authority.
         gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr"
         i=0
         for name in $gui_names; do
@@ -3782,13 +3784,14 @@ image-product product:
           cenc=""
           for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
                    -L "native=$lib" -C "link-arg=--image-base=$base" \
+                   -C link-arg=--no-eh-frame-hdr -C "link-arg=-T$PWD/arch/x86_64/link-desktop.ld" \
                    -C "link-arg=-Map=$gui_map"; do
             cenc="${cenc:+$cenc$us}$f"
           done
           touch "${manifest_path%/Cargo.toml}/src/main.rs"
           RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
               cargo build --bin "$bin" --release --locked --manifest-path "$manifest_path" \
-              --target "$t" --features berry-libc/x86-guest-stdio
+              --target "$t" --features berry-libc/x86-guest-stdio,berry-sys/x86-guest-gui
           test -f "$gui_td/$t/release/$bin" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
           i=$((i + 1))
         done

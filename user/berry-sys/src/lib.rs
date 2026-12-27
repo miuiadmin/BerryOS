@@ -700,22 +700,22 @@ pub fn berry_lock_svc_trampoline() -> Status {
 #[inline]
 unsafe fn sys(
     n: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    a5: usize,
-    a6: usize,
+    a1: usize, a2: usize,
+    a3: usize, a4: usize,
+    a5: usize, a6: usize,
 ) -> Status {
     #[cfg(all(feature = "x86-guest-exit", target_arch = "x86_64", target_env = "musl"))]
     if n == nr::PROCESS_EXIT {
         unsafe { x86_guest::__berry_x86_process_exit(a1 as i32) }
     }
+    #[cfg(all(feature = "x86-guest-gui", target_arch = "x86_64", target_env = "musl"))]
+    return x86_gui_sys(n, [a1, a2, a3, a4, a5, a6]);
     #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
     unsafe {
         __berry_svc_trampoline(n, a1, a2, a3, a4, a5, a6)
     }
-    #[cfg(not(all(target_arch = "aarch64", not(target_os = "macos"))))]
+    #[cfg(not(any(all(target_arch = "aarch64", not(target_os = "macos")),
+                  all(feature = "x86-guest-gui", target_arch = "x86_64", target_env = "musl"))))]
     {
         let _ = (n, a1, a2, a3, a4, a5, a6);
         BERRY_ERR_NOT_SUPPORTED
@@ -2374,4 +2374,36 @@ mod tests {
             assert_eq!(classify_send(s), SendOutcome::Fatal(s), "s={}", s);
         }
     }
+}
+
+/// Fixed-window subset only. VMO_READ uses n/buf/aux/out in argument order;
+/// WAIT_MANY needs the full argument vector kept live across the stub call.
+#[cfg(all(feature = "x86-guest-gui", target_arch = "x86_64", target_env = "musl"))]
+#[inline]
+fn x86_gui_sys(n: usize, args: [usize; 6]) -> Status {
+    use x86_wire as w;
+    const _: () = {
+        assert!(w::HANDLE_DUPLICATE == w::TAG | nr::HANDLE_DUPLICATE as u32);
+        assert!(w::OBJECT_WAIT_MANY == w::TAG | nr::OBJECT_WAIT_MANY as u32);
+        assert!(w::CHANNEL_CREATE == w::TAG | nr::CHANNEL_CREATE as u32);
+        assert!(w::POLICY_BIND == w::TAG | POLICY_BIND_NR as u32);
+        assert!(w::TIER_RECEIPT == POLICY_OP_TIER_RECEIPT && w::TRANSFER == RIGHT_TRANSFER);
+    };
+    let mut req = X86IpcRequest {
+        op: w::TAG | n as u32,
+        n: args[0] as u64,
+        buf: args[1] as u64,
+        aux: args[2] as u64,
+        out: args[3] as u64,
+        ..X86IpcRequest::default()
+    };
+    match n {
+        nr::VMO_READ => req.op = w::IPC_VMO_READ,
+        nr::OBJECT_WAIT_MANY => req.buf = args.as_ptr() as u64,
+        nr::CHANNEL_CREATE | nr::HANDLE_DUPLICATE | nr::HANDLE_CLOSE
+        | nr::OBJECT_WAIT_ONE | nr::CLOCK_READ => (),
+        POLICY_BIND_NR if args[1] as u64 == w::TIER_RECEIPT => (),
+        _ => return BERRY_ERR_NOT_SUPPORTED,
+    }
+    x86_ipc(&mut req)
 }

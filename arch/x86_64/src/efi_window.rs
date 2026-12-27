@@ -28,6 +28,8 @@ mod gop;
 pub(crate) use gop::Window;
 #[cfg(feature = "bsh-exec")]
 pub(crate) use gop::FbTables;
+#[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+pub(crate) use gop::ServiceFb;
 
 use confont::vt::{csi_params, effective, Cell, Pen, BASIC, UNDERLINE, WIDE_TAIL};
 #[cfg(test)]

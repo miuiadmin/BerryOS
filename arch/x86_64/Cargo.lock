@@ -7,6 +7,10 @@ name = "berry-confont"
 version = "0.1.0"
 
 [[package]]
+name = "berry-hofface"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-loader"
 version = "0.2.1-beta.17"
 
@@ -22,6 +26,10 @@ name = "berry-telface"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-trapface"
 version = "0.2.1-beta.17"
 
@@ -30,8 +38,10 @@ name = "berry-x86"
 version = "0.2.0"
 dependencies = [
  "berry-confont",
+ "berry-hofface",
  "berry-loader",
  "berry-rspproto",
  "berry-telface",
+ "berry-tierface",
  "berry-trapface",
 ]

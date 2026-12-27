@@ -1,43 +1,77 @@
 {
-  "schema": "berry.x86-desktop.v2",
+  "schema": "berry.x86-desktop.v3",
   "status": "NOT_PROVEN",
   "runtime": "OVMF/q35/TCG",
+  "tier_wm": "PASS",
+  "reasons": [
+    "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park",
+    "launcher: vmo create: 4096000 B required, 12.9a VMO limit 4096 B, no frame VMAR; no FRAME_CALLBACK / LAUNCH ok",
+    "No presented SEMTREE sample; the production disk has no GUI8 test sentinel or input bridge",
+    "Post-rollback QMP frame belongs to bsh, not launcher"
+  ],
   "supervisor_rollback": "PASS",
   "evidence": {
     "frame_source": true,
     "gop_vmo": "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1",
     "input_source": true,
     "input_service": false,
+    "tier_policies": [
+      "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0",
+      "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0",
+      "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0"
+    ],
+    "tier_receipt": true,
+    "wm_shell_attach": [
+      "svcmgr: WM shell attached sid=1"
+    ],
+    "wm_client_accepted": true,
+    "wm_getinfo": "LAUNCH v=1 wmax=15 1280x800 input=0",
+    "windows": [
+      "gui-wmd: win + id=1 layer=1 1280x54+0+0",
+      "gui-wmd: win + id=2 layer=0 1280x746+0+54",
+      "gui-wmd: win + id=3 layer=1 1280x90+0+710"
+    ],
+    "table_subscribed": true,
+    "panel_60": true,
+    "negotiation": true,
+    "frame_vmo_gap": {
+      "diagnostic": "launcher: vmo create",
+      "required_bytes": 4096000,
+      "ipc_vmo_limit_bytes": 4096,
+      "frame_vmar": false
+    },
     "launcher_start": false,
     "semtree": false,
     "gui_children": {
       "guifbd": {
         "process": 77824,
-        "gifts": 1,
-        "diagnostic": "guifbd: tier receipt unavailable; park",
+        "gifts": 8,
+        "diagnostic": null,
         "reap_code": -9
       },
       "gui-inputd": {
         "process": 77825,
-        "gifts": 1,
-        "diagnostic": "gui-inputd: tier receipt unavailable; park",
+        "gifts": 6,
+        "diagnostic": "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park",
         "reap_code": -9
       },
       "gui-wmd": {
         "process": 77826,
-        "gifts": 1,
-        "diagnostic": "gui-wmd: tier receipt unavailable; park",
+        "gifts": 8,
+        "diagnostic": null,
         "reap_code": -9
       },
       "berry-launcher": {
         "process": 77827,
-        "gifts": 1,
-        "diagnostic": "LAUNCH wm absent (no wm client gift)",
+        "gifts": 5,
+        "diagnostic": "launcher: vmo create",
         "reap_code": -9
       }
     },
     "four_bootstraps": true,
-    "closed_four": true,
+    "closed_two": true,
+    "wm_detached": true,
+    "shell_ipc": true,
     "rollback": true,
     "ready_diag": {
       "state": "UNREADY",
@@ -56,13 +90,13 @@
       "net": "absent"
     },
     "shell_restored": true,
-    "lines": 36,
-    "serial_sha256": "4327b03f6355daad3935f47a5ce317d455979f6d4b992a331088750aec14b1c1",
+    "lines": 52,
+    "serial_sha256": "29c505c7f92ebbd938b69d2dbfbbe7e28756c2d7a512724b9cef1f546d1104d9",
     "frame_nonblank": true,
-    "frame_sha256": "7f2d2fbe74725e40fc4a0645b78a3e1f0aa0089bbffa00193527435b7e468c30",
+    "frame_sha256": "a63381ba5915267434601b0eaf68e0685925edf11ed31f067e0b7d43b941c0f9",
     "ps2_shell_roundtrip": true,
-    "image_sha256": "b722808ddd4aa34ef9521846904bcb581816d336cf0df4f37367c281580ffaa2",
-    "rootfs_sha256": "c042c2c17ac844c1691e9a27759622959d09edabc979844fd0165548ceee6da1",
+    "image_sha256": "93fadabfd484146bcf752480b6267ce8357958c25c2878ee1e613490395f9d51",
+    "rootfs_sha256": "42556909f44c2a970310472ef3622985d2489b81276913fe500371da898e3caf",
     "manifest_names": [
       "guifbd",
       "gui-inputd",

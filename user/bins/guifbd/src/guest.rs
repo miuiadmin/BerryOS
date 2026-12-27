@@ -4213,7 +4213,7 @@ impl Vgpu {
         if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, 4096) != 0 {
             return None;
         }
-        // SAFETY: 纯屏障指令（vblk 同款——Normal 写 → Device 门铃写排序）。
+        #[cfg(target_arch = "aarch64")] // SAFETY: Normal 写 → ARM MMIO 门铃，x86 不授此窗。
         unsafe { core::arch::asm!("dmb ish") };
         vio_wr(self.regs, vio::mmio::Q_NOTIFY, VIO_CTRLQ);
         // 等应答：先紧凑轮询再一步一睡（`wait_used`）；帽由调用方给。
@@ -4427,7 +4427,7 @@ impl Vgpu {
             self.die("v2 ring 写");
             return 0;
         }
-        // SAFETY: 纯屏障指令（vblk/v1 同款——Normal 写 → Device 门铃写排序）。
+        #[cfg(target_arch = "aarch64")] // SAFETY: Normal 写 → ARM MMIO 门铃，x86 不授此窗。
         unsafe { core::arch::asm!("dmb ish") };
         vio_wr(self.regs, vio::mmio::Q_NOTIFY, VIO_CTRLQ);
         self.pending = n as u16;
@@ -4696,7 +4696,7 @@ pub(crate) fn main() {
         // SAFETY: libc read 桩（fd 0 → stdin 通道 recv，阻塞 10s 帽内置
         // ——bsh readline 同链）；1 字节读无越界面。
         let n = read(0, b.as_mut_ptr() as *mut core::ffi::c_void, 1);
-        backend_from_handoff(if n == 1 { Some(b[0]) } else { None })
+        backend_from_handoff(if n == 1 && cfg!(target_arch = "aarch64") { Some(b[0]) } else { None })
     };
     // Runtime GUI policy is supplied by the kernel's TierReceipt projection.
     // Read it before touching the framebuffer or probing the GPU so S0/E0

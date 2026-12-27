@@ -46,7 +46,7 @@ bsh-blk = ["bsh-exec"]
 # block because this preview ABI has one rdi argument at the syscall boundary.
 bsh-trace = ["dep:berry-rspproto", "dep:berry-trapface"]
 # x86 12.9a runtime primitives: single-pointer VMO/channel request block.
-bsh-ipc = ["bsh-exec"]
+bsh-ipc = ["bsh-exec", "dep:berry-tierface", "dep:berry-hofface"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
@@ -55,6 +55,8 @@ berry-loader = { path = "../../user/berry-loader" }
 # berry-fbcon 的自绘 8×16 表在 x86 侧已无消费（aarch64 gfx s2/s3 档照旧）。
 berry-confont = { path = "../../user/berry-confont" }
 berry-telface = { path = "../../telface" }
+berry-tierface = { path = "../../tierface", optional = true }
+berry-hofface = { path = "../../hofface", optional = true }
 berry-rspproto = { path = "../../user/berry-rspproto", optional = true }
 berry-trapface = { path = "../../trapface", optional = true }
 

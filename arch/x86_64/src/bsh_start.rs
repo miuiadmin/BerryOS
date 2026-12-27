@@ -1961,6 +1961,12 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
                 return None;
             }
             let mut spec = ChildSpec::window(index);
+            // Match the regular launcher's 96-page startup stack (UiMain).
+            // Keep the original 6 MiB window and recheck the ELF below.
+            if row.name() == b"berry-launcher" {
+                spec.stack = spec.top - 96 * PAGE;
+                spec.guard = spec.stack - PAGE;
+            }
             let plan = Image::plan(data, spec.base as u64, spec.guard as u64).ok()?;
             if plan.entry() != row.entry as u64
                 || ![row.exit, row.send, row.recv]
@@ -1976,7 +1982,7 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             spec.exit = row.exit;
             spec.send = row.send;
             spec.recv = row.recv;
-            if row.name() == b"svcmgr" && !(spec.base..spec.base + row.len).contains(&row.ipc) {
+            if cohort_program(row.name()) && !(spec.base..spec.base + row.len).contains(&row.ipc) {
                 return None;
             }
             spec.ipc = row.ipc;
@@ -2105,6 +2111,11 @@ impl ManifestRow {
     }
 }
 
+#[cfg(feature = "bsh-exec")]
+fn cohort_program(name: &[u8]) -> bool {
+    matches!(name, b"svcmgr" | b"guifbd" | b"gui-inputd" | b"gui-wmd" | b"berry-launcher")
+}
+
 /// No allocator: the rows come back in a window-table-sized array with a count.
 #[cfg(feature = "bsh-exec")]
 fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
@@ -2129,7 +2140,8 @@ fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
             return None;
         }
         let tokens = [fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next()];
-        if fields.next().is_some() || tokens[5].is_some() != (name == "svcmgr")
+        let ipc = cohort_program(name.as_bytes());
+        if fields.next().is_some() || tokens[5].is_some() != ipc
             || rows[..count].iter().any(|row| row.name() == name.as_bytes()) {
             return None;
         }
@@ -2144,7 +2156,7 @@ fn parse_manifest(text: &[u8]) -> Option<([ManifestRow; CHILD_CAP], usize)> {
         row.exit = exit;
         row.send = send;
         row.recv = recv;
-        row.ipc = if name == "svcmgr" { hex(tokens[5])? } else { 0 };
+        row.ipc = if ipc { hex(tokens[5])? } else { 0 };
         count += 1;
     }
     (count != 0).then_some((rows, count))

@@ -113,9 +113,60 @@ impl FbTables {
     }
 }
 
+// Distinct from the shell's read-only table. A present leaf is copied only
+// from that validated aperture; no huge-page, cache-type or executable alias.
+// The fixed EFI preview supports at most 4 MiB at berry_exec::FB_VA.
+#[cfg(any(all(feature = "bsh-ipc", feature = "bsh-archive"), test))]
+#[repr(C, align(4096))]
+pub(crate) struct ServiceFb {
+    pd: [u64; 512],
+    pt: [u64; 1024],
+}
+
+#[cfg(any(all(feature = "bsh-ipc", feature = "bsh-archive"), test))]
+impl ServiceFb {
+    pub(crate) const EMPTY: Self = Self { pd: [0; 512], pt: [0; 1024] };
+    const VA: usize = 0x7100_0000;
+    pub(crate) const SLOT: usize = Self::VA >> 30;
+
+    pub(crate) fn prepare(&mut self, ro: &FbTables) -> Option<u64> {
+        if ro.pt[0] == 0 || ro.pt[self.pt.len()] != 0 { return None; }
+        for (dst, &src) in self.pt.iter_mut().zip(&ro.pt) {
+            if src != 0 { *dst = src | 2; }
+        }
+        for i in 0..2 {
+            if self.pt[i * 512] != 0 {
+                self.pd[((Self::VA >> 21) & 511) + i] =
+                    core::ptr::addr_of!(self.pt[i * 512]) as u64 | FbTables::RO | 2;
+            }
+        }
+        Some(self.pd.as_ptr() as u64 | FbTables::RO | 2)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_mapping_is_bounded_and_does_not_upgrade_shell() {
+        let mut ro = FbTables::EMPTY;
+        let mut service = ServiceFb::EMPTY;
+        assert!(service.prepare(&ro).is_none());
+        let win = Window { base: 0xc000_0000, width: 1280, height: 800, stride: 1280 };
+        ro.prepare(win, 4096000).unwrap();
+        let root = service.prepare(&ro).unwrap();
+        assert_eq!(ServiceFb::SLOT, 1);
+        assert_eq!(root & (FbTables::RO | 2), FbTables::RO | 2);
+        assert_eq!(service.pd.iter().filter(|&&e| e != 0).count(), 2);
+        for i in 0..1000 {
+            assert_eq!(ro.pt[i], (win.base + i as u64 * 4096) | FbTables::MMIO);
+            assert_eq!(service.pt[i], ro.pt[i] | 2);
+        }
+        assert!(service.pt[1000..].iter().all(|&e| e == 0));
+        ro.pt[1024] = 1;
+        assert!(service.prepare(&ro).is_none());
+    }
 
     const MODE: u64 = (1024 << 32) | (600 << 16) | 800;
     const SIZE: u64 = 1024 * 600 * 4;

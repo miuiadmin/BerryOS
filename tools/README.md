@@ -79,7 +79,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b/c）
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b–d）
 
 ```sh
 just image-product x86-desktop
@@ -89,11 +89,13 @@ python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 ```
 
-`berry.x86-desktop.v2` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（仅
-`svcmgr` 的第七列为 IPC 桩）。`--verify` 按原盘、串口与 PPM 重算；指定其他盘时
-两次均传 `--image PATH`。OVMF/q35/TCG 下 `supervisor_rollback=PASS` 要求四件独立
-bootstrap、真实诊断与 EOF、逆序回收、撤权、P1 `UNREADY` 和回到 bsh 后的随机 PS/2
-回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
+`berry.x86-desktop.v3` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面五窗
+第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
+PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
+要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
+窗口表订阅和 60 Hz 软面板。`supervisor_rollback=PASS` 还要求输入和帧失败证据、
+两路关闭、四件逆序回收含 WM DETACH、撤权、P1 `UNREADY`、bsh VMO/channel 与 PS/2
+随机回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 
 ### x86 运行期原语（方向 12.9a）
@@ -115,8 +117,11 @@ VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop
 
 12.9b/c：首窗 `svcmgr` 复用 IPC、P1、`gui_preload_allowed` 与 `StartTxn`，
 从 GOP 几何 VMO 读取字节 stride，异步启动四个原有 ELF，从各自输出通道收件。
-当前只授 stdout，三件停在 tier receipt，launcher 缺 WM 客户端；GUI 事件、
-可写帧/flip、`LAUNCH ok` 和 SEMTREE 均为 `NOT_PROVEN`，没有用清单或静态回显代替。
+12.9d：`x86-guest-gui` 经同一 IPC 桩提供只读 `0x83` op=10，原 `0x52/0x53`
+承载逐窗授权的双向通道。`guifbd` 私有 GOP 映射不改变 bsh 只读别名。当前
+`launcher: vmo create`：1280×800 帧需 4,096,000 B，12.9a 单页仅 4,096 B，缺帧
+VMAR；`gui-inputd` 未获 virtio-mmio 窗，PS/2 仍归控制台。`LAUNCH ok`、flip、
+GUI 输入和 SEMTREE 均 `NOT_PROVEN`，生产盘不注入 GUI8 哨兵。
 
 ### SDK 组件版本单源一致性（方向 11）
 

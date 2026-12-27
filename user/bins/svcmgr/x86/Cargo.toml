@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 svcmgr = { path = ".." }
 berry-libc = { path = "../../../berry-libc" }
+berry-guiproto = { path = "../../../berry-guiproto" }
 berry-sys = { path = "../../../berry-sys", features = ["x86-guest-ipc"] }
 
 [profile.release]
