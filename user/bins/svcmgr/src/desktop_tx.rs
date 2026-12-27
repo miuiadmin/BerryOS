@@ -122,17 +122,37 @@ pub enum FaultPoint {
     AfterInputd,
     /// wmd 接手四源并订阅之后、launcher 之前：launcher 段真实 spawn 失败。
     BeforeLauncher,
+    /// 稳态监督窗：真实终止 guifbd，随后由完整集合监督器收割。
+    KillGuifbd,
+    /// 稳态监督窗：真实终止 inputd，随后由完整集合监督器收割。
+    KillInputd,
+    /// 稳态监督窗：真实终止 gui-wmd，随后由完整集合监督器收割。
+    KillWmd,
+    /// 稳态监督窗：真实终止 launcher，随后由完整集合监督器收割。
+    KillLauncher,
+    /// 稳态监督窗的有界耗尽腿：重复终止 guifbd 直到 retry cap。
+    KillGuifbdExhaust,
 }
 
 impl FaultPoint {
     pub const AFTER_INPUTD: &'static [u8] = b"after-inputd";
     pub const BEFORE_LAUNCHER: &'static [u8] = b"before-launcher";
+    pub const KILL_GUIFBD: &'static [u8] = b"kill-guifbd";
+    pub const KILL_INPUTD: &'static [u8] = b"kill-gui-inputd";
+    pub const KILL_WMD: &'static [u8] = b"kill-gui-wmd";
+    pub const KILL_LAUNCHER: &'static [u8] = b"kill-launcher";
+    pub const KILL_GUIFBD_EXHAUST: &'static [u8] = b"kill-guifbd-exhaust";
 
     /// 哨兵正文解析：恰等（不剥空白、不认大小写变体）。
     pub fn parse(body: &[u8]) -> Option<Self> {
         match body {
             Self::AFTER_INPUTD => Some(Self::AfterInputd),
             Self::BEFORE_LAUNCHER => Some(Self::BeforeLauncher),
+            Self::KILL_GUIFBD => Some(Self::KillGuifbd),
+            Self::KILL_INPUTD => Some(Self::KillInputd),
+            Self::KILL_WMD => Some(Self::KillWmd),
+            Self::KILL_LAUNCHER => Some(Self::KillLauncher),
+            Self::KILL_GUIFBD_EXHAUST => Some(Self::KillGuifbdExhaust),
             _ => None,
         }
     }
@@ -142,7 +162,47 @@ impl FaultPoint {
         match self {
             FaultPoint::AfterInputd => Child::Wmd,
             FaultPoint::BeforeLauncher => Child::Launcher,
+            FaultPoint::KillGuifbd | FaultPoint::KillGuifbdExhaust => Child::Guifbd,
+            FaultPoint::KillInputd => Child::Inputd,
+            FaultPoint::KillWmd => Child::Wmd,
+            FaultPoint::KillLauncher => Child::Launcher,
         }
+    }
+
+    /// Runtime supervisor injection (as opposed to partial-start spawn failure).
+    pub const fn is_runtime_kill(self) -> bool {
+        matches!(
+            self,
+            FaultPoint::KillGuifbd
+                | FaultPoint::KillInputd
+                | FaultPoint::KillWmd
+                | FaultPoint::KillLauncher
+                | FaultPoint::KillGuifbdExhaust
+        )
+    }
+
+    /// The exhaustion selector keeps injecting the same real child failure
+    /// until the supervisor's bounded retry budget is consumed.
+    pub const fn is_exhaustion(self) -> bool {
+        matches!(self, FaultPoint::KillGuifbdExhaust)
+    }
+}
+
+/// Runtime kill selector for a given child.  The partial-start selector above
+/// remains separate so `desktop_rt_start` cannot consume a runtime fault early.
+pub const fn runtime_fault_point_of(stage: Child) -> Option<FaultPoint> {
+    match stage {
+        Child::Guifbd => Some(FaultPoint::KillGuifbd),
+        Child::Inputd => Some(FaultPoint::KillInputd),
+        Child::Wmd => Some(FaultPoint::KillWmd),
+        Child::Launcher => Some(FaultPoint::KillLauncher),
+    }
+}
+
+pub const fn runtime_exhaustion_point_of(stage: Child) -> Option<FaultPoint> {
+    match stage {
+        Child::Guifbd => Some(FaultPoint::KillGuifbdExhaust),
+        _ => None,
     }
 }
 
@@ -643,11 +703,24 @@ mod tests {
     fn fault_point_parses_exactly_and_maps_to_stage() {
         assert_eq!(FaultPoint::parse(b"after-inputd"), Some(FaultPoint::AfterInputd));
         assert_eq!(FaultPoint::parse(b"before-launcher"), Some(FaultPoint::BeforeLauncher));
-        for bad in [&b"after-inputd\n"[..], b"after-Inputd", b" before-launcher", b"before-launcher\n", b"", b"after-launcher"] {
+        assert_eq!(FaultPoint::parse(b"kill-guifbd"), Some(FaultPoint::KillGuifbd));
+        assert_eq!(FaultPoint::parse(b"kill-gui-inputd"), Some(FaultPoint::KillInputd));
+        assert_eq!(FaultPoint::parse(b"kill-gui-wmd"), Some(FaultPoint::KillWmd));
+        assert_eq!(FaultPoint::parse(b"kill-launcher"), Some(FaultPoint::KillLauncher));
+        assert_eq!(FaultPoint::parse(b"kill-guifbd-exhaust"), Some(FaultPoint::KillGuifbdExhaust));
+        for bad in [&b"after-inputd\n"[..], b"after-Inputd", b" before-launcher", b"before-launcher\n", b"", b"after-launcher", b"kill-guifbd\n"] {
             assert_eq!(FaultPoint::parse(bad), None, "{bad:?}");
         }
         assert_eq!(FaultPoint::AfterInputd.stage(), Child::Wmd);
         assert_eq!(FaultPoint::BeforeLauncher.stage(), Child::Launcher);
+        assert_eq!(FaultPoint::KillGuifbd.stage(), Child::Guifbd);
+        assert_eq!(FaultPoint::KillInputd.stage(), Child::Inputd);
+        assert_eq!(FaultPoint::KillWmd.stage(), Child::Wmd);
+        assert_eq!(FaultPoint::KillLauncher.stage(), Child::Launcher);
+        assert!(FaultPoint::KillGuifbd.is_runtime_kill());
+        assert!(FaultPoint::KillGuifbdExhaust.is_exhaustion());
+        assert_eq!(runtime_fault_point_of(Child::Launcher), Some(FaultPoint::KillLauncher));
+        assert_eq!(runtime_exhaustion_point_of(Child::Guifbd), Some(FaultPoint::KillGuifbdExhaust));
     }
 
     #[test]
