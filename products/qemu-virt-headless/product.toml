@@ -14,6 +14,9 @@ board = "qemu-virt"
 form = "server-headless"    # 无头形态（display 闭包剔除的配方轴——正式值，
                              # 历史 server 别名归一；多形态规范 §「产品形态」）
 
+[product.desktop]
+layer_install = "none"
+
 [platform]
 arch = "aarch64"
 feature_level = "rich"

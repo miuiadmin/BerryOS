@@ -905,6 +905,9 @@ test-host: check-contributor-links
     cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
     # 5.2 codec mutations + guest evidence verifier (no cross-build/QEMU here).
     python3 -B tools/test-syscall-trace.py --self-test
+    # 5.3 x86 FAT16 sink framing/export mutation gate.
+    python3 -B tools/test-trace-sink.py --self-test
+    python3 -B tools/smoke-trace-sink.py --self-test
     python3 -B tools/smoke-syscall-trace.py --self-test
     # user 子工作区一次调用（79 包；白名单避开 berry-libc host 编译雷）
     cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-confont -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-policy -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
@@ -940,6 +943,7 @@ test-host: check-contributor-links
     python3 -B tools/smoke-bui-reload.py --self-test
     # 方向 6.4：x86 dev-loop ARQ/AAK/FAT16 mutation matrix。
     python3 -B tools/test-dev-loop.py --self-test
+    python3 -B tools/test-test-plan.py --self-test
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
@@ -964,6 +968,9 @@ test-host: check-contributor-links
     python3 -B tools/smoke-runtime-isolation.py --self-test
     cargo nextest run --manifest-path tools/mkapp/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/gensourceindex/Cargo.toml --target {{host}}
+    # 切片 4.5：装配期桌面层包验签 CLI（直链 user/berry-pkgtx 同一校验器；
+    # berry-assemble 注入期调用——unsigned/篡改包硬失败，不出镜像）。
+    cargo nextest run --manifest-path tools/berry-pkgtx-verify/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
     python3 -B tools/smoke-product-ready.py --self-test
@@ -2261,6 +2268,12 @@ test-host: check-contributor-links
     python3 tools/check-source-topology.py --self-test
     python3 -B tools/check-vendor-bridge.py --self-test
     python3 -B tools/check-vendor-bridge.py
+    # 方向 3.5：PIL 固件包静态契约（BSP §3.3）——只核 host 侧
+    # fw/ 布局、.mdt/.bNN 配对、ELF 排除、[blob] 五字段与 release.lock
+    # 逐文件摘要；内核禁止 include_bytes!/include_str! 固件与硬编码
+    # reserved-memory。无真实库存时 inventory=0，合成自检仍覆盖全负例。
+    python3 -B tools/check-pil-firmware.py --self-test
+    python3 -B tools/check-pil-firmware.py
     # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
@@ -2751,6 +2764,13 @@ test-host: check-contributor-links
     # 装卸、活应用迁移、四水位与 GUI 像素保持 NOT_PROVEN。
     python3 -B tools/smoke-desktop-online.py --self-test
     python3 -B tools/check-desktop-residue.py --self-test
+    # 切片 4.5：生产形桌面层装配期验签（Option B）——layer_install=signed
+    # 映射为合同 required 桌面服务 + etc/desktop-package 只经同一 berry-pkgtx
+    # 校验器（tools/berry-pkgtx-verify）放行；unsigned/篡改/none 携包/缺桌面
+    # required 服务 = 装配硬失败；svcmgr 启动期零新代码（main.rs 基线字节）。
+    CARGO_TARGET_DIR=tools/berry-pkgtx-verify/cargo-target cargo build --release --locked --offline \
+        --manifest-path tools/berry-pkgtx-verify/Cargo.toml --target {{host}}
+    python3 -B tools/smoke-desktop-prod-install.py --self-test
 
     # 轮 08 BUI 装载换代首片（2026-12-19）：launcher 消费 berry-svcctl
     # parse_bui_clock_override 单源（BUI.HOT 合法纯文本帧覆盖状态栏时钟
@@ -3660,10 +3680,13 @@ image-product product:
           cargo build --bin bsh --release --locked --manifest-path user/bins/bsh/Cargo.toml --target "$t" \
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
           --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
-          --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk
+          --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk \
+          --features x86-guest-trace
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
+      # 方向 5.6：trace 请求桩为独立审计集，与 ramfs 桩并跑（不是替代）。
+      "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-trace
       # 首批真实外部命令（user/bins/xcoreutils：true/false/sysinfo）：各链互异镜像
       # 基址 8+8i MiB（6MiB 窗 + 2MiB 守卫）。内核 bsh-exec 不烘焙任何子 ELF 元数据
       # ——归档内 etc/x86-exec.manifest（tools/x86-exec-manifest.py 自 lld -Map 生成）
@@ -3695,7 +3718,7 @@ image-product product:
           "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
           "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
@@ -3890,8 +3913,28 @@ smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.
         "$td/x86_64-unknown-linux-musl/release/sysinfo.map" \
         "$td/x86_64-unknown-linux-musl/release/seq.map" \
         "$td/x86_64-unknown-linux-musl/release/wc.map" \
-        "$td/x86_64-unknown-linux-musl/release/printenv.map" \
-        --data-disk {{quote(data_disk)}}
+         "$td/x86_64-unknown-linux-musl/release/printenv.map" \
+         --data-disk {{quote(data_disk)}}
+
+smoke-trace-sink ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":
+    # Real OVMF trace sink leg: smoke-trace-sink.py reuses smoke-bsh-input's
+    # QMP halt/keyboard driver, sets BERRY_TRACE_SINK_GATE=1 only for the
+    # debug leg, and runs a no-gift production leg in the same invocation.
+    # The host berry exporter consumes the exact FAT16 SYSTRACE.BIN receipt.
+    # Prerequisite: just image-product x86-headless.
+    #!/bin/sh
+    set -e
+    td="$PWD/cargo-target/x86-headless"
+    image="out/products/x86-headless/berryos-x86-headless.img"
+    test -f "$image" || { echo "smoke-trace-sink: 先 just image-product x86-headless"; exit 1; }
+    host=$({ command -v "$HOME/.cargo/bin/rustc" >/dev/null 2>&1 && "$HOME/.cargo/bin/rustc" -vV || rustc -vV; } | sed -n 's/^host: //p')
+    CARGO_TARGET_DIR="$PWD/tools/berry/cargo-target" cargo build --release --locked --offline \
+        --manifest-path tools/berry/Cargo.toml --target "$host"
+    python3 tools/smoke-trace-sink.py \
+        --disk {{quote(data_disk)}} --image "$image" --code {{quote(ovmf_code)}} \
+        --vars {{quote(ovmf_vars)}} --bsh-map "$td/bsh.map" \
+        --berry "$PWD/tools/berry/cargo-target/$host/release/berry" \
+        --output out/logs/trace-sink
 
 # 宿主设备壳（ADR #62）：tools/berry = host-only 独立 workspace。根 .cargo/config.toml
 # 把 build.target 锁成 aarch64-unknown-none，故必须显式 --target <host>；裸 cargo build

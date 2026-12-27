@@ -67,6 +67,9 @@ enum Cmd {
     Events(EventsCmd),
     /// Run the deterministic host-side BUI development-loop transaction.
     DevLoop(DevLoopCmd),
+    /// Run or verify a declarative test (never selects a device implicitly).
+    #[command(subcommand)]
+    Test(TestCmd),
     /// Show session state/profile/memory/QEMU pid.
     Stats(StatsCmd),
     /// Inspect session metadata, ready markers, events, wakeups, and serial tail.
@@ -235,6 +238,18 @@ enum Cmd {
     CrashReceipt(CrashReceiptCmd),
     /// Verify a binary berryctl syscall dump and print its v1 JSON receipt.
     SyscallTrace { receipt: PathBuf },
+    /// Decode an x86 FAT16 `berry.systrace.v1` sink into JSONL.
+    TraceExport {
+        /// Raw sink file read from the FAT16 data disk.
+        #[arg(long, conflicts_with = "receipt")]
+        input: Option<PathBuf>,
+        /// Positional receipt path (compatibility shorthand for --input).
+        #[arg(value_name = "RECEIPT", conflicts_with = "input")]
+        receipt: Option<PathBuf>,
+        /// Output format (v1 currently supports jsonl only).
+        #[arg(long, default_value = "jsonl", value_parser = ["jsonl"])]
+        format: String,
+    },
     /// BSHRC.CFG host writer family: set/get/list/rm (export knife #3).
     Bshrc(BshrcCmd),
     /// BerryOS .bap 应用生命周期工具（new / check / pack，内置 ELF64 安全与规范门禁）。
@@ -869,8 +884,25 @@ struct InputCmd {
     action: InputActionCmd,
 }
 
+#[derive(Subcommand, Debug)]
+enum TestCmd {
+    /// Run a berry.test-plan.v1 YAML file or verify a saved JSON receipt offline.
+    Plan {
+        #[arg(required_unless_present = "verify", requires = "console")]
+        file: Option<PathBuf>,
+        /// Explicit test run directory (serial.sock, serial.log; GUI also needs RFB/QMP).
+        #[arg(long, requires = "file")]
+        console: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["file", "console"])]
+        verify: Option<PathBuf>,
+    },
+}
+
 #[derive(Parser, Debug)]
 struct DevLoopCmd {
+    /// Guest architecture. ARM64 uses rootfs re-emission; x86 keeps FAT16.
+    #[arg(long, default_value = "x86_64", value_parser = ["x86_64", "aarch64"])]
+    arch: String,
     /// Source directory snapshot; each `*.toml` edit becomes one iteration.
     #[arg(long)]
     source: Option<PathBuf>,
@@ -945,6 +977,7 @@ fn main() {
     }
     let cli = Cli::parse();
     let json = cli.json;
+    let plan = matches!(cli.cmd, Some(Cmd::Test(_)));
     let verbose = cli.verbose;
     let code = match dispatch(cli) {
         Ok(()) => 0,
@@ -952,7 +985,8 @@ fn main() {
             if verbose && !json {
                 eprintln!("debug: {e:?}");
             }
-            e.print(json);
+            // A failed test already wrote its single machine-readable receipt.
+            e.print(json && !(plan && e.code == 8));
             e.code
         }
     };
@@ -1004,7 +1038,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::Events(c)) => {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
-        Some(Cmd::DevLoop(c)) => dev_loop::command(c.iterations, c.self_test, c.output.as_deref(), c.source.as_deref()),
+        Some(Cmd::DevLoop(c)) => dev_loop::command(
+            &c.arch,
+            c.iterations,
+            c.self_test,
+            c.output.as_deref(),
+            c.source.as_deref(),
+        ),
+        Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {
+            berry::test_plan::command(file.as_deref(), console.as_deref(), verify.as_deref())
+        }
         Some(Cmd::Stats(c)) => commands::stats(c.run.as_deref(), cli.json),
         Some(Cmd::Inspect(c)) => {
             commands::inspect(c.run.as_deref(), c.tail, c.filter.as_deref(), cli.json)
@@ -1414,6 +1457,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SyscallTrace { receipt }) => {
             println!("{}", berry::syscall_trace::read(&receipt)?);
             Ok(())
+        }
+        Some(Cmd::TraceExport { input, receipt, format }) => {
+            let path = input.or(receipt).ok_or_else(|| BerryError::new(2, "trace-export requires RECEIPT or --input RECEIPT"))?;
+            commands::trace_export(path, format)
         }
         Some(Cmd::CrashReceipt(c)) => berry::crash_receipt::command(
             c.input.as_deref(),

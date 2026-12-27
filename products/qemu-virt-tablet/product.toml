@@ -11,6 +11,9 @@ board = "qemu-virt"
 form = "tablet"
 desktop_env = true
 
+[product.desktop]
+layer_install = "none"
+
 [platform]
 arch = "aarch64"
 feature_level = "rich"

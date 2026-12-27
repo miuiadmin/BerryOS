@@ -1,0 +1,95 @@
+# 由 tools/release_lock.py 确定性生成（schema = 1）——勿手改。
+schema = 1
+generated_by = "release_lock 1.0.0"
+target_arch = "aarch64"
+platform_level = 1
+build_type = "user"
+
+[inputs.core]
+repo = "https://example.invalid/berryos/core"
+version = "0.1.0"
+git_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+artifact_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[inputs.soc]
+id = "qcom-sdm660"
+repo = "https://example.invalid/berryos/soc-qcom"
+version = "0.1.0"
+platform_level_req = ">=1, <2"
+git_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+artifact_sha256 = "6666666666666666666666666666666666666666666666666666666666666666"
+
+[inputs.board]
+id = "qcom-sdm660-r11s"
+board_rev = "r11s-pvt"
+entry_el = "el1"
+smmu_enforced = false
+smmu_disclosure = "ADR-82-D7: Stage 0-3 bringup without SMMU domain enforcement"
+repo = "https://example.invalid/berryos/board-r11s"
+version = "0.1.0"
+platform_level_req = ">=1, <2"
+git_commit = "cccccccccccccccccccccccccccccccccccccccc"
+artifact_sha256 = "7777777777777777777777777777777777777777777777777777777777777777"
+
+[inputs.product]
+id = "berry-phone-r11s"
+vendor = "BerryOS"
+repo = "https://example.invalid/berryos/product-phone"
+version = "0.1.0"
+platform_level_req = ">=1, <2"
+git_commit = "dddddddddddddddddddddddddddddddddddddddd"
+manifest_sha256 = "8888888888888888888888888888888888888888888888888888888888888888"
+
+[[firmware]]
+subsystem = "adsp"
+path = "fw/adsp/adsp.b00"
+license = "test-only"
+origin = "synthetic"
+sha256 = "b8303f5cf10c9bd9e230fed6396a3858cb63a12917e5552a3b815f3723858321"
+size = 15
+usage = "synthetic-adsp-segment"
+
+[[firmware]]
+subsystem = "adsp"
+path = "fw/adsp/adsp.b01"
+license = "test-only"
+origin = "synthetic"
+sha256 = "ccbaa4825ebc3c22bb8cf596201a3c9c2a40b09d3b9c56e7251cde4eec374cb7"
+size = 15
+usage = "synthetic-adsp-segment"
+
+[[firmware]]
+subsystem = "adsp"
+path = "fw/adsp/adsp.mdt"
+license = "test-only"
+origin = "synthetic"
+sha256 = "ec508d41dfec99ba92d206517182a12469338d6368dbee9d5fc19d96290000bd"
+size = 18
+usage = "synthetic-adsp"
+
+[[firmware]]
+subsystem = "venus"
+path = "fw/venus/venus.mbn"
+license = "test-only"
+origin = "synthetic"
+sha256 = "1f957213bf30550b474d1b62a111e36b9a51266dec7ddde17dfd367711183b0f"
+size = 18
+usage = "synthetic-venus"
+
+[supply_chain]
+sbom_format = "CycloneDX-1.5"
+sbom_path = "sbom/release.cdx.json"
+sbom_sha256 = "cb8daed7b30399a1c3c8b83b3b7bee4b774a30fc389afc1d375e4c23a3cc4ae8"
+sbom_covers_non_cargo_blobs = true
+canonical_sha256 = "195eab4acc867a3f85862606ca8fab529492ca33ac7000d336655f53bd89feab"
+
+[[artifacts.partitions]]
+name = "rootfs"
+format = "cpio-newc"
+path = "out/rootfs.cpio"
+size_bytes = 16
+sha256 = "dd5b81b332bf721b55b1e7f1666b3afc1fde76606f930f12e19e034af9de6143"
+
+[verification]
+claim_level = "L1_ASSEMBLABLE"
+bringup_stage = 0

@@ -1,0 +1,44 @@
+name	label	w	h	fnv1a64
+kind_button	Button Filled/Outlined/Text	460	170	df48abb62c0c2484
+kind_button_states	Button N/P/D (P=press hold; D=path-1 pending)	460	200	2f4c0678fae8e651
+kind_toggle	Toggle off/on	460	150	14168349c75f8205
+kind_slider	Slider 60%	460	140	b2472b19d2640405
+kind_progress	Progress 0/40/90 + Indet + Circular (v1 linear)	460	260	16fd069aa81e82ea
+kind_tabs	Tabs 3 pages active=1 (strip + sibling content)	460	410	f637f9fc994f6a91
+kind_sbar	Sbar H 20-50% + V 10-60%	460	300	d35c5daf0a38e81a
+kind_scroll	Scroll offset=200 (clip=path-1, root-mounted)	460	300	2ec3b91393b9c125
+kind_list	List 4 rows h=72	460	380	437d66b3afa7b6fd
+kind_check	Check off/on	460	150	1aa8244660a9ec9a
+kind_radio	Radio group 7 off/on	460	150	88adbadcf1bd10aa
+kind_seg	Seg 3 active=1	460	140	227b875028cd4e1d
+kind_badge	Badge 5 / 99+ / dot	460	150	80fd266edfecd97e
+kind_divider	Divider h + insets	460	190	3ed899337cd3bffa
+kind_spacer	Spacer flex=1 (free width)	460	160	966f99bd139a984d
+kind_stack	Stack z = child order	460	210	f86e75950290b325
+kind_step	Step 2/8 (- value +)	460	140	4fb60d6429a99941
+kind_select	Select collapsed (3/4)	460	150	a163534948439e78
+kind_input	Input placeholder + focused caret	460	220	418d9ca31f112561
+kind_edit	Edit 200x96 (wrapped text)	460	240	90889a9c6b1e5e0a
+kind_canvas	Canvas 200x200 static face	460	250	e6fb45576889015d
+kind_tip	Tip bubble	460	180	5c96513979ce922c
+kind_refresh	Refresh pull bar 60% (no-child face, root-mounted)	460	120	a35fda372c5a80bd
+kind_swipeitem	SwipeItem reveal 25%/50% (root-mounted)	460	200	70daa50f501a34a5
+kind_datepick	DatePick 2026-11-15	460	150	4abb2641a2e0dc8b
+kind_timepick	TimePick 09:05 / 13:45 (v1 raw)	460	150	735d310af0cf95b8
+kind_collapse	Collapse open/closed	460	300	64f1f34cce0f7d0a
+kind_chip	Chip on/off (capsule)	460	150	bf0d9f31c1ff5232
+kind_fab	Fab circle + extended	460	160	ee4d1d710503f342
+kind_card	Card elev=2 r=24 (rounded)	460	290	87fcf6042db2b919
+kind_gauge	Gauge 75% / 30% (v1 bar face)	460	220	e83f8e186c82a5a2
+kind_qr	Qr module_count=21 (v1 pattern)	460	190	cca026b494e06be5
+kind_dragreorder	DragReorder handles 3 rows	460	250	2bf6bad279c272f2
+kind_image	Image res=9 (ARGB host source)	460	170	5ba4b91fda30f3d2
+kind_icon	Icon: 13 system symbols @48 (shared pack)	460	270	156ea4de754be835
+kind_grid	Grid 3x2 gap=8	460	240	c264189c0cdd2245
+kind_text	Text scale ladder	460	260	c904dd384d8a718d
+kind_rect	Rect swatches = theme light tokens	460	160	ba2109dd67f488da
+kind_layout	Root/Col/Row/Pad anchor	460	240	724641dc838a2fed
+pat_topbar	pattern TopBar 56vp = 168px @3x	460	280	b2f7af5ba2193cf4
+pat_bottomtabs	pattern BottomTabs 48vp = 144px active=0	460	280	cee41bf9ef54b076
+pat_listitem_5state	pattern ItemState 5-state rows LISTITEM_H	460	900	b8865ccafc14838d
+pat_navstack	pattern NavStack push x3 (top key 3)	460	340	4e1ed123712a4d18

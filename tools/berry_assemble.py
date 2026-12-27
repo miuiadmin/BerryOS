@@ -232,8 +232,8 @@ CANONICAL_FORMS = ("server-headless", "watch", "phone", "tablet", "desktop")
 FORMS = CANONICAL_FORMS + ("pc", "server")
 TIER_MODES = ("legacy-profile", "berry-tierface")
 TIER_PROFILES = ("t1", "t2", "t3", "t4", "t5", "t6")
-PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "apps", "branding", "capabilities",
-                "defaults", "services", "budget", "source", "trust"}
+PRODUCT_KEYS = {"name", "vendor", "board", "form", "desktop_env", "desktop", "apps", "branding", "capabilities",
+                 "defaults", "services", "budget", "source", "trust"}
 PRODUCT_DEFERRED = set()
 APPS_KEYS = {"preset", "priv_grants", "override"}        # G1：override = OEM 三包输入
 APPS_DEFERRED = set()                                     # （priv_grants 原在此，已移入 KEYS）
@@ -328,6 +328,17 @@ REGION_RE = re.compile(r"^[A-Z]{2}$")       # ISO 3166-1 alpha-2（两枚大写�
 TRUST_KEYS = {"pk_anchor"}
 TRUST_PK_LEN = 32           # ed25519 raw 公钥尺寸（mkimage TRUSTPK 同约定）
 TRUST_PK_ENTRY = "etc/trust-pk"   # 装载守卫锚归档名（svcmgr cpio_find 同串）
+# 4.5 生产形桌面层：产品声明 layer_install 策略；签名验签只在装配期由
+# 同一 berry-pkgtx 校验器（tools/berry-pkgtx-verify CLI 直链 user/berry-pkgtx）
+# 执行——启动期 svcmgr 零新代码，完整性由 release.lock 的 cpio/镜像摘要
+# 覆盖（启动期完整性 = 镜像锁；签名 = 装配期）。不把 product.toml 变成
+# 签名旁路，也不在本工具内另写一套简化校验。
+DESKTOP_KEYS = {"layer_install"}
+DESKTOP_LAYER_POLICIES = ("signed", "none")
+DESKTOP_POLICY_ENTRY = "etc/desktop-layer-install"
+DESKTOP_LAYER_PACKAGE_ENTRY = "etc/desktop-package"   # 4.4 信封归档名（svcmgr 同串）
+DESKTOP_LAYER_SERVICES = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")  # pkgtx DESKTOP_LAYER_ASSETS 四件
+PKGTX_VERIFY_DIR = os.path.join(ROOT, "berry-pkgtx-verify")
 # G5：boot.params 序列化投放归档名——[platform.boot.params] 非空 → 计划面
 # etc/boot-params.toml 条目（etc/locale.toml 投放先例同款「投放面最小」：
 # 条目名+内容定形进计划，生成件归全产线步⑥）。文件格式 v1 = schema=1 头
@@ -355,6 +366,7 @@ class Product:
         self.board = ""
         self.form = ""             # 形态轴（五正交规范形态 + 兼容别名；缺省空=未声明）
         self.desktop_env = None    # 可选 bool：可插拔桌面开关（headless 禁止为 true）
+        self.desktop_layer_install = "none"  # 生产形桌面层装配期策略（缺省 none）
         self.capabilities = None   # 产品声明，不是应用授权或探测结果
         self.services = None       # 产品装配服务正选/禁带声明
         self.budget = None         # 产品装配预算（不是运行时 READY 结果）
@@ -686,6 +698,27 @@ def _check_product_capabilities(sect):
     return groups
 
 
+def _check_desktop_section(prod: Product, sect, strict: bool = False) -> None:
+    """Validate the add-only production desktop layer policy.
+
+    Missing policy keeps the explicit ``none`` default for both legacy and
+    registry manifests; only an unknown value/key is a hard schema failure.
+    """
+    if sect is None:
+        prod.desktop_layer_install = "none"
+        return
+    if not isinstance(sect, dict):
+        raise Reject("product.desktop: 应为节（键值表）")
+    _reject_unknown("product.desktop", sect, DESKTOP_KEYS, set())
+    value = sect.get("layer_install")
+    if not isinstance(value, str) or value not in DESKTOP_LAYER_POLICIES:
+        raise Reject(
+            f"product.desktop.layer_install: 枚举外值 {value!r}"
+            f"（词表 {list(DESKTOP_LAYER_POLICIES)}——生产形桌面层装配期策略）"
+        )
+    prod.desktop_layer_install = value
+
+
 def _check_product_services(sect):
     """Validate the explicit service selection contract.
 
@@ -830,6 +863,15 @@ def _check_product_contract(prod: Product, strict: bool = False) -> None:
     if cycle:
         raise Reject("ERR_DEPENDENCY_CYCLE product=%s board=%s\n  chain: product:%s -> %s" %
                      (prod.name, prod.board, prod.name, " -> ".join(f"service:{n}" for n in cycle)))
+    # 4.5：layer_install=signed 把桌面层映射为产品合同的 required service——
+    # 装配期验签放行的层才进镜像；运行期缺席由 svcmgr 既有
+    # required-service-missing 降级逻辑给出（不在启动期另验签）。
+    if prod.desktop_layer_install == "signed":
+        missing = [s for s in DESKTOP_LAYER_SERVICES if s not in required]
+        if missing:
+            raise Reject("product.desktop: layer_install=signed 须把桌面层服务声明为 "
+                         "product.services.required（缺 " + ", ".join(missing) +
+                         "）——缺席降级由既有 required-service-missing 逻辑给出")
 
     # Static provider resolution is an assembly expectation only.  It must not
     # be rendered as a runtime READY assertion.
@@ -912,6 +954,7 @@ def _check_product_section(prod: Product, sect: dict, src_dir: str,
         if prod.form and normalize_form(prod.form) == "server-headless" and desktop_env:
             raise Reject("product.desktop_env: server-headless 形态严禁启用 desktop_env")
         prod.desktop_env = desktop_env
+    _check_desktop_section(prod, sect.get("desktop"), strict=strict)
     if prod.board not in BOARDS:
         raise Reject(f"product.board: 不在板表 {list(BOARDS)}（v0 板表单值——"
                      f"板表=平台仓数据文件，P8 前治理见 18 号增补 A；got {prod.board!r}）")
@@ -1544,6 +1587,7 @@ def resolved_plan_json(prod, tier, board, release) -> str:
         "product": {
             "name": prod.name, "vendor": prod.vendor, "board": prod.board,
             "form": normalize_form(prod.form), "profile": prod.profile,
+            "desktop": {"layer_install": prod.desktop_layer_install},
         },
         "platform": {
             "arch": prod.arch, "feature_level": prod.feature_level,
@@ -1888,6 +1932,11 @@ def build_plan(prod: Product, items: list, n_base: int, pr: int, level: int,
             f"berry-assemble: product contract budget {prod.budget}"
             "（assembly expectation；不代表 runtime READY）"
         )
+    lines.append(
+        "berry-assemble: desktop.layer_install "
+        f"{prod.desktop_layer_install!r}（assembly-time signed layer policy；"
+        "package verification = berry-pkgtx only, boot-time integrity = release lock）"
+    )
     for item in items:
         name, _, path = item.partition("=")
         if path.startswith(LINK_PREFIX):  # 符号链接（uubox 多入口刀）
@@ -1985,7 +2034,8 @@ def do_check(path: str, base_manifest: str, user_dir: str,
               f"board={prod.board} preset={len(prod.preset)}/{APP_SLOTS}"
               f" override={len(prod.apps_override)}"
               f" locale={'on' if prod.locale else 'off'}"
-              f" trust={'on' if prod.trust_pk_anchor else 'off'}"
+                  f" trust={'on' if prod.trust_pk_anchor else 'off'}"
+                  f" desktop.layer_install={prod.desktop_layer_install}"
               f"——产物面对账〔branding/override/trust/source 件、基座表、"
               f"kernel 锚度量〕归 --check）")
         return
@@ -1995,8 +2045,9 @@ def do_check(path: str, base_manifest: str, user_dir: str,
           f" override={len(prod.apps_override)}"
           f" size={prod.image_size_mib}MiB split={prod.rootfs_split_mib}MiB"
           f" source={'on' if prod.source_instance else 'off'}"
-          f" locale={'on' if prod.locale else 'off'}"
-          f" trust={'on' if prod.trust_pk_anchor else 'off'}"
+         f" locale={'on' if prod.locale else 'off'}"
+         f" trust={'on' if prod.trust_pk_anchor else 'off'}"
+         f" desktop.layer_install={prod.desktop_layer_install}"
           f" kernel={'对账过' if prod.kernel_measured else '仅形（包内件缺）'}）")
 
 
@@ -2048,10 +2099,12 @@ def probe_mask(keys):
     return bits.to_bytes(2, "little")
 
 
-def product_files(form, name, board, services, capabilities):
+def product_files(form, name, board, services, capabilities, layer_install="none"):
     """Only a name reaches the kernel. The separately bound probe list is for svcmgr."""
     if form not in CANONICAL_FORMS or not services or not capabilities:
         raise Reject("invalid product-form or missing product contract")
+    if layer_install not in DESKTOP_LAYER_POLICIES:
+        raise Reject(f"invalid desktop layer_install policy: {layer_install!r}")
     stamp = form.encode("ascii")
     masks = b"".join(probe_mask([*services[p], *capabilities[p]]) for p in ("required", "optional"))
     body = b"P1" + masks + bytes([len(board)]) + (board + name).encode("ascii")
@@ -2059,15 +2112,62 @@ def product_files(form, name, board, services, capabilities):
     contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
     if len(contract) > 128:
         raise Reject("product-contract exceeds svcmgr 128B window")
-    return {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+    files = {FORM_ENTRY: stamp, CONTRACT_ENTRY: contract}
+    # 方向 4.5：只有 signed 策略才落 `etc/desktop-layer-install` 戳——none 产品
+    # 的 initrd 条目集与 4.5 之前逐字节相同（零漂移；svcmgr 不读此戳）。
+    if layer_install == "signed":
+        files[DESKTOP_POLICY_ENTRY] = layer_install.encode("ascii")
+    return files
+
+
+def _pkgtx_verify(data: bytes) -> None:
+    """Run the one ``berry-pkgtx`` verifier on the desktop layer envelope.
+
+    ``tools/berry-pkgtx-verify`` links ``user/berry-pkgtx`` directly, so the decision
+    is ``verify_desktop_layer_package`` itself; this tool never re-implements
+    the package proof.  The host CLI is built on first use (``--locked
+    --offline``, path dependencies only).  A refused envelope is a hard
+    assembly failure: it never reaches a bootable image.
+    """
+    import tempfile
+    host = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
+    host = next((line[6:] for line in host.splitlines() if line.startswith("host: ")), "")
+    exe = os.path.join(PKGTX_VERIFY_DIR, "cargo-target", host, "release", "berry-pkgtx-verify")
+    if not host or not os.path.isfile(exe):
+        env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(PKGTX_VERIFY_DIR, "cargo-target"))
+        r = subprocess.run(
+            ["cargo", "build", "--locked", "--offline", "--release",
+             "--manifest-path", os.path.join(PKGTX_VERIFY_DIR, "Cargo.toml"), "--target", host],
+            env=env, capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.isfile(exe):
+            raise Reject(f"{DESKTOP_LAYER_PACKAGE_ENTRY}: berry-pkgtx 校验器不可用"
+                         f"（tools/berry-pkgtx-verify 构建失败）：{r.stderr.strip()[-400:]}")
+    with tempfile.NamedTemporaryFile(delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        r = subprocess.run([exe, path], capture_output=True, text=True)
+    finally:
+        os.unlink(path)
+    if r.returncode != 0:
+        raise Reject(f"{DESKTOP_LAYER_PACKAGE_ENTRY}: 桌面层包验签失败——berry-pkgtx 拒："
+                     f"{(r.stderr.strip() or r.stdout.strip())[-200:]}")
 
 
 def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
-    """Pack and verify the actual newc bytes, not just the names passed to the encoder."""
+    """Pack and verify the actual newc bytes, not just the names passed to the encoder.
+
+    4.5: ``layer_install=signed`` admits a desktop layer package only through
+    the one berry-pkgtx verifier; any other policy must not carry one.  The
+    check runs on the packed bytes before ``initrd`` is published.
+    """
     from cpio_filter import FilterError, MODE_REG, add_entries, parse_entries_typed
     try:
         p = _json.loads(plan.read_text(encoding="utf-8"))["product"]
-        expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"])
+        expected = product_files(
+            p["form"], p["name"], p["board"], p["services"], p["capabilities"],
+            p.get("desktop", {}).get("layer_install", "none"),
+        )
         additions = [(key.encode(), emit / key) for key in expected]
         if (emit / BOOT_PARAMS_ENTRY).is_file():
             additions.append((BOOT_PARAMS_ENTRY.encode(), emit / BOOT_PARAMS_ENTRY))
@@ -2076,6 +2176,12 @@ def inject_product(plan: Path, emit: Path, rootfs: Path, initrd: Path) -> None:
         for key, wanted in expected.items():
             if [(v, mode) for k, v, mode in entries if k == key.encode()] != [(wanted, MODE_REG)]:
                 raise Reject(f"resolved-plan.json / {key} mismatch")
+        policy = p.get("desktop", {}).get("layer_install", "none")
+        packages = [v for k, v, _m in entries if k == DESKTOP_LAYER_PACKAGE_ENTRY.encode()]
+        if packages and policy != "signed":
+            raise Reject(f"{DESKTOP_LAYER_PACKAGE_ENTRY}: layer_install={policy!r} 产品不得携带桌面层包")
+        for envelope in packages:
+            _pkgtx_verify(envelope)
         initrd.write_bytes(blob)
     except (FilterError, OSError, KeyError, ValueError, TypeError) as exc:
         raise Reject(f"product cpio injection failed: {exc}") from exc
@@ -2101,7 +2207,8 @@ def do_emit(path: str, out_dir: str, pr: int,
         print(line)
     if prod.form and prod.arch == "aarch64":
         for key, data in product_files(normalize_form(prod.form), prod.name, prod.board,
-                                       prod.services, prod.capabilities).items():
+                                       prod.services, prod.capabilities,
+                                       prod.desktop_layer_install).items():
             target = Path(out_dir) / key
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -2947,6 +3054,32 @@ def selftest() -> int:
                 "v4 双轴提取（product.form / platform.profile）")
         except Reject as e:
             leg(False, f"v4 双轴正例被拒：{e}")
+        # 4.5：生产形桌面层按需安装策略（add-only product.desktop 节）。
+        prod_policy = fp_txt.replace(
+            'form    = "phone"', 'form    = "desktop"\n[product.desktop]\nlayer_install = "signed"', 1)
+        try:
+            pp = load_product(write_prod(prod_policy, "desktop-policy.toml"))
+            leg(pp.desktop_layer_install == "signed",
+                "desktop.layer_install signed 提取")
+            leg(DESKTOP_POLICY_ENTRY in product_files(
+                "desktop", pp.name, pp.board,
+                {"required": [], "optional": [], "forbidden": [], "selection": "explicit"},
+                {"required": [], "optional": []},
+                pp.desktop_layer_install),
+                "desktop.layer_install 产件归档名")
+        except Reject as e:
+            leg(False, f"desktop.layer_install 正例被拒：{e}")
+        leg_reject("desktop.layer_install 未知值", "枚举外值",
+                   lambda: load_product(write_prod(
+                       prod_policy.replace('layer_install = "signed"',
+                                           'layer_install = "online"'),
+                       "desktop-policy-bad.toml")))
+        # Missing policy retains the none default for both legacy and strict
+        # registry paths; explicit signed/none remains accepted above.
+        leg(load_product(write_prod(fp_txt, "desktop-policy-legacy.toml")).desktop_layer_install == "none",
+            "desktop.layer_install 缺省 none（外部兼容面）")
+        leg(load_product(write_prod(fp_txt, "desktop-policy-strict.toml")).desktop_layer_install == "none",
+            "desktop.layer_install 缺省 none")
         leg_reject("form 枚举外", "product.form: 枚举外值",
                    lambda: load_product(write_prod(
                        fp_txt.replace('form    = "phone"', 'form    = "phablet"'),
@@ -3355,6 +3488,8 @@ name = "mini-x"
 vendor = "o"
 board = "qemu-virt"
 form = "phone"
+[product.desktop]
+layer_install = "none"
 [product.apps]
 preset = []
 [product.defaults]
@@ -3462,6 +3597,7 @@ min_power_atomicity = "p0"
         manifest.write_text(row + "\n", encoding="ascii")
         plan = Path(o1) / "resolved-plan.json"
         from mkcpio import build_archive
+        from cpio_filter import MODE_REG, parse_entries_typed
         emit = Path(td) / "stamp-test"
         (emit / "etc").mkdir(parents=True)
         p = doc["product"]
@@ -3472,12 +3608,69 @@ min_power_atomicity = "p0"
         rootfs.write_bytes(build_archive([(b"bin/bsh", b"fixture")]))
         inject_product(plan, emit, rootfs, initrd)
         leg(initrd.is_file() and files[FORM_ENTRY] == b"phone", "product-form name only")
+
+        # 4.5 装配期验签：layer_install=signed 的桌面层包只经同一
+        # berry-pkgtx 校验器（tools/berry-pkgtx-verify CLI 直链 user/berry-pkgtx）
+        # 放行；unsigned/篡改包 = 硬失败且不发布 initrd；其它策略携包即拒。
+        def inject_layer(policy: str, package):
+            plan_x = Path(td) / f"layer-plan-{policy}-{int(package is not None)}.json"
+            doc_x = _json.loads(plan.read_text(encoding="utf-8"))
+            doc_x["product"]["desktop"] = {"layer_install": policy}
+            plan_x.write_text(_json.dumps(doc_x), encoding="utf-8")
+            emit_x = Path(td) / f"layer-emit-{policy}-{int(package is not None)}"
+            (emit_x / "etc").mkdir(parents=True, exist_ok=True)
+            files_x = product_files(p["form"], p["name"], p["board"], p["services"],
+                                    p["capabilities"], policy)
+            for key, data in files_x.items():
+                (emit_x / key).write_bytes(data)
+            members = [(b"bin/bsh", b"fixture")]
+            if package is not None:
+                members.append((DESKTOP_LAYER_PACKAGE_ENTRY.encode(), package))
+            rootfs_x, initrd_x = emit_x / "rootfs.cpio", emit_x / "initrd.cpio"
+            rootfs_x.write_bytes(build_archive(members))
+            inject_product(plan_x, emit_x, rootfs_x, initrd_x)
+            return initrd_x
+
+        verified = b"desktop-env:signed:verified:assets=6"
+        try:
+            out_signed = inject_layer("signed", verified)
+            entries_signed = parse_entries_typed(out_signed.read_bytes())
+            names_signed = {k for k, _v, _m in entries_signed}
+            leg(DESKTOP_LAYER_PACKAGE_ENTRY.encode() in names_signed
+                and [(v, m) for k, v, m in entries_signed if k == DESKTOP_POLICY_ENTRY.encode()]
+                == [(b"signed", MODE_REG)],
+                "4.5 装配期正例：signed 包经 berry-pkgtx 放行入档")
+            out_plain = inject_layer("signed", None)
+            leg(DESKTOP_LAYER_PACKAGE_ENTRY.encode()
+                not in {k for k, _v, _m in parse_entries_typed(out_plain.read_bytes())},
+                "4.5 signed 无包：原样装配（桌面层由基座承载，不伪造包）")
+            leg_reject("4.5 unsigned 包硬失败", "berry-pkgtx 拒",
+                       lambda: inject_layer("signed", b"desktop-env:unsigned:verified:assets=6"))
+            leg_reject("4.5 篡改包硬失败", "berry-pkgtx 拒",
+                       lambda: inject_layer("signed", b"desktop-env:signed:verified:assets=7"))
+            leg_reject("4.5 坏信封硬失败", "berry-pkgtx 拒",
+                       lambda: inject_layer("signed", b"desktop-env:signed:verified"))
+            leg_reject("4.5 none 产品携包即拒", "不得携带桌面层包",
+                       lambda: inject_layer("none", verified))
+        except Reject as e:
+            leg(False, f"4.5 装配期验签正例被拒：{e}")
         initrd.unlink()
-        for key in files:
+        for key in files:  # etc/desktop-layer-install 戳也在 mismatch 矩阵内
             (emit / key).write_bytes(b"watch")
             leg_reject("plan/stamp mismatch", key, lambda: inject_product(plan, emit, rootfs, initrd))
             leg(not initrd.exists(), "bad stamp never published")
             (emit / key).write_bytes(files[key])
+        # 4.5 合同映射：signed 产品的桌面层服务必须声明为 required（strict 面；
+        # x_prod 基座服务表已含桌面四件 → 去三件即负例）。
+        signed_txt = x_prod.replace('layer_install = "none"', 'layer_install = "signed"', 1)
+        stripped_txt = signed_txt.replace('"guifbd", "gui-inputd", "gui-wmd", ', '', 1)
+        try:
+            leg(load_product(write_prod(signed_txt, "desktop-contract-ok.toml"), strict=True)
+                .desktop_layer_install == "signed", "4.5 signed + 桌面四件 required：合同过")
+            leg_reject("4.5 signed 缺桌面 required 服务", "须把桌面层服务声明为",
+                       lambda: load_product(write_prod(stripped_txt, "desktop-contract-bad.toml"), strict=True))
+        except Reject as e:
+            leg(False, f"4.5 合同映射正例被拒：{e}")
         finalize_packed_plan(plan, manifest)
         packed = _json.loads(plan.read_text(encoding="utf-8"))
         leg(packed["kernel"]["measured"] is True

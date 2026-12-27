@@ -81,7 +81,9 @@ class GuestModel:
                 "changed": changed}
 
 
-def selftest() -> dict:
+def selftest(arch: str = "x86_64") -> dict:
+    if arch not in ("x86_64", "aarch64"):
+        raise Reject("unknown architecture")
     first, second = bui(b"first"), bui(b"second")
     g = GuestModel()
     r1 = g.apply(1, 0, 1, "APPDEMO", first)
@@ -123,17 +125,20 @@ def selftest() -> dict:
         pass
     else:
         raise AssertionError("production boot exposed reload")
-    return {"schema": "berry.test-dev-loop.v1", "status": "PASS", "mutations": 5,
-            "generation": g.generation, "committed_frame": g.frame, "production_markers": 0}
+    return {"schema": "berry.test-dev-loop.v1", "status": "PASS", "arch": arch,
+            "transport": "rootfs-reemit" if arch == "aarch64" else "fat16",
+            "mutations": 5, "generation": g.generation, "committed_frame": g.frame,
+            "production_markers": 0}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if not args.self_test:
         ap.error("use --self-test")
-    print(json.dumps(selftest(), sort_keys=True))
+    print(json.dumps(selftest(args.arch), sort_keys=True))
     return 0
 
 

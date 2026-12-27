@@ -246,6 +246,12 @@ def boot(work, code, variables, disk, log, symbols, window=False, *, drive_guest
            '-drive', f'if=pflash,format=raw,file={drive(var)}',
            '-drive', f'if=none,id=os,format=raw,snapshot=on,file={drive(disk)}',
            '-d', 'exec,nochain', '-dfilter', ranges, '-D', str(trace)]
+    # Optional x86 syscall-trace evidence leg.  Ordinary shell/product smoke
+    # remains byte-identical; the explicit environment switch supplies the
+    # same debug-gift + userdebug fw_cfg pair consumed by x86_trace::install.
+    if os.environ.get('BERRY_TRACE_SINK_GATE') == '1':
+        cmd += ['-fw_cfg', 'name=opt/berry/debug-gift,string=1',
+                '-fw_cfg', 'name=opt/berry/build-type,string=userdebug']
     if data_disk is not None:
         cmd += ['-drive', f'if=none,id=data,format=raw,file={drive(data_disk)}',
                 '-device', 'virtio-blk-pci,drive=data,disable-legacy=on']

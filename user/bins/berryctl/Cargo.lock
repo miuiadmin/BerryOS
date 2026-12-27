@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "berry-argv"
+version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-exec"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-argv",
+ "berry-loader",
+ "berry-spawngeo",
+ "berry-sys",
+ "berry-winplan",
+]
+
+[[package]]
 name = "berry-fsclient"
 version = "0.2.1-beta.17"
 dependencies = [
@@ -41,6 +56,10 @@ name = "berry-lifecycle"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-loader"
+version = "0.2.1-beta.17"
+
+[[package]]
 name = "berry-manifest"
 version = "0.2.1-beta.17"
 
@@ -66,6 +85,13 @@ version = "0.2.1-beta.17"
 [[package]]
 name = "berry-signal"
 version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-spawngeo"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-loader",
+]
 
 [[package]]
 name = "berry-strmem"
@@ -105,9 +131,17 @@ name = "berry-vdsoface"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-winplan"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-loader",
+]
+
+[[package]]
 name = "berryctl"
 version = "0.2.0"
 dependencies = [
+ "berry-exec",
  "berry-guiproto",
  "berry-libc",
  "berry-psproto",

@@ -1,0 +1,32 @@
+schema: berry.test-plan.v1
+id: desktop-smoke
+steps:
+  - id: desktop
+    kind: tree
+    assert: {contains: 'launcher: SEMTREE end'}
+    timeout_ms: 5000
+  - id: home
+    kind: snapshot
+    target: desktop
+    assert: {contains: Gallery}
+    timeout_ms: 10000
+  - id: open-gallery
+    kind: tap
+    target: desktop
+    target_id: SEMTARGET
+    assert: {matches: '^appdemo: window wid=[1-9][0-9]* eff=800x493\+0\+40$'}
+    timeout_ms: 60000
+  - id: gallery-stable
+    kind: snapshot
+    assert: {stable: true}
+    timeout_ms: 10000
+  - id: identity
+    kind: shell
+    target: uname
+    assert: {matches: '^BerryOS aarch64 [0-9]+\.[0-9]+\.[0-9]+[-+.a-zA-Z0-9]*$', exit_code: 0}
+    timeout_ms: 15000
+  - id: device-clock
+    kind: shell
+    target: uptime
+    assert: {matches: '^up [0-9]+s$'}
+    timeout_ms: 15000

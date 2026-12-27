@@ -78,7 +78,7 @@ fn cmd_check_lite(path: &str) -> ExitCode {
     match load_lite_product(&text) {
         Ok(p) => {
             println!(
-                "berry-assemble: {path} OK[lite·结构面]（product={} board={} preset={}/{} override={} locale={} trust={}——产物面对账〔branding/override/trust/source 件、基座表、kernel 锚度量〕归 --check）",
+                "berry-assemble: {path} OK[lite·结构面]（product={} board={} preset={}/{} override={} locale={} trust={} desktop.layer_install={}——产物面对账〔branding/override/trust/source 件、基座表、kernel 锚度量〕归 --check）",
                 p.name,
                 p.board,
                 p.preset.len(),
@@ -86,6 +86,7 @@ fn cmd_check_lite(path: &str) -> ExitCode {
                 p.apps_override.len(),
                 if p.locale_on() { "on" } else { "off" },
                 if p.trust_pk_anchor.is_empty() { "off" } else { "on" },
+                if p.desktop_layer_install.is_empty() { "none" } else { p.desktop_layer_install.as_str() },
             );
             ExitCode::SUCCESS
         }

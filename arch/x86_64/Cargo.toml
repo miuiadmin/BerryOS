@@ -42,6 +42,9 @@ bsh-ramfs = ["bsh-archive"]
 bsh-env = ["bsh-exec"]
 # x86 数据盘（virtio-blk 1.0 modern，PCI 1af4:1042）：BLK_INFO/BLK_RW 单扇区读写——持久化的第一步；实验盘不启用。
 bsh-blk = ["bsh-exec"]
+# 5.3 syscall sink: the existing 0x83 trace operations use an x86 request
+# block because this preview ABI has one rdi argument at the syscall boundary.
+bsh-trace = []
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
@@ -49,6 +52,7 @@ berry-loader = { path = "../../user/berry-loader" }
 # 解码——与 aarch64 内核镜像控制台（kernel/src/linear_console.rs）同源。
 # berry-fbcon 的自绘 8×16 表在 x86 侧已无消费（aarch64 gfx s2/s3 档照旧）。
 berry-confont = { path = "../../user/berry-confont" }
+berry-telface = { path = "../../telface" }
 
 [profile.release]
 opt-level = "z"

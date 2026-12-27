@@ -304,6 +304,25 @@ python3 -B tools/check-vendor-bridge.py --release-lock bundle/release.lock.toml
 
 默认也在临时工作区运行[合成显示桥](fixtures/vendor-bridge/display.toml)正例；`inventory=0` 表示仓内没有真实桥。自检另含逐字段缺失、共用进程、私有 wire、启动阻塞、D7 与锁错配、换名可选依赖及跨工作区间接依赖等变异。R11s 仍为 `L1_ASSEMBLABLE`；`runtime_cage=NOT_PROVEN hardware=NOT_PROVEN`。
 
+### PIL 固件契约静态门（方向 3.5）
+
+```sh
+python3 -B tools/check-pil-firmware.py --self-test
+python3 -B tools/check-pil-firmware.py
+```
+
+`check-pil-firmware.py` 是 host-only 门禁，对 `soc/<soc>/fw/<subsys>/`、
+`tools/boards/<board>/fw/<subsys>/` 与 `vendor-bridges/<bridge>/fw/<subsys>/`
+做固件清单盘点。每个 `.mdt` 必须有连续的同名 `.bNN` 分段；完整 `.mbn`
+可单独存在；孤儿/缺段、fw 目录越界和 ELF magic 伪装均拒绝。每个载荷须有
+`[blob]` 的五字段 `license`、`origin`、`sha256`、`size`、`usage`，若包命名
+`release.lock.toml` 则进一步复用 `tools/release_lock.py` 的 `[[firmware]]` /
+`[[blobs]]` 每文件锁格式并实算摘要/大小。`kernel/`、`sched/`、`mm/`、`arch/`
+中的 `include_bytes!`/`include_str!` 固件路径及带 `reserved-memory` 标签的
+`0x8...` carved-out 常量均为拒绝项。门禁只证明静态/宿主契约，不实现或声称
+真实 PIL loader、PAS/SCM、安全签名、防回滚、协处理器启动或运行期 DTB 保留内存
+授权；当前仓内库存可为 0，合成夹具仍会运行正例和全部负例矩阵。
+
 ### 板级 Bring-up 证据包（离线，不连接设备）
 
 ```sh
@@ -338,6 +357,22 @@ JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字�
 
 该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
+### 声明式测试计划（5.5）
+
+`berry test plan <file> --console <run-dir>` 读取 [berry.test-plan.v1 YAML](../docs/AI工程面设计-v1.0.md) 并向 stdout 写一份 JSON。`run-dir` 是显式 Unix 会话目录：`serial.sock` / `serial.log` 为 QEMU duplex chardev，窗口步骤另需 `meta.json`（`display_mode`）、`qmp.sock` 和 `vnc.port` 或 `vnc.sock`。只在一次性测试靴运行；默认 bsh 不含测试探针。示例与验收：
+
+```sh
+export CARGO_TARGET_DIR=cargo-target
+python3 -B tools/test-test-plan.py --self-test
+just build build-boot build-user-server-headless
+CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" cargo build --locked --release \
+  --target "$(rustc --print host-tuple)" --manifest-path tools/mkimage/Cargo.toml
+python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
+"cargo-target/$(rustc --print host-tuple)/debug/berry" test plan --verify out/logs/test-plan/desktop-smoke.json
+```
+
+smoke 复用 `server-with-desktop` 投影，仅在临时副本替换测试 bsh、追加 `etc/test-plan` 和 APPDEMO.bap，另造 `GUI8.SMK` FAT12 数据盘。`desktop-smoke.v1.yaml` 依次核对 P0、首页、语义目标与新点击及窗口回执、独立 QMP 像素变化及稳态、`uname` 和 `uptime`；`desktop-fail.v1.yaml` 故意期望 x86_64，在 `wrong-architecture` 停止。`--verify` 不需要原会话：PASS 退 0、真实 FAIL 退 8、缺件或损坏退非零。证据限该次虚拟机软件显示输出；不代表真机、GPU 或生产授权。
+
 ### x86 dev-loop E2E（6.4）
 
 `tools/berry dev-loop --self-test` 运行 host 侧 ARQ/AAK golden 与拒绝矩阵；`tools/berry dev-loop --source DIR` 可把目录中的 `*.toml` 编辑快照映射为显式迭代；`tools/test-dev-loop.py --self-test` 另验坏 BUI 不发送、陈旧代拒绝、ACK 缺失保旧树并停环、语义漂移变红及生产形无 debug gift/marker。真靴命令为：
@@ -349,6 +384,21 @@ python3 -B tools/smoke-dev-loop.py --output out/logs/dev-loop
 ```
 
 smoke 在临时 FAT16 数据盘写入两代 `.BUI` 与一个坏包，x86 headless OVMF 通过 `berryctl reload --app APPDEMO --from <8.3>` 走现有 ARQ/AAK 字节形并收 `generation/committed_frame` 与 `semantic-stable`；输出 `dev-loop: PASS iterations=2`。普通产品盘没有 `etc/dev-loop-debug`，因此无 reload 入口或 marker。NOT_PROVEN：ARM64 来宾、任意第三方应用、Rust 原生代码替换。
+
+### ARM64 dev-loop E2E（6.5）
+
+```sh
+python3 -B tools/test-dev-loop.py --arch aarch64 --self-test
+python3 -B tools/smoke-dev-loop.py --arch aarch64 --output out/logs/dev-loop-arm64
+```
+
+`tools/berry dev-loop --arch aarch64` 的 host 回执固定 `transport=rootfs-reemit`。ARM64
+开发档由 `cpio_filter` 逐代重发 rootfs，EFI/pflash 真靴中的 `bsh` 仅在显式
+`etc/dev-loop-debug` 下执行 `etc/dev-loop-profile`；`berryctl reload --app APPDEMO
+--from /etc/<GEN>.BUI` 读取 rootfs 文件并复用 6.1 ARQ1/AAK1 wire、UserDebug /
+debuggable /debug gift 三门。两代成功须得到 generation/frame `1/1 → 2/2`、两条
+`semantic-stable`，坏包与陈旧代拒绝且保持旧树，终行 `dev-loop: PASS iterations=2`。
+ARM64 无 FAT16 依赖；真实设备、任意第三方应用与 Rust 原生代码替换仍 `NOT_PROVEN`。
 
 ### Desktop-env receipt 摘要链
 

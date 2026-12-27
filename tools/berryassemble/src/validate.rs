@@ -40,7 +40,7 @@ pub fn validate_all(
 pub fn format_check_ok(path: &str, p: &LiteProduct) -> String {
     format!(
         "berry-assemble: {path} OK（product={} board={} preset={}/{} \
-override={} size={}MiB split={}MiB source={} locale={} trust={} kernel={}）",
+override={} size={}MiB split={}MiB source={} locale={} trust={} desktop.layer_install={} kernel={}）",
         p.name,
         p.board,
         p.preset.len(),
@@ -51,6 +51,7 @@ override={} size={}MiB split={}MiB source={} locale={} trust={} kernel={}）",
         on_off(!p.source_instance.is_empty()),
         on_off(p.locale_on()),
         on_off(!p.trust_pk_anchor.is_empty()),
+        if p.desktop_layer_install.is_empty() { "none" } else { p.desktop_layer_install.as_str() },
         if p.kernel_measured { "对账过" } else { "仅形（包内件缺）" },
     )
 }
@@ -84,7 +85,7 @@ mod tests {
         let line = format_check_ok("pkg/product.toml", &prod());
         assert_eq!(
             line,
-            "berry-assemble: pkg/product.toml OK（product=p board=qemu-virt preset=1/10 override=0 size=96MiB split=32MiB source=on locale=off trust=on kernel=对账过）"
+            "berry-assemble: pkg/product.toml OK（product=p board=qemu-virt preset=1/10 override=0 size=96MiB split=32MiB source=on locale=off trust=on desktop.layer_install=none kernel=对账过）"
         );
         // kernel 三态回显 + 开关位 off 族
         let mut p = prod();
@@ -92,7 +93,7 @@ mod tests {
         p.source_instance.clear();
         p.trust_pk_anchor.clear();
         let line = format_check_ok("x.toml", &p);
-        assert!(line.ends_with("source=off locale=off trust=off kernel=仅形（包内件缺））"));
+        assert!(line.ends_with("source=off locale=off trust=off desktop.layer_install=none kernel=仅形（包内件缺））"));
     }
 
     #[test]

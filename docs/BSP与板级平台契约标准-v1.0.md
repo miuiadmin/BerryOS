@@ -178,6 +178,16 @@ BerryOS 内核与板级引导适配层统一支持以下三类标准入口，按
 - **Carved-out 保留内存能力授权**：各子系统专属 carved-out 物理内存区域源自运行时 DTB `/reserved-memory`（标有 `no-map`）。内核不将该区域纳入常规直映，仅向 `devmgr` 授予受地址范围严格约束的保留内存资源凭据；`devmgr` 在装载窗口内将其专项派生给 PIL 服务用于拷贝固件分段，装载并移交协处理器启动前必须完成缓存刷洗并撤销宿主用户态映射，避免启动后误触触发安全防火墙异常。
 - **子系统崩溃隔离（SSR）**：单个子系统发生看门狗超时或致命异常时，PIL 管理服务应将其影响收敛在对应子系统复位域内，先回收关联通信通道（如 QRTR / SMD / GLINK 端点）使下游句柄进入 `DEAD` 态，再视板级策略执行受控子系统重启与重连，严禁单协处理器故障演变为整机内核 panic。
 
+**机器检查（host-only）**：`python3 -B tools/check-pil-firmware.py --self-test`
+与默认运行共同接入 `just test-host`。门禁盘点 `soc/<soc>/fw/<subsys>/`、
+`tools/boards/<board>/fw/<subsys>/` 与 `vendor-bridges/<bridge>/fw/<subsys>/`
+中的 `.mdt`、`.bNN`、`.mbn` 载荷，要求 `.mdt` 与连续分段成对、拒绝 ELF
+伪装，并核对包内 `[blob]` 五字段和（若包声明）`release.lock.toml` 的每文件
+SHA-256/size。它同时拒绝 `kernel/`、`sched/`、`mm/`、`arch/` 直接编入固件或
+硬编码 `reserved-memory` carved-out 地址。该门只证明静态/宿主契约，不声称真实
+PIL loader、PAS/SCM 调用、协处理器启动或运行期保留内存授权；无库存时
+`inventory=0` 仍由合成夹具执行负例矩阵，R11s 继续 `L1_ASSEMBLABLE`。
+
 ### 3.4 EL2 不可得降级条款
 
 大量骁龙 660 等商用消费手机出厂即由高通安全架构（QHEE / Hyp）独占 EL2，Bootloader 仅以 **EL1** 将控制权交接给操作系统内核，且在不破坏原厂签名链前提下无法获取 EL2 权限。本标准对此类机型确立清晰的官方能力边界：

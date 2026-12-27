@@ -58,6 +58,20 @@ mod x86_guest {
         exit_word = const x86_wire::PROCESS_EXIT,
         options(att_syntax),
     );
+    #[cfg(feature = "x86-guest-trace")]
+    core::arch::global_asm!(
+        ".pushsection .text.berry_x86_trace,\"ax\",@progbits",
+        ".globl __berry_x86_trace_call",
+        ".hidden __berry_x86_trace_call",
+        ".type __berry_x86_trace_call,@function",
+        "__berry_x86_trace_call:",
+        "    movl $0x83, %eax",
+        "    syscall",
+        "    ret",
+        ".size __berry_x86_trace_call, .-__berry_x86_trace_call",
+        ".popsection",
+        options(att_syntax),
+    );
     #[cfg(feature = "x86-guest-stdio")]
     core::arch::global_asm!(
         include_str!("x86_stdio.S"),
@@ -367,6 +381,8 @@ mod x86_guest {
         #[cfg(feature = "x86-guest-input")]
         pub(super) fn __berry_x86_object_wait_one(h: u32, signals: u64, deadline: u64, observed: *mut u64) -> i32;
         pub(super) fn __berry_x86_process_exit(code: i32) -> !;
+        #[cfg(feature = "x86-guest-trace")]
+        pub(super) fn __berry_x86_trace_call(request: *mut u8) -> i32;
         #[cfg(feature = "x86-guest-stdio")]
         pub(super) fn __berry_x86_channel_send(
             ch: u32,
@@ -2148,22 +2164,62 @@ pub extern "C" fn berry_cprng_draw(buf: *mut u8, len: usize) -> Status {
 pub use berry_telface::syscall_trace::SYSCALL_TRACE_MAX_CALLS;
 use berry_telface::syscall_trace::{SYSCALL_TRACE_ENABLE, SYSCALL_TRACE_GIFT, SYSCALL_TRACE_READ};
 
+#[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct X86TraceRequest {
+    version: u64,
+    auth: u64,
+    op: u64,
+    gift: u64,
+    calls: u64,
+    buffer: u64,
+    length: u64,
+    out: u64,
+}
+
+#[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+unsafe fn x86_trace_call(req: &mut X86TraceRequest) -> Status {
+    x86_guest::__berry_x86_trace_call(req as *mut X86TraceRequest as *mut u8)
+}
+
 /// 0x83 op=12: NULL/0 queries the retained event count. Otherwise copy a
 /// complete v1 receipt, oldest first, returning bytes written (non-consuming).
 #[no_mangle]
 pub extern "C" fn berry_syscall_trace_read(auth: Handle, out: *mut u8, len: usize) -> Status {
+    #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+    {
+        let mut req = X86TraceRequest { version: 1, auth: auth as u64, op: SYSCALL_TRACE_READ, gift: 0,
+            calls: 0, buffer: out as u64, length: len as u64, out: 0 };
+        return unsafe { x86_trace_call(&mut req) };
+    }
+    #[cfg(not(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl")))]
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_READ as usize, out as usize, len, 0, 0) }
 }
 
 /// 0x83 op=13: a privileged launcher can issue one transfer-only debug Event per armed boot.
 #[no_mangle]
 pub extern "C" fn berry_syscall_trace_gift(auth: Handle, out: *mut Handle) -> Status {
+    #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+    {
+        let mut req = X86TraceRequest { version: 1, auth: auth as u64, op: SYSCALL_TRACE_GIFT, gift: 0,
+            calls: 0, buffer: 0, length: 0, out: out as u64 };
+        return unsafe { x86_trace_call(&mut req) };
+    }
+    #[cfg(not(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl")))]
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_GIFT as usize, out as usize, 0, 0, 0) }
 }
 
 /// 0x83 op=14: consume the Event, tracing only this thread for `calls` returning SVCs.
 #[no_mangle]
 pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: usize) -> Status {
+    #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
+    {
+        let mut req = X86TraceRequest { version: 1, auth: auth as u64, op: SYSCALL_TRACE_ENABLE, gift: gift as u64,
+            calls: calls as u64, buffer: 0, length: 0, out: 0 };
+        return unsafe { x86_trace_call(&mut req) };
+    }
+    #[cfg(not(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl")))]
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
 }
 

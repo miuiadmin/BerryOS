@@ -129,8 +129,8 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | 离线快照 | 保存显式输入与独立金样；同一输入两次输出一致，顺序、动作声明和字段漂移应失败，不输出部分成功 | `berry semantic-snapshot --input … --expect … --json`；见 [CLI 指南](../tools/berry/README.md) |
 | 离线语义树 | P0 父子关系确定性森林投影：多根（`parent_id=0`）合法；外部父引用显式保留并列入去重缺失父列表，不伪造父节点；整树模式拒绝外部父；重复 ID、父指针循环两模式皆拒、自父在共享解码层已拒；输出平铺不递归嵌套、投影有界迭代式 | `berry semantic-tree --input … [--whole-tree] [--expect …] --json`；见 [CLI 指南](../tools/berry/README.md) |
 | 宿主集成 | 真正的生产解析、投影和仲裁配上可替换存储、时钟与输入；夹具须可独立重现，正例与预期负例分别取证 | 逐模块挂入 `just test-host`；夹具测试不是设备回执 |
-| 无头与窗口 E2E | 启动固定构建和干净测试盘，经各自输入路径点击、滑动、输入；以稳定的语义或设备输出判断，不以固定休眠或串口代替窗口输入 | dev-loop 在 x86 headless OVMF 真靴中走 `mkbui → FAT16 data disk → berryctl reload`，以 ARQ/AAK、两代语义稳态和坏/旧包拒绝作断言；跨应用、滑动、文本和 ARM64 等价性分别验收 |
-| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；x86 headless OVMF dev-loop 另以 FAT16 数据盘驱动 guest `berryctl reload`，收 ARQ/AAK、generation/frame 与 semantic-stable 回执；不代表任意窗口重绘或原生服务热替换。断点侧见上文「断点与单步」：QEMU 上软件 BRK/单步与完整停点回执已实证，硬件 BP/观察点 `NOT_PROVEN` |
+| 无头与窗口 E2E | 启动固定构建和干净测试盘，经各自输入路径点击、滑动、输入；以稳定的语义或设备输出判断，不以固定休眠或串口代替窗口输入 | `berry test plan`（§6.2）跑 ARM64 EFI 测试桌面语义点击、画面稳态与真实 bsh；dev-loop 在 x86 headless OVMF 真靴中走 `mkbui → FAT16 data disk → berryctl reload`，以 ARQ/AAK、两代语义稳态和坏/旧包拒绝作断言；跨应用、滑动、文本和 ARM64 等价性分别验收 |
+| 热更与调试闭环 | 比对更新前后语义、句柄范围、失败回滚和退出；开发与生产构建分别验收 | `berry-svcctl` 的 `BuiReloadSession` 可在同一进程接收两代真实编译数据；x86 headless OVMF dev-loop 另以 FAT16 数据盘驱动 guest `berryctl reload`，ARM64 开发档以 rootfs 重发驱动同一命令，二者均收 ARQ/AAK、generation/frame 与 semantic-stable 回执；失败保留旧树与能力集，不代表任意窗口重绘或原生服务热替换。断点侧见上文「断点与单步」：QEMU 上软件 BRK/单步与完整停点回执已实证，硬件 BP/观察点 `NOT_PROVEN` |
 
 **离线语义树投影**：BerryUI 的 P0 `parent_id` 直接取保留树父容器 ID，父容器常无语义记录，且父槽失效时归 0——快照因此常含指向输入外的父引用并可有多根（协议面：`parent_id: 0` 为根、不得等于 `node_id`）。`berry semantic-tree --input … --json` 复用 `semantic-snapshot` 的完整 P0 解码（64 KiB 上限、残片/坏记录/自父同门拒绝），把记录投影为 `berry.semantic-tree.v1` 确定性森林：所有输入节点按原序、逐节点 `parent_id` 与按输入顺序的 `children`、根列表与去重缺失父列表、完整标签/动作/状态/几何。默认模式显式保留外部父引用、不伪造父节点；`--whole-tree` 断言无外部父（多根仍合法）。重复 ID 与父循环两模式皆拒（退出 7）；投影有界迭代式，报告平铺无深嵌套。`--expect` 整对象对拍沿用离线快照纪律（文件错误 6、对拍失败 7、不输出部分成功结果）。零设备接触：不抓帧、不注入、不唤醒会话，报告不是客机回执。
 
@@ -141,6 +141,22 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 **单文本控件宿主闭环**：在仓库根运行 `cargo test --locked --offline --target "$(rustc --print host-tuple)" --manifest-path tools/berry/Cargo.toml --test bui_semantic_loop`（需 Python 3.11+）。两次编辑同一源码并调用 `mkbui.py pack`；同一双缓冲 `BuiReloadSession` 的应用校验只接受一个 `text`、1–32 字节有效 UTF-8，不截断。提交后从活动快照更新同一 BerryUI 节点，每帧布局、绘制到内存并导出 `dump_a11y_snapshot`，连续两帧交给独立 `berry semantic-stable --json` 进程核对手写金样。验证换文后字形和像素改变、旧金样退出 7、损坏或撤权后代数、内容、像素和语义保持不变。权限上下文是宿主测试输入，帧号是宿主采样序号；不涉及线上授权、输入注入、客机热更或窗口呈现确认，也不验证任意 Unicode 字形覆盖。
 
 **双文本控件宿主闭环**：同一测试目标另用 `mkbui.py pack` 连续编译双 `text` 编辑（含分别只改一项）。两项均通过上述标签校验才提交；同一 BerryUI 列容器及两个保留文本节点逐帧布局、绘制，分行核对字形和像素。每次连续采样两帧完整 P0（容器和两个子节点），用 `berry semantic-stable --tree --whole-tree --json` 对拍独立手写整树金样，旧金样退出 7。第二项损坏或撤权时，首项也不得更新；复核代数、活动字节、两行像素与整树。沿用上述宿主边界，不代表客机回执。
+
+### 6.2 声明式计划与离线回执（`berry.test-plan.v1`）
+
+`berry test plan <file> --console <run-dir>` 只接显式的 Unix 测试会话。测试版 bsh（默认关闭的 `test-plan` 特性）须同时满足非生产形、只读启动卷 `etc/test-plan` 内容逐字为 `berry.test-plan.v1`，并在串口响应本次挑战。窗口另需干净数据盘 `GUI8.SMK`；输入走 RFB，控制端通过 QMP 独立取屏。缺门、缺证据、超时或首个断言失败均停，不以发送当执行。生产无计划入口、无新增能力。
+
+单文档 UTF-8 YAML（≤64 KiB，禁止锚、别名、未知键），根为 `schema: berry.test-plan.v1`、`id`、有序 `steps`（1–64 步）。每步必填 `id`、`kind`、`assert`、`timeout_ms`（1–60000）；计划和步骤 ID 用 1–48 个 ASCII 字母、数字、`_` 或 `-`，步 ID 不重复。断言为非空字面 `contains`、逐行 Rust 正则 `matches`、`stable: true` 或 `exit_code`；壳输出断言可同时要求退出码。无脚本、插值或宿主命令。
+
+| kind | 入参与判据 |
+|---|---|
+| `tree` | 当前启动器 `SEMTREE` 完整帧界、同帧 `SEMTARGET` 与 click ready；解码 P0、校验森林和 Activate，按导出内容 `contains` / `matches`。GUI8 每靴只导出一次，动作消费后不得重用。 |
+| `snapshot` | `target` 为前一步树 ID 时核对语义标签并钉住当前屏，派发前再取屏，画面漂移即停；`stable: true` 则独立采集两次相同的非空 RAMFB RGB。此处是设备输出稳态，不把重读旧 P0 算成两帧呈现。 |
+| `tap` / `swipe` / `input` | `target` 引用尚未消费的树 ID、`target_id` 为树中正整数节点 ID。tap 只接同帧 APPDEMO 按钮，也接受 `target_id: SEMTARGET`，即在本次导出中找到与该回执逐字相同的 P0 节点后绑定其 ID；缺失或漂移即停。swipe 在可见页容器内按 `args: [left]`（或 right/up/down）发物理手势，不授予 Adjust；input 只向已聚焦可编辑节点发送 `text`（1–64 字节可打印 ASCII）。动作须有新设备输出命中 `contains` / `matches` 且前后屏幕改变；无原始坐标或坐标兜底。 |
+| `shell` | `target` 为单条 bsh 内建（uname/sysinfo/pwd/uptime/echo/type/free/ps/ls），`args` 至多 8 个 `[A-Za-z0-9._/-]+` 字面参数，空格拼合 ≤96 字节。按本次界标之间的真实输出和 `$?`（默认期望 0）验收，回显不计。 |
+| `sleep` | `args: [毫秒数]`，1–5000 且小于步超时；须额外断言 `stable: true`，时间本身不是证据。 |
+
+标准输出为一份 JSON 回执：`schema`、规范化 `plan`、`gate`（挑战、应答与屏幕几何）、`steps`（执行前缀，每项有 `id/kind/status/evidence/reason`，含设备行、取屏序号与 SHA-256、实际目标 ID 或壳退出码）、`status: PASS|FAIL`、`failed_step`、`sha256`（将该字段置为 `""`，按结构声明序对紧凑 JSON 求 SHA-256）。`berry test plan --verify <receipt>` 不连设备，重算摘要和断言，检查证据完整性、顺序与首败截断；仅完整 PASS 退出 0，已核实的 FAIL 仍退 8。摘要检测改动，不认证提供者或未采集帧。夹具见 [desktop-smoke](../tools/fixtures/test-plans/desktop-smoke.v1.yaml) 与 [desktop-fail](../tools/fixtures/test-plans/desktop-fail.v1.yaml)。
 
 ## 7. 与既有文档的挂钩
 

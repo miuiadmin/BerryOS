@@ -156,6 +156,13 @@ pub fn version(as_json: bool) {
     }
 }
 
+/// Decode one x86 FAT16 `berry.systrace.v1` file into deterministic JSONL.
+pub fn trace_export(input: PathBuf, format: String) -> Result<()> {
+    let jsonl = crate::trace_export::export(&input, &format)?;
+    print!("{jsonl}");
+    Ok(())
+}
+
 pub fn run(args: RunArgs) -> Result<()> {
     let qemu = Qemu::discover()?;
     let kernel = qemu::resolve_kernel(args.kernel)?;
@@ -3085,7 +3092,7 @@ fn console_attach(run: &Path) -> Result<()> {
 // ---- fd 到退出（drop 关 fd 即释放；0 长文件留 run 目录无害，cleanup
 // ---- 随 run 删）。
 #[cfg(unix)]
-fn lock_console(run: &Path) -> Result<std::fs::File> {
+pub(crate) fn lock_console(run: &Path) -> Result<std::fs::File> {
     use std::os::fd::AsRawFd;
     let lock = run.join("console.lock");
     let f = std::fs::OpenOptions::new()
@@ -3121,7 +3128,7 @@ fn lock_console(run: &Path) -> Result<std::fs::File> {
 // ---- 拒连窗（件1 侦察实证 5 连 4 即成）——0.5s sleep 重试 ≤8 次仍败
 // ---- 才报错。重试参数可注入是单测面（生产 8×500ms 不可入测）。
 #[cfg(unix)]
-fn connect_serial(sock: &Path) -> Result<std::os::unix::net::UnixStream> {
+pub(crate) fn connect_serial(sock: &Path) -> Result<std::os::unix::net::UnixStream> {
     connect_with_retry(sock, 8, Duration::from_millis(500))
 }
 

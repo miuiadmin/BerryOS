@@ -16,6 +16,11 @@ board = "qemu-virt"         # tools/boards/qemu-virt.toml 同名
 form = "desktop"            # server-headless|watch|phone|tablet|desktop（形态轴
                              # ——与档位正交；正式值，历史 pc 别名归一）
 
+[product.desktop]
+# 桌面层映射为 required 服务；etc/desktop-package 只在装配期经同一
+# berry-pkgtx 校验器验签（启动期完整性 = release lock 镜像摘要）。
+layer_install = "signed"
+
 [platform]
 arch = "aarch64"
 feature_level = "rich"
