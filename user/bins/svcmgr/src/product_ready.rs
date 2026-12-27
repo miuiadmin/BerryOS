@@ -17,6 +17,8 @@ const PROBES: &[u8] = b"vblk storage:block mgmt-net mgmt:net \
     svcmgr svc:base contract svc:probe \
     berry-thermal thermal:arbiter touch input:touch crown input:crown";
 
+const PROBE_COUNT: usize = 19;
+
 fn probe(index: usize) -> Option<(&'static [u8], &'static [u8])> {
     let mut fields = PROBES.split(|&b| b == b' ');
     Some((fields.nth(index * 2)?, fields.next()?))
@@ -86,7 +88,7 @@ fn contract<'a>(form: &[u8], bytes: &'a [u8]) -> Option<(u32, u32, &'a [u8], &'a
     };
     let (&len, ids) = tail.split_first()?;
     let end = len as usize;
-    if required == 0 || end == 0 || end >= ids.len() || (required | optional) >> PROBES.len() != 0 {
+    if required == 0 || end == 0 || end >= ids.len() || (required | optional) >> PROBE_COUNT != 0 {
         return None;
     }
     let mut hash = berry_crypto::sha256::Sha256::new();
