@@ -95,6 +95,28 @@ python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 或静态清单当作 GUI 运行期通过。QEMU、固件与像素证据均限仿真环境，VMware、
 VirtualBox、真机与运行期 VMO/帧通知完整链另行取证。
 
+### x86 运行期原语（方向 12.9a）
+
+```sh
+python3 -B tools/test-x86-static-gate.py --self-test
+python3 -B tools/writable_globals.py --check
+python3 -B tools/test-product-image-dispatch.py
+# 真实 x86 bsh 配方的桩审计（image-product 内也会调用）
+$AUDIT/check-x86 $BSH_ELF $BSH_MAP $LLVM_OBJDUMP --guest-ipc
+```
+
+x86 `berry-sys` 的 `x86-guest-ipc` 使用唯一私有 `TAG|0x65` 单指针请求块
+`X86IpcRequest`；op 1..8 分别是 VMO create/map/read/write、channel
+create/send/recv、wait-one。`bsh` 内建 `vmotest` 与 `ipctest` 覆盖用户可写
+VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop/profile.bsh`
+会在 OVMF/q35/TCG 启动时各执行一次。实靴串口应含恰两类证据行：
+`VMO ok create/map/read/write` 与 `IPC ok create/send/recv/wait`。
+
+本片的 `tools/smoke-x86-desktop.py` 回执即使有上述原语也仍可为
+`NOT_PROVEN`：svcmgr GUI 四件实际拉起、多子非阻塞 spawn/wait/reap、用户可写
+双缓冲/flip 通知、gui-inputd 事件注入、SEMTREE 与非空 QMP 截屏属于 12.9b/c，
+不能用静态 manifest、`GUI_SERVICES` inventory 或 host self-test 代替。
+
 ### SDK 组件版本单源一致性（方向 11）
 
 ```sh
