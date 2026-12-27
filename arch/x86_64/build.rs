@@ -18,6 +18,7 @@ fn main() {
                               ("__berry_x86_object_wait_one", "WAIT"),
                 ("__berry_x86_guest_spawn", "SPAWN"),
                 ("__berry_x86_guest_programs", "PROGRAMS"),
+                ("__berry_x86_guest_fb", "FB"),
                 ("__berry_x86_clock_read", "CLOCK"),
                 ("__berry_x86_thread_sleep", "SLEEP"),
                 ("__berry_x86_archive_list", "ARCHIVE_LIST"),
@@ -41,7 +42,7 @@ fn main() {
             if key == "SPAWN" && std::env::var_os("CARGO_FEATURE_BSH_PIPE").is_some() {
                 continue;
             }
-            if matches!(key, "SPAWN" | "PROGRAMS") && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
+            if matches!(key, "SPAWN" | "PROGRAMS" | "FB") && std::env::var_os("CARGO_FEATURE_BSH_EXEC").is_none() {
                 continue;
             }
             if matches!(key, "CLOCK" | "SLEEP") && std::env::var_os("CARGO_FEATURE_BSH_CLOCK").is_none() {

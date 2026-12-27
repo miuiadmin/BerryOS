@@ -19,6 +19,73 @@ const FS: u32 = 0xc000_0100;
 const FILE: &[u8] = include_bytes!(env!("BERRY_X86_BSH_ELF"));
 static EXIT_RIP: AtomicUsize = AtomicUsize::new(0);
 
+// H_FB equivalent for the single-address-space preview: one boot-created device
+// VMO, no caller-selected physical address, mapping size, rights or coordinates.
+// IRQ-off boot is the sole writer. Once published the tables remain pinned;
+// only the PML4 grant changes during a session.
+#[cfg(feature = "bsh-exec")]
+#[derive(Clone, Copy)]
+struct FbVmo {
+    window: efi_window::Window,
+    info: x86_wire::X86FbInfo,
+    entry: u64,
+}
+#[cfg(feature = "bsh-exec")]
+static mut FB_VMO: Option<FbVmo> = None;
+#[cfg(feature = "bsh-exec")]
+static mut FB_TABLES: efi_window::FbTables = efi_window::FbTables::EMPTY;
+
+#[cfg(feature = "bsh-exec")]
+pub(super) unsafe fn init_fb(window: efi_window::Window, size: u64, format: u8) {
+    let tables = &mut *core::ptr::addr_of_mut!(FB_TABLES);
+    let Some(entry) = tables.prepare(window, size) else { return };
+    let info = x86_wire::X86FbInfo {
+        width: window.width as u32, height: window.height as u32,
+        stride: window.stride as u32, format: format as u32,
+        size, va: efi_window::FbTables::VA,
+    };
+    FB_VMO = Some(FbVmo { window, info, entry });
+}
+
+/// Drop the parent-only alias. Caller reloads CR3 before any CPL3 instruction.
+#[cfg(feature = "bsh-exec")]
+unsafe fn revoke_fb(l4: *mut u64) -> Option<u64> {
+    let slot = l4.add(efi_window::FbTables::SLOT);
+    let entry = slot.read_volatile();
+    if entry & 4 == 0 { return None; } // absent, or unrelated supervisor BAR
+    slot.write_volatile(0);
+    Some(entry)
+}
+
+#[cfg(feature = "bsh-exec")]
+pub(super) unsafe fn framebuffer(nr: u64, op: u64, rip: u64, out: usize) -> Option<i32> {
+    if nr != u64::from(x86_wire::FB) { return None; }
+    let stub = env!("BERRY_BSH_FB").parse::<u64>().ok()?;
+    let exit = env!("BERRY_BSH_EXIT").parse::<usize>().ok()?;
+    if rip != stub + 7 || EXIT_RIP.load(Ordering::Relaxed) != exit + 7 { return Some(-13); }
+    if op > 1 { return Some(-22); }
+    let Some(fb) = FB_VMO else { return Some(-6) };
+    let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
+    if !bsh_channel::writable(out, core::mem::size_of_val(&fb.info), BASE, END, |i| pt.add(i).read_volatile()) {
+        return Some(-14);
+    }
+    // Lazy grant after execute() has verified WP, NXE and the entire user tree.
+    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+    let slot = l4.add(efi_window::FbTables::SLOT);
+    let current = slot.read_volatile();
+    if current == 0 {
+        slot.write_volatile(fb.entry);
+        asm!("mov cr3, {}", in(reg) l4, options(nostack));
+    } else if current & !(1 << 5) != fb.entry { // hardware may set Accessed
+        return Some(-16);
+    }
+    if op == 1 {
+        fb.window.test_corner();
+    }
+    (out as *mut x86_wire::X86FbInfo).write_unaligned(fb.info);
+    Some(0)
+}
+
 // bsh-exec: one additional pinned ELF runs in a second, isolated user window
 // while the parent blocks in its spawn stub. The parent window loses CPL3
 // access for the whole child run; nothing is shared but the console.
@@ -703,20 +770,25 @@ unsafe fn run_child() -> i64 {
         l2.add(3).read_volatile(),
     ];
     // Hide the parent window from CPL3 for the whole child run.
+    let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+    let saved_fb = revoke_fb(l4);
     for n in 1..=3 {
         l2.add(n).write_volatile(((n as u64) << 21) | 0x83);
     }
-    asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
+    asm!("mov cr3, {}", in(reg) l4, options(nostack));
     let result = execute_child().unwrap_or(-6);
     #[cfg(feature = "bsh-pipe")]
     pipe_finish();
     #[cfg(all(feature = "bsh-env", not(feature = "bsh-pipe")))]
     env_finish();
     // The child window is already revoked; reinstate the parent verbatim.
+    if let Some(entry) = saved_fb {
+        l4.add(efi_window::FbTables::SLOT).write_volatile(entry);
+    }
     for (n, word) in (1..=3).zip(saved_parent) {
         l2.add(n).write_volatile(word);
     }
-    asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
+    asm!("mov cr3, {}", in(reg) l4, options(nostack));
     wrmsr(FS, saved_fs);
     EXIT_RIP.store(saved_exit_rip, Ordering::Relaxed);
     core::ptr::write_volatile(core::ptr::addr_of_mut!(sys_user_rsp), saved_user_rsp);
@@ -1830,6 +1902,16 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
     {
         return None;
     }
+    #[cfg(feature = "bsh-exec")]
+    {
+        let stub = env!("BERRY_BSH_FB").parse::<usize>().ok()?;
+        if flags(&image, stub & !4095) != 5 || flags(&image, stub.checked_add(7)? & !4095) != 5
+            || core::slice::from_raw_parts(stub as *const u8, 8)
+                != [0xb8, 0x64, 0, 0x52, 0x21, 0x0f, 5, 0xc3]
+        {
+            return None;
+        }
+    }
     #[cfg(feature = "bsh-stdio")]
     for (addr, word) in endpoints()? {
         let last = addr.checked_add(10)?;
@@ -2054,6 +2136,8 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
         Some(result)
     })();
     wrmsr(FS, saved);
+    #[cfg(feature = "bsh-exec")]
+    revoke_fb(l4);
     l4.write_volatile(l3 as u64 | 3);
     l3.write_volatile(l2 as u64 | 3);
     for n in 1..=3 {

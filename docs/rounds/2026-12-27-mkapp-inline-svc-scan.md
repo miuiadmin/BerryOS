@@ -1,0 +1,3 @@
+### 方向 9.5 mkapp 打包期内联 syscall 指令扫描（2026-12-27）
+
+SDK 面在 `mkapp --sdk-surface` 扫描所有可执行 section，并以 `.symtab` 中 `STT_FUNC`、非零大小函数范围判定指令归属。单一模式表覆盖 AArch64 `svc`/`hvc`/`smc`/`mrs esr_el1..3` 与 x86_64 `syscall`/`int 0x80`/`sysenter`；应用函数命中或函数归属未知均 fail-closed，系统函数名前缀 `berry_sys_`/`berry_libc_`/`__berry_`（含 Rust crate mangling）允许。`berry-sys` 的全局跳板补齐 `.type/.size`，使其在最终 ELF 中成为 8B `STT_FUNC` 系统范围；改动前后 SETTINGS `.text` SHA-256 均为 `57733a6aae1aaf92a593f3043cec0f0f29b922b7040385bdaae962b07184792e`（475384B）。legacy 打包路径保持原有检查。`tools/test-mkapp-syscall-gate.py --self-test` 通过 94 个生成导入名、13 个负例导入及 AArch64/x86_64 section 夹具；安装的 `aarch64-unknown-linux-musl` 目标已编译真实 inline-asm relocatable ELF（1064B），`just build-user` 全部 SDK 应用打包通过。运行期拦截与 QEMU **NOT_RUN**。

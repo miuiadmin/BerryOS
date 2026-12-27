@@ -1,4 +1,4 @@
-//! Validated EFI linear framebuffer geometry and supervisor-only mappings.
+//! Validated EFI linear framebuffer geometry, supervisor aperture and RO alias.
 
 #[derive(Clone, Copy)]
 pub(crate) struct Window {
@@ -48,6 +48,15 @@ impl Window {
         self.base + self.stride * self.height * 4 - 1
     }
 
+    pub(crate) fn valid_layout(self, size: u64, format: u8) -> bool {
+        format <= 1 && size >= self.stride * self.height * 4 && self.base.checked_add(size).is_some()
+    }
+
+    /// GOP byte order, not host or emulator colour order. Input is 0x00RRGGBB.
+    pub(crate) fn pixel_word(format: u8, rgb: u32) -> u32 {
+        if format == 0 { rgb.swap_bytes() >> 8 } else { rgb }
+    }
+
     /// Safety: pdpt and tables must be disjoint, page-aligned, identity-mapped
     /// arrays of 512 and 1024 words respectively. The PDPT has only slot 0 live.
     pub(crate) unsafe fn map(self, pdpt: *mut u64, tables: *mut u64, nx: bool) {
@@ -67,6 +76,43 @@ impl Window {
     }
 }
 
+// A boot-only MMIO VMO for the fixed-window exec kernel (no dynamic VMAR).
+// The supervisor 2 MiB leaves above must NEVER become user-accessible. Use
+// separate 4 KiB leaves, only where the entire page lies inside GOP's grant.
+#[cfg(any(feature = "bsh-exec", test))]
+#[repr(C, align(4096))]
+pub(crate) struct FbTables {
+    pdpt: [u64; 512],
+    pd: [u64; 512],
+    pt: [u64; 17 * 512], // ceil(4096 * 2160 * 4 / 2 MiB)
+}
+
+#[cfg(any(feature = "bsh-exec", test))]
+impl FbTables {
+    pub(crate) const EMPTY: Self = Self { pdpt: [0; 512], pd: [0; 512], pt: [0; 17 * 512] };
+    pub(crate) const SLOT: usize = 255; // separate canonical low-half PML4 slot
+    pub(crate) const VA: u64 = (Self::SLOT as u64) << 39;
+    const RO: u64 = (1 << 63) | 5; // NX, user, present; R/W clear at every level
+    const MMIO: u64 = Self::RO | 0x18; // PCD/PWT identical to the supervisor alias
+
+    /// Prepare once in pinned identity-mapped BSS before any user executes.
+    /// Return the private PML4 entry; publishing it is a separate session grant.
+    pub(crate) fn prepare(&mut self, w: Window, size: u64) -> Option<u64> {
+        let pages = (w.stride * w.height * 4).div_ceil(4096) as usize;
+        if self.pdpt[0] != 0 || w.base & 4095 != 0 || pages > self.pt.len() || pages as u64 * 4096 > size {
+            return None;
+        }
+        for i in 0..pages {
+            self.pt[i] = (w.base + i as u64 * 4096) | Self::MMIO;
+        }
+        for i in 0..pages.div_ceil(512) {
+            self.pd[i] = core::ptr::addr_of!(self.pt[i * 512]) as u64 | Self::RO;
+        }
+        self.pdpt[0] = self.pd.as_ptr() as u64 | Self::RO;
+        Some(self.pdpt.as_ptr() as u64 | Self::RO)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,6 +123,46 @@ mod tests {
 
     #[repr(align(4096))]
     struct Pages<const N: usize>([u64; N]);
+
+    #[test]
+    fn format_and_aperture_are_firmware_facts() {
+        let w = Window::decode(GIB, MODE).unwrap();
+        assert!(w.valid_layout(SIZE, 0) && w.valid_layout(SIZE, 1));
+        assert!(!w.valid_layout(SIZE - 1, 0));
+        assert!(!w.valid_layout(u64::MAX, 0));
+        assert!(!w.valid_layout(SIZE, 2) && !w.valid_layout(SIZE, 3));
+        assert_eq!(Window::pixel_word(0, 0x20c878).to_le_bytes(), [0x20, 0xc8, 0x78, 0]);
+        assert_eq!(Window::pixel_word(1, 0x20c878).to_le_bytes(), [0x78, 0xc8, 0x20, 0]);
+    }
+
+    #[test]
+    fn user_alias_has_only_complete_authorized_ro_nx_device_pages() {
+        let mut tables = FbTables::EMPTY;
+        let odd = Window::decode(GIB, (801 << 32) | (600 << 16) | 800).unwrap();
+        assert!(tables.prepare(odd, 801 * 600 * 4).is_none()); // partial last page
+        let offset = Window::decode(GIB + 4, MODE).unwrap();
+        assert!(tables.prepare(offset, SIZE).is_none());
+        assert_eq!(FbTables::VA >> 39, FbTables::SLOT as u64);
+        for mode in [MODE, (4096 << 32) | (2160 << 16) | 4096] {
+            let mut tables = FbTables::EMPTY;
+            let w = Window::decode(4 * GIB - 4096, mode).unwrap();
+            let pages = (w.stride * w.height * 4 / 4096) as usize;
+            let root = tables.prepare(w, pages as u64 * 4096 + 4096).unwrap();
+            assert!(tables.prepare(w, pages as u64 * 4096).is_none()); // never retarget a live grant
+            let ro = (1u64 << 63) | 5;
+            assert_eq!(root, tables.pdpt.as_ptr() as u64 | ro);
+            assert_eq!(tables.pdpt[0], tables.pd.as_ptr() as u64 | ro);
+            assert!(tables.pdpt[1..].iter().all(|&e| e == 0));
+            for (i, &entry) in tables.pd.iter().enumerate() {
+                let expected = if i * 512 < pages { tables.pt[i * 512..].as_ptr() as u64 | ro } else { 0 };
+                assert_eq!(entry, expected);
+            }
+            for (i, &entry) in tables.pt.iter().enumerate() {
+                let expected = if i < pages { (w.base + i as u64 * 4096) | ro | 0x18 } else { 0 };
+                assert_eq!(entry, expected);
+            }
+        }
+    }
 
     #[test]
     fn reject_invalid_geometry_and_low_or_wrapped_ranges() {

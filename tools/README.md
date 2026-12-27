@@ -1,5 +1,22 @@
 # BerryOS 工具说明
 
+### Native service dev-loop（方向 6.6）
+
+`berry dev-loop --service <child-ELF> --arch aarch64` 是宿主驱动的原生服务
+开发内环：每代把新 `RustStaticElf` 作为 rootfs 工件重发，再经 console 发出
+6.3 的受控温重启请求；服务进程从不原地换码。健康回执必须同时有恢复 ACK、
+独立探针和新行为断言，结构化回执固定为
+`berry.dev-loop-e2e.v1`、`layer=native-service`、`transport=rootfs-reemit`。
+坏 ELF 在宿主准入与客机 `svcmgr` 两侧均响亮拒绝，旧服务保持运行。
+
+```sh
+python3 -B tools/smoke-dev-loop-service.py --self-test
+python3 -B tools/smoke-dev-loop-service.py --output out/logs/dev-loop-service
+```
+
+本片只在非生产哨兵镜像中验证 6.3 的 `warm-count` 静态服务；真实设备与任意
+第三方服务仍记 `NOT_PROVEN`。
+
 ### svcmgr release 镜像预算（固定 pager 钉位）
 
 ```sh
@@ -24,6 +41,21 @@ python3 -B tools/check-version-sources.py
 ```
 
 `check-version-sources.py` 严格对拍根 `Cargo.toml`、独立用户工作区 `user/Cargo.toml` 与打包 uname 快照 `user/berry-libc/uname-release.txt`。三者必须是同一严格 SemVer（包括 `0.x.y-beta.N`）；缺文件、非法版本、注释伪造或任一漂移均拒绝。回执 schema=`berry.version-sources.v1`，`match=true`；image、x86-image 与 tag attach 均直接复跑该门并把 JSON 写入 runner 临时目录/step summary；`image_runtime=NOT_PROVEN` 固定保留——本门只证明源文件一致，不证明已构建镜像或运行态版本。
+
+### x86 EFI GOP 只读帧缓冲（方向 12.7）
+
+```sh
+python3 -B tools/smoke-x86-fb.py --self-test
+just image-product x86-headless
+python3 -B tools/smoke-x86-fb.py --output out/logs/x86-fb
+```
+
+指定新输出目录；固件可用 `OVMF_CODE`/`OVMF_VARS` 指定。工具复用普通 x86 产品盘、
+既有 q35/TCG 启动器和 QMP 输入路径。无显卡靴两命令均须报 `-6`；有 GOP 靴以
+`fbinfo` 获取分辨率、每行像素数、RGBX/BGRX、字节容量，并查验只读 NX 页表。
+`fbtest` 仅请求内核固定绘制右下 16×16 `#20c878`，CPL3 只读回；对拍 `before.ppm`、
+`after.ppm` 与邻边，退出重开会话查验撤映。`receipt.json`（`berry.x86-fb.v1`）
+记录双靴日志及截图摘要；仅仿真证据，x86 桌面形、输入与 GUI 服务、实机仍 `NOT_PROVEN`。
 
 ### x86 Parallels Desktop 无头启动实证（方向 12.6）
 
@@ -372,6 +404,22 @@ python3 -B tools/smoke-test-plan.py --output out/logs/test-plan
 ```
 
 smoke 复用 `server-with-desktop` 投影，仅在临时副本替换测试 bsh、追加 `etc/test-plan` 和 APPDEMO.bap，另造 `GUI8.SMK` FAT12 数据盘。`desktop-smoke.v1.yaml` 依次核对 P0、首页、语义目标与新点击及窗口回执、独立 QMP 像素变化及稳态、`uname` 和 `uptime`；`desktop-fail.v1.yaml` 故意期望 x86_64，在 `wrong-architecture` 停止。`--verify` 不需要原会话：PASS 退 0、真实 FAIL 退 8、缺件或损坏退非零。证据限该次虚拟机软件显示输出；不代表真机、GPU 或生产授权。
+
+### 确定性测试数据（5.7）
+
+`berry fixture gen` 在新目录写合成的 `DATA/<APP_ID>/*.JSN` 与 [berry.fixture.v1 清单](../docs/AI工程面设计-v1.0.md#61-可组合的-ai-测试流程)。种类可逗号组合；`--json` 输出清单，`--count` 覆盖默认条数。私树准入只认应用自身 `$appdata` 声明，`refused` 数据留在宿主，不把目录、清单或测试盘当成生产权限。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/cargo-target" PYTHONDONTWRITEBYTECODE=1
+H=$(rustc --print host-tuple)
+cargo nextest run --locked --offline --target "$H" --manifest-path tools/berry/Cargo.toml
+python3 -B tools/test-fixture-gen.py --self-test
+"$CARGO_TARGET_DIR/$H/debug/berry" fixture gen --seed 7 --kind contacts,sms,photos,notes,tree --out work/ --json
+just image
+python3 -B tools/smoke-fixture-gen.py --output out/logs/fixture-gen
+```
+
+smoke 复核原包 fs；`cpio_filter --add` 只在临时完整 GUI 卷加种子 7 的 `PHOTOS.JSN`。同一 EFI 镜像双靴，变化量是两张一次性公共 FAT12 盘根的 `PHOTOS.JSN`（种子 7 / 8）。`fs=["rootfs"]` 的 PHOTOS 读公共盘，CPIO 不是私树。用 GUI8 `SEMTREE` 的 Photos 按钮真实点击，核对新启动标记与 QMP 稳态截图中的样张数、色板顺序；清单、串口、PPM 和 `evidence.json` 留在输出目录。CONTACTS/MMS 无 fs 授权、仅用内置种子，消费 `NOT_PROVEN`。APPDEMO 回归另跑上节 `smoke-test-plan.py`。
 
 ### x86 dev-loop E2E（6.4）
 
