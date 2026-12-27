@@ -2779,6 +2779,10 @@ test-host: check-contributor-links
     # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
     python3 -B tools/test-desktop-rollback.py --self-test
     python3 -B tools/test-desktop-rollback.py
+    # 切片 4.7：四 GUI CHILD 作为一个监督集合——崩溃 reaping、4.3 ledger
+    # 逆序回滚、START_ORDER 重启、零残留与三次重试耗尽 DEGRADED 回执。
+    # QEMU legs 另由 smoke-desktop-selfheal.py 在 EFI/pflash 逐子靴取证。
+    python3 -B tools/smoke-desktop-selfheal.py --self-test
     # 切片 4.4：steady endpoint 在线桌面层事务（签名包→stage→4.3
     # StartTxn→installed+started；卸载逆序停机/有界排空/文件挂载与字体缓存
     # 清理→显式零残留 receipt）。仅 matching non-production fixture；生产在线

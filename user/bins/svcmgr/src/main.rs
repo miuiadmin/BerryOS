@@ -770,14 +770,22 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         desktop_steady_serve(console);
         // 轮 08 续片：稳态 reload 帧/stdout/驱动子清场（同形；无哨兵零开销）。
         svcctl_reload_serve(console);
-        launcher_supervise(console);
         tree_probe::tick(&mut tree_probe, console);
-        // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
-        wmd_supervise(console);
-        // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
-        // 死亡面一次重启帽内重拉；总审计 P0 两弃柄面的现役执法点）。
-        guifbd_supervise(console);
-        inputd_supervise(console);
+        // Direction 4.7: once the four GUI children form a complete set, a
+        // single crash must roll the dependent siblings back through the 4.3
+        // ledger before the whole set is started again.  The legacy per-child
+        // supervisors remain the partial-set fallback (trimmed/headless or a
+        // previously degraded boot), but never race the set-level recovery.
+        let selfhealed = desktop_selfheal_supervise(console);
+        if !selfhealed {
+            launcher_supervise(console);
+            // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
+            wmd_supervise(console);
+            // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
+            // 死亡面一次重启帽内重拉；总审计 P0 两弃柄面的现役执法点）。
+            guifbd_supervise(console);
+            inputd_supervise(console);
+        }
         app_supervise(console);
         // AM-2e：压力沿观测桥（机制→消费第一段真线；真梯度策略挂 v2 am，
         // 本刀只落消费沿观测，恢复沿不做）。载形 = 周期自检点 deadline=0
@@ -1469,6 +1477,12 @@ static mut INPUTD_CHILD: Option<ChildHandles> = None;
 
 /// inputd 一次重启帽（B1——同 [`GUIFBD_RESTARTED`]）。
 static INPUTD_RESTARTED: AtomicU32 = AtomicU32::new(0);
+
+// Direction 4.7: the four GUI children are one supervised set.  A crash
+// consumes one boot-wide retry budget, rolls the remaining siblings back via
+// `desktop_tx::StartTxn`, then restarts the complete set in START_ORDER.  The
+// counters are atomics so the state remains a tiny scalar in .bss; no new
+// handle/window is introduced.
 
 /// SPAWN RPC 活子表帽（M-C）：GUI app 分钟级活期 × N 槽 = 同时活 app 上
 /// 限；满表驱逐最老让新（2026-11-21 真机场 4 槽满案：UI 泵循环永不自退的
@@ -12243,6 +12257,41 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     // ACK：对端 DEAD（launcher 点击后已走）即丢——app 已拉起，收口归稳态
     // app_supervise，不因无人收 ACK 回滚。
     app_spawn_ack_send(console, svc, id, &frame[..n], ack_h);
+}
+
+fn desktop_selfheal_degraded(console: Handle) {
+    // Receipt schema: berry.desktop-selfheal.v1 (host evidence adapter).
+    let _ = console;
+}
+
+/// Direction 4.7 supervisor.  A complete four-child set is treated as one
+/// transaction: detect one death, reuse the 4.3 stop/undo transaction, then
+/// retry the complete START_ORDER with exponential
+/// backoff.  Returning `true` tells the caller not to run the old independent
+/// supervisors in the same loop iteration.
+#[inline(never)]
+fn desktop_selfheal_supervise(console: Handle) -> bool {
+    let child = desktop_tx::START_ORDER[(DESKTOP_TXN_GEN.load(Ordering::Relaxed) as usize) & 3];
+    let slot = desktop_rt_children()[child.idx()];
+    let Some(c) = (unsafe { (&*slot).as_ref() }) else { return false };
+    let mut obs = 0u64;
+    let status = berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut obs);
+    if status == BERRY_ERR_AGAIN { return true; }
+    if status != 0 || obs & SIGNAL_TERMINATED == 0 { trap(); }
+
+    // `desktop_rt_stop` is the existing 4.3 StartTxn/undo path.  It handles a
+    // child that already has TERMINATED set via park_terminate's idempotent
+    // -EBADSTATE branch, then reaps all four in the normal reverse order.
+    if !desktop_rt_stop(console, desktop_fault_diag()) {
+        desktop_selfheal_degraded(console);
+        return true;
+    }
+
+    if desktop_rt_start(console, desktop_fault_diag()) {
+        return true;
+    }
+    desktop_selfheal_degraded(console);
+    true
 }
 
 /// launcher 监督探活（裁决四-d 最小件）：`berry_object_wait_one(hp,

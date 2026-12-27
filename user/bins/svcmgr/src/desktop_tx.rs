@@ -302,6 +302,23 @@ impl StartTxn {
         Ok(self.undo_plan())
     }
 
+    /// Record a crash in an already complete desktop set.  Unlike
+    /// [`note_live_failed`], the crashed child need not be the last start
+    /// stage: the supervisor has already reaped it and must roll back every
+    /// dependent sibling through the same reverse ledger.  Marking the failed
+    /// slot undone up front keeps the plan honest (the reap already happened)
+    /// and prevents a second terminate/reap or handle close.
+    pub fn note_crashed(&mut self, stage: Child) -> Result<[Option<UndoStep>; 4], TxnError> {
+        if self.failed.is_some() || self.started & (1 << stage.idx()) == 0 {
+            return Err(TxnError::AlreadyFailed);
+        }
+        self.failed = Some(stage);
+        self.gifts = None;
+        self.undone |= 1 << stage.idx();
+        self.undo_next = self.next_undo_child();
+        Ok(self.undo_plan())
+    }
+
     fn next_undo_child(&self) -> Option<Child> {
         self.undo_order()[0]
     }
@@ -569,6 +586,22 @@ mod tests {
         early.note_started(Child::Guifbd).unwrap();
         let plan = early.note_live_failed(Child::Guifbd).unwrap();
         assert_eq!(children(&plan), vec![Child::Guifbd]);
+    }
+
+    #[test]
+    fn crashed_child_is_reaped_once_and_siblings_undo_in_reverse_order() {
+        let mut tx = StartTxn::begin(9);
+        for c in START_ORDER {
+            tx.note_started(c).unwrap();
+        }
+        let plan = tx.note_crashed(Child::Inputd).unwrap();
+        assert_eq!(children(&plan), vec![Child::Launcher, Child::Wmd, Child::Guifbd]);
+        assert_eq!(tx.peek_undo(), Some(Child::Launcher));
+        for c in [Child::Launcher, Child::Wmd, Child::Guifbd] {
+            tx.note_undone(c).unwrap();
+        }
+        assert!(tx.undo_finished());
+        assert_eq!(tx.expected_mask_after_undo(), 0);
     }
 
     #[test]
