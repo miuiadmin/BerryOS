@@ -226,6 +226,6 @@ mod tests {
 /// bound P1 probes (including appd: a shell slot alone is not berry-launcher).
 #[cfg(any(test, all(target_arch = "x86_64", target_env = "musl")))]
 pub fn desktop_required(form: &[u8], bytes: &[u8]) -> bool {
-    const MASK: u16 = (1 << 4) | (7 << 7) | (3 << 11) | (1 << 14);
+    const MASK: u32 = (1 << 4) | (7 << 7) | (3 << 11) | (1 << 14);
     form == b"desktop" && contract(form, bytes).is_some_and(|(required, _, _, _)| required & MASK == MASK)
 }
