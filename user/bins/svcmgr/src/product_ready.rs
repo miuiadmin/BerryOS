@@ -5,18 +5,24 @@ use berry_svcctl::{product, ProductReadyState as State, ReadyDiag};
 
 // P2 appends to P1 bit order, shared with berry_assemble.PROBE_KEYS. Multiple names
 // may require the same probe. A bit with no instrumentation remains pending.
-const PROBES: [(&[u8], &[u8]); 19] = [
-    (b"vblk", b"storage:block"), (b"mgmt-net", b"mgmt:net"),
-    (b"mgmt-serial", b"mgmt:serial"), (b"vnet", b"net:stack"),
-    (b"screen", b"display:primary"), (b"fsmgr", b"storage:fs"),
-    (b"devmgr", b"svc:devmgr"), (b"guifbd", b"display:primary"),
-    (b"gui-inputd", b"input:route"), (b"gui-wmd", b"display:primary"),
-    (b"watch-shell", b"display:primary"), (b"launcher", b"display:primary"),
-    (b"appd", b"app:launch"), (b"berry-power", b"power:arbiter"),
-    (b"svcmgr", b"svc:base"), (b"contract", b"svc:probe"),
-    (b"berry-thermal", b"thermal:arbiter"), (b"touch", b"input:touch"),
-    (b"crown", b"input:crown"),
-];
+// Boot-only lookup: pack the 19 target/capability tokens instead of retaining
+// 19 pairs of fat pointers in the resident image.
+const PROBES: &[u8] = b"vblk storage:block mgmt-net mgmt:net \
+    mgmt-serial mgmt:serial vnet net:stack \
+    screen display:primary fsmgr storage:fs \
+    devmgr svc:devmgr guifbd display:primary \
+    gui-inputd input:route gui-wmd display:primary \
+    watch-shell display:primary launcher display:primary \
+    appd app:launch berry-power power:arbiter \
+    svcmgr svc:base contract svc:probe \
+    berry-thermal thermal:arbiter touch input:touch crown input:crown";
+
+const PROBE_COUNT: usize = 19;
+
+fn probe(index: usize) -> Option<(&'static [u8], &'static [u8])> {
+    let mut fields = PROBES.split(|&b| b == b' ');
+    Some((fields.nth(index * 2)?, fields.next()?))
+}
 
 /// One boot only. A peer must reply on its own channel, not just be packaged.
 #[derive(Default, Clone, Copy)]
@@ -82,7 +88,7 @@ fn contract<'a>(form: &[u8], bytes: &'a [u8]) -> Option<(u32, u32, &'a [u8], &'a
     };
     let (&len, ids) = tail.split_first()?;
     let end = len as usize;
-    if required == 0 || end == 0 || end >= ids.len() || (required | optional) >> PROBES.len() != 0 {
+    if required == 0 || end == 0 || end >= ids.len() || (required | optional) >> PROBE_COUNT != 0 {
         return None;
     }
     let mut hash = berry_crypto::sha256::Sha256::new();
@@ -112,7 +118,7 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
         (State::Ready, 1 << 14)
     };
     let index = bits.trailing_zeros() as usize;
-    let (target, cap) = PROBES[index];
+    let (target, cap) = probe(index)?;
     let diag = ReadyDiag::new(state, degraded, 0, if state == State::Ready { b"" } else { target })?;
     let (label, reason, policy, detail): (&[u8], &[u8], &[u8], &[u8]) = match diag.state {
         State::Unready if missing == 0 => (b"UNREADY", b"PROBE_FAILED", b"required",
@@ -142,6 +148,26 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_probes_preserve_all_targets() {
+        let golden: [(&[u8], &[u8]); 19] = [
+            (b"vblk", b"storage:block"), (b"mgmt-net", b"mgmt:net"),
+            (b"mgmt-serial", b"mgmt:serial"), (b"vnet", b"net:stack"),
+            (b"screen", b"display:primary"), (b"fsmgr", b"storage:fs"),
+            (b"devmgr", b"svc:devmgr"), (b"guifbd", b"display:primary"),
+            (b"gui-inputd", b"input:route"), (b"gui-wmd", b"display:primary"),
+            (b"watch-shell", b"display:primary"), (b"launcher", b"display:primary"),
+            (b"appd", b"app:launch"), (b"berry-power", b"power:arbiter"),
+            (b"svcmgr", b"svc:base"), (b"contract", b"svc:probe"),
+            (b"berry-thermal", b"thermal:arbiter"), (b"touch", b"input:touch"),
+            (b"crown", b"input:crown"),
+        ];
+        for (i, (target, cap)) in golden.into_iter().enumerate() {
+            assert_eq!(probe(i), Some((target, cap)));
+        }
+        assert_eq!(probe(golden.len()), None);
+    }
 
     fn run(form: &[u8], required: u16, optional: u16, obs: Observed) -> String {
         let mut body = b"P1".to_vec();
@@ -204,4 +230,28 @@ mod tests {
         let bare = Observed { devmgr: false, ..obs };
         assert!(run(b"server-headless", 0x406d, 2, bare).contains("target=devmgr "));
     }
+
+    #[test]
+    fn desktop_preload_needs_bound_required_probes_not_optional_or_inventory() {
+        let mut body = *b"P1\0\0\xff\xff\x01bp";
+        for missing in [0, 4, 7, 8, 9, 11, 12, 14] {
+            body[2..4].copy_from_slice(&(u16::MAX ^ (1 << missing)).to_le_bytes());
+            let mut hash = berry_crypto::sha256::Sha256::new();
+            hash.update(b"desktop\n");
+            hash.update(&body);
+            let mut data = [hash.finalize().as_slice(), &body].concat();
+            assert_eq!(desktop_required(b"desktop", &data), missing == 0);
+            assert!(!desktop_required(b"server-headless", &data));
+            data[0] ^= 1;
+            assert!(!desktop_required(b"desktop", &data));
+        }
+    }
+}
+
+/// The x86 init image has only the fixed-window desktop backend. Require the
+/// bound P1 probes (including appd: a shell slot alone is not berry-launcher).
+#[cfg(any(test, all(target_arch = "x86_64", target_env = "musl")))]
+pub fn desktop_required(form: &[u8], bytes: &[u8]) -> bool {
+    const MASK: u32 = (1 << 4) | (7 << 7) | (3 << 11) | (1 << 14);
+    form == b"desktop" && contract(form, bytes).is_some_and(|(required, _, _, _)| required & MASK == MASK)
 }

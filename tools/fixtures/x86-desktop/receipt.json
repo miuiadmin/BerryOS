@@ -1,0 +1,81 @@
+{
+  "schema": "berry.x86-desktop.v2",
+  "status": "NOT_PROVEN",
+  "runtime": "OVMF/q35/TCG",
+  "supervisor_rollback": "PASS",
+  "evidence": {
+    "frame_source": true,
+    "gop_vmo": "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1",
+    "input_source": true,
+    "input_service": false,
+    "launcher_start": false,
+    "semtree": false,
+    "gui_children": {
+      "guifbd": {
+        "process": 77824,
+        "gifts": 1,
+        "diagnostic": "guifbd: tier receipt unavailable; park",
+        "reap_code": -9
+      },
+      "gui-inputd": {
+        "process": 77825,
+        "gifts": 1,
+        "diagnostic": "gui-inputd: tier receipt unavailable; park",
+        "reap_code": -9
+      },
+      "gui-wmd": {
+        "process": 77826,
+        "gifts": 1,
+        "diagnostic": "gui-wmd: tier receipt unavailable; park",
+        "reap_code": -9
+      },
+      "berry-launcher": {
+        "process": 77827,
+        "gifts": 1,
+        "diagnostic": "LAUNCH wm absent (no wm client gift)",
+        "reap_code": -9
+      }
+    },
+    "four_bootstraps": true,
+    "closed_four": true,
+    "rollback": true,
+    "ready_diag": {
+      "state": "UNREADY",
+      "product": "berryos-x86-desktop",
+      "board": "x86-uefi-virt",
+      "reason": "MISSING_REQUIRED_DEV",
+      "target": "vblk",
+      "cap": "storage:block",
+      "policy": "required",
+      "detail": "absent",
+      "form": "desktop",
+      "screen": "present",
+      "gpu": "none",
+      "appd": "absent",
+      "launcher": "absent",
+      "net": "absent"
+    },
+    "shell_restored": true,
+    "lines": 36,
+    "serial_sha256": "4327b03f6355daad3935f47a5ce317d455979f6d4b992a331088750aec14b1c1",
+    "frame_nonblank": true,
+    "frame_sha256": "7f2d2fbe74725e40fc4a0645b78a3e1f0aa0089bbffa00193527435b7e468c30",
+    "ps2_shell_roundtrip": true,
+    "image_sha256": "b722808ddd4aa34ef9521846904bcb581816d336cf0df4f37367c281580ffaa2",
+    "rootfs_sha256": "c042c2c17ac844c1691e9a27759622959d09edabc979844fd0165548ceee6da1",
+    "manifest_names": [
+      "guifbd",
+      "gui-inputd",
+      "gui-wmd",
+      "berry-launcher",
+      "svcmgr"
+    ],
+    "launcher_frame": false
+  },
+  "not_proven": [
+    "input_service",
+    "launcher_start",
+    "semtree",
+    "launcher_frame"
+  ]
+}

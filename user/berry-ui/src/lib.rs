@@ -2580,6 +2580,77 @@ impl<const N: usize> Ui<N> {
         sem::encode_snapshot(out, &scratch[..count]).ok_or(sem::SnapshotError::InvalidRecord)
     }
 
+    /// 手表形态的 bounded 语义投影：只接受已获能力的按需请求，熄屏直接拒绝，
+    /// 由调用方提供不超过 4 条记录的 scratch 与 208B wire 缓冲。它不创建常驻
+    /// collector、不读取时钟、不轮询，也不借用手机/桌面 `A11Y_MAX=40` 大缓冲。
+    /// 活记录、所需 wire 字节或调用方切片超过帽值时整次失败，`out` 保持原值。
+    pub fn dump_watch_a11y_snapshot(
+        &self,
+        request: sem::WatchSemanticRequest,
+        scratch: &mut [sem::A11yRegion],
+        out: &mut [u8],
+    ) -> Result<usize, sem::WatchSnapshotError> {
+        if !request.capability_granted {
+            return Err(sem::WatchSnapshotError::CapabilityDenied);
+        }
+        if request.screen_off {
+            return Err(sem::WatchSnapshotError::ScreenOff);
+        }
+
+        let records = self.a11y_iter().count();
+        let bytes = records
+            .checked_mul(sem::A11Y_REGION_LEN)
+            .ok_or(sem::WatchSnapshotError::Budget {
+                records,
+                bytes: usize::MAX,
+            })?;
+        let scratch_bytes = records
+            .checked_mul(core::mem::size_of::<sem::A11yRegion>())
+            .ok_or(sem::WatchSnapshotError::Budget {
+                records,
+                bytes: usize::MAX,
+            })?;
+        let combined = scratch_bytes
+            .checked_add(bytes)
+            .ok_or(sem::WatchSnapshotError::Budget {
+                records,
+                bytes: usize::MAX,
+            })?;
+        if records > sem::WATCH_SEMANTIC_MAX_RECORDS
+            || bytes > sem::WATCH_SEMANTIC_MAX_WIRE_BYTES
+            || combined > sem::WATCH_SEMANTIC_BUDGET_BYTES
+        {
+            return Err(sem::WatchSnapshotError::Budget { records, bytes });
+        }
+
+        // Reject oversized caller slices as well as oversized content. This keeps a
+        // desktop/phone static buffer from being smuggled into a watch call site.
+        let supplied_scratch_bytes = scratch
+            .len()
+            .saturating_mul(core::mem::size_of::<sem::A11yRegion>());
+        if scratch.len() > sem::WATCH_SEMANTIC_MAX_RECORDS
+            || out.len() > sem::WATCH_SEMANTIC_MAX_WIRE_BYTES
+            || supplied_scratch_bytes.saturating_add(out.len())
+                > sem::WATCH_SEMANTIC_BUDGET_BYTES
+        {
+            return Err(sem::WatchSnapshotError::BufferTooLarge {
+                scratch_bytes: supplied_scratch_bytes,
+                wire_bytes: out.len(),
+            });
+        }
+        if scratch.len() < records || out.len() < bytes {
+            return Err(sem::WatchSnapshotError::Capacity { records, bytes });
+        }
+        let count = self
+            .dump_a11y_regions(&mut scratch[..records])
+            .map_err(sem::WatchSnapshotError::Projection)?;
+        if count != records {
+            return Err(sem::WatchSnapshotError::InvalidRecord);
+        }
+        sem::encode_snapshot(out, &scratch[..count])
+            .ok_or(sem::WatchSnapshotError::InvalidRecord)
+    }
+
     // —— press_map 声明式 pressed 短路径（GUI-6 D18——§7.1） ——
 
     /// pressed 视觉映射登记（D18）：`entries` = `(trigger, visual)` 对；

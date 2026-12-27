@@ -34,6 +34,8 @@ BerryOS 用同一套微内核面向手表、手机、平板、电脑和无头服
 | **BerryOS Desktop** | ARM64 | `berryos-<版本>-desktop-arm64.img` | 图形桌面，包含启动器、文件和设置 |
 | **BerryOS Core** | ARM64 | `berryos-<版本>-core-arm64.img` | 直接进入 `bsh>`，不含图形服务 |
 | BerryOS Core Preview | x86_64 | `berryos-<版本>-core-preview-x86_64.img` | 实验性 `mini>`，并非完整 `bsh` |
+| BerryOS Core | x86_64 | `berryos-<版本>-core-x86_64.img` | 纯 Shell `bsh>` 产品盘，可配 FAT16 数据盘 |
+| BerryOS Desktop（CI 闭环工件） | x86_64 | `berryos-<版本>-desktop-x86_64.img` | x86 桌面产品盘；运行期 GUI 证据另计 |
 | BerryOS Diagnostics | x86_64 | `berryos-<版本>-diagnostics-x86_64.img` | 运行 EFI 硬件诊断，不是日常系统 |
 
 **只下载一个版本**（Python 3.11+、`just`，无需登录 GitHub）。以下命令任选一条：
@@ -50,11 +52,11 @@ just download diagnostics   # x86_64 诊断工具
 
 **校验下载：** 同一版本的镜像、启动日志、清单与 `.sha256` 使用同一文件名前缀。下载该前缀的所有文件和共享的 `build-record.json`，在同一目录运行 `shasum -a 256 -c <前缀>.sha256`。Linux 也可用 `sha256sum -c`。不要混用不同版本的构建记录。
 
-**本地生成：** `just images` 一次构建四种版本到 `out/editions/local/`，并写入 `SHA256SUMS.txt`。再次构建可指定新目录，如 `just images out/editions/second`。需要两种架构的工具链，本地构建与 GitHub 发行附件分开保存。使用 `just export-vm-images core`（也可选 `desktop`、`core-preview`、`diagnostics`）或传入下载的 `.img`，在 `out/vm/` 生成同名 VDI、VMDK 和 QCOW2，逐一比较虚拟磁盘内容。不覆盖已有磁盘；换目录使用 `just export-vm-images core '' out/second`。
+**本地生成：** `just images` 一次构建当前发行版别到 `out/editions/local/`，并写入 `SHA256SUMS.txt`。再次构建可指定新目录，如 `just images out/editions/second`。需要两种架构的工具链，本地构建与 GitHub 发行附件分开保存。使用 `just export-vm-images core`（也可选 `desktop`、`core-preview`、`diagnostics`）或传入下载的 `.img`，在 `out/vm/` 生成同名 VDI、VMDK 和 QCOW2；这些转换不是新的发行变体。逐一比较虚拟磁盘内容，不覆盖已有磁盘；换目录使用 `just export-vm-images core '' out/second`。
 
 **旧版与本地构建：** beta.9 及之前的公开附件沿用原名。`just image-gpt` 继续生成 `out/gpt/berryos.img`（Desktop）和 `out/gpt/berryos-shell.img`（Core）。两版共用 EFI 和内核，启动方式由根卷决定。构建路径、CI 产物键和 `etc/berry-variant` 是内部接口，不随公开名称变化。
 
-ARM64 在指定配置的 VirtualBox 7.2.22 和 Parallels Desktop 27 上验证了桌面和命令行。VirtualBox 的 USB Tablet 点击路径见 [beta.9 说明](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9)。需要 VDI 或 VMDK 时用 `just export-vm-images <原盘.img>` 本地转换；转换不改变 CPU 架构。VMware 本体尚未验收。
+发行流程用 `berry.beta-release.v1` 回执绑定精确合入提交、成功 public-main CI、构建记录和五枚 raw IMG 的 SHA-256；本地可用 `python3 -B tools/beta_release.py --self-test` 演练。VMware/VirtualBox 前台启动与键盘交互仍为 `NOT_PROVEN`；VDI/VMDK 转换只改变容器，不增加发行变体或形成厂商兼容声明。
 
 ### 用浏览器生成虚拟磁盘
 

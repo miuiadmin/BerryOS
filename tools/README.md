@@ -79,21 +79,22 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8）
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b/c）
 
 ```sh
+just image-product x86-desktop
+just verify-product-image x86-desktop
 python3 -B tools/smoke-x86-desktop.py --self-test
 python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 ```
 
-`smoke-x86-desktop.py` 读取 `products/x86-desktop` 产物，使用 OVMF/q35/TCG
-启动 GPT 盘，通过 QMP `screendump` 保存 PPM、串口提取 GUI/SEMTREE 行，并把
-`FRAME_SOURCE=gop` 与 `INPUT_SOURCE=ps2-window-console` 作为既有 x86 路径的
-事实戳。清单必须闭合登记 `guifbd`、`gui-inputd`、`gui-wmd`、`berry-launcher`；
-缺少 launcher、窗口、SEMTREE 或非空帧时回执为 `NOT_PROVEN`，不会将 host 自测
-或静态清单当作 GUI 运行期通过。QEMU、固件与像素证据均限仿真环境，VMware、
-VirtualBox、真机与运行期 VMO/帧通知完整链另行取证。
+`berry.x86-desktop.v2` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（仅
+`svcmgr` 的第七列为 IPC 桩）。`--verify` 按原盘、串口与 PPM 重算；指定其他盘时
+两次均传 `--image PATH`。OVMF/q35/TCG 下 `supervisor_rollback=PASS` 要求四件独立
+bootstrap、真实诊断与 EOF、逆序回收、撤权、P1 `UNREADY` 和回到 bsh 后的随机 PS/2
+回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
+`status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 
 ### x86 运行期原语（方向 12.9a）
 
@@ -112,10 +113,10 @@ VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop
 会在 OVMF/q35/TCG 启动时各执行一次。实靴串口应含恰两类证据行：
 `VMO ok create/map/read/write` 与 `IPC ok create/send/recv/wait`。
 
-本片的 `tools/smoke-x86-desktop.py` 回执即使有上述原语也仍可为
-`NOT_PROVEN`：svcmgr GUI 四件实际拉起、多子非阻塞 spawn/wait/reap、用户可写
-双缓冲/flip 通知、gui-inputd 事件注入、SEMTREE 与非空 QMP 截屏属于 12.9b/c，
-不能用静态 manifest、`GUI_SERVICES` inventory 或 host self-test 代替。
+12.9b/c：首窗 `svcmgr` 复用 IPC、P1、`gui_preload_allowed` 与 `StartTxn`，
+从 GOP 几何 VMO 读取字节 stride，异步启动四个原有 ELF，从各自输出通道收件。
+当前只授 stdout，三件停在 tier receipt，launcher 缺 WM 客户端；GUI 事件、
+可写帧/flip、`LAUNCH ok` 和 SEMTREE 均为 `NOT_PROVEN`，没有用清单或静态回显代替。
 
 ### SDK 组件版本单源一致性（方向 11）
 
@@ -209,6 +210,22 @@ python3 -B tools/test-admission-path.py
 `just build-watch-bsh` 只构建手表版 `bsh`，`just build-user-watch` 打包时只把 `bin/bsh` 换成 `user/cargo-target/watch/aarch64-unknown-linux-musl/release/bsh`。普通版默认转发 `berry-libc/heap-4m`（4 MiB）；手表版须同时传 `--no-default-features --features watch-small`（1 MiB）。空 feature 本身不抵消默认特性。
 
 `python3 -B tools/test-watch-shell.py --strict`（默认同样严格）从 TOML、分配器、构建参数与派生清单核对两档，回执 `berry.watch-shell-contract.v2` 要求 `heap_budget_gap=false`。`--self-test` 覆盖装配、壳入口、电源及堆档漂移。`smoke-forms.py` 另对拍两份 cpio 内壳与对应 ELF 摘要，并以 `--self-test` 检验 WATCHENTER/WATCHEXIT 唯一性、完整行与顺序。穿戴档通过 `dynamic-heap-off` 关闭动态扩堆；`berry.forms.v2` 分层记录 `packaged=PASS_STATIC`、`cli_measured=PASS_HEAP_MARKERS_ONLY`、`cli_scope=heap_markers_only`、`gui_ready=NOT_PROVEN`、`off_wakeups=NOT_MEASURED`；无镜像 self-test 回执 `packaged=NOT_RUN`。GUI shell/GUI ready 与整机 POWER_OFF 60s telemetry 仍未测。OFF 0 Hz 只描述软件 vblank，不证明整机停轮询或续航。
+
+### Watch 语义树低预算合同（方向 2.7）
+
+```sh
+python3 -B tools/test-watch-semantic-budget.py --self-test
+python3 -B tools/test-watch-semantic-budget.py
+```
+
+`test-watch-semantic-budget.py` 复用现有 `berry.semantic-tree.v1` / TREE_QUERY v1
+记录面，回执 `berry.watch-semantic-budget.v1`。手表投影最多 4 条 P0 记录（每条
+52B），caller scratch 与 wire 输出的单次预算为 512B；调用方能力未授、`screen_off`
+或任一容量/预算越界均整次拒绝，输出缓冲保持原值，不截断、不建立常驻采集器。静态
+自检还核对 `watch-small`/`dynamic-heap-off`、1MiB 壳堆、launcher/手机应用/回落字库
+禁入和 TREE_QUERY 现有 ABI 锚，并以 host mutation 覆盖 under/at/over、短缓冲、熄屏、
+能力拒绝与桌面 40 条大缓冲复用负例。回执固定 `host_contract=PROVEN`、`runtime_guest=NOT_PROVEN`、
+`hardware=NOT_PROVEN`；不把宿主合同或模拟器结果写成手表真机功耗证据。
 
 ### Watch CPIO 包体合同（方向 1/4）
 
@@ -417,6 +434,30 @@ BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规
 | 5 | bcts、budget，及每个 `slot:<槽名>`（锁中 blobs.slot 与 firmware.subsystem 的并集） |
 
 JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。
+
+### SDM660 / R11s 组合锁与逐阶探测（方向 3.6，离线）
+
+```sh
+# 两条均接 just test-host。默认只核本仓声明；自检在临时目录用合成件走发行分支。
+python3 -B tools/vendor_bringup.py --check
+python3 -B tools/vendor_bringup.py --self-test
+
+# 有实际交付包后，独立提供经审阅的组合锁、发行锁和四份原始输入：
+python3 -B tools/vendor_bringup.py --check bundle/bringup.lock.toml \
+  --release-lock bundle/release.lock.toml --input-file core="$CORE" --input-file soc="$SOC" \
+  --input-file board="$BOARD" --input-file product="$PRODUCT"
+```
+
+[`berry.vendor-bringup.v1` 本地清单](../boards/qcom-sdm660-r11s/bringup.lock.toml)是复核用的摘要和探测项清单，**不是**第二份板表、发行锁或实机报告。校验器不写回摘要。字段按以下闭集解析；重复、漏项、越级、未知字段或不匹配均非零退出。清单和结构化记录各限 1 MiB，包内证据路径禁越界与符号链接。
+
+- `[target]` 对照唯一的 `tools/boards/qcom-sdm660-r11s.toml`、板修、`qcom-sdm660`、`aarch64`、手机产品和 `tools/abi.toml` 的整数 `platform_level`。R11s 走 EL1、x0 运行时 FDT 和严格 no-map。`[bindings]` 共同锁 `soc/qcom-sdm660/src/lib.rs`、`user/berry-hal/src/lib.rs`、`user/berry-driver/src/hal_cap.rs`、当前代 `bcts-t2@N.toml` 的原始字节 SHA-256，依次为 `soc_sha256`、`hal_sha256`、`hal_cap_sha256`、`bcts_sha256`。共享 HAL 在核心仓，板包不得另建同名 crate。
+- `scope="local-declarations"`：另锁 `local_inputs_sha256`，即 `products/qcom-sdm660-r11s-phone/local-inputs.toml` 的原始摘要，沿用其中的板表和产品双指纹。L1 只有声明，`release_lock=NOT_RUN`；更新声明须人工复核后逐层重钉。
+- `scope="release-bundle"`：用 `board_sha256`（板表原始字节）、`release_lock_sha256`（发行锁文件字节，非 canonical 摘要）、`source_manifest_sha256`（发行锁 `[supply_chain]` 必须绑定的 `berry.source-topology.v1` 清单）替代 `local_inputs_sha256`。复用 `board_check` 联合口、四份显式输入和四个独立 URL 身份门，实算锁旁制品。Core 版本须等于根 `Cargo.toml` 工作区版本；SoC / Board / Product 可各自发版，但 `platform_level` 区间须含 Core，板层区间须等价于板表约束。来源拓扑的同仓例外不豁免四源发行准入；本工具不查 Git 镜像。
+- `[bridge_api.<slot>]` 恰覆盖板表有 `slot` 的外设；`l1_wire` 与 `ops`（名称 → 号）逐项对拍同槽冻结合同。无合同用 `"NOT_PROVEN"` 与空表。未交付时 `bridge="NOT_PROVEN"`；启用时用 `bridge = { path = "vendor-bridges/<name>/bridge.toml", sha256 = "<sha256>" }`（仓根相对路径与原始摘要），另核 crate 声明、硬件匹配、L1 正负例、同槽库、隔离及缺席/崩溃策略。仍须单跑上面的桥依赖图和 PIL 布局检查。
+- `[firmware]` 固定 `modem/adsp/cdsp/venus/wlan`。缺席填 `"NOT_PROVEN"`（板表可选的零摘要、零长度也属缺席），实件填路径到摘要的表，如 `adsp = { "fw/adsp.mbn" = "<sha256>" }`。逐文件对照板表与发行锁的子系统、路径和披露五字段，禁止重复路径或默带未登记件。
+- `[[stages]]` 必须顺序列出整数 `stage=0..5`。`probes` 的键恰为上表该阶所有 kind；阶段 5 还须列出每个已交付桥和实件固件子系统的 `slot:<名>`。无记录时值为 `"NOT_PROVEN"`，有记录时为已验 `berry.bringup.v1` 包内该 JSON 的 SHA-256。仅核连续 `source="hw"` 记录，L2 模拟包不抵实机；声明锁中的 0 不代表恢复演练通过。
+
+JSON 回执 `berry.vendor-bringup-result.v1` 中 `static=PASS` 只表示离线一致。`stages` 按 0–5 排列，仅有 `RECORDS_BOUND` / `NOT_PROVEN`；Stage 5 之前不采信 BCTS 通过声明。`hardware`、`runtime_cage`、`runtime_pil`、`source_independence` 恒为 `NOT_PROVEN`。本仓 R11s 已绑定桥数 `inventory=0`，Adreno 仅预留，ADSP 仍为占位，六阶皆缺证，保持 `L1_ASSEMBLABLE`。
 
 ### BUI update owner 原子事务
 

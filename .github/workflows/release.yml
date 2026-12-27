@@ -237,7 +237,7 @@ jobs:
             out/shell-aarch64/SHA256SUMS.txt
 
   x86-image:
-    name: x86_64 EFI disks (berrydump bring-up image, Shell preview, pure-Shell product disk)
+    name: x86_64 EFI disks (berrydump bring-up image, Shell preview, pure-Shell and desktop products)
     # 仓库条件同 image：绑定本仓（OVMF 自举与产物面）。
     if: github.repository == 'miuiadmin/BerryOS'
     runs-on: ubuntu-24.04
@@ -350,6 +350,39 @@ jobs:
           if-no-files-found: error
           path: out/x86-headless/
 
+      # x86 desktop is a separate raw product variant.  Its runtime evidence
+      # remains honest (PASS or NOT_PROVEN); the beta closure binds only the
+      # canonical raw IMG and its shared build record.
+      - name: x86_64 desktop product raw IMG and evidence
+        run: |
+          set -eu
+          just image-product x86-desktop
+          mkdir -p out/x86-desktop
+          cp out/products/x86-desktop/berryos-x86-desktop.img out/x86-desktop/
+          cp out/x86-64/build-record.json out/x86-desktop/
+          python3 tools/smoke-x86-desktop.py --self-test
+          python3 tools/smoke-x86-desktop.py \
+            --image out/x86-desktop/berryos-x86-desktop.img \
+            --output out/x86-desktop/evidence
+          cp out/x86-desktop/evidence/receipt.json out/x86-desktop/x86-desktop-receipt.json
+          if [ -f out/x86-desktop/evidence/serial.log ]; then
+            cp out/x86-desktop/evidence/serial.log out/x86-desktop/x86-desktop-serial.log
+          fi
+          (
+            cd out/x86-desktop
+            set -- berryos-x86-desktop.img x86-desktop-receipt.json build-record.json
+            [ -f x86-desktop-serial.log ] && set -- "$@" x86-desktop-serial.log
+            sha256sum "$@" > SHA256SUMS.txt
+          )
+
+      - name: Archive x86_64 desktop product bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-x86-desktop
+          retention-days: 30
+          if-no-files-found: error
+          path: out/x86-desktop/
+
   attach:
     name: Attach verified image to the Release
     needs: [image, x86-image]
@@ -370,7 +403,10 @@ jobs:
         working-directory: source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B tools/mainline_gate.py --revision "$GITHUB_SHA"
+        run: |
+          python3 -B tools/mainline_gate.py --revision "$GITHUB_SHA" --json \
+            > "$RUNNER_TEMP/mainline-gate.json"
+          cat "$RUNNER_TEMP/mainline-gate.json" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 取回镜像产物
         env:
@@ -383,6 +419,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-vm --dir bundle-x86
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-shell-preview --dir bundle-x86-shell
           gh run download "$GITHUB_RUN_ID" --name berryos-x86-headless --dir bundle-x86-headless
+          gh run download "$GITHUB_RUN_ID" --name berryos-x86-desktop --dir bundle-x86-desktop
 
       - name: 从标签提交重算组件清单，核对本次构建
         working-directory: source
@@ -423,12 +460,14 @@ jobs:
           (cd bundle-x86 && sha256sum --check --strict SHA256SUMS.txt)
           (cd bundle-x86-shell && sha256sum --check --strict SHA256SUMS.txt)
           (cd bundle-x86-headless && sha256sum --check --strict SHA256SUMS.txt)
+          (cd bundle-x86-desktop && sha256sum --check --strict SHA256SUMS.txt)
           # Release 资产按 basename 扁平命名。五束的清单共用一个记录；
           # 如记录漂移，必须在上传前失败，而非用 --clobber 相互覆盖。
           cmp bundle-image/build-record.json bundle-shell/build-record.json
           cmp bundle-image/build-record.json bundle-x86/build-record.json
           cmp bundle-image/build-record.json bundle-x86-shell/build-record.json
           cmp bundle-image/build-record.json bundle-x86-headless/build-record.json
+          cmp bundle-image/build-record.json bundle-x86-desktop/build-record.json
           # Keep build paths stable. Publish one versioned name per edition.
           python3 source/tools/release_assets.py . public-assets --tag "$TAG"
           (cd public-assets && sha256sum --check --strict ./*.sha256)
@@ -452,6 +491,22 @@ jobs:
           # x86 纯 Shell 发行册：原盘结构（EFI/内核机器、bin/bsh、清单行、版本戳）按同源本地检查器复核。
           python3 source/tools/local_editions.py --identify "public-assets/berryos-${TAG#v}-core-x86_64.img" \
             --commit "$GITHUB_SHA"
+          # Generate the closure before any draft upload so a mismatch cannot
+          # leave a partially publishable Release attachment behind.
+          mkdir -p "$RUNNER_TEMP/beta-release"
+          python3 -B source/tools/beta_release.py --verify \
+            --root . --tag "$TAG" --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+            --mainline-evidence "$RUNNER_TEMP/mainline-gate.json" --publishable \
+            --output "$RUNNER_TEMP/beta-release/berry-beta-release.v1.json"
+          cat "$RUNNER_TEMP/beta-release/berry-beta-release.v1.json" >> "$GITHUB_STEP_SUMMARY"
           python3 -B source/tools/attach_draft.py public-assets --tag "$TAG" \
             --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --draft-id "$rid"
           echo "草稿附件核验完成：$TAG；仍未公开。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 留档 beta 发布闭环回执
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: berryos-beta-release-closure
+          retention-days: 30
+          if-no-files-found: error
+          path: ${{ runner.temp }}/beta-release/berry-beta-release.v1.json

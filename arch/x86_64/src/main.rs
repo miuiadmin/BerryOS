@@ -1528,6 +1528,12 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
     #[cfg(feature = "bsh-start")] rip: u64,
     #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
+    // Return the intact syscall frame to the boot scheduler, never to the
+    // shell dispatchers (which have a different authority and stub set).
+    #[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
+    if bsh_start::supervisor::active() {
+        return Dispatch::finish(0);
+    }
     #[cfg(feature = "bsh-trace")]
     x86_trace::enter(nr, arg);
     let result = x86_syscall_dispatch_inner(nr, arg, #[cfg(feature = "mini-shell")] frame,

@@ -211,6 +211,18 @@ impl Session {
         if h != BOOT || state != PENDING {
             return if state == 0 || state == DEAD { BAD_HANDLE } else { AGAIN };
         }
+        let status = Self::copy_message(args, payload, handles, base, stack);
+        if status == 0 {
+            self.0.store(DELIVERED | (raw & FLAGS), Relaxed);
+        }
+        status
+    }
+
+    // The same checked receive layout for the init process's one-shot handoff.
+    pub(crate) fn copy_message(
+        args: [usize; 4], payload: &[u8], handles: &[u32], base: usize, stack: &mut [u8],
+    ) -> i32 {
+        if payload.len() > 256 || handles.len() > 8 { return INVALID; }
         let fields = [
             (args[0], payload.len(), 1),
             (args[1], 8, 8),
@@ -230,7 +242,6 @@ impl Session {
             stack[handles_at + i * 4..handles_at + i * 4 + 4].copy_from_slice(&handle.to_le_bytes());
         }
         stack[nh..nh + 8].copy_from_slice(&(handles.len() as u64).to_le_bytes());
-        self.0.store(DELIVERED | (raw & FLAGS), Relaxed);
         0
     }
 

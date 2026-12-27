@@ -875,6 +875,10 @@ test-host: check-contributor-links
     python3 -B tools/release_notes.py --self-test
     python3 -B tools/release_notes.py --check-all
     python3 -B tools/release_assets.py --self-test
+    # Beta release closure: exact tag/commit/run/build-record and five raw IMG
+    # artifact bundles; the rehearsal stays offline and never creates a tag.
+    python3 -B tools/beta_release.py --self-test
+    python3 -B tools/beta_release.py --rehearsal > /dev/null
     python3 -B tools/test-release-data-disk.py --self-test
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
@@ -2295,6 +2299,9 @@ test-host: check-contributor-links
     # reserved-memory。无真实库存时 inventory=0，合成自检仍覆盖全负例。
     python3 -B tools/check-pil-firmware.py --self-test
     python3 -B tools/check-pil-firmware.py
+    # 方向 3.6：R11s 四层来源、共享 HAL、逐槽接口和六阶证据联验；静态检查不升档。
+    python3 -B tools/vendor_bringup.py --self-test
+    python3 -B tools/vendor_bringup.py --check
     # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
@@ -2749,6 +2756,11 @@ test-host: check-contributor-links
     #（selftest_guard 零豁免）；真实回执另由 host-tests.yml 镜像来源记录步直跑。
     python3 tools/test-watch-shell.py --self-test
     python3 tools/test-watch-shell.py
+    # Slice 2.7: watch semantic projection stays caller-buffered and bounded;
+    # capability/screen-off gates, no truncation, and cross-form heap reuse are
+    # checked by host mutation tests. Hardware/guest legs remain NOT_PROVEN.
+    python3 -B tools/test-watch-semantic-budget.py --self-test
+    python3 -B tools/test-watch-semantic-budget.py
     # Watch receipt v2：CLI marker 唯一/顺序 + packaged/GUI/功耗状态分层；无镜像自检固定 packaged=NOT_RUN。
     python3 -B tools/smoke-forms.py --self-test
     # Watch CPIO 包体合同：实际 catalog 精确核 core regular anchors、禁 launcher/app/Noto；GUI/功耗独立分层。
@@ -3752,15 +3764,15 @@ image-product product:
         i=$((i + 1))
       done
       if [ "$product" = x86-desktop ]; then
-        # Desktop uses the same x86 child-window/manifest path as the shell
-        # preview, but the five GUI children are real musl ELFs.  No new ABI
-        # number is introduced: they use the existing x86 guest stdio/exit
-        # stubs and the kernel's existing PS/2/GOP handoff.
-        gui_names="guifbd gui-inputd gui-wmd berry-launcher"
+        # Four unmodified GUI services + a fifth, distinct CPL3 init window.
+        # Only svcmgr has a pinned IPC entry and consumes the signed-layer P1.
+        gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr"
         i=0
         for name in $gui_names; do
+          bin="$name"
           case "$name" in
             gui-inputd) manifest_path=drivers/bins/gui-inputd/Cargo.toml ;;
+            svcmgr) manifest_path=user/bins/svcmgr/x86/Cargo.toml; bin=berry-svcmgr-x86 ;;
             *) manifest_path="user/bins/$name/Cargo.toml" ;;
           esac
           gui_td="$td/gui-$name"
@@ -3775,16 +3787,17 @@ image-product product:
           done
           touch "${manifest_path%/Cargo.toml}/src/main.rs"
           RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
-              cargo build --bin "$name" --release --locked --manifest-path "$manifest_path" \
+              cargo build --bin "$bin" --release --locked --manifest-path "$manifest_path" \
               --target "$t" --features berry-libc/x86-guest-stdio
-          test -f "$gui_td/$t/release/$name" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
+          test -f "$gui_td/$t/release/$bin" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
           i=$((i + 1))
         done
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
             "guifbd=$td/gui-guifbd/$t/release/guifbd:$td/gui-guifbd/guifbd.map" \
             "gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd:$td/gui-gui-inputd/gui-inputd.map" \
             "gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd:$td/gui-gui-wmd/gui-wmd.map" \
-            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map"
+            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map" \
+            "svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86:$td/gui-svcmgr/svcmgr.map"
       else
         # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
@@ -3815,13 +3828,16 @@ image-product product:
       # additive rather than replacing the rootfs assembled above.
       # Existing x86-headless recipe anchor: "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
       if [ "$product" = x86-desktop ]; then
-        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+        python3 tools/mkcpio.py "$plan_dir/base.cpio" "bin/bsh=$bsh_elf" \
+             "bin/svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86" \
              "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
              "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
              "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
              "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
              "etc/motd=$motd" "etc/profile.bsh=$profile"
+        python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
+            "$plan_dir/emit" "$plan_dir/base.cpio" "$plan_dir/rootfs.cpio"
       elif [ -n "$dev_loop_entry" ]; then
         python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \

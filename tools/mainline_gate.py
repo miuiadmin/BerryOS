@@ -107,15 +107,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--revision', default='HEAD',
                         help='Git revision to gate (default: HEAD); a full 40-hex SHA skips local Git')
+    parser.add_argument('--json', action='store_true',
+                        help='emit a machine-readable berry.mainline-gate.v1 evidence object')
     args = parser.parse_args()
     try:
         sha = resolve(args.revision)
         rows = require_mainline(sha)
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'mainline gate: {exc}\n')
-    print(f'mainline gate: {sha} has all {len(rows)} mainline jobs green on main')
-    for row in rows:
-        print(f"  {row['workflow']}: {row['job']} -> {row['job_url']}")
+    if args.json:
+        print(json.dumps({'schema': 'berry.mainline-gate.v1', 'commit': sha, 'jobs': rows},
+                         indent=2, sort_keys=True))
+    else:
+        print(f'mainline gate: {sha} has all {len(rows)} mainline jobs green on main')
+        for row in rows:
+            print(f"  {row['workflow']}: {row['job']} -> {row['job_url']}")
 
 
 if __name__ == '__main__':

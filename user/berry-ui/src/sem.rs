@@ -15,6 +15,15 @@ pub const SEM_LABEL_MAX: usize = A11Y_LABEL_MAX;
 /// a11y 语义记录帧长（恰 52B）。
 pub const A11Y_REGION_LEN: usize = 20 + A11Y_LABEL_MAX;
 
+/// 手表语义旁表的单次记录帽。桌面/手机的 `A11Y_MAX` 不能借用到穿戴路径。
+pub const WATCH_SEMANTIC_MAX_RECORDS: usize = 4;
+/// 手表语义旁表的线性 wire 帽（4 × 52B）。
+pub const WATCH_SEMANTIC_MAX_WIRE_BYTES: usize = WATCH_SEMANTIC_MAX_RECORDS * A11Y_REGION_LEN;
+/// 手表双 caller buffer（记录暂存 + wire 输出）的总预算。
+/// `A11Y_REGION` 是 `#[repr(C)]` 的 52B，因此 4 条记录 = 416B，留有 96B
+/// 余量；第 5 条需要 520B，必须整次失败。
+pub const WATCH_SEMANTIC_BUDGET_BYTES: usize = 512;
+
 pub const A11Y_ROLE_NONE: u8 = 0;
 pub const A11Y_ROLE_BUTTON: u8 = 1;
 pub const A11Y_ROLE_TEXT: u8 = 2;
@@ -198,6 +207,49 @@ fn write_a11y_region(m: &mut [u8], region: &A11yRegion) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotError {
     Capacity { records: usize, bytes: usize },
+    Projection(crate::UiError),
+    InvalidRecord,
+}
+
+/// 手表按需语义请求的 host 侧授权/电源闸。
+///
+/// 这不是 wire 或 syscall 扩展：调用方在现有能力会话内构造它，再把自己的
+/// scratch/output 切片交给 `Ui::dump_watch_a11y_snapshot`。`screen_off` 为真时
+/// 请求在投影前拒绝，避免任何熄屏采样或隐式轮询。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchSemanticRequest {
+    pub capability_granted: bool,
+    pub screen_off: bool,
+}
+
+impl WatchSemanticRequest {
+    pub const fn new(capability_granted: bool, screen_off: bool) -> Self {
+        Self {
+            capability_granted,
+            screen_off,
+        }
+    }
+}
+
+/// 手表受限投影的失败面。所有失败都发生在写 output 之前。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchSnapshotError {
+    CapabilityDenied,
+    ScreenOff,
+    /// 活语义记录本身超过手表帽；不返回前缀。
+    Budget {
+        records: usize,
+        bytes: usize,
+    },
+    /// 调用方提供了手机/桌面级切片，拒绝借用更大的缓冲。
+    BufferTooLarge {
+        scratch_bytes: usize,
+        wire_bytes: usize,
+    },
+    Capacity {
+        records: usize,
+        bytes: usize,
+    },
     Projection(crate::UiError),
     InvalidRecord,
 }
