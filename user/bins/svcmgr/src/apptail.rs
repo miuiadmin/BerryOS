@@ -384,10 +384,18 @@ impl SteadyDiag {
     /// 喂一帧应用输出（`id` 进 `app <ID>: ` 前缀）。先补发待发位里的那一行。
     /// 返回这一次发出的行数（补发的那一行，加这一帧里收尾的带标记行）。
     pub fn push(&mut self, id: &[u8], data: &[u8], port: &mut impl DiagPort) -> usize {
+        self.push_with_storage(id, data, port, false)
+    }
+
+    /// Only the debug boot reports storage counts, isolation and presentation.
+    /// Never relay individual contact names, peers or message bodies.
+    pub fn push_with_storage(
+        &mut self, id: &[u8], data: &[u8], port: &mut impl DiagPort, debug: bool,
+    ) -> usize {
         let mut sent = usize::from(self.flush(id, port));
         for &b in data {
             if b == b'\n' {
-                if self.marked {
+                if self.marked || (debug && self.line[..self.len].ends_with(b" [appdata]")) {
                     sent += usize::from(self.emit(id, port));
                 }
                 self.reset();
@@ -839,6 +847,18 @@ mod tests {
 
     const OK_LINE: &[u8] = b"app SETTINGS: settings: vector font ok bytes=1668756\n";
     const FB_LINE: &[u8] = b"app SETTINGS: settings: text bitmap fallback n=3\n";
+
+    #[test]
+    fn storage_summary_is_debug_only_and_preserves_frame_boundaries() {
+        let mut d = SteadyDiag::new();
+        let mut p = SteadyPort::new();
+        let line = b"contacts: records n=3 [appdata]\n";
+        assert_eq!(d.push_with_storage(b"CONTACTS", line, &mut p, false), 0);
+        assert_eq!(d.push_with_storage(b"CONTACTS", b"contacts: record 1 name=private\n", &mut p, true), 0);
+        assert_eq!(d.push_with_storage(b"CONTACTS", &line[..26], &mut p, true), 0);
+        assert_eq!(d.push_with_storage(b"CONTACTS", &line[26..], &mut p, true), 1);
+        assert_eq!(p.sent, vec![b"app CONTACTS: contacts: records n=3 [appdata]\n".to_vec()]);
+    }
 
     /// 带标记的行（字库装上、文字退回点阵）各转一帧，带 `app <ID>: ` 前缀；其余的输出不转。
     #[test]

@@ -287,7 +287,8 @@ mod tests {
         for (file, again) in manifest.files.iter().zip(other.files) {
             assert_eq!(file.bytes, again.bytes);
             assert_eq!(file.sha256, sha256_hex(&file.bytes));
-            assert_eq!(file.admission, "refused");
+            let expected = if matches!(file.kind, Kind::Contacts | Kind::Sms) { "allowed" } else { "refused" };
+            assert_eq!(file.admission, expected);
             assert_eq!(
                 file.kind.generate(7, Some(file.count)).unwrap().bytes,
                 file.bytes

@@ -51,7 +51,11 @@ fn main() {
         Some(arg) if arg == "--guest-pipe" => owned(&STUBS[..14]),
         Some(arg) if arg == "--guest-ramfs" => RAMFS_STUBS.to_vec(),
         Some(arg) if arg == "--guest-trace" => TRACE_STUBS.to_vec(),
-        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input, --guest-exec, --guest-clock, --guest-archive, --guest-pipe, --guest-ramfs or --guest-trace"),
+        // Product bsh uses the capturing spawn path (direct spawn is absent)
+        // and keeps the trace sink enabled; TRACE_STUBS is the complete
+        // no-direct-spawn set plus the 12.9a IPC request block.
+        Some(arg) if arg == "--guest-ipc" => TRACE_STUBS.to_vec(),
+        _ => panic!("expected --guest-exit, --guest-stdio, --guest-input, --guest-exec, --guest-clock, --guest-archive, --guest-pipe, --guest-ramfs, --guest-trace or --guest-ipc"),
     };
     for (stub, addr) in stubs.iter().zip(check_traps(&asm, &map, &stubs)) {
         let end = addr.checked_add(stub.code.len() as u64).unwrap();
@@ -245,7 +249,7 @@ struct Stub {
     trap: u64,
 }
 
-const STUBS: [Stub; 23] = [
+const STUBS: [Stub; 24] = [
     Stub {
         symbol: "__berry_x86_process_exit",
         section: ":(.text.berry_x86_exit)",
@@ -406,18 +410,24 @@ const STUBS: [Stub; 23] = [
         code: &[0xb8, 0x83, 0, 0, 0, 0x0f, 0x05, 0xc3],
         trap: 5,
     },
+    Stub {
+        symbol: "__berry_x86_ipc",
+        section: ":(.text.berry_x86_ipc)",
+        code: &[0xb8, 0x65, 0x00, 0x52, 0x21, 0x0f, 0x05, 0xc3],
+        trap: 5,
+    },
 ];
 /// `--guest-ramfs`: the product shell spawns only through the capturing stub
 /// (its link carries no direct spawn stub); everything else is pinned.
-const RAMFS_STUBS: [&Stub; 22] = [
+const RAMFS_STUBS: [&Stub; 23] = [
     &STUBS[0], &STUBS[1], &STUBS[2], &STUBS[3], &STUBS[5], &STUBS[6], &STUBS[7], &STUBS[8],
     &STUBS[9], &STUBS[10], &STUBS[11], &STUBS[12], &STUBS[13], &STUBS[14], &STUBS[15], &STUBS[16],
-    &STUBS[17], &STUBS[18], &STUBS[19], &STUBS[20], &STUBS[21], &STUBS[22],
+    &STUBS[17], &STUBS[18], &STUBS[19], &STUBS[20], &STUBS[21], &STUBS[22], &STUBS[23],
 ];
-const TRACE_STUBS: [&Stub; 22] = [
+const TRACE_STUBS: [&Stub; 23] = [
     &STUBS[0], &STUBS[1], &STUBS[2], &STUBS[3], &STUBS[5], &STUBS[6], &STUBS[7],
     &STUBS[8], &STUBS[9], &STUBS[10], &STUBS[11], &STUBS[12], &STUBS[13], &STUBS[14], &STUBS[15],
-    &STUBS[16], &STUBS[17], &STUBS[18], &STUBS[19], &STUBS[20], &STUBS[21], &STUBS[22],
+    &STUBS[16], &STUBS[17], &STUBS[18], &STUBS[19], &STUBS[20], &STUBS[21], &STUBS[22], &STUBS[23],
 ];
 
 impl Stub {

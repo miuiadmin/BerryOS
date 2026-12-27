@@ -45,6 +45,8 @@ bsh-blk = ["bsh-exec"]
 # 5.3 syscall sink: the existing 0x83 trace operations use an x86 request
 # block because this preview ABI has one rdi argument at the syscall boundary.
 bsh-trace = []
+# x86 12.9a runtime primitives: single-pointer VMO/channel request block.
+bsh-ipc = ["bsh-exec"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

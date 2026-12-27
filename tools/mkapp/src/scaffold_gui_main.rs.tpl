@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use berry_sdk::gui::session::{{FrameDone, Gui, InputPoll}};
 use berry_sdk::{{InputItem, SafeInsets, ShellKind, WindowMetrics}};
+use berry_sdk::ui::{{ButtonProps, ButtonStyle, Msg, Props, ROLE_BUTTON, TextBuf, ViewKind, ViewSpec}};
 
 berry_sdk::app_entry!("bin/{slug}", run);
 
@@ -21,8 +22,12 @@ fn run(_ctx: &berry_sdk::AppContext) -> ExitCode {{
         u32::from(height_px),
         SafeInsets::from(gui.insets()),
     );
-    let mut ui = berry_sdk::ui::Ui::<8>::new(metrics.width_vp(), metrics.height_vp());
-    let _root = ui.root();
+    // Ui owns fixed-size gesture/a11y/paint tables; production GUI apps keep
+    // this arena off the 64-page task stack and retain it for the process life.
+    let ui: &'static mut berry_sdk::ui::UiMain = Box::leak(Box::new(
+        berry_sdk::ui::UiMain::new(metrics.width_vp(), metrics.height_vp()),
+    ));
+    let root = ui.root();
     let safe = metrics.safe_insets;
     let _ = ui.set_insets(berry_sdk::ui::Insets {{
         top: u32::from(safe.top),
@@ -30,19 +35,65 @@ fn run(_ctx: &berry_sdk::AppContext) -> ExitCode {{
         bottom: u32::from(safe.bottom),
         left: u32::from(safe.left),
     }});
+    let control = match ui.add(root, ViewSpec {{
+        kind: ViewKind::Button,
+        key: 1,
+        props: Props::Button(ButtonProps {{
+            label: TextBuf::new(b"{app_id} control").expect("scaffold label"),
+            style: ButtonStyle::Filled,
+            on_tap: 1,
+        }}),
+    }}) {{
+        Ok(node) => node,
+        Err(_) => {{
+            eprintln!("{app_id}: UI control construction failed");
+            return ExitCode::FAILURE;
+        }}
+    }};
+    if ui.set_a11y(control, ROLE_BUTTON, b"{app_id} control").is_err() {{
+        eprintln!("{app_id}: UI semantic registration failed");
+        return ExitCode::FAILURE;
+    }}
     let _ = ui.layout();
+    let control_rect = match ui.bounds(control) {{
+        Ok(rect) => rect,
+        Err(_) => {{
+            eprintln!("{app_id}: UI control bounds failed");
+            return ExitCode::FAILURE;
+        }}
+    }};
+    println!("SEMTREE window id={app_id} title={app_id} control={app_id} control_count=1 x={{}} y={{}} w={{}} h={{}}",
+        control_rect.x, control_rect.y, control_rect.w, control_rect.h);
 
     loop {{
         let mut quit = false;
+        let mut input_error = false;
         match gui.poll_input(|item| match item {{
             InputItem::Key {{ code, .. }} if code == 0x1b => quit = true,
-            InputItem::Pointer {{ .. }} | InputItem::Key {{ .. }} => {{}}
+            InputItem::Pointer {{ phase, pointer_id, x, y, ts_ns, buttons, pressure }} => {{
+                if ui.push_pointer(berry_sdk::ui::PtrEvent::from_wire(
+                    phase, pointer_id, x, y, ts_ns, buttons, pressure,
+                )).is_err() {{
+                    input_error = true;
+                }}
+            }}
+            InputItem::Key {{ .. }} => {{}},
         }}) {{
             InputPoll::Dead | InputPoll::CloseFailed => {{
                 eprintln!("{app_id}: input channel failed");
                 return ExitCode::FAILURE;
             }}
-            _ => {{}}
+            _ => {{}},
+        }}
+        if input_error {{
+            eprintln!("{app_id}: input queue failed");
+            return ExitCode::FAILURE;
+        }}
+        for message in ui.pump_input_at(0).iter() {{
+            if matches!(message, Msg::Click {{ node }} if *node == control) {{
+                println!("SCAFFOLD stable id={app_id} control={app_id}");
+                quit = true;
+            }}
         }}
         if quit {{
             gui.destroy();

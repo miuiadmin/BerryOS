@@ -3,6 +3,8 @@
 //! 消除应用代码对 `fs_h()`、POSIX `open/read/write` 循环或裸 `fsproto` 帧的直接依赖。
 //! 所有读取均带 `max_bytes` 上限防内存炸弹；写入经 `put_chunk + commit` 原子收口。
 
+use alloc::vec::Vec;
+
 pub use berry_fsclient::FsErr;
 
 /// 存储错误（向应用层提供可编程消费的语义枚举）。
@@ -108,6 +110,22 @@ pub fn write_all_with<T: FsTransport>(
 ) -> Result<(), StorageErr> {
     validate_sandbox_path(path)?;
     tr.write_all_chunks(path, data).map_err(StorageErr::from)
+}
+
+/// 将一个私树文本文件按 LF 拆成记录。空行被忽略，记录数超帽时拒绝；
+/// 该纯函数让应用可以在 SDK 门面上列记录，不必触碰 fs RPC 或裸 syscall。
+pub fn split_records(data: &[u8], max_records: usize) -> Result<Vec<Vec<u8>>, StorageErr> {
+    if data.iter().any(|&b| b == 0) || max_records == 0 {
+        return Err(StorageErr::InvalidPath);
+    }
+    let mut records = Vec::new();
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(&[b'\r']).unwrap_or(line);
+        if line.is_empty() { continue; }
+        if records.len() >= max_records { return Err(StorageErr::TooLarge); }
+        records.push(line.to_vec());
+    }
+    Ok(records)
 }
 
 #[cfg(not(test))]
@@ -224,6 +242,29 @@ impl Storage {
     pub fn exists(path: &[u8]) -> Result<bool, StorageErr> {
         validate_sandbox_path(path)?;
         LiveFs.exists(path).map_err(StorageErr::from)
+    }
+
+    /// 列出私树中的文本记录（LF 分隔）。应用不获得原始端点；读写仍经
+    /// `CheckedFs` 的 gift 判别与服务端 owner-domain 执法。
+    pub fn list_records(path: &[u8], max_bytes: usize, max_records: usize) -> Result<Vec<Vec<u8>>, StorageErr> {
+        let data = Self::read_all(path, max_bytes)?;
+        split_records(&data, max_records)
+    }
+
+    /// 以一笔原子写事务追加文本记录。记录不能含 NUL/LF，缺席文件视为空树；
+    /// 这是联系人/消息等应用的「新增记录」窄腰门面。
+    pub fn add_record(path: &[u8], record: &[u8]) -> Result<(), StorageErr> {
+        if record.is_empty() || record.iter().any(|&b| b == 0 || b == b'\n' || b == b'\r') {
+            return Err(StorageErr::InvalidPath);
+        }
+        let mut data = match Self::read_all(path, berry_fsclient::FILE_SIZE_MAX as usize) {
+            Ok(v) => v,
+            Err(StorageErr::NotFound) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        if !data.is_empty() { data.push(b'\n'); }
+        data.extend_from_slice(record);
+        Self::write_all(path, &data)
     }
 }
 
@@ -495,5 +536,16 @@ mod tests {
         assert_eq!(read_all_with(&fs, b"/DATA/OTHER/secret", 512).unwrap_err(), StorageErr::InvalidPath);
         assert_eq!(write_all_with(&fs, b"DATA/OTHER/x", b"1").unwrap_err(), StorageErr::InvalidPath);
         assert_eq!(write_all_with(&fs, b"a//b", b"1").unwrap_err(), StorageErr::InvalidPath);
+    }
+
+    #[test]
+    fn record_helpers_split_and_reject_bad_records() {
+        assert_eq!(split_records(b"alice\n\r\nbob\r\n", 4).unwrap(), vec![b"alice".to_vec(), b"bob".to_vec()]);
+        assert_eq!(split_records(b"a\nb", 1), Err(StorageErr::TooLarge));
+        assert_eq!(split_records(b"a\0b", 4), Err(StorageErr::InvalidPath));
+        let fs = MemFs { files: RefCell::new(BTreeMap::new()) };
+        write_all_with(&fs, b"records.txt", b"one\ntwo").unwrap();
+        assert_eq!(split_records(&read_all_with(&fs, b"records.txt", 64).unwrap(), 4).unwrap(),
+                   vec![b"one".to_vec(), b"two".to_vec()]);
     }
 }

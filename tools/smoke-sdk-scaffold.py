@@ -54,6 +54,8 @@ def prepare(app, berry, *, gui=False):
     expected_files = ['Cargo.toml', 'README.md', 'manifest.toml', 'src/main.rs']
     if gui:
         expected_files.append('views/main.bui')
+        # 方向 7.6：官方 GUI 脚手架带内嵌 icon（无 icon 的包不进 launcher 列表）。
+        expected_files.append('icons/icon.png')
     require(new['id'] == identity and sorted(new['files']) == sorted(expected_files),
             'scaffold file set')
     manifest = tomllib.loads((app / 'manifest.toml').read_text(encoding='utf-8'))
@@ -61,7 +63,9 @@ def prepare(app, berry, *, gui=False):
             and manifest['capabilities'] == {'console': True},
             'unexpected scaffold identity or capabilities')
     if gui:
-        require(manifest.get('ui') == {'label': identity, 'views': 'views/main.bui'},
+        # 方向 7.6：官方 GUI 脚手架声明内嵌 icon（无 icon 的包不进 launcher 列表）。
+        require(manifest.get('ui') == {'label': identity, 'views': 'views/main.bui',
+                                       'icon': 'icons/icon.byi'},
                 'GUI [ui] declaration')
     else:
         require('ui' not in manifest, 'unexpected no-UI declaration')
@@ -80,9 +84,13 @@ def prepare(app, berry, *, gui=False):
     (stage / 'bin').mkdir(parents=True)
     if gui:
         (stage / 'views').mkdir(parents=True)
+        (stage / 'icons').mkdir(parents=True)
     shutil.copyfile(app / 'manifest.toml', stage / 'manifest.toml')
     if gui:
         shutil.copyfile(app / 'views/main.bui', stage / 'views/main.bui')
+        # The template declares icons/icon.byi; mkapp generates it from the
+        # source PNG only when the staging tree carries the source icon.
+        shutil.copyfile(app / 'icons/icon.png', stage / 'icons/icon.png')
     binary = stage / 'bin' / slug
     shutil.copyfile(app / 'target' / TARGET / 'release' / slug, binary)
     package = app / (identity + '.bap')

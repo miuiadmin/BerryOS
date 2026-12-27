@@ -58,6 +58,7 @@ use berry_gfx::queue::Queue;
 use berry_sdk::app_entry;
 use berry_sdk::gui::session::{self, font_bytes, symbol_pack, text_arena, Gui, InputPoll, VoteHint, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
 use berry_sdk::gui::session::{exit, now, Poll};
+use berry_sdk::storage::{Storage, StorageErr};
 use berry_sdk::gui::InputItem;
 use berry_ui::desc::{
     ButtonProps, ButtonStyle, ChipProps, ColProps, InputKind, InputProps, Props, RectProps,
@@ -287,7 +288,10 @@ const PHRASES: [&[u8]; 7] =
 const REPLIES: [&[u8]; 4] = [b"Got it, thanks", b"Sounds good to me", b"OK, talk later", b"Sure thing"];
 
 // ---------------------------------------------------------------------------
-// —— 运行期数据（内存态——v1 无持久化）——
+const MAX_CONVS: usize = 3;
+const MMS_MAX_BYTES: usize = 4096;
+
+// —— 运行期数据（私树缺席时回退内置种子）——
 
 /// 单条消息运行态（定容字节槽——零 alloc 纪律）。
 #[derive(Clone, Copy)]
@@ -313,6 +317,8 @@ const fn blank_msg() -> MsgRec {
 /// 单会话运行态。
 #[derive(Clone, Copy)]
 struct ConvState {
+    name: [u8; 16],
+    name_len: u8,
     msgs: [MsgRec; MSGS_MAX],
     n: usize,
     /// 选中的快捷短语（退出会话暂存，列表页 Draft 角标回显）。
@@ -322,6 +328,101 @@ struct ConvState {
     typed_len: u8,
     /// 模拟回复轮换计数。
     replies: u8,
+}
+
+impl ConvState {
+    fn name(&self) -> &[u8] { &self.name[..self.name_len as usize] }
+}
+
+fn set_conv_name(conv: &mut ConvState, name: &[u8]) {
+    let n = name.len().min(conv.name.len());
+    conv.name[..n].copy_from_slice(&name[..n]);
+    conv.name_len = n as u8;
+}
+
+fn json_value<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut marker = [0u8; 32];
+    let n = key.len() + 4;
+    if n > marker.len() { return None; }
+    marker[0] = b'"';
+    marker[1..1 + key.len()].copy_from_slice(key);
+    marker[1 + key.len()] = b'"';
+    marker[2 + key.len()] = b':';
+    marker[3 + key.len()] = b'"';
+    let marker = &marker[..n];
+    let start = object.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    let end = object[start..].iter().position(|&b| b == b'"')? + start;
+    Some(&object[start..end])
+}
+
+fn parse_messages(data: &[u8], convs: &mut [ConvState; MAX_CONVS]) -> usize {
+    // Local saves are schema-first; berry.fixture.v1 sorts object keys,
+    // including peer/text/thread within each record.
+    let Some(data) = data.strip_prefix(b"{\"schema\":1,\"records\":[").and_then(|b| b.strip_suffix(b"]}"))
+        .or_else(|| data.strip_prefix(b"{\"records\":[").and_then(|b| b.strip_suffix(b"],\"schema\":1}")))
+    else { return 0 };
+    let needle = b"{";
+    let Some(mut at) = data.windows(needle.len()).position(|w| w == needle) else { return 0 };
+    let mut count = 0usize;
+    while count < MAX_CONVS {
+        let Some(end) = data[at..].iter().position(|&b| b == b'}').map(|n| at + n) else { break };
+        let object = &data[at..=end];
+        if !object.windows(9).any(|w| w == b"\"thread\":") { break; }
+        let (Some(peer), Some(text)) = (json_value(object, b"peer"), json_value(object, b"text")) else { break };
+        if peer.is_empty() || text.is_empty() { break; }
+        set_conv_name(&mut convs[count], peer);
+        let take = text.len().min(MSG_TEXT_MAX);
+        convs[count].msgs[0].me = false;
+        convs[count].msgs[0].len = take as u8;
+        convs[count].msgs[0].bytes[..take].copy_from_slice(&text[..take]);
+        convs[count].msgs[0].status = ST_NONE;
+        convs[count].n = 1;
+        count += 1;
+        at = end + 1;
+        let Some(next) = data[at..].windows(needle.len()).position(|w| w == needle) else { break };
+        at += next;
+    }
+    count
+}
+
+fn load_messages(convs: &mut [ConvState; MAX_CONVS]) -> usize {
+    if !Storage::available() { return 0; }
+    let Ok(bytes) = Storage::read_all(b"MMS.JSN", MMS_MAX_BYTES) else { return 0 };
+    if bytes.is_empty() { return 0; }
+    parse_messages(&bytes, convs)
+}
+
+fn outsider_contacts_are_hidden() -> bool {
+    matches!(Storage::read_all(b"CONTACTS.JSN", 64), Err(StorageErr::NotFound))
+}
+
+fn append_bytes(out: &mut [u8], at: &mut usize, bytes: &[u8]) -> bool {
+    if *at + bytes.len() > out.len() { return false; }
+    out[*at..*at + bytes.len()].copy_from_slice(bytes);
+    *at += bytes.len();
+    true
+}
+
+fn save_messages(a: &App) -> Result<(), StorageErr> {
+    let mut out = [0u8; MMS_MAX_BYTES];
+    let mut at = 0usize;
+    if !append_bytes(&mut out, &mut at, b"{\"schema\":1,\"records\":[") { return Err(StorageErr::TooLarge); }
+    for i in 0..a.conv_n {
+        if i != 0 && !append_bytes(&mut out, &mut at, b",") { return Err(StorageErr::TooLarge); }
+        let conv = a.convs[i];
+        let msg = if conv.n == 0 { b"".as_slice() } else { conv.msgs[conv.n - 1].text() };
+        if !append_bytes(&mut out, &mut at, b"{\"thread\":") { return Err(StorageErr::TooLarge); }
+        let digit = [b'1' + i as u8];
+        if !append_bytes(&mut out, &mut at, &digit)
+            || !append_bytes(&mut out, &mut at, b",\"peer\":\"")
+            || !append_bytes(&mut out, &mut at, conv.name())
+            || !append_bytes(&mut out, &mut at, b"\",\"text\":\"")
+            || !append_bytes(&mut out, &mut at, msg)
+            || !append_bytes(&mut out, &mut at, b"\"}")
+        { return Err(StorageErr::TooLarge); }
+    }
+    if !append_bytes(&mut out, &mut at, b"]}") { return Err(StorageErr::TooLarge); }
+    Storage::write_all(b"MMS.JSN", &out[..at])
 }
 
 /// 状态档 → 行反馈文案（None = 无状态行——对端气泡）。
@@ -499,18 +600,19 @@ struct App {
     /// NavHost 栈容器。
     nav_root: NodeId,
     /// 会话数据（内存态）。
-    convs: [ConvState; CONVS.len()],
+    convs: [ConvState; MAX_CONVS],
+    conv_n: usize,
     // —— 列表页（常驻根页）——
     /// 列表滚动容器。
     scroll: NodeId,
     /// 行挂载 Col。
     content_col: NodeId,
     /// 行卡表。
-    row_cards: [NodeId; CONVS.len()],
+    row_cards: [NodeId; MAX_CONVS],
     /// 行集是否已建过（初建占位不删；重建才 remove）。
     rows_built: bool,
     /// 行头像 Text（按压换底锚）。
-    row_avatar: [NodeId; CONVS.len()],
+    row_avatar: [NodeId; MAX_CONVS],
     /// 滚动内容总高。
     content_h: u32,
     /// 当前滚动偏移。
@@ -534,8 +636,8 @@ fn chat_content_h(n: usize, input_h: u32, inset_top: u32, inset_bottom: u32) -> 
 }
 
 /// 列表页内容总高（含顶底安全区让位）。
-fn list_content_h(inset_top: u32, inset_bottom: u32) -> u32 {
-    inset_top + LIST_TOP_PAD + CONVS.len() as u32 * ROW_STRIDE + TAIL_PAD + inset_bottom
+fn list_content_h(inset_top: u32, inset_bottom: u32, count: usize) -> u32 {
+    inset_top + LIST_TOP_PAD + count as u32 * ROW_STRIDE + TAIL_PAD + inset_bottom
 }
 
 /// 几何命中：坐标 → 会话行索引（`ui.bounds` 行卡界包含判定——Card
@@ -561,7 +663,7 @@ fn row_at(ui: &mut UiMain, a: &App, x: u32, y: u32) -> Option<usize> {
 /// set_props 面：Pressed = 头像衬底换 brand 20% 预混白；还原 = brand。
 /// TextBuf 按种子首字母重建（引擎无 props 读面——确定性数据可重建）。
 fn tint_row(ui: &mut UiMain, a: &App, row: usize, on: bool) {
-    let initial = [CONVS[row].name[0]];
+    let initial = [a.convs[row].name()[0]];
     let text = match TextBuf::new(&initial) {
         Ok(tb) => tb,
         Err(e) => {
@@ -609,7 +711,8 @@ fn build_rows(ui: &mut UiMain, a: &mut App) -> Result<(), UiError> {
     a.pressed_row = None;
 
     let t = a.t;
-    for (i, sc) in CONVS.iter().enumerate() {
+    for i in 0..a.conv_n {
+        let sc_name = a.convs[i].name();
         let conv = &a.convs[i];
         // — 行卡（pattern::list_item = Card(0, None) 薄别名——48vp 行、
         //   卡面/8vp 圆角/阴影 Card kind 自绘，零手拼）—
@@ -629,7 +732,7 @@ fn build_rows(ui: &mut UiMain, a: &mut App) -> Result<(), UiError> {
         )?;
         // 首字母头像位（brand 衬底 + 首字母——「圆标」的 v1 方形降解，
         // contacts 同款）。
-        let initial = [sc.name[0]];
+        let initial = [sc_name[0]];
         let avatar =
             ui.add(line, text_spec(ON_ACCENT, Some(t.brand), FontSize::S32x48, &initial)?)?;
         // 名主行 + 末条摘要次行。
@@ -640,7 +743,7 @@ fn build_rows(ui: &mut UiMain, a: &mut App) -> Result<(), UiError> {
                 Props::Col(ColProps { gap: 4, w: None, h: None, cross: CrossAlign::Start }),
             ),
         )?;
-        ui.add(labels, text_spec(t.font_primary, None, FontSize::S24x48, sc.name)?)?;
+        ui.add(labels, text_spec(t.font_primary, None, FontSize::S24x48, sc_name)?)?;
         let mut sbuf = [0u8; 24];
         let sn = summary_bytes(&conv.msgs[conv.n - 1], &mut sbuf);
         ui.add(labels, text_spec(t.font_secondary, None, FontSize::S16x32, &sbuf[..sn])?)?;
@@ -659,13 +762,13 @@ fn build_rows(ui: &mut UiMain, a: &mut App) -> Result<(), UiError> {
             ui.add(line, text_spec(ON_ACCENT, Some(t.brand), FontSize::S16x32, b"Draft")?)?;
         }
 
-        let _ = ui.set_a11y(card.node, ROLE_LIST_ITEM, sc.name);
+        let _ = ui.set_a11y(card.node, ROLE_LIST_ITEM, sc_name);
         a.row_cards[i] = card.node;
         a.row_avatar[i] = avatar;
     }
 
     a.rows_built = true;
-    a.content_h = list_content_h(a.inset_top, a.inset_bottom);
+    a.content_h = list_content_h(a.inset_top, a.inset_bottom, a.conv_n);
     a.offset = a.offset.min(a.content_h.saturating_sub(a.vp_h));
     ui.set_props(
         a.scroll,
@@ -906,6 +1009,9 @@ fn send_draft(ui: &mut UiMain, a: &mut App) {
     }
 
     let idx = append_msg(ui, a, c, true, sent, ST_SENDING);
+    if let Err(e) = save_messages(a) {
+        eprintln!("mms: private write {e:?}");
+    }
 
     if let Some(ch) = a.chat.as_mut() {
         ch.pending_msg = idx;
@@ -955,7 +1061,7 @@ fn draft_edited(ui: &mut UiMain, a: &mut App) {
 /// chips 行 + Input/Send 行]。Err = 容量/文本域违例 → fail 收口。
 fn build_chat(ui: &mut UiMain, a: &mut App, c: usize) -> Result<(), UiError> {
     let t = a.t;
-    let name = CONVS[c].name;
+    let name = a.convs[c].name();
 
     let page = pattern::stack(ui, a.nav_root)?;
     // 不透明页底（NavHost 滑入期页下内容不可透——app_bar 面层语同款）。
@@ -1177,8 +1283,9 @@ fn build_all(ui: &mut UiMain) -> Result<App, UiError> {
     // 行表占位 NodeId（NodeId 构造子 pub(crate)——外部 crate 不能字面
     // 构造；root() 幂等取真节点充占位，build_rows 即全量覆写）。
     let ph = ui.root();
-    let mut convs = [blank_conv(); CONVS.len()];
+    let mut convs = [blank_conv(); MAX_CONVS];
     for (i, sc) in CONVS.iter().enumerate() {
+        set_conv_name(&mut convs[i], sc.name);
         for (j, sm) in sc.seed.iter().enumerate() {
             let take = sm.text.len().min(MSG_TEXT_MAX);
             convs[i].msgs[j].me = sm.me;
@@ -1188,6 +1295,9 @@ fn build_all(ui: &mut UiMain) -> Result<App, UiError> {
         }
         convs[i].n = sc.seed.len();
     }
+    let mut conv_n = CONVS.len();
+    let loaded = load_messages(&mut convs);
+    if loaded > 0 { conv_n = loaded; }
     let mut a = App {
         t,
         vp_w,
@@ -1198,11 +1308,12 @@ fn build_all(ui: &mut UiMain) -> Result<App, UiError> {
         nav,
         nav_root,
         convs,
+        conv_n,
         scroll,
         content_col,
-        row_cards: [ph; CONVS.len()],
+        row_cards: [ph; MAX_CONVS],
         rows_built: false,
-        row_avatar: [ph; CONVS.len()],
+        row_avatar: [ph; MAX_CONVS],
         content_h: 0,
         offset: 0,
         pressed_row: None,
@@ -1217,7 +1328,7 @@ fn build_all(ui: &mut UiMain) -> Result<App, UiError> {
 
 /// 空会话槽。
 const fn blank_conv() -> ConvState {
-    ConvState { msgs: [blank_msg(); MSGS_MAX], n: 0, draft: None, typed: [0; MSG_TEXT_MAX], typed_len: 0, replies: 0 }
+    ConvState { name: [0; 16], name_len: 0, msgs: [blank_msg(); MSGS_MAX], n: 0, draft: None, typed: [0; MSG_TEXT_MAX], typed_len: 0, replies: 0 }
 }
 
 app_entry!("bin/messages", app);
@@ -1296,6 +1407,8 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         Ok(a) => a,
         Err(e) => fail(&format!("build err={e:?}")),
     };
+    eprintln!("mms: conversations n={} [appdata]", a.conv_n);
+    eprintln!("mms: outsider CONTACTS {} [appdata]", if outsider_contacts_are_hidden() { "not found" } else { "visible" });
 
     // —— 帧循环（常驻义务——永不返回）。
     run(&mut gui, ui, &mut a)
@@ -1758,7 +1871,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
 
             presented += 1;
             if presented == 1 {
-                println!("mms: first frame");
+                println!("mms: first frame [appdata]");
             }
         }
 

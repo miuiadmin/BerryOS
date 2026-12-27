@@ -2573,6 +2573,37 @@ fn public_root_hides_reserved_names_in_all_layers_before_paging() {
 }
 
 #[test]
+fn fat12_private_tree_boot_keeps_public_launcher_io_and_owners_separate() {
+    let (mut f, _) = mount12();
+    let contacts = b"SBX\0CONTACTS\0CONTACTS.JSN";
+    let messages = b"SBX\0MMS\0MMS.JSN";
+    let magic = b"BERRYOS-GUI8-SMOKE-V1\n";
+    assert_eq!(put_file(&mut f, b"GUI8.SMK", magic), (ST_OK, 0));
+    for path in [b"SBX".as_slice(), b"SBX\0CONTACTS", b"SBX\0MMS"] {
+        assert_eq!(f.mkdir(path), Some(ST_OK));
+    }
+    assert_eq!(put_file(&mut f, contacts, b"contacts"), (ST_OK, 0));
+    assert_eq!(put_file(&mut f, messages, b"messages"), (ST_OK, 0));
+
+    let mut f = remount();
+    assert_eq!(get_all(&mut f, b"GUI8.SMK").unwrap(), magic);
+    assert!(matches!(f.stat(b"SETTINGS.CFG"), FatStat::Noent));
+    assert_eq!(put_file(&mut f, b"LAYOUT.JSN", b"layout"), (ST_OK, 0));
+    assert_eq!(put_file(&mut f, b"SETTINGS.CFG", b"prefs"), (ST_OK, 0));
+    let mut fat = Some(remount());
+    let root = root_readdir(&Tree::new(), &mut fat);
+    assert!(!root.iter().any(|(name, _)| name == "SBX"));
+    assert!(dispatch::public_reserved(contacts) && dispatch::public_reserved(messages));
+    let f = fat.as_mut().unwrap();
+    assert_eq!(get_all(f, b"LAYOUT.JSN").unwrap(), b"layout");
+    assert_eq!(get_all(f, b"SETTINGS.CFG").unwrap(), b"prefs");
+    assert_eq!(get_all(f, contacts).unwrap(), b"contacts");
+    assert_eq!(get_all(f, messages).unwrap(), b"messages");
+    assert!(matches!(f.stat(b"SBX\0CONTACTS\0MMS.JSN"), FatStat::Noent));
+    assert!(matches!(f.stat(b"SBX\0MMS\0CONTACTS.JSN"), FatStat::Noent));
+}
+
+#[test]
 fn fat11_reserved_aliases_resolve_to_the_same_private_owner_tree() {
     let (mut f, _) = mount16();
     assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));

@@ -36,6 +36,8 @@ x86-guest-ramfs = ["berry-sys/x86-guest-ramfs"]
 x86-guest-blk = ["berry-sys/x86-guest-blk"]
 # x86 5.3 sink: request-block wrappers for the frozen 0x83 trace family.
 x86-guest-trace = ["berry-sys/x86-guest-trace"]
+# x86 12.9a VMO/channel self-test request block.
+x86-guest-ipc = ["berry-sys/x86-guest-ipc"]
 # `date` 内建随 x86-guest-clock（CLOCK_DATE 桩：CMOS RTC 的 UTC 民用时）。
 # x86 环境消息（processargs v1.1 消息二）：启用 berry-sys/x86-guest-env 的 ENV_LOAD 桩；
 # 产品内核须同时开 bsh-env。

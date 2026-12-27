@@ -46,6 +46,7 @@ use berry_gfx::font::FontSize;
 use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
 use berry_gfx::queue::Queue;
 use berry_sdk::app_entry;
+use berry_sdk::storage::{Storage, StorageErr};
 use berry_sdk::gui::session::{self, font_bytes, symbol_pack, text_arena, Gui, InputPoll, VoteHint, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
 use berry_sdk::gui::session::{exit, now, Poll};
 use berry_sdk::gui::InputItem;
@@ -224,6 +225,131 @@ fn calling_bytes(name: &[u8], out: &mut [u8; 64]) -> usize {
 // ---------------------------------------------------------------------------
 // —— 应用状态（建树一次落定 + 运行期翻转面）——
 
+const MAX_CONTACTS: usize = 10;
+const CONTACTS_MAX_BYTES: usize = 4096;
+
+/// 运行期联系人槽（私树 JSON 的固定 ASCII 投影；不把文件格式泄漏到 UI）。
+#[derive(Clone, Copy)]
+struct Contact {
+    name: [u8; 16],
+    name_len: u8,
+    phone: [u8; 16],
+    phone_len: u8,
+    star: bool,
+}
+
+const fn blank_contact() -> Contact {
+    Contact { name: [0; 16], name_len: 0, phone: [0; 16], phone_len: 0, star: false }
+}
+
+impl Contact {
+    fn name(&self) -> &[u8] { &self.name[..self.name_len as usize] }
+    fn phone(&self) -> &[u8] { &self.phone[..self.phone_len as usize] }
+}
+
+fn contact_from_seed(seed: &Seed) -> Contact {
+    let mut out = blank_contact();
+    let n = seed.name.len().min(out.name.len());
+    let p = seed.phone.len().min(out.phone.len());
+    out.name[..n].copy_from_slice(&seed.name[..n]);
+    out.phone[..p].copy_from_slice(&seed.phone[..p]);
+    out.name_len = n as u8;
+    out.phone_len = p as u8;
+    out.star = seed.star;
+    out
+}
+
+fn builtin_contacts() -> ([Contact; MAX_CONTACTS], usize) {
+    let mut out = [blank_contact(); MAX_CONTACTS];
+    for (i, seed) in SEEDS.iter().enumerate() {
+        out[i] = contact_from_seed(seed);
+    }
+    (out, SEEDS.len())
+}
+
+fn field<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut marker = [0u8; 32];
+    let need = 2 + key.len() + 2;
+    if need > marker.len() { return None; }
+    marker[0] = b'"';
+    marker[1..1 + key.len()].copy_from_slice(key);
+    marker[1 + key.len()] = b'"';
+    marker[2 + key.len()] = b':';
+    marker[3 + key.len()] = b'"';
+    let marker = &marker[..4 + key.len()];
+    let start = object.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    let end = object[start..].iter().position(|&b| b == b'"')? + start;
+    Some(&object[start..end])
+}
+
+fn parse_contacts(data: &[u8], out: &mut [Contact; MAX_CONTACTS]) -> usize {
+    // Local saves are schema-first; berry.fixture.v1 sorts object keys.
+    let Some(data) = data.strip_prefix(b"{\"schema\":1,\"records\":[").and_then(|b| b.strip_suffix(b"]}"))
+        .or_else(|| data.strip_prefix(b"{\"records\":[").and_then(|b| b.strip_suffix(b"],\"schema\":1}")))
+    else { return 0 };
+    let needle = b"{\"name\":\"";
+    let Some(mut at) = data.windows(needle.len()).position(|w| w == needle) else { return 0 };
+    let mut count = 0usize;
+    while count < MAX_CONTACTS {
+        let Some(end) = data[at..].iter().position(|&b| b == b'}').map(|n| at + n) else { break };
+        let object = &data[at..=end];
+        let (Some(name), Some(phone)) = (field(object, b"name"), field(object, b"phone")) else { break };
+        if name.is_empty() || phone.is_empty() { break; }
+        let mut c = blank_contact();
+        let n = name.len().min(c.name.len());
+        let p = phone.len().min(c.phone.len());
+        c.name[..n].copy_from_slice(&name[..n]);
+        c.phone[..p].copy_from_slice(&phone[..p]);
+        c.name_len = n as u8;
+        c.phone_len = p as u8;
+        c.star = object.windows(11).any(|w| w == b"\"star\":true");
+        out[count] = c;
+        count += 1;
+        at = end + 1;
+        let Some(next) = data[at..].windows(needle.len()).position(|w| w == needle) else { break };
+        at += next;
+    }
+    count
+}
+
+fn load_contacts() -> ([Contact; MAX_CONTACTS], usize) {
+    let (mut contacts, builtin_n) = builtin_contacts();
+    if !Storage::available() { return (contacts, builtin_n); }
+    let Ok(bytes) = Storage::read_all(b"CONTACTS.JSN", CONTACTS_MAX_BYTES) else { return (contacts, builtin_n) };
+    if bytes.is_empty() { return (contacts, builtin_n); }
+    let n = parse_contacts(&bytes, &mut contacts);
+    if n == 0 { builtin_contacts() } else { (contacts, n) }
+}
+
+fn outsider_mms_is_hidden() -> bool {
+    matches!(Storage::read_all(b"MMS.JSN", 64), Err(StorageErr::NotFound))
+}
+
+fn push_bytes(out: &mut [u8], at: &mut usize, bytes: &[u8]) -> bool {
+    if *at + bytes.len() > out.len() { return false; }
+    out[*at..*at + bytes.len()].copy_from_slice(bytes);
+    *at += bytes.len();
+    true
+}
+
+fn save_contacts(contacts: &[Contact; MAX_CONTACTS], count: usize) -> Result<(), StorageErr> {
+    let mut out = [0u8; CONTACTS_MAX_BYTES];
+    let mut at = 0usize;
+    if !push_bytes(&mut out, &mut at, b"{\"schema\":1,\"records\":[") { return Err(StorageErr::TooLarge); }
+    for i in 0..count {
+        if i != 0 && !push_bytes(&mut out, &mut at, b",") { return Err(StorageErr::TooLarge); }
+        let c = contacts[i];
+        if !push_bytes(&mut out, &mut at, b"{\"name\":\"")
+            || !push_bytes(&mut out, &mut at, c.name())
+            || !push_bytes(&mut out, &mut at, b"\",\"phone\":\"")
+            || !push_bytes(&mut out, &mut at, c.phone())
+            || !push_bytes(&mut out, &mut at, if c.star { b"\",\"star\":true}" } else { b"\",\"star\":false}" })
+        { return Err(StorageErr::TooLarge); }
+    }
+    if !push_bytes(&mut out, &mut at, b"]}") { return Err(StorageErr::TooLarge); }
+    Storage::write_all(b"CONTACTS.JSN", &out[..at])
+}
+
 /// 联系人表运行态句柄（建树/交互/帧循环三面共用）。
 struct App {
     /// 主题 token 组（light 档——全页配色单源）。
@@ -250,17 +376,19 @@ struct App {
     /// 当前过滤档（false = All / true = Starred）。
     filter_starred: bool,
     /// 行卡表（当前过滤档可见集——remove/命中几何锚）。
-    row_cards: [NodeId; SEEDS.len()],
+    contacts: [Contact; MAX_CONTACTS],
+    contacts_n: usize,
+    row_cards: [NodeId; MAX_CONTACTS],
     /// 行卡 → 种子索引（星标态/详情数据源）。
-    row_contact: [usize; SEEDS.len()],
+    row_contact: [usize; MAX_CONTACTS],
     /// 行头像 Text 节点（按压换底锚）。
-    row_avatar: [NodeId; SEEDS.len()],
+    row_avatar: [NodeId; MAX_CONTACTS],
     /// 可见行数。
     rows_n: usize,
     /// 空态提示节点（Starred 档无收藏——None = 无在树；build_rows 先回收）。
     empty_hint: Option<NodeId>,
     /// 收藏态运行副本（Star 翻转面——v1 会话态，持久化挂终态）。
-    stars: [bool; SEEDS.len()],
+    stars: [bool; MAX_CONTACTS],
     /// 滚动内容总高（ScrollProps.content_height 真值）。
     content_h: u32,
     /// 当前滚动偏移（app 自管域——clamp [0, content_h − vp_h]）。
@@ -307,7 +435,7 @@ fn row_at(ui: &mut UiMain, a: &App, x: u32, y: u32) -> Option<usize> {
 /// TextBuf 按种子首字母重建（引擎无 props 读面——确定性数据可重建）。
 fn tint_row(ui: &mut UiMain, a: &App, row: usize, on: bool) {
     let contact = a.row_contact[row];
-    let initial = [SEEDS[contact].name[0]];
+    let initial = [a.contacts[contact].name()[0]];
     let text = match TextBuf::new(&initial) {
         Ok(tb) => tb,
         Err(e) => {
@@ -356,7 +484,8 @@ fn build_rows(ui: &mut UiMain, a: &mut App, reset_scroll: bool) -> Result<(), Ui
 
     let t = a.t;
     let mut n = 0usize;
-    for (idx, s) in SEEDS.iter().enumerate() {
+    for idx in 0..a.contacts_n {
+        let s = a.contacts[idx];
         if a.filter_starred && !a.stars[idx] {
             continue;
         }
@@ -378,7 +507,7 @@ fn build_rows(ui: &mut UiMain, a: &mut App, reset_scroll: bool) -> Result<(), Ui
         )?;
         // 首字母头像位（brand 衬底 + 首字母——「圆标」的 v1 方形降解，
         // 见报告差异清单）。
-        let initial = [s.name[0]];
+        let initial = [s.name()[0]];
         let avatar = ui.add(
             line,
             text_spec(ON_ACCENT, Some(t.brand), FontSize::S32x48, &initial)?,
@@ -391,8 +520,8 @@ fn build_rows(ui: &mut UiMain, a: &mut App, reset_scroll: bool) -> Result<(), Ui
                 Props::Col(ColProps { gap: 4, w: None, h: None, cross: CrossAlign::Start }),
             ),
         )?;
-        ui.add(labels, text_spec(t.font_primary, None, FontSize::S24x48, s.name)?)?;
-        ui.add(labels, text_spec(t.font_secondary, None, FontSize::S16x32, s.phone)?)?;
+        ui.add(labels, text_spec(t.font_primary, None, FontSize::S24x48, s.name())?)?;
+        ui.add(labels, text_spec(t.font_secondary, None, FontSize::S16x32, s.phone())?)?;
         // 推位（估值定宽——星标右对齐；溢出折 0 无害）。
         let flex = a
             .vp_w
@@ -421,7 +550,7 @@ fn build_rows(ui: &mut UiMain, a: &mut App, reset_scroll: bool) -> Result<(), Ui
             ),
         )?;
 
-        ui.set_a11y(card.node, ROLE_LIST_ITEM, s.name)?;
+        ui.set_a11y(card.node, ROLE_LIST_ITEM, s.name())?;
         a.row_cards[n] = card.node;
         a.row_contact[n] = idx;
         a.row_avatar[n] = avatar;
@@ -463,7 +592,7 @@ fn build_rows(ui: &mut UiMain, a: &mut App, reset_scroll: bool) -> Result<(), Ui
 /// 按钮行 + 底部瞬态行。Err = 容量/文本域违例 → fail 收口。
 fn build_detail(ui: &mut UiMain, a: &mut App, contact: usize) -> Result<(), UiError> {
     let t = a.t;
-    let s = &SEEDS[contact];
+    let s = a.contacts[contact];
 
     let page = pattern::stack(ui, a.nav_root)?;
     // 不透明页底（NavHost 滑入期页下内容不可透——pattern app_bar「面层
@@ -483,14 +612,14 @@ fn build_detail(ui: &mut UiMain, a: &mut App, contact: usize) -> Result<(), UiEr
     )?;
 
     // 顶栏（返回键 = app 内手势位——系统 back 链挂 3b；标题 = 姓名）。
-    let bar = pattern::app_bar(ui, body, &t, s.name, true)?;
+    let bar = pattern::app_bar(ui, body, &t, s.name(), true)?;
 
     // 名片区（居中容器）：首字母头像 + 姓名 + 号码 + 按钮行。纵向账按密度算：三行
     // 文字各 48 像素高（S32x48 / S24x48 字格高，两档同值），按钮行高 = 引擎的
     // `geom().button_h`（紧凑 48、大档 144），缝 [`detail_gap`]（紧凑 24、大档 36）。
     // 大档：48×3 + 144 + 36×3 = 396；紧凑：48×3 + 48 + 24×3 = 264（= 改前写死的值）。
     // 上下两个推位把名片区放在应用栏与瞬态行之间的正中（余量折半，奇数像素归下推位）。
-    let initial = [s.name[0]];
+    let initial = [s.name()[0]];
     let g = ui.geom();
     let gap = detail_gap(a.big);
     let line_h = FontSize::S32x48.cell_h() as u32; // = S24x48 字格高 = 48
@@ -515,8 +644,8 @@ fn build_detail(ui: &mut UiMain, a: &mut App, contact: usize) -> Result<(), UiEr
         ),
     )?;
     let avatar = ui.add(center, text_spec(ON_ACCENT, Some(t.brand), FontSize::S32x48, &initial)?)?;
-    let name = ui.add(center, text_spec(t.font_primary, None, FontSize::S32x48, s.name)?)?;
-    let phone = ui.add(center, text_spec(t.font_secondary, None, FontSize::S24x48, s.phone)?)?;
+    let name = ui.add(center, text_spec(t.font_primary, None, FontSize::S32x48, s.name())?)?;
+    let phone = ui.add(center, text_spec(t.font_secondary, None, FontSize::S24x48, s.phone())?)?;
     // 按钮行：两枚 Button kind 并排居中（Col cross=Center），缝 48（两档同值——大档
     // 是 16vp，任务下限 48）。行高随组件：紧凑 48、大档 144。行宽随标签实宽：大档
     // Call 192 + 48 + Unstar 226 = 466（Star 态 432）≤ 视口宽 1080；紧凑 64 + 48 + 76 = 188。
@@ -573,9 +702,9 @@ fn build_detail(ui: &mut UiMain, a: &mut App, contact: usize) -> Result<(), UiEr
     )?;
 
     // a11y（表帽 32 内——行 10 + 铬 4 + 详情 5 ≈ 19）。
-    ui.set_a11y(avatar, ROLE_TEXT, s.name)?;
-    ui.set_a11y(name, ROLE_TEXT, s.name)?;
-    ui.set_a11y(phone, ROLE_TEXT, s.phone)?;
+    ui.set_a11y(avatar, ROLE_TEXT, s.name())?;
+    ui.set_a11y(name, ROLE_TEXT, s.name())?;
+    ui.set_a11y(phone, ROLE_TEXT, s.phone())?;
     ui.set_a11y(call, ROLE_BUTTON, b"call")?;
     ui.set_a11y(star, ROLE_BUTTON, b"star")?;
 
@@ -650,6 +779,9 @@ fn build_all(ui: &mut UiMain, big: bool) -> Result<App, UiError> {
     // 构造；root() 幂等取真节点充占位，rows_n=0 保证占位值永不被读，
     // build_rows 即全量覆写）。
     let ph = ui.root();
+    let (contacts, contacts_n) = load_contacts();
+    let mut stars = [false; MAX_CONTACTS];
+    for i in 0..contacts_n { stars[i] = contacts[i].star; }
     let mut a = App {
         t,
         vp_w,
@@ -662,12 +794,14 @@ fn build_all(ui: &mut UiMain, big: bool) -> Result<App, UiError> {
         content_col,
         seg,
         filter_starred: false,
-        row_cards: [ph; SEEDS.len()],
-        row_contact: [0; SEEDS.len()],
-        row_avatar: [ph; SEEDS.len()],
+        contacts,
+        contacts_n,
+        row_cards: [ph; MAX_CONTACTS],
+        row_contact: [0; MAX_CONTACTS],
+        row_avatar: [ph; MAX_CONTACTS],
         rows_n: 0,
         empty_hint: None,
-        stars: SEEDS.map(|s| s.star),
+        stars,
         content_h: 0,
         offset: 0,
         detail_page: None,
@@ -762,6 +896,8 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         Ok(a) => a,
         Err(e) => fail(&format!("build err={e:?}")),
     };
+    eprintln!("contacts: records n={} [appdata]", a.contacts_n);
+    eprintln!("contacts: outsider MMS {} [appdata]", if outsider_mms_is_hidden() { "not found" } else { "visible" });
 
     // —— 帧循环（常驻义务——永不返回）。
     run(&mut gui, ui, &mut a)
@@ -1008,7 +1144,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
             match ev.event {
                 EV_CALL => {
                     if let (Some(text_node), Some(c)) = (a.detail_calling, a.detail_contact) {
-                        let len = calling_bytes(SEEDS[c].name, &mut calling_buf);
+                        let len = calling_bytes(a.contacts[c].name(), &mut calling_buf);
                         if let Err(e) = ui.set_text(text_node, &calling_buf[..len]) {
                             eprintln!("contacts: calling set err={e:?}");
                         }
@@ -1019,6 +1155,10 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
                 EV_STAR => {
                     if let Some(c) = a.detail_contact {
                         a.stars[c] = !a.stars[c];
+                        a.contacts[c].star = a.stars[c];
+                        if let Err(e) = save_contacts(&a.contacts, a.contacts_n) {
+                            eprintln!("contacts: private write {e:?}");
+                        }
                         if let Some(btn) = a.detail_star_btn {
                             let label: &[u8] = if a.stars[c] { b"Unstar" } else { b"Star" };
                             let text = match TextBuf::new(label) {
@@ -1118,7 +1258,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
 
             presented += 1;
             if presented == 1 {
-                println!("contacts: first frame");
+                println!("contacts: first frame [appdata]");
             }
         }
 

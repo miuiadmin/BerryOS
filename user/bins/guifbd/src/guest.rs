@@ -1537,6 +1537,7 @@ impl<'a> Srv<'a> {
         if next.receipt.gen <= self.tier.receipt.gen {
             return;
         }
+        let Some((_, next)) = next.for_gfx() else { return };
         let now = now_ns();
         let Some(update) = self.arb.apply_tier_projection(
             next.receipt.gen,
@@ -3956,14 +3957,15 @@ fn vio_negotiate(regs: *mut u32) -> bool {
     let f0 = vio_rd(regs, vio::mmio::DEV_FEAT);
     vio_wr(regs, vio::mmio::DEV_FEAT_SEL, 1);
     let f1 = vio_rd(regs, vio::mmio::DEV_FEAT);
-    if f1 & vio::FEAT_VERSION_1 == 0 || f0 & vio::FEAT_INDIRECT_DESC == 0 {
+    let Some([low, high]) = vio::gpu::scanout_features(f0, f1)
+        .filter(|[low, _]| *low & vio::FEAT_INDIRECT_DESC != 0) else {
         eprintln!("guifbd: vgpu 特性缺席 f0={:#x} f1={:#x}", f0, f1);
         return false;
-    }
+    };
     vio_wr(regs, vio::mmio::DRV_FEAT_SEL, 0);
-    vio_wr(regs, vio::mmio::DRV_FEAT, vio::FEAT_INDIRECT_DESC);
+    vio_wr(regs, vio::mmio::DRV_FEAT, low);
     vio_wr(regs, vio::mmio::DRV_FEAT_SEL, 1);
-    vio_wr(regs, vio::mmio::DRV_FEAT, vio::FEAT_VERSION_1);
+    vio_wr(regs, vio::mmio::DRV_FEAT, high);
     let want = vio::ST_ACKNOWLEDGE | vio::ST_DRIVER | vio::ST_FEATURES_OK;
     vio_wr(regs, vio::mmio::STATUS, want);
     if vio_rd(regs, vio::mmio::STATUS) != want {
@@ -4717,10 +4719,10 @@ pub(crate) fn main() {
         tier.freeze_bg_strict as u8,
         tier.sched_deep_idle as u8
     );
-    if !tier.gui_enabled() {
+    let Some((gfx, tier)) = tier.for_gfx() else {
         eprintln!("guifbd: no-screen tier; park");
         berry_libc::park();
-    }
+    };
     // 几何 info VMO（boot 72B 九域 u64 LE：fb_pa/w/h/stride/fmt/gui/
     // refresh_hz + 软面板 cfg 两域——第 8/9 域 = 刀2 尾插；refresh 刀2
     // 尾插域经薄壳交接面透传，ours 48B 六域旧注由本注取代）。
@@ -4941,6 +4943,12 @@ pub(crate) fn main() {
         }),
         Backend::Ramfb => None,
     };
+    // The handoff only granted an MMIO window. Report the transport after
+    // takeover, not the requested backend (ramfb can still win here).
+    println!("eco: gfx backend={} consumer=guifbd gen={} gpu_kind={} G={} E={} anim_ms={}",
+        if vgpu.is_some() { "virtio-gpu" } else { "ramfb" },
+        tier.receipt.gen, gfx.gpu_kind(), gfx.gpu_tier() as u8,
+        tier.effects.tier as u8, tier.effects.transition_duration_ms);
     if splash.is_some() || blog.is_some() {
         // 接管完成：投递 SYS_GUIFBD（号 21）——角色由 svcmgr 拉起时授予，返回
         // 非零（旧 svcmgr / 旧内核）就忽略，不计不画。

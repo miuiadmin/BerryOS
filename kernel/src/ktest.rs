@@ -10624,13 +10624,21 @@ fn test_pi() {
         // SAFETY: ht 来自 priv_table/bootstrap_table 的 leak 常驻表——ktest
         // 单核顺序访问，无别名。
         let ht = unsafe { &mut *(ht as *mut HandleTable) };
+        insert_end(ht, rights).1
+    }
+
+    fn insert_end(
+        ht: &mut HandleTable,
+        rights: crate::handle::Rights,
+    ) -> (crate::handle::Handle, usize) {
         let h = ht
             .insert(
                 KernelObj::Channel(ChannelEnd::try_unpaired(false).expect("PI：建端点")),
                 rights,
             )
             .expect("PI：端点进表");
-        ht.get_raw(h, ObjType::Channel, 0).expect("PI：取端点").0.as_ptr() as usize
+        let obj = ht.get_raw(h, ObjType::Channel, 0).expect("PI：取端点").0;
+        (h, obj.as_ptr() as usize)
     }
 
     /// 把已在别的表里的端点以别名再放进 `ht` 指的表（`insert_ref`——同一
@@ -11179,25 +11187,35 @@ fn test_pi() {
     //     表指针**（按生产位号 `berry_piface::obj_bit` 找——位图假阳性，只许
     //     多比较、不许改结果）。
     {
-        let ta = priv_table();
-        let ts = priv_table();
-        let a1 = chan_end(ta, RIGHT_RECV);
-        let a2 = chan_end(ta, RIGHT_SEND);
-        // SAFETY: ta 是 priv_table 的 leak 常驻表——ktest 单核顺序访问。
-        let hta = unsafe { &mut *(ta as *mut HandleTable) };
-        let hev = hta
+        // J17 没有睡眠者持表：用局部表，验完即释放端点及其整页消息队列。
+        // obj_bit 仅 64 个位号，65 个活端点必有一对同位；移一端进 ta，
+        // 另一端留在 ts，不赌某个固定地址能否撞中，也不跳过逐键断言。
+        let mut ta = HandleTable::new();
+        let mut ts = HandleTable::new();
+        let mut scratch = Vec::with_capacity(u64::BITS as usize);
+        let mut witness = None;
+        for _ in 0..=u64::BITS {
+            let (h, obj) = insert_end(&mut ts, RIGHT_RECV);
+            if witness.is_none() {
+                let bit = berry_piface::obj_bit(obj);
+                if let Some(&other) = scratch.iter().find(|&&o| berry_piface::obj_bit(o) == bit) {
+                    let (token, rights) = ts.take(h).expect("PI：J17 取碰撞端");
+                    ta.insert_ref(token, rights).expect("PI：J17 迁移碰撞端");
+                    witness = Some((obj, other));
+                    continue;
+                }
+            }
+            scratch.push(obj);
+        }
+        let (a1, col) = witness.expect("PI：J17 65 个端点必有两个落在同一预筛位");
+        let (_, a2) = insert_end(&mut ta, RIGHT_SEND);
+        let hev = ta
             .insert(
                 KernelObj::Event(crate::event::Event::new()),
                 crate::handle::RIGHT_SIGNAL,
             )
             .expect("PI：J17 Event 进表");
-        let ev = hta.get_raw(hev, ObjType::Event, 0).expect("PI：J17 取 Event").0.as_ptr() as usize;
-        let scratch: Vec<usize> = (0..256).map(|_| chan_end(ts, RIGHT_RECV)).collect();
-        let col = scratch
-            .iter()
-            .copied()
-            .find(|o| berry_piface::obj_bit(*o) == berry_piface::obj_bit(a1))
-            .expect("PI：J17 须找到位号撞车样本（256 个样本里必有）");
+        let ev = ta.get_raw(hev, ObjType::Event, 0).expect("PI：J17 取 Event").0.as_ptr() as usize;
         let mut keys: Vec<(usize, crate::handle::Rights)> = Vec::from([
             (a1, RIGHT_RECV),
             (a1, RIGHT_SEND),
@@ -11214,21 +11232,21 @@ fn test_pi() {
         }
         keys.push((scratch[7], RIGHT_RECV)); // 在 ts 不在 ta
         assert_eq!(keys.len(), 60, "PI：J17 键集规模");
-        for tbl in [ta, ts, ktbl] {
-            // SAFETY: 三张表都是 leak 常驻表——ktest 单核顺序访问。
-            let ht = unsafe { &*(tbl as *const HandleTable) };
+        for ht in [&ta, &ts, &*bootstrap_table()] {
             let hits = ht.holder_hits(&keys);
             for (i, (o, n)) in keys.iter().enumerate() {
                 let p = core::ptr::NonNull::new(*o as *mut ObjRef).expect("PI：J17 键对象指针");
                 assert_eq!(
                     hits >> i & 1 != 0,
                     ht.holder_has(p, *n),
-                    "PI：J17 第 {} 键（表 {:x}）",
-                    i,
-                    tbl
+                    "PI：J17 第 {} 键（表 {:p}）",
+                    i, ht
                 );
             }
         }
+        ta.drain();
+        ts.drain();
+        assert_eq!(ta.used_count() + ts.used_count(), 0, "PI：J17 留下端点");
     }
 
     // J18. 建相趟溢出回退钉板（任一超限整趟回退原路径 propagate_full——
@@ -13921,19 +13939,19 @@ fn test_dtb(efi_boot: bool) {
         //（整树拒——不读 initrd）；④ 无 DTB（x0=0）。
         {
             use crate::dtb::direct_boot_spans;
+            // EFI 页分配可能恰把 DTB 放在 dtc 样件的固定 initrd 区间内。
+            // 这时只应拒绝 initrd；下面另用不相交的样件无条件验证合法臂。
+            let total = berry_dtbface::DTC_SAMPLE_DTB.len();
             let spans = direct_boot_spans(pa, RAM_TOP, RAM_BASE + 0x1000);
-            assert!(spans.dtb.is_some(), "DTB：合法直入路须给出本体区间");
-            assert_eq!(
-                spans.initrd,
-                Some(berry_dtbface::DTC_SAMPLE_INITRD),
-                "DTB：合法直入路须给出 initrd 区间"
-            );
+            assert_eq!(spans.dtb, Some((pa, total)), "DTB：样件本体区间");
+            let (start, end) = berry_dtbface::DTC_SAMPLE_INITRD;
+            let separate = (pa + total) as u64 <= start || pa as u64 >= end;
+            assert_eq!(spans.initrd, separate.then_some((start, end)), "DTB：样件重叠判定");
             // ② initrd 越实际窗顶。样件自带的 initrd 区间是固定地址（0x4280_0000..0x42C0_0000）；
             // 本页的物理地址由帧分配器给、前面各测用掉多少页都会推高它——页落在样件 initrd
             // 末址以上时，把窗顶设在样件 initrd 末址下连 DTB 本体一起推出窗（2026-12-10 单核靴
             // 实抓：ktest 在此必红）。改成页地址相对形：把样件里的 initrd 区间改写到 DTB
             // 本体之上的下一页、长一页，窗顶取 DTB 本体末址——initrd 越窗顶、DTB 本体恰在窗内。
-            let total = berry_dtbface::DTC_SAMPLE_DTB.len();
             let mut moved = berry_dtbface::DTC_SAMPLE_DTB.to_vec();
             // initrd-start / initrd-end 是两条独立属性，值长 4 或 8 字节大端（prop_u64 两种都收）。
             // 按两种宽度各找一遍，合计恰一处才改。
@@ -13974,6 +13992,10 @@ fn test_dtb(efi_boot: bool) {
             let slice = crate::dtb::boot_slice(pa).expect("DTB：改写后仍须取到切片");
             assert_eq!(find_initrd(slice), Some((moved_start, moved_end)),
                        "DTB：改写后的 initrd 区间须读出");
+            let spans = direct_boot_spans(pa, RAM_TOP, RAM_BASE + 0x1000);
+            assert_eq!(spans.dtb, Some((pa, total)), "DTB：合法直入路须给出本体区间");
+            assert_eq!(spans.initrd, Some((moved_start, moved_end)),
+                       "DTB：合法直入路须给出 initrd 区间");
             let spans = direct_boot_spans(pa, pa + total, RAM_BASE + 0x1000);
             assert!(spans.dtb.is_some(), "DTB：initrd 越窗不得连坐 DTB 本体");
             assert_eq!(spans.initrd, None, "DTB：initrd 越实际窗顶须拒");

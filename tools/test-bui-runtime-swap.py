@@ -18,7 +18,9 @@ def check(frame=None, layout=None, main=None):
     assert 'read_key(&BUI_HOT2_KEY)' in layout
     assert 'parse_bui_clock_override' in layout
     # 守卫同构自锁：on_key 体内零 layout_io:: 记号（帧环零 fs）。
-    key = frame[frame.index('fn on_key('):frame.index('\n    fn ', frame.index('fn on_key(') + 10)]
+    # 方向 10.7：on_key 只做键路分发，桌面键处理（含 BUI 热更扫描）搬入 desktop_key。
+    handler = 'fn desktop_key(' if 'fn desktop_key(' in frame else 'fn on_key('
+    key = frame[frame.index(handler):frame.index('\n    fn ', frame.index(handler) + 10)]
     assert 'layout_io::' not in key, 'fs entry leaked into the frame loop'
     # A read alone does not prove success. Check the comparison and the
     # origin of the printed value in the successful readback arm of on_key.

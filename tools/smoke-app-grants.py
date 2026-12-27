@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """After just build: exercise svcmgr's filesystem admission on ARM64, not a mock.
 
-Repack MMS with an extra capability request, then replace a privileged
+Repack MMS requesting rootfs instead of its private tree, then replace a privileged
 executable without changing the ID, entry or manifest. No original is edited.
 """
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -45,6 +47,11 @@ def prepare(tmp):
     stage = USER / 'userbins/app-stage'
     source = (ROOT / 'tools/rootfs-manifest.toml').read_text(encoding='utf-8')
     before = catalog(base)
+    private = 'fs = ["$appdata"]\n'
+    for app in ('MMS', 'CONTACTS'):
+        text = (stage / app / 'manifest.toml').read_text(encoding='utf-8')
+        require(text.count('[capabilities]\nconsole = false\n' + private) == 1
+                and text.count('fs =') == 1, f'unexpected {app} capabilities')
     yield base, None
     for app, reason in [('MMS', b'fs'), ('TERMINAL', b'content')]:
         src = tmp / app
@@ -52,9 +59,7 @@ def prepare(tmp):
         manifest = src / 'manifest.toml'
         if app == 'MMS':
             text = manifest.read_text(encoding='utf-8')
-            anchor = '[capabilities]\nconsole = false\n'
-            require(text.count(anchor) == 1 and 'fs =' not in text, 'unexpected MMS capabilities')
-            manifest.write_text(text.replace(anchor, anchor + 'fs = ["rootfs"]\n'), encoding='utf-8')
+            manifest.write_text(text.replace(private, 'fs = ["rootfs"]\n'), encoding='utf-8')
         else:
             # Keep a valid architecture and entry name. mkapp rebuilds the inner
             # checksums, so a self-consistent but different executable is tested.
@@ -76,9 +81,12 @@ def prepare(tmp):
         yield rejected, (app.encode(), reason)
 
 
-def verify(log, denied):
-    require(log.count(b'BerryOS boot ') == 1 and log.count(b'ROOTFS ok src=fwcfg') == 1,
-            'missing or repeated direct boot')
+def verify(log, denied, *, efi=False):
+    source = b'handoff' if efi else b'fwcfg'
+    require(log.count(b'BerryOS boot ') == 1 and log.count(b'ROOTFS ok src=' + source) == 1,
+            'missing or repeated boot')
+    if efi:
+        require(log.count(b'BERRYBOOT ok') == 1, 'missing or repeated EFI boot')
     require(b'panic' not in log and b'X86 FAIL' not in log, 'unexpected fault')
     expect = APPS - {denied[0]} if denied else APPS
     # Early UART trace characters may precede a line; check full receipt suffixes.
@@ -132,14 +140,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory for serial receipts')
     parser.add_argument('--timeout', type=int, default=900, help='seconds per cold boot')
+    parser.add_argument('--efi', action='store_true', help='boot the three archives via EFI/pflash')
     args = parser.parse_args()
     kernel = command('bash', 'tools/paths.sh', 'kernel')
+    if args.efi:
+        tier = runpy.run_path(str(ROOT / 'tools/smoke-tier-consume.py'))
+        args.kernel = Path(kernel)
+        args.qemu = os.environ.get('QEMU', 'qemu-system-aarch64')
+        args.code = Path(os.environ.get('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
     args.output.mkdir(parents=True, exist_ok=False)
     # Keep both paths reproducible and avoid changing tracked files or build IDs.
     with tempfile.TemporaryDirectory(prefix='admission-', dir=USER / 'userbins') as tmp:
         for image, name in zip(prepare(Path(tmp)), ('base', 'denied', 'replaced'), strict=True):
             rootfs, denied = image
-            boot(kernel, rootfs, args.output / f'{name}.log', args.timeout, denied)
+            log = args.output / f'{name}.log'
+            if args.efi:
+                tier['boot'](args, rootfs, log, desktop=False, markers=('APPUI ok n=8' if denied else 'APPUI ok n=9',))
+                verify(log.read_bytes().replace(b'\r', b''), denied, efi=True)
+                print(f'PASS {log.name}: EFI denied={denied}, rootfs SHA256={hashlib.sha256(rootfs.read_bytes()).hexdigest()}')
+            else:
+                boot(kernel, rootfs, log, args.timeout, denied)
 
 
 if __name__ == '__main__':

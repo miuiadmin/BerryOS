@@ -2223,6 +2223,41 @@ pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: 
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
 }
 
+// x86 12.9a private runtime primitive entry point. Unlike the legacy stdio
+// stubs this takes exactly one pointer (rdi) to a validated request block;
+// keeping the transport in its own section lets check-x86 audit it as one
+// add-only tag without changing any public syscall number.
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+core::arch::global_asm!(
+    ".pushsection .text.berry_x86_ipc,\"ax\",@progbits",
+    ".globl __berry_x86_ipc",
+    ".hidden __berry_x86_ipc",
+    ".type __berry_x86_ipc,@function",
+    "__berry_x86_ipc:",
+    "    movl ${word}, %eax",
+    "    syscall",
+    "    ret",
+    ".size __berry_x86_ipc, .-__berry_x86_ipc",
+    ".popsection",
+    word = const x86_wire::IPC,
+    options(att_syntax),
+);
+
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+pub use x86_wire::{X86IpcRequest, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV, IPC_CHANNEL_SEND, IPC_VMO_CREATE, IPC_VMO_MAP, IPC_VMO_READ, IPC_VMO_WRITE, IPC_WAIT_ONE};
+
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+/// Submit one x86 runtime primitive request and return the kernel status.
+#[inline]
+pub fn x86_ipc(req: &mut X86IpcRequest) -> Status {
+    extern "C" {
+        fn __berry_x86_ipc(req: *mut X86IpcRequest) -> Status;
+    }
+    // SAFETY: the caller owns the request and the kernel validates its complete
+    // range before touching any operation-specific pointer.
+    unsafe { __berry_x86_ipc(req) }
+}
+
 // Private to the pinned x86 exec variant, separate from the public C ABI.
 #[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
 pub use x86_wire::X86FbInfo;

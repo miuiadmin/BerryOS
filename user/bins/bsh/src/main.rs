@@ -157,6 +157,8 @@ use berry_sys::{
     BERRY_ERR_BAD_STATE, BERRY_ERR_BUSY, CLOCK_MONOTONIC, RIGHT_READ, RIGHT_RECV, RIGHT_SEND,
     RIGHT_TRANSFER, SIGNAL_READABLE, SIGNAL_TERMINATED, SIGNAL_WRITABLE,
 };
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+use berry_sys::{x86_ipc, X86IpcRequest, IPC_CHANNEL_CREATE, IPC_CHANNEL_RECV, IPC_CHANNEL_SEND, IPC_VMO_CREATE, IPC_VMO_MAP, IPC_VMO_READ, IPC_VMO_WRITE, IPC_WAIT_ONE};
 // A2-3：netd 会话化协议（EVS echo server 自验的 RPC 编解码面）。
 use berry_netdproto as ndp;
 // GUI-4 段②：GUI 输入协议面（INPUT_POLL 请求 / 事件批应答编解码）——
@@ -4708,6 +4710,49 @@ const _: () = {
 /// ＋bash 别名 source 双名同臂；Tab/type/exec_bg 内建拒经 contains 自动
 /// 收编；分发点在 [`exec_one_items`] 的拦截臂 [`exec_one_tail`]〔需 &mut
 /// vars/status〕，不在 [`render_cmd_items`] 的 match 臂）。
+
+#[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+fn x86_ipc_selftest(which: &str) -> (Vec<u8>, i32) {
+    // The request block itself lives in the ordinary bsh stack and is checked
+    // by the kernel before every field is consumed.  Keep this test deliberately
+    // small: it proves VMO create/map/read/write and a loopback channel without
+    // pretending to be the later svcmgr process supervisor.
+    let mut req = X86IpcRequest { op: IPC_VMO_CREATE, n: 64, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != 0 { return (b"VMO FAIL create\n".to_vec(), 1); }
+    let vmo = req.out;
+    let mut src = [0u8; 64];
+    for (i, b) in src.iter_mut().enumerate() { *b = (i as u8).wrapping_mul(3).wrapping_add(1); }
+    req = X86IpcRequest { op: IPC_VMO_WRITE, n: vmo, buf: src.as_ptr() as u64, aux: 0, out: src.len() as u64, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != 0 { return (b"VMO FAIL write\n".to_vec(), 1); }
+    let mut dst = [0u8; 64];
+    req = X86IpcRequest { op: IPC_VMO_READ, n: vmo, buf: dst.as_mut_ptr() as u64, aux: 0, out: dst.len() as u64, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != 0 || dst != src { return (b"VMO FAIL read\n".to_vec(), 1); }
+    // Two page-aligned holes between the linked image and fixed stack/TLS
+    // pages keep the two profile commands independent across one boot.
+    let map_va = if which == "vmotest" { 0x700000usize } else { 0x710000usize };
+    req = X86IpcRequest { op: IPC_VMO_MAP, n: vmo, buf: map_va as u64, aux: 3, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != 0 { return (b"VMO FAIL map\n".to_vec(), 1); }
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), map_va as *mut u8, src.len()); }
+    let mut mapped = [0u8; 64];
+    unsafe { core::ptr::copy_nonoverlapping(map_va as *const u8, mapped.as_mut_ptr(), mapped.len()); }
+    if mapped != src { return (b"VMO FAIL mapped\n".to_vec(), 1); }
+    if which == "vmotest" {
+        return (b"VMO ok create/map/read/write\n".to_vec(), 0);
+    }
+    let mut ch = X86IpcRequest { op: IPC_CHANNEL_CREATE, ..X86IpcRequest::default() };
+    if x86_ipc(&mut ch) != 0 { return (b"IPC FAIL create\n".to_vec(), 1); }
+    let channel = ch.out;
+    let payload = *b"berry-ipc";
+    req = X86IpcRequest { op: IPC_CHANNEL_SEND, n: channel, buf: payload.as_ptr() as u64, aux: payload.len() as u64, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != 0 { return (b"IPC FAIL send\n".to_vec(), 1); }
+    let mut got = [0u8; 16];
+    req = X86IpcRequest { op: IPC_CHANNEL_RECV, n: channel, buf: got.as_mut_ptr() as u64, aux: got.len() as u64, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != payload.len() as i32 || &got[..payload.len()] != payload { return (b"IPC FAIL recv\n".to_vec(), 1); }
+    req = X86IpcRequest { op: IPC_WAIT_ONE, n: channel, ..X86IpcRequest::default() };
+    if x86_ipc(&mut req) != -11 { return (b"IPC FAIL wait\n".to_vec(), 1); }
+    (b"VMO ok create/map/read/write\nIPC ok create/send/recv/wait\n".to_vec(), 0)
+}
+
 const BUILTINS: &[&str] = &[
     #[cfg(target_arch = "aarch64")]
     "sysinfo",
@@ -4715,6 +4760,10 @@ const BUILTINS: &[&str] = &[
     "fbinfo",
     #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
     "fbtest",
+    #[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+    "vmotest",
+    #[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+    "ipctest",
     "help", "exit", "env", "export", "echo", "run", "cat", "ls", "mkdir", "rm", "cd", "pwd",
     "inputpoll", "clear", "uname", "uptime", "sleep", "type", "history", "dmesg", "unset", "jobs",
     "kill", "free", "ps", "boot-events", "source", ".", "test", "[",
@@ -4735,7 +4784,7 @@ const HELP_LINES: [&str; 7] = [
     #[cfg(target_arch = "aarch64")]
     "…续：| clear | uname | sysinfo | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
-    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）| fbinfo | fbtest",
+    "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）| fbinfo | fbtest | vmotest | ipctest",
     #[cfg(not(any(target_arch = "aarch64", all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))))]
     "…续：| clear | uname | uptime | sleep <s>（0..=60 整秒）| type <name> | history | dmesg | boot-events | unset <name> | free（RAM 面板）| ps（进程账）",
     "……续：| 裸名 = bin/<name> 派发 | jobs | kill %n | cmd &（后台）| A | B（rootfs 管道，段可带参，仅外部命令，内建写 run <名>）| 2> &> < 不支持（usage 2）",
@@ -5110,6 +5159,13 @@ fn render_cmd_items(
         // x86 时钟档：`date` 读内核 CMOS RTC（UTC），GNU 缺省形 / ISO / +FORMAT。
         #[cfg(all(feature = "x86-guest-clock", target_arch = "x86_64", target_env = "musl"))]
         "date" => date_output(rest, out),
+        #[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+        name @ ("vmotest" | "ipctest") if !has => x86_ipc_selftest(name),
+        #[cfg(all(feature = "x86-guest-ipc", target_arch = "x86_64", target_env = "musl"))]
+        name @ ("vmotest" | "ipctest") => {
+            writeln!(out, "usage: {name}").unwrap();
+            (Vec::new(), 2)
+        }
         #[cfg(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl"))]
         name @ ("fbinfo" | "fbtest") => fb_output(name, has, out),
         // x86 数据盘（virtio-blk）：blkinfo / blkrd <lba> / blkwr <lba> <text>。

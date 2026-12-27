@@ -150,6 +150,34 @@ pub enum GpuTier {
     G4FlagshipGpu = 4,
 }
 
+/// Active pixel provider, not the host GPU or the scanout transport. A tier
+/// by itself is never permission to create a context (even G2 can be 2D-only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GfxBackend {
+    /// CPU rasterization with a ramfb or virtio-gpu 2D scanout.
+    Raster2d,
+}
+
+impl GfxBackend {
+    pub const fn gpu_tier(self) -> GpuTier {
+        match self {
+            Self::Raster2d => GpuTier::G1SwRaster,
+        }
+    }
+
+    pub const fn gpu_kind(self) -> &'static str {
+        match self {
+            Self::Raster2d => "2D",
+        }
+    }
+
+    pub const fn supports_3d(self) -> bool {
+        match self {
+            Self::Raster2d => false,
+        }
+    }
+}
+
 /// 轴 4：电源与电池物理供电分级（`P0`–`P3`，表达物理供电身份，无单调强弱序）。
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1951,7 +1979,10 @@ mod tests {
 
         // 规范 §9.1 注：旗舰电脑跑在 HVF + virtio-gpu 2D 诚实报 G1SwRaster -> StrongCpuWeakGpu + E2
         let mut hvf_2d = caps_flagship_pc();
-        hvf_2d.gpu_kind = GpuTier::G1SwRaster;
+        let backend = GfxBackend::Raster2d;
+        assert_eq!(backend.gpu_kind(), "2D");
+        assert!(!backend.supports_3d());
+        hvf_2d.gpu_kind = backend.gpu_tier();
         let p_hvf = classify(&hvf_2d);
         assert_eq!(p_hvf.gpu, GpuTier::G1SwRaster);
         assert_eq!(p_hvf.coupling, ComputeCoupling::StrongCpuWeakGpu);

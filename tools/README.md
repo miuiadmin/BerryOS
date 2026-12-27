@@ -79,6 +79,44 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8）
+
+```sh
+python3 -B tools/smoke-x86-desktop.py --self-test
+python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
+python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+```
+
+`smoke-x86-desktop.py` 读取 `products/x86-desktop` 产物，使用 OVMF/q35/TCG
+启动 GPT 盘，通过 QMP `screendump` 保存 PPM、串口提取 GUI/SEMTREE 行，并把
+`FRAME_SOURCE=gop` 与 `INPUT_SOURCE=ps2-window-console` 作为既有 x86 路径的
+事实戳。清单必须闭合登记 `guifbd`、`gui-inputd`、`gui-wmd`、`berry-launcher`；
+缺少 launcher、窗口、SEMTREE 或非空帧时回执为 `NOT_PROVEN`，不会将 host 自测
+或静态清单当作 GUI 运行期通过。QEMU、固件与像素证据均限仿真环境，VMware、
+VirtualBox、真机与运行期 VMO/帧通知完整链另行取证。
+
+### x86 运行期原语（方向 12.9a）
+
+```sh
+python3 -B tools/test-x86-static-gate.py --self-test
+python3 -B tools/writable_globals.py --check
+python3 -B tools/test-product-image-dispatch.py
+# 真实 x86 bsh 配方的桩审计（image-product 内也会调用）
+$AUDIT/check-x86 $BSH_ELF $BSH_MAP $LLVM_OBJDUMP --guest-ipc
+```
+
+x86 `berry-sys` 的 `x86-guest-ipc` 使用唯一私有 `TAG|0x65` 单指针请求块
+`X86IpcRequest`；op 1..8 分别是 VMO create/map/read/write、channel
+create/send/recv、wait-one。`bsh` 内建 `vmotest` 与 `ipctest` 覆盖用户可写
+VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop/profile.bsh`
+会在 OVMF/q35/TCG 启动时各执行一次。实靴串口应含恰两类证据行：
+`VMO ok create/map/read/write` 与 `IPC ok create/send/recv/wait`。
+
+本片的 `tools/smoke-x86-desktop.py` 回执即使有上述原语也仍可为
+`NOT_PROVEN`：svcmgr GUI 四件实际拉起、多子非阻塞 spawn/wait/reap、用户可写
+双缓冲/flip 通知、gui-inputd 事件注入、SEMTREE 与非空 QMP 截屏属于 12.9b/c，
+不能用静态 manifest、`GUI_SERVICES` inventory 或 host self-test 代替。
+
 ### SDK 组件版本单源一致性（方向 11）
 
 ```sh
