@@ -33,7 +33,8 @@ fn main() {
                 ("__berry_x86_env_load", "ENV_LOAD"),
                 ("__berry_x86_clock_date", "CLOCK_DATE"),
                 ("__berry_x86_blk_info", "BLK_INFO"),
-                ("__berry_x86_blk_rw", "BLK_RW")] {
+                ("__berry_x86_blk_rw", "BLK_RW"),
+                ("__berry_x86_ipc", "IPC")] {
             if key == "WAIT" && std::env::var_os("CARGO_FEATURE_BSH_INPUT").is_none() {
                 continue;
             }
@@ -70,11 +71,19 @@ fn main() {
             if key.starts_with("BLK_") && std::env::var_os("CARGO_FEATURE_BSH_BLK").is_none() {
                 continue;
             }
+            if key == "IPC" && std::env::var_os("CARGO_FEATURE_BSH_IPC").is_none() {
+                continue;
+            }
             if matches!(key, "SEND" | "RECV") && std::env::var_os("CARGO_FEATURE_BSH_STDIO").is_none() {
                 continue;
             }
             let mut matches = map.lines().filter(|l| l.split_whitespace().last() == Some(symbol));
-            let value = matches.next().unwrap().split_whitespace().next().unwrap();
+            let value = matches
+                .next()
+                .unwrap_or_else(|| panic!("missing x86 bsh symbol {symbol} ({key})"))
+                .split_whitespace()
+                .next()
+                .unwrap();
             assert!(matches.next().is_none());
             let addr = u64::from_str_radix(value, 16).unwrap();
             println!("cargo:rustc-env=BERRY_BSH_{key}={addr}");

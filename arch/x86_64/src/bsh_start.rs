@@ -86,6 +86,268 @@ pub(super) unsafe fn framebuffer(nr: u64, op: u64, rip: u64, out: usize) -> Opti
     Some(0)
 }
 
+// —— x86 12.9a runtime primitives -------------------------------------------------
+//
+// The EFI preview has no general VMAR/handle table.  The primitive layer keeps
+// that constraint explicit: a small boot-pinned object table, one page per VMO,
+// and one inline message per channel.  Handles are private, owner-tagged
+// capabilities and can only be used by the window which created them.  This is
+// enough for the GUI bootstrap/self-test while leaving the ARM64 ABI untouched.
+#[cfg(feature = "bsh-ipc")]
+const IPC_PAGE: usize = 4096;
+#[cfg(feature = "bsh-ipc")]
+const IPC_VMO_CAP: usize = 16;
+#[cfg(feature = "bsh-ipc")]
+const IPC_CHANNEL_CAP: usize = 8;
+#[cfg(feature = "bsh-ipc")]
+const IPC_VMO_BASE: u32 = 0x0001_1000;
+#[cfg(feature = "bsh-ipc")]
+const IPC_CHANNEL_BASE: u32 = 0x0001_2000;
+#[cfg(feature = "bsh-ipc")]
+const IPC_MSG_MAX: usize = 256;
+
+#[cfg(feature = "bsh-ipc")]
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct IpcVmoPage([u8; IPC_PAGE]);
+
+#[cfg(feature = "bsh-ipc")]
+#[derive(Clone, Copy)]
+struct IpcVmoSlot {
+    live: u8,
+    owner: u8, // 0 = parent, child index + 1 otherwise
+    size: u16,
+    mapped: usize,
+}
+
+#[cfg(feature = "bsh-ipc")]
+impl IpcVmoSlot {
+    const EMPTY: Self = Self { live: 0, owner: 0, size: 0, mapped: 0 };
+}
+
+#[cfg(feature = "bsh-ipc")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct IpcChannelSlot {
+    live: u8,
+    owner: u8,
+    pending: u8,
+    len: u16,
+    _pad: [u8; 3],
+    bytes: [u8; IPC_MSG_MAX],
+}
+
+#[cfg(feature = "bsh-ipc")]
+impl IpcChannelSlot {
+    const EMPTY: Self = Self {
+        live: 0, owner: 0, pending: 0, len: 0, _pad: [0; 3], bytes: [0; IPC_MSG_MAX],
+    };
+}
+
+#[cfg(feature = "bsh-ipc")]
+static mut IPC_VMO_BYTES: [IpcVmoPage; IPC_VMO_CAP] = [IpcVmoPage([0; IPC_PAGE]); IPC_VMO_CAP];
+#[cfg(feature = "bsh-ipc")]
+static mut IPC_VMOS: [IpcVmoSlot; IPC_VMO_CAP] = [IpcVmoSlot::EMPTY; IPC_VMO_CAP];
+#[cfg(feature = "bsh-ipc")]
+static mut IPC_CHANNELS: [IpcChannelSlot; IPC_CHANNEL_CAP] =
+    [IpcChannelSlot::EMPTY; IPC_CHANNEL_CAP];
+
+#[cfg(feature = "bsh-ipc")]
+fn ipc_owner(_rip: u64) -> Option<(u8, usize, usize, *mut u64)> {
+    let parent_exit = env!("BERRY_BSH_EXIT").parse::<usize>().ok()?.wrapping_add(7);
+    // `rip` is the return address of the IPC stub, not the process exit stub.
+    // EXIT_RIP is the kernel-owned current-window identity and remains stable
+    // while the parent/child is running.
+    let current = EXIT_RIP.load(Ordering::Relaxed);
+    if current == parent_exit {
+        return Some((0, BASE, END, core::ptr::addr_of_mut!(bsh_pt).cast::<u64>()));
+    }
+    for (index, spec) in specs().iter().enumerate() {
+        if current == spec.exit + 7 {
+            let table = core::ptr::addr_of_mut!(child_pt).cast::<u64>().wrapping_add(spec.pt_off);
+            return Some(((index + 1) as u8, spec.base, spec.end, table));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "bsh-ipc")]
+fn ipc_access(
+    ptr: usize,
+    len: usize,
+    write: bool,
+    base: usize,
+    end: usize,
+    leaf: impl Fn(usize) -> u64 + Copy,
+) -> bool {
+    if len == 0 { return false; }
+    let mut at = ptr;
+    let mut left = len;
+    while left != 0 {
+        let n = left.min(256); // bsh_channel's audited per-call cap
+        let ok = if write {
+            bsh_channel::writable(at, n, base, end, leaf)
+        } else {
+            bsh_channel::readable(at, n, base, end, leaf)
+        };
+        if !ok { return false; }
+        at = match at.checked_add(n) { Some(v) => v, None => return false };
+        left -= n;
+    }
+    true
+}
+
+#[cfg(feature = "bsh-ipc")]
+pub(super) unsafe fn ipc_req(
+    nr: u64,
+    ptr: usize,
+    rip: u64,
+) -> Option<i32> {
+    if nr != u64::from(x86_wire::IPC) {
+        return None;
+    }
+    let stub = env!("BERRY_BSH_IPC").parse::<u64>().ok()?;
+    if rip != stub + 7 {
+        return Some(-13);
+    }
+    let (owner, base, end, table) = ipc_owner(rip)?;
+    let leaf = |i: usize| table.add(i).read_volatile();
+    if !bsh_channel::writable(ptr, core::mem::size_of::<x86_wire::X86IpcRequest>(), base, end, leaf) {
+        return Some(-14);
+    }
+    let req = core::ptr::read_unaligned(ptr as *const x86_wire::X86IpcRequest);
+    let result = match req.op {
+        x if x == x86_wire::IPC_VMO_CREATE => {
+            if req.n == 0 || req.n > IPC_PAGE as u64 {
+                -22
+            } else {
+                let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
+                let Some(index) = slots.iter().position(|slot| slot.live == 0) else { return Some(-12) };
+                slots[index] = IpcVmoSlot { live: 1, owner, size: req.n as u16, mapped: 0 };
+                core::ptr::write_unaligned(
+                    core::ptr::addr_of_mut!((*((ptr) as *mut x86_wire::X86IpcRequest)).out),
+                    u64::from(IPC_VMO_BASE) + index as u64,
+                );
+                0
+            }
+        }
+        x if x == x86_wire::IPC_VMO_MAP => {
+            let handle = req.n as u32;
+            let index = handle.checked_sub(IPC_VMO_BASE).map(|v| v as usize);
+            let Some(index) = index.filter(|&i| i < IPC_VMO_CAP) else { return Some(-9) };
+            let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
+            let slot = &mut slots[index];
+            if slot.live == 0 || slot.owner != owner || req.buf as usize & (IPC_PAGE - 1) != 0 {
+                -13
+            } else if req.aux & !3 != 0 || req.aux & 1 == 0 {
+                -22
+            } else {
+                let va = req.buf as usize;
+                let Some(va_end) = va.checked_add(IPC_PAGE) else { return Some(-14) };
+                if va < base || va_end > end {
+                    -14
+                } else {
+                    let pte = table.add((va - base) / IPC_PAGE);
+                    if pte.read_volatile() != 0 {
+                        -16
+                    } else {
+                        let mut bits = (1u64 << 63) | 5; // NX | user | present
+                        if req.aux & 2 != 0 { bits |= 2; } // writable
+                        let page = core::ptr::addr_of_mut!(IPC_VMO_BYTES[index].0) as u64;
+                        pte.write_volatile(page | bits);
+                        slot.mapped = va;
+                        let cr3: u64;
+                        asm!("mov {}, cr3", out(reg) cr3, options(nostack));
+                        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+                        0
+                    }
+                }
+            }
+        }
+        x if x == x86_wire::IPC_VMO_READ || x == x86_wire::IPC_VMO_WRITE => {
+            let handle = req.n as u32;
+            let index = handle.checked_sub(IPC_VMO_BASE).map(|v| v as usize);
+            let Some(index) = index.filter(|&i| i < IPC_VMO_CAP) else { return Some(-9) };
+            let slots = &*core::ptr::addr_of!(IPC_VMOS);
+            let slot = slots[index];
+            let len = req.out as usize;
+            let off = req.aux as usize;
+            if slot.live == 0 || slot.owner != owner || len == 0
+                || off.checked_add(len).is_none_or(|top| top > slot.size as usize)
+            {
+                -22
+            } else if x == x86_wire::IPC_VMO_READ {
+                if !ipc_access(req.buf as usize, len, true, base, end, leaf) { -14 }
+                else {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::addr_of!(IPC_VMO_BYTES[index].0).cast::<u8>().add(off),
+                        req.buf as *mut u8,
+                        len,
+                    );
+                    0
+                }
+            } else if !ipc_access(req.buf as usize, len, false, base, end, leaf) { -14 }
+            else {
+                core::ptr::copy_nonoverlapping(
+                    req.buf as *const u8,
+                    core::ptr::addr_of_mut!(IPC_VMO_BYTES[index].0).cast::<u8>().add(off),
+                    len,
+                );
+                0
+            }
+        }
+        x if x == x86_wire::IPC_CHANNEL_CREATE => {
+            let chans = &mut *core::ptr::addr_of_mut!(IPC_CHANNELS);
+            let Some(index) = chans.iter().position(|ch| ch.live == 0) else { return Some(-12) };
+            chans[index] = IpcChannelSlot { live: 1, owner, ..IpcChannelSlot::EMPTY };
+            core::ptr::write_unaligned(
+                core::ptr::addr_of_mut!((*((ptr) as *mut x86_wire::X86IpcRequest)).out),
+                u64::from(IPC_CHANNEL_BASE) + index as u64,
+            );
+            0
+        }
+        x if x == x86_wire::IPC_CHANNEL_SEND || x == x86_wire::IPC_CHANNEL_RECV
+            || x == x86_wire::IPC_WAIT_ONE => {
+            let handle = req.n as u32;
+            let index = handle.checked_sub(IPC_CHANNEL_BASE).map(|v| v as usize);
+            let Some(index) = index.filter(|&i| i < IPC_CHANNEL_CAP) else { return Some(-9) };
+            let chans = &mut *core::ptr::addr_of_mut!(IPC_CHANNELS);
+            let ch = &mut chans[index];
+            if ch.live == 0 || ch.owner != owner { -13 }
+            else if x == x86_wire::IPC_CHANNEL_SEND {
+                let len = req.aux as usize;
+                if ch.pending != 0 { -11 }
+                else if len == 0 || len > IPC_MSG_MAX || !bsh_channel::readable(req.buf as usize, len, base, end, leaf) { -14 }
+                else {
+                    core::ptr::copy_nonoverlapping(req.buf as *const u8, ch.bytes.as_mut_ptr(), len);
+                    ch.len = len as u16;
+                    ch.pending = 1;
+                    0
+                }
+            } else if x == x86_wire::IPC_CHANNEL_RECV {
+                let cap = req.aux as usize;
+                if ch.pending == 0 { -11 }
+                else if cap < ch.len as usize || !bsh_channel::writable(req.buf as usize, ch.len as usize, base, end, leaf) { -14 }
+                else {
+                    let len = ch.len as usize;
+                    core::ptr::copy_nonoverlapping(ch.bytes.as_ptr(), req.buf as *mut u8, len);
+                    ch.pending = 0;
+                    len as i32
+                }
+            } else if ch.pending != 0 {
+                if req.buf != 0 && bsh_channel::writable(req.buf as usize, 8, base, end, leaf) {
+                    (req.buf as *mut u64).write_unaligned(1);
+                }
+                0
+            } else { -11 }
+        }
+        _ => -95,
+    };
+    let out = ptr as *mut x86_wire::X86IpcRequest;
+    (*out).status = result as i64;
+    Some(result)
+}
+
 // bsh-exec: one additional pinned ELF runs in a second, isolated user window
 // while the parent blocks in its spawn stub. The parent window loses CPL3
 // access for the whole child run; nothing is shared but the console.
@@ -156,7 +418,10 @@ impl ChildSpec {
     }
 }
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_NAME_MAX: usize = 11;
+/// Manifest names include the production ``berry-launcher`` child (14 bytes),
+/// so the shell preview's former 11-byte cap is widened without changing the
+/// manifest ABI or child-window geometry.
+pub(super) const CHILD_NAME_MAX: usize = 16;
 /// child_pt carries three page-table pages per window (6 MiB window + 2 MiB
 /// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
 /// list at most this many programs.

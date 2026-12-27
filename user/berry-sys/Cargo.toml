@@ -48,6 +48,9 @@ x86-guest-env = ["x86-guest-exit"]
 x86-guest-blk = ["x86-guest-exit"]
 # x86 5.3 trace request-block wrapper (frozen 0x83 op family).
 x86-guest-trace = ["x86-guest-exit"]
+# x86 12.9a runtime primitive request block (VMO/channel/wait).  This is a
+# private guest transport and deliberately does not alter the public ABI table.
+x86-guest-ipc = ["x86-guest-exit"]
 
 [dependencies]
 # 运行期压力与 TierReceipt 的 ABI 结构单源（kernel op=8/op=10 已在役）。

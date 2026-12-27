@@ -1,0 +1,4 @@
+BerryOS x86_64 desktop preview
+FRAME_SOURCE=gop
+INPUT_SOURCE=ps2-window-console
+GUI_SERVICES=guifbd,gui-inputd,gui-wmd,berry-launcher

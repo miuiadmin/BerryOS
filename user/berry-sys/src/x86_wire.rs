@@ -70,6 +70,45 @@ pub const BLK_RW: u32 = TAG | 0x63;
 #[allow(dead_code)]
 pub const FB: u32 = TAG | 0x64;
 
+// x86 runtime primitives (12.9a). Keep the frozen 0x52/0x53 stdio words
+// intact and add one request-block entry point for VMO/channel operations.
+#[allow(dead_code)]
+pub const IPC: u32 = TAG | 0x65;
+
+#[allow(dead_code)]
+pub const IPC_VMO_CREATE: u32 = 1;
+#[allow(dead_code)]
+pub const IPC_VMO_MAP: u32 = 2;
+#[allow(dead_code)]
+pub const IPC_VMO_READ: u32 = 3;
+#[allow(dead_code)]
+pub const IPC_VMO_WRITE: u32 = 4;
+#[allow(dead_code)]
+pub const IPC_CHANNEL_CREATE: u32 = 5;
+#[allow(dead_code)]
+pub const IPC_CHANNEL_SEND: u32 = 6;
+#[allow(dead_code)]
+pub const IPC_CHANNEL_RECV: u32 = 7;
+#[allow(dead_code)]
+pub const IPC_WAIT_ONE: u32 = 8;
+
+/// Single-pointer x86 IPC request. `n` is the operation-specific handle or
+/// size, `buf` is the caller buffer/VA, `aux` is an offset/rights/length, and
+/// `out` is either a caller output pointer or a result value. The kernel
+/// writes `status` last, after validating the whole block.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct X86IpcRequest {
+    pub op: u32,
+    pub flags: u32,
+    pub n: u64,
+    pub buf: u64,
+    pub aux: u64,
+    pub out: u64,
+    pub status: i64,
+}
+
 #[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

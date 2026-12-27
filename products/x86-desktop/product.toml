@@ -1,0 +1,84 @@
+# products/x86-desktop/product.toml —— x86_64 UEFI 桌面产品
+#
+# The product keeps the platform-generic GUI contract: the same four GUI
+# children and launcher are selected on x86 as on the rich ARM64 product.  The
+# x86 kernel consumes the existing EFI GOP face and PS/2 window-console input;
+# the assembly plan records those requirements without adding an ABI number.
+
+schema = 1
+
+[product]
+name = "berryos-x86-desktop"
+vendor = "berryos"
+board = "x86-uefi-virt"
+form = "desktop"
+
+[product.desktop]
+# Production desktop layers are signed at assembly time by the shared pkgtx
+# verifier.  svcmgr remains unchanged and relies on the required-service
+# contract when a layer component is absent at boot.
+layer_install = "signed"
+
+[platform]
+arch = "x86_64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t6"
+tier_mode = "berry-tierface"
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = []
+
+[product.defaults]
+launcher = "bin/berry-launcher"
+
+[product.capabilities]
+required = [
+  "display:primary",
+  "input:keyboard",
+  "input:pointer",
+  "mgmt:serial",
+  "net:stack",
+  "power:arbiter",
+  "storage:block",
+  "storage:fs",
+  "thermal:arbiter",
+]
+optional = ["input:touch"]
+
+[product.services]
+selection = "explicit"
+# The four GUI children are deliberately required (4.5 contract); the x86
+# desktop route adds the existing core services as required providers too.
+required = [
+  "berry-launcher",
+  "berry-power",
+  "berry-thermal",
+  "devmgr",
+  "drv-block",
+  "drv-net",
+  "guifbd",
+  "gui-inputd",
+  "gui-wmd",
+  "mgmt-serial",
+  "svcmgr",
+  "svc-fs",
+  "desktop-shell",
+]
+optional = ["mgmt-net"]
+forbidden = []
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 1024
+max_boot_ready_ms = 2000
+max_idle_wakeups_per_min = 120
