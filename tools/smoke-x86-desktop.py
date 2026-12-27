@@ -39,9 +39,10 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v3"
+SCHEMA = "berry.x86-desktop.v4"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
-NO_INPUT = "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park"
+KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
+AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
 
@@ -112,6 +113,45 @@ def _semtree(lines: list[str]) -> bool:
     return False
 
 
+def _boot_face(boot: list[str], fb: str | None) -> dict:
+    """Check the real GOP geometry, two independent mappings and ordered replies.
+
+    The console channel carries boot-face feedback, never a WM client token.
+    Ignore messages after rollback even if the shell prints an exact copy.
+    """
+    end = next((i for i, line in enumerate(boot) if line.startswith("svcmgr: reap ")), len(boot))
+    lines = boot[:end]
+    maps = [l for l in lines if l.startswith("X86 guifbd frame mapped ")]
+    flips = [l for l in lines if l.startswith("guifbd: GOP flip ")]
+    presented = [l for l in lines if l.startswith("svcmgr: boot frame presented ")]
+    keyboard = [l for l in lines if l.startswith("svcmgr: INPUT_POLL ")]
+    geometry = re.fullmatch(r"svcmgr: GOP fbinfo (\d+)x(\d+) stride=(\d+) fmt=[01]", fb or "")
+    size = 0
+    if geometry:
+        w, h, stride = map(int, geometry.groups())
+        if stride >= 4 * w and stride % 4 == 0:
+            size = (stride * h + 4095) & ~4095
+    mapped = (0 < size <= 4 << 20 and "X86 bootstrap guifbd gifts=8" in lines
+              and maps == [f"X86 guifbd frame mapped rw-nx bytes={size} va={va}"
+                           for va in ("0x71400000", "0x71800000")]
+              and lines.index("X86 bootstrap guifbd gifts=8") < lines.index(maps[0]))
+    rgb = [m[1] for i, l in enumerate(flips) if (m := re.fullmatch(
+        rf"guifbd: GOP flip seq={i+1} slot={i} rgb=([0-9a-f]{{8}})", l))]
+    ns = [int(m[1]) for i, l in enumerate(presented) if (m := re.fullmatch(
+        rf"svcmgr: boot frame presented seq={i+1} ns=(\d+)", l))]
+    flipped = (mapped and len(flips) == len(presented) == len(ns) == len(rgb) == 2
+               and rgb[0] != rgb[1] and ns[0] <= ns[1]
+               and lines.index(maps[1]) < lines.index(flips[0]) < lines.index(presented[0])
+               < lines.index(flips[1]) < lines.index(presented[1]))
+    key = re.fullmatch(r"svcmgr: INPUT_POLL DEV_KEYBOARD enter ns=([1-9]\d*)", keyboard[0]) if len(keyboard) == 1 else None
+    bridge = (flipped and lines.count(KEYBOARD) == lines.count(AWAIT_INPUT) == 1 and key is not None
+              and lines.index(KEYBOARD) < lines.index(AWAIT_INPUT) < lines.index(keyboard[0])
+              and lines.index(presented[1]) < lines.index(AWAIT_INPUT) and int(key[1]) >= ns[1])
+    return dict(frame_windows=maps, frame_vmar=mapped, boot_flips=flips, boot_feedback=presented,
+                boot_present=flipped, expected_rgb=rgb[1] if flipped else None,
+                input_poll=keyboard, ps2_input_poll=bridge)
+
+
 def _marker_state(serial: str) -> dict[str, object]:
     # Ignore inventory, profile echo, shell prompts and any previous boot.
     lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
@@ -141,7 +181,7 @@ def _marker_state(serial: str) -> dict[str, object]:
         policies[0])) and not any("tier receipt unavailable" in line for line in boot)
         and "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150" in boot
         and "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150" in boot
-        and any(line == NO_INPUT or line.startswith("gui-inputd: up ") for line in boot))
+        and KEYBOARD in boot)
     attach = [line for line in boot if re.fullmatch(r"svcmgr: WM shell attached sid=[1-9]\d*", line)]
     launch = [m for line in boot if (m := re.fullmatch(
         r"LAUNCH v=1 wmax=[1-9]\d* ([1-9]\d*)x([1-9]\d*) input=(\d+)", line))]
@@ -163,8 +203,9 @@ def _marker_state(serial: str) -> dict[str, object]:
     if negotiation and VMO_FAILURE in boot and boot.index(VMO_FAILURE) > boot.index("PANEL ok hz=60 ns=16666667"):
         size = int(launch[0][1]) * int(launch[0][2]) * 4
         frame_gap = dict(diagnostic=VMO_FAILURE, required_bytes=(size + 4095) & ~4095,
-                         ipc_vmo_limit_bytes=4096, frame_vmar=False)
+                         launcher_frame_vmar=False)
     return {
+        **_boot_face(boot, fb),
         "frame_source": fb is not None, "gop_vmo": fb,
         "input_source": "X86 bsh console=ps2+gop" in boot,
         "input_service": any(line.startswith("gui-inputd: up ") for line in boot),
@@ -176,7 +217,7 @@ def _marker_state(serial: str) -> dict[str, object]:
         "launcher_start": "LAUNCH ok" in boot,
         "semtree": _semtree(boot),
         "gui_children": children, "four_bootstraps": started,
-        "closed_two": "svcmgr: preload unready closed=2" in boot,
+        "closed_one": "svcmgr: preload unready closed=1" in boot,
         "wm_detached": ("svcmgr: WM shell detached" in boot
                         and "svcmgr: reap berry-launcher code=-9" in boot and "svcmgr: reap gui-wmd code=-9" in boot
                         and boot.index("svcmgr: reap berry-launcher code=-9") < boot.index("svcmgr: WM shell detached")
@@ -200,6 +241,21 @@ def _frame_nonblank(path: Path) -> bool:
     pixels = int(header[1]) * int(header[2])
     # Compare complete RGB triples: a solid coloured console is not variation.
     return len(body) == 3 * pixels and body != body[:3] * pixels
+
+
+def _boot_rgb(path: Path, fb: str | None) -> str | None:
+    if not fb or not _frame_nonblank(path):
+        return None
+    data = _read(path)
+    w, h = fb.split()[3].split("x")
+    header = re.match(rb"P6\s+" + w.encode() + rb"\s+" + h.encode() + rb"\s+255\n", data)
+    if not header:
+        return None
+    # Same FNV over visible RGB words as guifbd, sourced independently from QMP.
+    value = 2166136261
+    for i in range(header.end(), len(data), 3):
+        value = ((value ^ int.from_bytes(data[i:i+3], "big")) * 16777619) & 0xffffffff
+    return f"{value:08x}"
 
 
 def _firmware(value: str | None, names: tuple[str, ...]) -> Path | None:
@@ -237,7 +293,7 @@ def _self_test() -> int:
     negotiated = "X86 bootstrap svcmgr gifts=2\nsvcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n"
     negotiated += "".join(f"X86 bootstrap {name} gifts={g}\nsvcmgr: spawn {name} hp={i}\n"
                           for i, (name, g) in enumerate(zip(GUI_CHILDREN, (8, 6, 8)), 1))
-    negotiated += policy * 3 + NO_INPUT + "\n" + (
+    negotiated += policy * 3 + KEYBOARD + "\n" + (
         "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\n"
         "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\ngui-wmd: up\n"
         "svcmgr: WM shell attached sid=1\nX86 bootstrap berry-launcher gifts=5\n"
@@ -246,7 +302,23 @@ def _self_test() -> int:
     negotiated += "launcher: table subscribed\nPANEL ok hz=60 ns=16666667\n" + VMO_FAILURE + "\n"
     state = _marker_state(negotiated)
     assert state["negotiation"] and state["frame_vmo_gap"]["required_bytes"] == 4096000
-    assert not any(state[k] for k in ("input_service", "launcher_start", "semtree"))
+    assert not any(state[k] for k in ("ps2_input_poll", "boot_present", "frame_vmar", "launcher_start", "semtree"))
+    face = ("X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000\n"
+            "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000\n"
+            "guifbd: GOP flip seq=1 slot=0 rgb=11111111\n"
+            "svcmgr: boot frame presented seq=1 ns=100\n"
+            "guifbd: GOP flip seq=2 slot=1 rgb=22222222\n"
+            "svcmgr: boot frame presented seq=2 ns=200\n"
+            f"{AWAIT_INPUT}\nsvcmgr: INPUT_POLL DEV_KEYBOARD enter ns=300\n")
+    assert _marker_state(negotiated + face)["ps2_input_poll"]
+    for missing in face.splitlines():
+        assert not _marker_state(negotiated + face.replace(missing, ""))["ps2_input_poll"]
+    for old, new in (("71800000", "71400000"), ("4096000", "4096"), ("rw-nx", "rwx"),
+                     ("slot=1", "slot=0"), ("22222222", "11111111"), ("ns=200", "ns=50"),
+                     ("ns=300", "ns=150"), ("DEV_KEYBOARD", "DEV_POINTER")):
+        assert not _marker_state(negotiated + face.replace(old, new))["ps2_input_poll"]
+    for boundary in ("X86 bsh pages ready", "svcmgr: reap berry-launcher code=-9"):
+        assert not _marker_state(negotiated + boundary + "\n" + face)["boot_present"]
     for dropped in (policy, "effects=2", "WM shell attached", "LAUNCH v=1", "gifts=5", "id=2",
                     "table subscribed", "PANEL ok", "1280x800", "consumer=guifbd", "consumer=gui-wmd"):
         assert not _marker_state(negotiated.replace(dropped, "", 1))["negotiation"], dropped
@@ -266,6 +338,8 @@ def _self_test() -> int:
         assert not _frame_nonblank(frame)
         frame.write_bytes(_read(frame)[:-1] + b"\x04")
         assert _frame_nonblank(frame)
+        assert _boot_rgb(frame, "svcmgr: GOP fbinfo 2x2 stride=8 fmt=1")
+        assert not _boot_rgb(frame, "svcmgr: GOP fbinfo 3x2 stride=12 fmt=1")
         frame.write_bytes(_read(frame)[:-1])
         assert not _frame_nonblank(frame)
     print("smoke-x86-desktop: self-test ok")
@@ -280,37 +354,45 @@ def _receipt(out: Path, artifact: dict) -> dict:
     frame = out / "frame.ppm"
     state["frame_nonblank"] = _frame_nonblank(frame)
     state["frame_sha256"] = hashlib.sha256(_read(frame)).hexdigest() if frame.is_file() else None
+    face = out / "boot.ppm"
+    state["boot_sha256"] = hashlib.sha256(_read(face)).hexdigest() if face.is_file() else None
+    state["boot_rgb"] = _boot_rgb(face, state["gop_vmo"])
+    state["boot_pixels"] = state["boot_present"] and state["boot_rgb"] == state["expected_rgb"]
     state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", text))
     state.update(artifact)
     # A nonblank post-rollback console is not a launcher frame. The supervisor
     # leg independently proves the bounded failure path, not a working desktop.
     diag = state["ready_diag"]
-    no_input = state["gui_children"]["gui-inputd"]["diagnostic"] == NO_INPUT
     gap = state["frame_vmo_gap"]
-    failed_preload = (state["negotiation"] and state["closed_two"] and state["rollback"] and state["wm_detached"]
+    failed_preload = (state["negotiation"] and state["closed_one"] and state["rollback"] and state["wm_detached"]
                       and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
-                      and state["input_source"] and no_input and gap and not state["launcher_start"]
+                      and state["input_source"] and gap and not state["launcher_start"]
                       and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                       and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
                       and diag.get("policy") == "required" and diag.get("form") == "desktop")
-    proven = (state["negotiation"] and state["launcher_start"] and state["semtree"] and not gap and not no_input
+    proven = (state["negotiation"] and state["launcher_start"] and state["semtree"] and not gap
               and state["frame_source"] and state["input_service"] and state["frame_nonblank"]
               and not state["rollback"] and not state["shell_restored"])
     state["launcher_frame"] = bool(proven)
     reasons = []
-    if no_input:
-        reasons.append(NO_INPUT)
+    if not state["ps2_input_poll"]:
+        reasons.append("No PS/2 DEV_KEYBOARD response to init INPUT_POLL")
+    if not state["boot_pixels"]:
+        reasons.append("No matched pre-rollback GOP boot frame")
     if gap:
-        reasons.append(f"{VMO_FAILURE}: {gap['required_bytes']} B required, 12.9a VMO limit 4096 B, no frame VMAR; "
-                       "no FRAME_CALLBACK / LAUNCH ok")
+        reasons.append(f"{VMO_FAILURE}: only guifbd owns the writable pair; no launcher frame VMAR, "
+                       "client FRAME_CALLBACK or LAUNCH ok")
     if not state["semtree"]:
-        reasons.append("No presented SEMTREE sample; the production disk has no GUI8 test sentinel or input bridge")
+        reasons.append("No presented SEMTREE sample; the production disk has no GUI8 test sentinel")
     if state["shell_restored"]:
         reasons.append("Post-rollback QMP frame belongs to bsh, not launcher")
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
+                frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
+                input_bridge="PASS" if state["ps2_input_poll"] and state["input_source"] else "NOT_PROVEN",
                 supervisor_rollback="PASS" if failed_preload else "NOT_PROVEN", evidence=state,
                 not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
+                                            "frame_vmar", "boot_present", "boot_pixels", "ps2_input_poll",
                                             "negotiation", "input_service", "launcher_start",
                                             "semtree", "frame_nonblank", "launcher_frame") if not state[key]])
 
@@ -319,7 +401,8 @@ def _verify(out: Path, image: Path) -> int:
     data = json.loads(_read(out / "receipt.json"))
     if data != _receipt(out, _artifact(image)):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
-    print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']}")
+    print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']} "
+          f"frame_present={data['frame_present']} input_bridge={data['input_bridge']}")
     return 0
 
 
@@ -340,8 +423,9 @@ def _run(args: argparse.Namespace) -> int:
     shutil.copyfile(vars_src, var_copy)
     serial_path = out / "serial.log"
     frame_path = out / "frame.ppm"
+    boot_path = out / "boot.ppm"
     qmp_path = out / "qmp.sock"
-    for path in (serial_path, frame_path, out / "receipt.json"):
+    for path in (serial_path, frame_path, boot_path, out / "receipt.json"):
         path.unlink(missing_ok=True)
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
     if shutil.which(qemu) is None:
@@ -359,6 +443,11 @@ def _run(args: argparse.Namespace) -> int:
         deadline = started + args.timeout
         while time.monotonic() < deadline:
             serial = serial_path.read_bytes() if serial_path.is_file() else b""
+            if (AWAIT_INPUT.encode() in serial and not boot_path.exists()
+                    and b"svcmgr: reap " not in serial and b"X86 bsh pages ready" not in serial):
+                GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
+                if not args.no_enter and b"svcmgr: reap " not in serial_path.read_bytes():
+                    GOP["send_keyboard"](qmp_path, b"")  # one real Return, no sentinel
             if b"bsh> " in serial:
                 challenge = secrets.token_hex(6).encode()
                 GOP["send_keyboard"](qmp_path, b"echo " + challenge)
@@ -386,7 +475,8 @@ def _run(args: argparse.Namespace) -> int:
     receipt = _receipt(out, artifact)
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
-          f"supervisor_rollback={receipt['supervisor_rollback']} ({out})")
+          f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "
+          f"input_bridge={receipt['input_bridge']} ({out})")
     return 0
 
 
@@ -399,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ovmf-code")
     parser.add_argument("--ovmf-vars")
     parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--no-enter", action="store_true", help="negative control: let the fallback time out")
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()

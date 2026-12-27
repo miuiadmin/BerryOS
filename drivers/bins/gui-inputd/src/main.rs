@@ -224,9 +224,7 @@ mod guest {
     }
 
     pub(super) fn run() {
-        // Input is a GUI service: consume the read-only projection before
-        // probing devices, and keep headless products at G0/S0/E0 with no
-        // service activity.
+        // Consume the tier projection before probing devices (including PS/2).
         let tier = match read_tier_projection(berry_libc::io::self_proc_h()) {
             Some(p) => p,
             None => {
@@ -249,6 +247,8 @@ mod guest {
             eprintln!("gui-inputd: no-screen tier; park");
             berry_libc::park();
         }
+        #[cfg(target_arch = "x86_64")]
+        if berry_libc::io::stdin_h() != 0 { ps2_serve(); }
         let plan = match find_input_devices() {
             Some(p) => p,
             None => berry_libc::park(), // 诊断行已在 find 内打——优雅退出
@@ -401,7 +401,7 @@ mod guest {
     fn find_input_devices() -> Option<InputPlan> {
         // q35: never probe the unmapped ARM window or claim console input.
         if cfg!(target_arch = "x86_64") {
-            eprintln!("gui-inputd: no virtio-mmio grant; PS/2 is console-only; park");
+            eprintln!("gui-inputd: no PS/2 grant; park");
             return None;
         }
         // SAFETY: 窗口经 spawn 映射（Device-nGnRnE）；逐字 volatile；只读
@@ -1173,11 +1173,9 @@ mod guest {
     /// （rootfs 相 wmd 未起）时 thread_sleep 现形逐字节保留——wait_many 空转
     /// = 活锁自旋。
     ///
-    /// 键出向混排：KeyPump drain 出的字节逐个经 `key_frame` 构键帧（帧形
-    /// 单源在 lib——device_id=DEV_KEYBOARD、x=字节），与指针事件**同批**进
-    /// encode_input_events_rep；批帽共享（请求 max_events 截断，溢出字节
-    /// 留队下轮）；指针事件先填位、键帧补余位。键帧不做 wm_annotate
-    /// （窗位注记对键无意义——键无坐标手势面）。
+    /// `key_frame` 将已译字节构成 DEV_KEYBOARD 键帧，与指针事件同批进
+    /// encode_input_events_rep；请求 max_events 截断，溢出留队下轮。
+    /// 指针事件先填位、键帧补余位。键帧没有坐标手势，不做 wm_annotate。
     fn serve_poll(
         pointer: &mut Option<&mut Dev>,
         kb: &mut Option<&mut Dev>,
@@ -1188,6 +1186,8 @@ mod guest {
         max_events: u8,
         rep: &mut [u8],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if pointer.is_none() && kb.is_none() { return ps2_poll(h, rep); }
         let deadline = now() + POLL_BLOCK_CAP_NS;
         let mut evs = [ZERO_PE; gp::INPUT_EVENTS_MAX];
         loop {
@@ -1538,5 +1538,37 @@ mod guest {
                 &mut obs,
             );
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ps2_serve() -> ! {
+        if gift2_h() == 0 {
+            eprintln!("gui-inputd: no PS/2 grant; park");
+            berry_libc::park();
+        }
+        println!("gui-inputd: up ps2-window-console keyboard");
+        let mut pointer = PointerPump::new_relative(
+            ScreenGeom { w: SCREEN_W, h: SCREEN_H }, gp::DELIVERY_BATCHED);
+        serve(None, None, &mut pointer, &mut KeyPump::new())
+    }
+
+    // The existing decoder already produced a translated byte. Do not feed
+    // this through EV_KEY a second time or expose a synthetic input device.
+    #[cfg(target_arch = "x86_64")]
+    fn ps2_poll(h: Handle, rep: &mut [u8]) {
+        let source = berry_libc::io::stdin_h();
+        let mut observed = 0;
+        let mut byte = 0u8;
+        let (mut nb, mut nh) = (1, 0);
+        let n = if berry_object_wait_one(source, SIGNAL_READABLE, now() + POLL_BLOCK_CAP_NS, &mut observed) == 0
+            && berry_channel_recv(source, &mut byte, &mut nb, core::ptr::null_mut(), &mut nh) == 0
+            && nb == 1 && nh == 0
+        {
+            gp::encode_input_events_rep(rep, &[to_wire(&key_frame(now(), byte))])
+                .unwrap_or_else(|| trap())
+        } else {
+            gp::encode_status_rep(rep, gp::ST_EAGAIN)
+        };
+        send_rep(h, &rep[..n]);
     }
 }

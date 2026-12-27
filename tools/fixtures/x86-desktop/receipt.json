@@ -1,20 +1,40 @@
 {
-  "schema": "berry.x86-desktop.v3",
+  "schema": "berry.x86-desktop.v4",
   "status": "NOT_PROVEN",
   "runtime": "OVMF/q35/TCG",
   "tier_wm": "PASS",
   "reasons": [
-    "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park",
-    "launcher: vmo create: 4096000 B required, 12.9a VMO limit 4096 B, no frame VMAR; no FRAME_CALLBACK / LAUNCH ok",
-    "No presented SEMTREE sample; the production disk has no GUI8 test sentinel or input bridge",
+    "launcher: vmo create: only guifbd owns the writable pair; no launcher frame VMAR, client FRAME_CALLBACK or LAUNCH ok",
+    "No presented SEMTREE sample; the production disk has no GUI8 test sentinel",
     "Post-rollback QMP frame belongs to bsh, not launcher"
   ],
+  "frame_present": "PASS",
+  "input_bridge": "PASS",
   "supervisor_rollback": "PASS",
   "evidence": {
+    "frame_windows": [
+      "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000",
+      "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000"
+    ],
+    "frame_vmar": true,
+    "boot_flips": [
+      "guifbd: GOP flip seq=1 slot=0 rgb=96b129b6",
+      "guifbd: GOP flip seq=2 slot=1 rgb=8a768fbe"
+    ],
+    "boot_feedback": [
+      "svcmgr: boot frame presented seq=1 ns=30000000",
+      "svcmgr: boot frame presented seq=2 ns=60000000"
+    ],
+    "boot_present": true,
+    "expected_rgb": "8a768fbe",
+    "input_poll": [
+      "svcmgr: INPUT_POLL DEV_KEYBOARD enter ns=180000000"
+    ],
+    "ps2_input_poll": true,
     "frame_source": true,
     "gop_vmo": "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1",
     "input_source": true,
-    "input_service": false,
+    "input_service": true,
     "tier_policies": [
       "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0",
       "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0",
@@ -37,8 +57,7 @@
     "frame_vmo_gap": {
       "diagnostic": "launcher: vmo create",
       "required_bytes": 4096000,
-      "ipc_vmo_limit_bytes": 4096,
-      "frame_vmar": false
+      "launcher_frame_vmar": false
     },
     "launcher_start": false,
     "semtree": false,
@@ -52,7 +71,7 @@
       "gui-inputd": {
         "process": 77825,
         "gifts": 6,
-        "diagnostic": "gui-inputd: no virtio-mmio grant; PS/2 is console-only; park",
+        "diagnostic": null,
         "reap_code": -9
       },
       "gui-wmd": {
@@ -69,7 +88,7 @@
       }
     },
     "four_bootstraps": true,
-    "closed_two": true,
+    "closed_one": true,
     "wm_detached": true,
     "shell_ipc": true,
     "rollback": true,
@@ -90,13 +109,16 @@
       "net": "absent"
     },
     "shell_restored": true,
-    "lines": 52,
-    "serial_sha256": "29c505c7f92ebbd938b69d2dbfbbe7e28756c2d7a512724b9cef1f546d1104d9",
+    "lines": 61,
+    "serial_sha256": "bd5e58e76c611c9e602f55d9841eee4079ae5cb907789a59827c378fdeaadfd0",
     "frame_nonblank": true,
-    "frame_sha256": "a63381ba5915267434601b0eaf68e0685925edf11ed31f067e0b7d43b941c0f9",
+    "frame_sha256": "59ce293c09ef3c4b3d7fb38416263a60c7aa4f2c6e8dbe95d7f480e83437fce4",
+    "boot_sha256": "02829f1f324a48fc312aa200c54fbbfb9943cbd20fe1905d70a775ea44ba035e",
+    "boot_rgb": "8a768fbe",
+    "boot_pixels": true,
     "ps2_shell_roundtrip": true,
-    "image_sha256": "93fadabfd484146bcf752480b6267ce8357958c25c2878ee1e613490395f9d51",
-    "rootfs_sha256": "42556909f44c2a970310472ef3622985d2489b81276913fe500371da898e3caf",
+    "image_sha256": "bde710726e4a359524824338862c6977f22f6cf5633b3b27928349ef6f543463",
+    "rootfs_sha256": "5b548ff094734f56450ede7bdb5ff92dc29e5bb12626b6ea6b227818cc11a2f1",
     "manifest_names": [
       "guifbd",
       "gui-inputd",
@@ -107,7 +129,6 @@
     "launcher_frame": false
   },
   "not_proven": [
-    "input_service",
     "launcher_start",
     "semtree",
     "launcher_frame"
