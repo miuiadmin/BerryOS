@@ -8,4 +8,6 @@
 
 **首个未满足条件**：四件当前只获 stdout；`guifbd`、`gui-inputd`、`gui-wmd` 的 `self_proc_h()==0`，实际输出 `tier receipt unavailable; park`，未到硬件探测；`berry-launcher` 输出 `LAUNCH wm absent (no wm client gift)`。未伪造 TierReceipt、WM 应答或输入。可写帧/flip、GUI 键鼠、`LAUNCH ok`、SEMTREE 和 launcher 画面仍 `NOT_PROVEN`。VMware、VirtualBox 和真机 `NOT_RUN`（仅 OVMF 环境）。
 
-实产 ELF：berry-x86 2,019,568 B（基线 2,006,464 B；4 MiB LOAD 窗未动）、svcmgr 367,072 B、bsh 607,424 B；ROOTFS.CPI 3,207,168 B，GPT 118,489,088 B。host svcmgr 98、bsh 90、bsh_channel 5 测试通过。ARM64 无新增依赖/feature；同目录同预装包 `ff0f3045f` 与本片正式 NEON 构建 ELF、flat 均 `cmp` 相同（flat 212,992 B，SHA-256 前缀 `54cf869e641e`）。**预算门 FAIL**：该基线与本片均 `.bss_end=0x33818`，余 2,024 B，低于 2,048 B 门 24 B；未降门或改窗。
+实产 ELF：berry-x86 2,019,568 B（基线 2,006,464 B；4 MiB LOAD 窗未动）、x86 svcmgr 366,800 B、bsh 607,424 B；ROOTFS.CPI 3,207,168 B，GPT 118,489,088 B。host svcmgr 99、bsh 90、bsh_channel 5 测试通过。
+
+**ARM64 正式预算 PASS**：`ff0f3045f` 与首版 `e92553fe` 同目录同预装包 ELF/flat 字节相同，余量均只有 2,024 B。后续仅把启动期 P1 目标名/能力名双切片表改为只读连续字节串，宿主逐位对拍全部 16 对；x86 入口仍独立，`desktop_required` 只在 x86_64 musl 或测试编译，未增 ARM64 依赖/feature，未改 main、窗或预算。`just build-user` 正式 NEON + `python3 -B tools/check-svcmgr-budget.py --check --elf user/cargo-target/aarch64-unknown-none/release/svcmgr --flat kernel/src/userbins/svcmgr.bin --margin 2048` 实测 `.bss_end=0x336e8`、余量 **2,328 B**（+304 B），flat 212,992 B。复跑 x86 产品盘和 OVMF `--verify`，监督回滚与完整 GUI 边界不变。
