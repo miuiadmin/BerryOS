@@ -106,7 +106,7 @@ def self_test():
 
         file = doc['files'][0]
         for patch in ({'path': 'DATA/MMS/CONTACTS.JSN'}, {'path': 'DATA/../PHOTOS.JSN'},
-                      {'app_id': 'MMS'}, {'sha256': '0' * 64}, {'admission': 'allowed'}, {'fs': '$appdata'},
+                      {'app_id': 'MMS'}, {'sha256': '0' * 64}, {'admission': 'refused'}, {'fs': 'rootfs'},
                       {'count': True}, {'count': 11}, {'unexpected': True}):
             manifest.write_text(json.dumps({**doc, 'files': [{**file, **patch}, *doc['files'][1:]]}))
             reject(verify, a, 7, kinds)

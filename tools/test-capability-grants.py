@@ -37,6 +37,7 @@ ABI_TOML = TOOLS / "abi.toml"
 CAPABILITY_KEYS = {"console", "fs", "net"}
 FS_SCOPES = {"rootfs", "$appdata"}
 NET_SCOPES = {"client"}
+PRIVATE_APP_IDS = {"CONTACTS", "MMS"}
 
 
 class ContractError(AssertionError):
@@ -296,6 +297,8 @@ def _check_inventory(records: list[ManifestRecord], sources: dict[str, str]) -> 
     by_id = {r.app_id: r for r in records}
     for record in records:
         preload = grants.get(record.app_id)
+        if record.app_id in PRIVATE_APP_IDS and record.fs != "$appdata":
+            _fail(f"{record.app_id}: private-data app must declare fs = [\"$appdata\"]")
         if record.fs == "rootfs":
             if preload is None:
                 _fail(f"{record.app_id}: rootfs declared without FsGrant preload")
@@ -558,6 +561,7 @@ def _receipt(records: list[ManifestRecord], sources: dict[str, str]) -> dict[str
         "status": "PASS",
         "parser_vocabulary": ["console", "fs", "net"],
         "declared_manifests": declared,
+        "private_data_apps": sorted(PRIVATE_APP_IDS),
         "grant_paths": paths,
         "reused_contracts": [
             "tools/test-handle-rights-contract.py",
