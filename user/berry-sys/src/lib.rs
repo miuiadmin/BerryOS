@@ -2223,6 +2223,39 @@ pub extern "C" fn berry_syscall_trace_enable(auth: Handle, gift: Handle, calls: 
     unsafe { sys(POLICY_BIND_NR, auth as usize, SYSCALL_TRACE_ENABLE as usize, gift as usize, calls, 0, 0) }
 }
 
+// Private to the pinned x86 exec variant, separate from the public C ABI.
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub use x86_wire::X86FbInfo;
+
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+core::arch::global_asm!(
+    ".pushsection .text.berry_x86_fb,\"ax\",@progbits",
+    ".globl __berry_x86_guest_fb",
+    ".hidden __berry_x86_guest_fb",
+    ".type __berry_x86_guest_fb,@function",
+    "__berry_x86_guest_fb:",
+    "    movl ${word}, %eax",
+    "    syscall",
+    "    ret",
+    ".size __berry_x86_guest_fb, .-__berry_x86_guest_fb",
+    ".popsection",
+    word = const x86_wire::FB,
+    options(att_syntax),
+);
+
+/// The diagnostic, if requested, is a kernel store; the alias remains read-only
+/// and is revoked across child runs and at exit.
+#[cfg(all(feature = "x86-guest-spawn", target_arch = "x86_64", target_env = "musl"))]
+pub fn x86_guest_fb(test: bool) -> Result<X86FbInfo, i32> {
+    extern "C" {
+        fn __berry_x86_guest_fb(test: usize, info: *mut X86FbInfo) -> i32;
+    }
+    let mut info = X86FbInfo::default();
+    // SAFETY: the synchronous stub writes exactly one validated output record.
+    let status = unsafe { __berry_x86_guest_fb(test as usize, &mut info) };
+    if status == 0 { Ok(info) } else { Err(status) }
+}
+
 // —— 四态判别的宿主单元测试（berry-winplan 同款：`#![no_std]` 不变，测试
 //    只用 core）。跑法 `cargo test --manifest-path user/berry-sys/Cargo.toml
 //    --target <宿主三元组>`——须显式 host target（仓内 `.cargo/config.toml`

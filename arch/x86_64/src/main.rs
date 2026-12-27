@@ -224,6 +224,9 @@ global_asm!(
     "    cld",
     "    lea boot_stack_top(%rip), %rsp",
     "    and $-16, %rsp",
+    // Add-only v3 GOP extension: SysV stack arguments 8 (tag/format), 7 (size).
+    "    pushq %r11",
+    "    pushq %r10",
     "    call berry_x86_efi_probe",
     "5:  hlt",
     "    jmp 5b",
@@ -260,7 +263,8 @@ static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
 static mut EFI_PROBE_BSS: u64 = 0;
 
 #[no_mangle]
-extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize, fb: u64, geometry: u64) -> ! {
+extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize,
+                                  fb: u64, geometry: u64, size: u64, layout: u64) -> ! {
     serial_init();
     // Keep the checks as actual reads of the loader's data and BSS, not
     // constants substituted by the compiler. The probe is the only reader.
@@ -268,12 +272,15 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         (core::ptr::read_volatile(&raw const EFI_PROBE_DATA),
          core::ptr::read_volatile(&raw const EFI_PROBE_BSS))
     };
+    // An old v3 handoff can still drive the legacy console, never the user face.
+    let tagged = layout & !0xff == berry_loader::x86_efi_note::GOP_FORMAT_TAG;
+    let format = if tagged { layout as u8 } else { 1 };
     let window = efi_window::Window::decode(fb, geometry).filter(|window| {
         use core::arch::x86_64::__cpuid;
         let bits = if __cpuid(0x8000_0000).eax >= 0x8000_0008 {
             __cpuid(0x8000_0008).eax as u8
         } else { 32 };
-        window.fits(bits)
+        window.fits(bits) && (!tagged || window.valid_layout(size, format))
     });
     if data == 0x4245_5252_5945_4649 && bss == 0 && unsafe { efi_own_cpu_tables(window) } {
         serial_puts(b"X86 EFI kernel tables ok\n");
@@ -289,7 +296,12 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
             x86_trace::install();
             #[cfg(feature = "bsh-input")]
             if let Some(gop) = window {
-                gop.start();
+                gop.start(format);
+                #[cfg(feature = "bsh-exec")]
+                if tagged {
+                    // SAFETY: IRQs masked, identity mapping live, no user yet.
+                    unsafe { bsh_start::init_fb(gop, size, format) };
+                }
                 EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
                 serial_puts(b"X86 bsh console=ps2+gop\n");
             }
@@ -297,7 +309,7 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
             park();
         }
         if let Some(window) = window {
-            window.start();
+            window.start(format);
             serial_puts(b"X86 EFI GOP window drawn\n");
             if !efi_keyboard::start() {
                 serial_puts(b"X86 EFI keyboard init failed\n");
@@ -382,6 +394,10 @@ pub(crate) unsafe fn map_mmio_2m(phys: u64) -> bool {
     unsafe {
         let leaf = page | 0x83 | if rdmsr(MSR_EFER) & (1 << 11) != 0 { NX } else { 0 };
         let l4 = core::ptr::addr_of_mut!(pml4).cast::<u64>();
+        // Never insert a supervisor BAR into the private RO framebuffer branch.
+        if l4_i >= 512 || (l4_i != 0 && l4.add(l4_i).read_volatile() & 4 != 0) {
+            return false;
+        }
         let Some(l4e) = wire(l4, l4_i, core::ptr::addr_of_mut!(MMIO_PDPT).cast::<u64>(), &MMIO_PDPT_CLAIMED) else {
             return false;
         };
@@ -1552,6 +1568,10 @@ fn x86_syscall_dispatch_inner(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] 
         }
         #[cfg(feature = "bsh-blk")]
         if let Some(reply) = unsafe { bsh_start::blk(nr, arg as usize, rip, tail.read()) } {
+            return Dispatch::reply(reply as i64 as u64);
+        }
+        #[cfg(feature = "bsh-exec")]
+        if let Some(reply) = unsafe { bsh_start::framebuffer(nr, arg, rip, tail.read()[0]) } {
             return Dispatch::reply(reply as i64 as u64);
         }
         #[cfg(feature = "bsh-exec")]

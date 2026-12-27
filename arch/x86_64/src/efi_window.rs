@@ -26,6 +26,8 @@ use berry_confont as confont;
 #[path = "efi_gop.rs"]
 mod gop;
 pub(crate) use gop::Window;
+#[cfg(feature = "bsh-exec")]
+pub(crate) use gop::FbTables;
 
 use confont::vt::{csi_params, effective, Cell, Pen, BASIC, UNDERLINE, WIDE_TAIL};
 #[cfg(test)]
@@ -42,7 +44,8 @@ static mut SCREEN: [[Cell; MAX_COLS]; MAX_ROWS] = [[[0, 0, 0]; MAX_COLS]; MAX_RO
 static mut HISTORY: [[Cell; MAX_COLS]; HIST_ROWS] = [[[0, 0, 0]; MAX_COLS]; HIST_ROWS];
 
 impl Window {
-    pub(crate) fn start(self) {
+    pub(crate) fn start(self, format: u8) {
+        FORMAT.store(format, Relaxed);
         for y in 0..self.height {
             for x in 0..self.width {
                 self.pixel(x, y, 0);
@@ -74,19 +77,29 @@ impl Window {
         }
     }
 
+    #[cfg(any(feature = "bsh-exec", test))]
+    pub(crate) fn test_corner(self) {
+        for y in self.height - 16..self.height {
+            for x in self.width - 16..self.width {
+                self.pixel(x, y, 0x20c878);
+            }
+        }
+    }
+
     fn pixel(self, x: u64, y: u64, color: u32) {
         debug_assert!(x < self.width && y < self.height);
         let address = self.base + (y * self.stride + x) * 4;
         // GOP backs the mapped linear framebuffer with MMIO; avoid Rust
         // references/slices to it and require an actual pixel store.
         unsafe {
-            core::ptr::write_volatile(address as *mut u32, color);
+            core::ptr::write_volatile(address as *mut u32, Self::pixel_word(FORMAT.load(Relaxed), color));
         }
     }
 }
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY: AtomicU64 = AtomicU64::new(0);
+static FORMAT: AtomicU8 = AtomicU8::new(1); // original v3 console only; never grants a user mapping
 static CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// UTF-8 增量解码态（confont::decode_step 的打包；0 = 空闲）。
 static DECODE: AtomicU64 = AtomicU64::new(0);
@@ -912,6 +925,12 @@ mod tests {
                 assert_eq!(pixels[(11 * 16 + y) * STRIDE + 79 * 8 + x], expected);
             }
         }
-        assert!(pixels.chunks_exact(STRIDE).all(|row| row[640..].iter().all(|&v| v == PAD)));
+        window.test_corner();
+        for (y, row) in pixels.chunks_exact(STRIDE).enumerate() {
+            assert!(row[640..].iter().all(|&v| v == PAD));
+            for (x, &word) in row[..640].iter().enumerate() {
+                assert_eq!(word == 0x20c878, y >= 184 && x >= 624);
+            }
+        }
     }
 }

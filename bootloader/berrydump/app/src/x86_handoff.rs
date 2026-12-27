@@ -159,26 +159,27 @@ unsafe fn load_rootfs(
 }
 
 /// Read the current mode before EBS; headless or unsupported layouts leave no window.
-unsafe fn gop(bs: &EfiBootServices) -> (u64, u64) {
+unsafe fn gop(bs: &EfiBootServices) -> (u64, u64, u64, u64) {
     use berry_efi::{
         EfiGraphicsOutputModeInfo, EfiGraphicsOutputProtocol, EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
     };
     let mut raw = ptr::null_mut();
     let mut guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+    const ABSENT: (u64, u64, u64, u64) = (0, 0, 0, 0);
     if (bs.locate_protocol)(&mut guid, ptr::null_mut(), &mut raw) != 0 {
-        return (0, 0);
+        return ABSENT;
     }
     let Some(protocol) = raw.cast::<EfiGraphicsOutputProtocol>().as_ref() else {
-        return (0, 0);
+        return ABSENT;
     };
     let Some(mode) = protocol.mode.as_ref() else {
-        return (0, 0);
+        return ABSENT;
     };
     if mode.size_of_info < core::mem::size_of::<EfiGraphicsOutputModeInfo>() {
-        return (0, 0);
+        return ABSENT;
     }
     let Some(info) = mode.info.as_ref() else {
-        return (0, 0);
+        return ABSENT;
     };
     let (width, height, stride) = (
         info.horizontal_resolution as u64,
@@ -192,11 +193,13 @@ unsafe fn gop(bs: &EfiBootServices) -> (u64, u64) {
         || stride > 4096
         || stride * height * 4 > mode.frame_buffer_size as u64
     {
-        return (0, 0);
+        return ABSENT;
     }
     (
         mode.frame_buffer_base,
         (stride << 32) | (height << 16) | width,
+        mode.frame_buffer_size as u64,
+        berry_loader::x86_efi_note::GOP_FORMAT_TAG | info.pixel_format as u64,
     )
 }
 
@@ -222,7 +225,7 @@ unsafe fn handoff(
     entry: u64,
     rootfs: u64,
     rootfs_len: usize,
-    (fb, geometry): (u64, u64),
+    (fb, geometry, size, format): (u64, u64, u64, u64),
 ) -> ! {
     let mut storage = Map([MaybeUninit::uninit(); 32768]);
     let get_map = bs.get_memory_map;
@@ -246,7 +249,8 @@ unsafe fn handoff(
             asm!("cli", options(nomem, nostack));
             serial(b"X86 EFI EBS ok\r\n");
             asm!("jmp {entry}", entry = in(reg) entry, in("rdi") USER_BASE,
-                 in("rsi") USER_SIZE, in("rdx") rootfs, in("rcx") rootfs_len, in("r8") fb, in("r9") geometry, options(noreturn));
+                 in("rsi") USER_SIZE, in("rdx") rootfs, in("rcx") rootfs_len, in("r8") fb,
+                 in("r9") geometry, in("r10") size, in("r11") format, options(noreturn));
         }
         if code != INVALID_PARAMETER {
             break;

@@ -5,6 +5,11 @@ use crate::{rd_u16 as le16, rd_u32 as le32, rd_u64 as le64, LoadError};
 const NOTE_TYPE: u32 = 0x4546_4901;
 const OWNER: &[u8] = b"BERRY\0";
 
+/// Additive EFI64 v3 register extension: R8/R9 still carry base/geometry.
+/// R10 is FrameBufferSize in bytes only when R11 has this tag and a low
+/// byte containing GOP PixelFormat. Old loaders leave both registers unspecified.
+pub const GOP_FORMAT_TAG: u64 = u64::from_be_bytes(*b"BERRGOP\0");
+
 /// Read the unique version-1 EFI entry descriptor. Geometry, ownership and
 /// authenticity are separate checks; a note never authorizes a jump by itself.
 pub fn entry(elf: &[u8]) -> Result<u64, LoadError> {
