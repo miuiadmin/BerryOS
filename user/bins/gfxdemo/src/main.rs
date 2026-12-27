@@ -584,6 +584,37 @@ fn main() {
     let mut rhs = [0 as Handle; 8];
     let mut req = [0u8; 256];
 
+    // This fixture makes real WM requests, not a local Device emulation. A
+    // refused requirement must leave the channel usable for an explicit 2D job.
+    #[cfg(feature = "gfx-honesty")]
+    let gfx_cap = {
+        use gp::WmGfxFeature::{Context3d, Raster2d};
+        let mut r = berry_sys::TierReceipt::zeroed();
+        if berry_sys::berry_tier_receipt(berry_libc::io::self_proc_h(), &mut r) != 0 {
+            fail("TierReceipt read");
+        }
+        let renderer = berry_gfx::caps::Device::new().backend();
+        println!("eco: gfx TierReceipt gen={} gpu_kind={} G={} E={} refresh={} fps={}",
+            r.gen, renderer.gpu_kind(), r.gpu_tier, r.effects_tier, r.max_refresh_hz, r.target_fps_cap);
+        if r.gpu_tier != renderer.gpu_tier() as u8 || renderer.supports_3d() || r.effects_tier > 2 {
+            fail("receipt/renderer mismatch");
+        }
+        for (feature, expected) in [(Context3d, gp::ST_UNSUPPORTED), (Raster2d, gp::ST_OK),
+                                    (Context3d, gp::ST_UNSUPPORTED)] {
+            let request = gp::encode_wm_gfx_feature_req(feature);
+            let (n, nh) = rpc(hw, &request, &[], &mut rep, &mut rhs);
+            if nh != 0 || gp::parse_status_rep(&rep[..n]) != Some(expected) {
+                fail(&format!("gfx feature={feature:?} st={} bytes={n} handles={nh}", rep[0]));
+            }
+            let (kind, status) = match feature {
+                Context3d => ("3D", "ST_UNSUPPORTED"),
+                Raster2d => ("2D", "ST_OK"),
+            };
+            println!("eco: gfxdemo request={kind} status={status} code={}", rep[0]);
+        }
+        r.max_refresh_hz.min(r.target_fps_cap)
+    };
+
     // —— wm 域四步（GUI-5 §3 #12——wmd 本地权威面，先于 present 链：
     // 窗口策略先立，呈现消费随后）。全断言过才打 `WM ok`——恰一次。
     // ① GETINFO：能力/版本协商断言（version=1 ∧ windows_max=15 满配 ∧
@@ -841,6 +872,27 @@ fn main() {
         fail(&format!("release count={} nh={}", rel.count, nh));
     }
     close_h(rhs[0]);
+
+    #[cfg(feature = "gfx-honesty")]
+    {
+        // After a real 2D submit/callback/release, request a faster rate and
+        // wait out the two-tick switching window before reading the panel.
+        let boost = gp::arbiter::BOOST_HZ;
+        vote_interactive(hw, 0, 0, boost);
+        arb1_pulse(hw, &mut req, &mut rep, &mut rhs, "gfx boost");
+        let _ = vb_point(hw);
+        let (_, _, period) = vb_timing_point(hw);
+        let caps = panel_caps(hw);
+        let hz = caps.current_hz;
+        if gfx_cap == 0 || gfx_cap >= boost || caps.max_hz < boost || hz != gfx_cap
+            || u64::from(period) != gp::softpanel::period_of(hz) {
+            fail(&format!("gfx panel cap={gfx_cap} max={} hz={hz} period={period}", caps.max_hz));
+        }
+        println!("eco: gfxdemo PANELARB vote={boost} cap={gfx_cap} hz={hz} period_ns={period}");
+        destroy_owned_win();
+        println!("GFX ok");
+        exit(0);
+    }
 
     // Dedicated TierReceipt/PANELARB cadence leg. It intentionally exits
     // after the basic present proof, before the high-rate arbiter probes below:

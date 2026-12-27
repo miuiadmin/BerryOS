@@ -76,7 +76,7 @@ pub struct Caps {
 }
 
 use berry_tierface::{
-    derive_policies_for_window, BlurMode, ComputeCoupling, EffectsPolicy, GpuTier, HardwareCaps,
+    derive_policies_for_window, BlurMode, ComputeCoupling, EffectsPolicy, GfxBackend, GpuTier, HardwareCaps,
     RuntimePressure, ScreenPolicy, GPU_FALLBACK_DEADLINE_MS,
 };
 
@@ -118,6 +118,11 @@ impl Device {
         Device
     }
 
+    /// The queue executes on the CPU. A faster scanout is not a new renderer.
+    pub const fn backend(&self) -> GfxBackend {
+        GfxBackend::Raster2d
+    }
+
     /// 按 `berry-tierface` 六维硬件能力与运行期压力生成不可越界升档的渲染执行计划。
     pub fn tier_render_plan(
         &self,
@@ -134,7 +139,11 @@ impl Device {
         window_width_vp: u32,
         pressure: &RuntimePressure,
     ) -> TierRenderPlan {
-        let pol = derive_policies_for_window(hw, window_width_vp, pressure);
+        // Intersect *before* derivation so coupling, effects and the TDR
+        // budget cannot silently inherit the host's accelerator tier.
+        let mut active = *hw;
+        active.gpu_kind = active.gpu_kind.min(self.backend().gpu_tier());
+        let pol = derive_policies_for_window(&active, window_width_vp, pressure);
         TierRenderPlan {
             caps: self.caps(),
             gpu_tier: pol.profile.gpu,
@@ -150,14 +159,14 @@ impl Device {
     /// not a physical GPU advertised by the host. A future GPU implementation
     /// must additionally intersect its current per-window pressure plan.
     pub const fn supports_app_zoom(&self) -> bool {
-        berry_tierface::spring_allowed(GpuTier::G1SwRaster,
+        berry_tierface::spring_allowed(self.backend().gpu_tier(),
             berry_tierface::EffectsTier::E3SpringFluid, false)
     }
 
     /// This Device currently submits to the CPU rasterizer, regardless of
     /// physical GPU presence. Do not infer a hardware tier from the viewport.
     pub const fn page_slide_ns(&self, ceiling: berry_tierface::EffectsTier) -> u64 {
-        berry_tierface::page_slide_budget_ms(GpuTier::G1SwRaster, ceiling) as u64 * 1_000_000
+        berry_tierface::page_slide_budget_ms(self.backend().gpu_tier(), ceiling) as u64 * 1_000_000
     }
 
     /// 能力查询：soft v1 定值快照。
@@ -275,7 +284,7 @@ mod tests {
         assert!(plan_watch.neon_fallback_budget_ok());
         assert_eq!((plan_watch.tdr_timeout_ms, plan_watch.fallback_deadline_ms), (0, 60));
 
-        // 3) 旗舰设备在正常温控 vs 临界温控下的单调降档
+        // 3) A flagship host cannot supply a renderer this Device lacks.
         let mut flag = HardwareCaps::zeroed();
         flag.has_display = true;
         flag.nr_cpus = 8;
@@ -287,11 +296,16 @@ mod tests {
         flag.gpu_kind = GpuTier::G4FlagshipGpu;
         flag.shell_kind = berry_tierface::ShellKind::Desktop as u8;
         let p_nom = dev.tier_render_plan(&flag, &RuntimePressure::nominal());
-        assert!(p_nom.allow_blur());
-        assert!(p_nom.effects.spring_physics);
+        assert_eq!(dev.backend().gpu_kind(), "2D");
+        assert!(!dev.backend().supports_3d());
+        assert_eq!(p_nom.gpu_tier, GpuTier::G1SwRaster);
+        assert_eq!(p_nom.coupling, ComputeCoupling::StrongCpuWeakGpu);
+        assert_eq!(p_nom.effects.tier, berry_tierface::EffectsTier::E2SimpleFadeSlide);
+        assert!(!p_nom.allow_blur());
+        assert!(!p_nom.effects.spring_physics);
         assert!(!dev.supports_app_zoom());
         assert_eq!(dev.page_slide_ns(p_nom.effects.tier), 160_000_000);
-        assert_eq!((p_nom.tdr_timeout_ms, p_nom.fallback_deadline_ms), (50, 60));
+        assert_eq!((p_nom.tdr_timeout_ms, p_nom.fallback_deadline_ms), (0, 60));
         let mut fault = RuntimePressure::nominal();
         fault.gpu_fault_fallback = true;
         let p_fault = dev.tier_render_plan(&flag, &fault);

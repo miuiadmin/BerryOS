@@ -1147,10 +1147,31 @@ mod tests {
     }
 
     #[test]
+    fn gfx_feature_requires_a_provider_and_never_allocates_a_fallback() {
+        let (mut t, mut p) = mk_table();
+        t.set_control_channel(CH_WM);
+        let app = 55;
+        attach_app(&mut t, &mut p, app).unwrap();
+        let v = table_get(&mut t, &mut p).version;
+        let two = gp::encode_wm_gfx_feature_req(gp::WmGfxFeature::Raster2d);
+        let three = gp::encode_wm_gfx_feature_req(gp::WmGfxFeature::Context3d);
+        assert_eq!(re_st(&wm(&mut t, &mut p, app, &two)), gp::ST_UNSUPPORTED);
+        t.set_gfx_backend(berry_policy::GfxBackend::Raster2d);
+        for ch in [app, CH_WM] {
+            assert_eq!(re_st(&wm(&mut t, &mut p, ch, &three)), gp::ST_UNSUPPORTED);
+            assert_eq!(re_st(&wm(&mut t, &mut p, ch, &two)), gp::ST_OK);
+            assert_eq!(re_st(&wm(&mut t, &mut p, ch, &three[..1])), gp::ST_BAD);
+        }
+        assert_eq!(re_st(&wm_hs(&mut t, &mut p, app, &three, &[77])), gp::ST_BAD);
+        assert!(p.closed.contains(&77));
+        assert_eq!(table_get(&mut t, &mut p).version, v);
+    }
+
+    #[test]
     fn unknown_wm_op_still_bad() {
         let (mut t, mut p) = mk_table();
         let mut f = [0u8; 8];
-        f[0] = 0x72; // 未定形 wm op（0x6D SNAPSHOT / 0x6E INSETS / 0x6F BAR_STYLE / 0x70 SCROLL_TOP / 0x71 STYLE 已定形——真未定形带后移）
+        f[0] = 0x73; // GFX_FEATURE 0x72 之后的未定形 wm op
         assert_eq!(re_st(&wm(&mut t, &mut p, CH_WM, &f)), gp::ST_BAD);
         // TABLE_WAIT 保留位不拒（前向兼容锚）——version ≠ last_seen 即答快照。
         f[0] = gp::OP_WM_TABLE_WAIT;

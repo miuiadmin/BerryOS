@@ -527,7 +527,7 @@ fn collect_hardware_caps(
         // accelerator.  Keep it at the software-raster floor (G1).
         caps.has_display = width != 0;
         if caps.has_display {
-            caps.gpu_kind = berry_tierface::GpuTier::G1SwRaster;
+            caps.gpu_kind = berry_tierface::GfxBackend::Raster2d.gpu_tier();
             caps.primary_width_vp = width;
             caps.panel_max_hz = panel_hz.max(1);
         }

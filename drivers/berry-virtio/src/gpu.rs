@@ -20,6 +20,16 @@
 
 use crate::{get_u32, get_u64, put_u32, put_u64};
 
+/// Allow only transport bits for CPU-rasterized scanout. A direct queue
+/// (vgpud) passes zero for page 0; guifbd requires indirect descriptors.
+/// Device offers, including VIRGL, never enable a rendering provider.
+pub const fn scanout_features(page0: u32, page1: u32) -> Option<[u32; 2]> {
+    if page1 & crate::FEAT_VERSION_1 == 0 {
+        return None;
+    }
+    Some([page0 & crate::FEAT_INDIRECT_DESC, crate::FEAT_VERSION_1])
+}
+
 /// 控制头幅（type/flags/fence/ctx/ring+padding）。
 pub const GPU_CTRL_HDR_SZ: usize = 24;
 /// 矩形幅（x/y/w/h 四 u32）。
@@ -296,7 +306,7 @@ const _: () = assert!(GPU_DISPLAY_INFO_SZ == 408);
 const _: () = assert!(GPU_MEM_ENTRY_SZ == 16);
 
 use berry_tierface::{
-    classify, derive_compute_coupling, ComputeCoupling, GpuTier, HardwareCaps, TierProfile,
+    classify, derive_compute_coupling, ComputeCoupling, GfxBackend, HardwareCaps, TierProfile,
     GPU_FALLBACK_DEADLINE_MS, GPU_TDR_TIMEOUT_MS,
 };
 
@@ -325,7 +335,7 @@ impl VgpuTierState {
         hw.nr_cpus = nr_cpus;
         hw.max_cpu_capacity = 1024;
         hw.is_symmetric_domains = true;
-        hw.gpu_kind = GpuTier::G1SwRaster;
+        hw.gpu_kind = GfxBackend::Raster2d.gpu_tier();
         hw.has_display = width_vp > 0;
         hw.ram_mib = ram_mib;
         hw.primary_width_vp = width_vp;
@@ -532,7 +542,7 @@ mod gpu_tests {
     fn virtio_2d_honestly_reports_g1_and_triggers_tdr_fallback() {
         assert!(VgpuTierState::fallback_budget_within_spec());
         let mut st = VgpuTierState::for_virtio_2d(8, 4096, 1080);
-        assert_eq!(st.profile.gpu, GpuTier::G1SwRaster);
+        assert_eq!(st.profile.gpu, berry_tierface::GpuTier::G1SwRaster);
         assert!(!st.check_tdr_ns(10_000_000));
         assert_eq!(st.backend, RenderBackendKind::VirtioGpu2d);
 

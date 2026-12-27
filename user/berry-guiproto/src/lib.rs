@@ -665,6 +665,29 @@ pub const OP_WM_SCROLL_TOP: u8 = 0x70;
 /// `[st=0][样式体 9B]`，非 OK 恒 1B；设置请求恰 13B `[op][WM_STYLE_SET][r16][样式体 9B]`，应答 1B
 /// ST_OK/ST_BAD。设置成功后 wmd 向全体窗属主与订阅者广播 [`WM_EVT_STYLE`]；值没变也答 OK、不广播。
 pub const OP_WM_STYLE: u8 = 0x71;
+/// Require a renderer feature (not a preference). Exactly 2B `[op, feature]`,
+/// no handles; 1B ST_OK / ST_UNSUPPORTED, malformed requests get ST_BAD.
+pub const OP_WM_GFX_FEATURE: u8 = 0x72;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmGfxFeature {
+    Raster2d = 1,
+    Context3d = 2,
+}
+
+pub const fn encode_wm_gfx_feature_req(feature: WmGfxFeature) -> [u8; 2] {
+    [OP_WM_GFX_FEATURE, feature as u8]
+}
+
+pub fn parse_wm_gfx_feature_req(msg: &[u8]) -> Option<WmGfxFeature> {
+    match msg {
+        [OP_WM_GFX_FEATURE, 1] => Some(WmGfxFeature::Raster2d),
+        [OP_WM_GFX_FEATURE, 2] => Some(WmGfxFeature::Context3d),
+        _ => None,
+    }
+}
+
 /// 只许在控制通道（wmd 的 wm_srv 端——svcmgr 的 dup 源）受理的 wm 域 op：
 /// [`OP_WM_ATTACH_ROLE`] 与 [`OP_WM_SESSION`]。wmd 对从 app 通道到达的这两
 /// 枚回 1B ST_BAD 并关收随行——挂接进 apps 表的通道不能给自己换角色、不能
@@ -8842,6 +8865,19 @@ mod tests {
         assert_eq!(wm_foreground_app(&[desk, bar, zero_foc, app_a]), Some(3), "零面积窗不参选，取有面积的那枚");
     }
 
+    #[test]
+    fn wm_gfx_feature_is_exact_and_preserves_status_codes() {
+        for (byte, feature) in [(1, WmGfxFeature::Raster2d), (2, WmGfxFeature::Context3d)] {
+            let req = encode_wm_gfx_feature_req(feature);
+            assert_eq!(req, [0x72, byte]);
+            assert_eq!(parse_wm_gfx_feature_req(&req), Some(feature));
+        }
+        for bad in [&[0x72][..], &[0x72, 0], &[0x72, 3], &[0x72, 2, 0], &[0x71, 2]] {
+            assert_eq!(parse_wm_gfx_feature_req(bad), None);
+        }
+        assert_eq!(parse_status_rep(&[6]), Some(ST_UNSUPPORTED));
+    }
+
     /// 只许控制通道受理的 wm 域 op 恰两枚（第二轮契约审查）：带角色挂接与
     /// 会话寻址；其余 wm 域 op（含旧 0x69 挂接、0x6A 摘挂）与未定形码都不是。
     #[test]
@@ -8865,7 +8901,8 @@ mod tests {
             OP_WM_BAR_STYLE,
             OP_WM_SCROLL_TOP,
             OP_WM_STYLE,
-            0x72,
+            OP_WM_GFX_FEATURE,
+            0x73,
             0x00,
             0xFF,
         ] {
