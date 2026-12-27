@@ -1,0 +1,3 @@
+### 方向 1.5 server-headless/watch 参考仿真器 READY 修复（2026-12-27）
+
+在 `origin/next/batch-drain-7` 与 1.4 READY 矩阵单笔基础上，修正 qemu-virt 参考类的真实服务与壳握手：server-headless 正选 `devmgr`，矩阵改为无屏/无本地输入但带 virtio-net 的参考拓扑；watch 新增独立 `berry-watch-shell` 轻壳，真实完成 WM 创建、输入订阅、帧提交/回调/归还与 POWER_OFF，禁止复用手机 launcher。`svcmgr` 的产品快照消费一次性 provider ACK/枚举/DNS 证据，required 缺席仍 `UNREADY`，QEMU 无表冠只产生 `DEGRADED OPTIONAL_DEGRADED target=crown`。双靴 QEMU/TCG 回执：server-headless=`DEGRADED target=mgmt-net`（net provider 通过，网络管理 optional 缺席）；watch=`DEGRADED target=crown`（graphics/input/power/thermal/watch-shell required 全过，表冠 optional 缺席）。真实硬件、电池能耗与表冠实机仍 `NOT_PROVEN`。

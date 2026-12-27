@@ -68,7 +68,7 @@ class Variant:
 
 
 SERVER_HEADLESS_ANCHORS: tuple[str, ...] = (
-    "bin/bsh", "bin/fsmgr", "bin/vblk", "bin/vnet", "bin/berryctl",
+    "bin/bsh", "bin/devmgr", "bin/fsmgr", "bin/vblk", "bin/vnet", "bin/berryctl",
     "bin/ps", "bin/uubox", "bin/ls", "bin/echo", "bin/cat",
 )
 
@@ -110,6 +110,7 @@ VARIANTS: dict[str, Variant] = {
             "bin/berry-verify",
             "bin/berry-power",
             "bin/berry-thermal",
+            "bin/berry-watch-shell",
             "bin/guifbd",
             "bin/gui-wmd",
             "bin/gui-inputd",
@@ -153,15 +154,17 @@ def excluded(name: str, v: Variant) -> bool:
 
 STANDARD_BSH = "cargo-target/aarch64-unknown-linux-musl/release/bsh"
 WATCH_BSH = "cargo-target/watch/aarch64-unknown-linux-musl/release/bsh"
+WATCH_SHELL = "cargo-target/watch/aarch64-unknown-linux-musl/release/berry-watch-shell"
 
 
 def derive(entries: dict, symlinks: dict, v: Variant) -> tuple[dict, dict]:
-    """仅 watch 的 bin/bsh 可由标准构建路径替换为专用构建路径。"""
+    """watch 专用构建同时提供运维 bsh 与独立轻量图形壳。"""
     out = {n: p for n, p in entries.items() if not excluded(n, v)}
     if v == VARIANTS["watch"]:
         if out.get("bin/bsh") != STANDARD_BSH or "bin/bsh" in symlinks:
             raise SystemExit("rootfs_variant: FAIL: watch requires the standard bin/bsh source")
         out["bin/bsh"] = WATCH_BSH
+        out["bin/berry-watch-shell"] = WATCH_SHELL
     return out, {n: t for n, t in symlinks.items() if not excluded(n, v)}
 
 
@@ -237,6 +240,12 @@ def check_table(entries: dict, symlinks: dict, name: str, v: Variant) -> None:
     GUI 件而变体表没跟 = 陈条目，loud 优于静默膨胀成第二份真源。精确名须是
     常规条目（GUI 服务件本体）；锚点条目或符号链接皆可。"""
     names = set(entries) | set(symlinks)
+    if name == "watch":
+        # Only the watch-small target builds the separate shell. Do not
+        # accept a look-alike from the shared (desktop) manifest.
+        if "bin/berry-watch-shell" in names:
+            raise SystemExit("rootfs_variant: watch shell must come from build-watch-bsh")
+        names.add("bin/berry-watch-shell")
     for n in v.exact:
         if n not in entries:
             raise SystemExit(
@@ -256,6 +265,7 @@ def check_table(entries: dict, symlinks: dict, name: str, v: Variant) -> None:
 # 剔除集，两处都是显式动作）。
 GUI_FAMILY_EXACT = frozenset({
     "bin/berry-launcher",
+    "bin/berry-watch-shell",
     "bin/gfxdemo",
 })
 GUI_FAMILY_PREFIX = ("bin/gui-",)
@@ -527,8 +537,11 @@ def _selftest() -> int:
         leg(f"{name}：计划基座计数正确", planned_base == n_base)
         n_out = len(out_entries) + len(out_links)
         leg(f"{name}：非空且真减了东西", 0 < n_out < n_base)
-        leg(f"{name}：子集不变量（仅 watch bsh 换档）",
-            all((WATCH_BSH if name == "watch" and k == "bin/bsh" else base_entries.get(k)) == p
+        sources = dict(base_entries)
+        if name == "watch":
+            sources.update({"bin/bsh": WATCH_BSH, "bin/berry-watch-shell": WATCH_SHELL})
+        leg(f"{name}：子集不变量（仅 watch 两壳专用档）",
+            all(sources.get(k) == p
                 for k, p in out_entries.items())
             and all(base_links.get(k) == t for k, t in out_links.items()))
         leg(f"{name}：剔除集零残留",

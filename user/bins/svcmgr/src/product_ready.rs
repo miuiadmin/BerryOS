@@ -3,9 +3,9 @@
 
 use berry_svcctl::{product, ProductReadyState as State, ReadyDiag};
 
-// P1 wire bit order, shared with berry_assemble.PROBE_KEYS. Multiple names
+// P2 appends to P1 bit order, shared with berry_assemble.PROBE_KEYS. Multiple names
 // may require the same probe. A bit with no instrumentation remains pending.
-const PROBES: [(&[u8], &[u8]); 16] = [
+const PROBES: [(&[u8], &[u8]); 19] = [
     (b"vblk", b"storage:block"), (b"mgmt-net", b"mgmt:net"),
     (b"mgmt-serial", b"mgmt:serial"), (b"vnet", b"net:stack"),
     (b"screen", b"display:primary"), (b"fsmgr", b"storage:fs"),
@@ -14,7 +14,21 @@ const PROBES: [(&[u8], &[u8]); 16] = [
     (b"watch-shell", b"display:primary"), (b"launcher", b"display:primary"),
     (b"appd", b"app:launch"), (b"berry-power", b"power:arbiter"),
     (b"svcmgr", b"svc:base"), (b"contract", b"svc:probe"),
+    (b"berry-thermal", b"thermal:arbiter"), (b"touch", b"input:touch"),
+    (b"crown", b"input:crown"),
 ];
+
+/// One boot only. A peer must reply on its own channel, not just be packaged.
+#[derive(Default, Clone, Copy)]
+pub struct Confirmed {
+    pub fs: bool,
+    pub net: bool,
+    pub serial: bool,
+    pub power: bool,
+    pub thermal: bool,
+    pub touch: bool,
+    pub watch: bool,
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Observed {
@@ -29,31 +43,54 @@ pub struct Observed {
     pub net: bool,
     pub shell: bool,
     pub devmgr: bool,
+    pub ok: Confirmed,
 }
 
 impl Observed {
-    fn presence(self) -> u16 {
-        // mgmt:net has no management daemon; bsh isn't a watch shell.
-        // Power/other uninstrumented capabilities are pending, not absent.
+    fn presence(self) -> u32 {
+        // No network management daemon or crown provider yet. Unknown
+        // claims are pending, never verified (including P1's shared bit 15).
         [self.block, false, self.shell, self.net, self.screen, self.fs, self.devmgr,
-         self.display, self.input, self.wm, false, self.launcher, self.appd, true, true, true]
-            .into_iter().rev().fold(0, |bits, on| bits << 1 | on as u16)
+         self.display, self.input, self.wm, self.ok.watch, self.launcher, self.appd,
+         self.ok.power, true, true, self.ok.thermal, self.ok.touch, false]
+            .into_iter().rev().fold(0, |bits, on| bits << 1 | on as u32)
+    }
+
+    fn verified(self) -> u32 {
+        // Watch ACK is downstream of WM_GETINFO, CREATE, input subscription,
+        // frame callback and buffer return. No inference from a live CHILD.
+        let ok = self.ok;
+        let frame = ok.watch && self.screen && self.display && self.wm;
+        [self.block, false, self.shell && ok.serial, self.net && ok.net, frame,
+         self.fs && ok.fs, self.devmgr, frame, self.input && ok.watch, frame,
+         frame && self.input, false, false, ok.power, true, false,
+         ok.thermal, self.input && ok.touch, false]
+            .into_iter().rev().fold(0, |bits, on| bits << 1 | on as u32)
     }
 }
 
-fn contract<'a>(form: &[u8], bytes: &'a [u8]) -> Option<(u16, u16, &'a [u8], &'a [u8])> {
-    // SHA-256(form LF body) | P1 | required LE16 | optional LE16 | board length | board | product.
+fn contract<'a>(form: &[u8], bytes: &'a [u8]) -> Option<(u32, u32, &'a [u8], &'a [u8])> {
+    // SHA-256(form LF body) | version | required + optional | board length | board | product.
     let body = bytes.get(32..)?;
-    if form.is_empty() || body.len() < 9 || &body[..2] != b"P1" { return None; }
+    if form.is_empty() { return None; }
+    let (required, optional, tail) = match body {
+        [b'P', b'1', a,b,c,d, rest @ ..] =>
+            (u16::from_le_bytes([*a,*b]) as u32, u16::from_le_bytes([*c,*d]) as u32, rest),
+        [b'P', b'2', a,b,c,d,e,f,g,h, rest @ ..] =>
+            (u32::from_le_bytes([*a,*b,*c,*d]), u32::from_le_bytes([*e,*f,*g,*h]), rest),
+        _ => return None,
+    };
+    let (&len, ids) = tail.split_first()?;
+    let end = len as usize;
+    if required == 0 || end == 0 || end >= ids.len() || (required | optional) >> PROBES.len() != 0 {
+        return None;
+    }
     let mut hash = berry_crypto::sha256::Sha256::new();
     hash.update(form);
     hash.update(b"\n");
     hash.update(body);
-    let required = u16::from_le_bytes([body[2], body[3]]);
-    let optional = u16::from_le_bytes([body[4], body[5]]);
-    let end = 7 + body[6] as usize;
-    if required == 0 || end == 7 || end >= body.len() || hash.finalize() != bytes[..32] { return None; }
-    Some((required, optional, &body[7..end], &body[end..]))
+    if hash.finalize() != bytes[..32] { return None; }
+    Some((required, optional, &ids[..end], &ids[end..]))
 }
 
 /// Return the exact private processargs item and corresponding UART frame.
@@ -62,8 +99,7 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
 {
     let parsed = contract(form, bytes);
     let (required, optional, board, name) = parsed.unwrap_or((1 << 15, 0, b"unknown", b"unknown"));
-    // Only self and the actual LBA0 round trip are proven at this point.
-    let verified = (1 << 14) | obs.block as u16;
+    let verified = obs.verified();
     let unready = required & !verified;
     let degraded = optional & !verified;
     let missing = unready & !obs.presence();
@@ -77,12 +113,12 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
     };
     let index = bits.trailing_zeros() as usize;
     let (target, cap) = PROBES[index];
-    let diag = ReadyDiag::new(state, degraded as u32, 0, if state == State::Ready { b"" } else { target })?;
+    let diag = ReadyDiag::new(state, degraded, 0, if state == State::Ready { b"" } else { target })?;
     let (label, reason, policy, detail): (&[u8], &[u8], &[u8], &[u8]) = match diag.state {
         State::Unready if missing == 0 => (b"UNREADY", b"PROBE_FAILED", b"required",
             if parsed.is_none() { b"bad_contract" } else { b"pending" }),
         State::Unready => (b"UNREADY", match index {
-            0 | 3 | 4 => b"MISSING_REQUIRED_DEV",
+            0 | 3 | 4 | 17 | 18 => b"MISSING_REQUIRED_DEV",
             1 => b"MISSING_MGMT_NET",
             2 => b"MISSING_MGMT_SERIAL",
             _ => b"MISSING_REQUIRED_SVC",
@@ -94,8 +130,8 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
     let presence = |on| -> &[u8] { if on { b"present" } else { b"absent" } };
     let n = product::pack(env, [
         label, name, board, reason, target, cap, policy, detail, if form.is_empty() { b"unknown" } else { form },
-        presence(obs.screen), if obs.display { b"pending" } else { b"none" },
-        presence(obs.appd), presence(obs.launcher), if obs.net { b"pending" } else { b"absent" },
+        presence(obs.screen), if verified & (1 << 7) != 0 { b"ok" } else if obs.display { b"pending" } else { b"none" },
+        presence(obs.appd), presence(obs.launcher), if verified & 8 != 0 { b"ok" } else if obs.net { b"pending" } else { b"absent" },
     ])?;
     let start = product::PREFIX.len();
     line.get_mut(..start)?.copy_from_slice(product::PREFIX);
@@ -159,7 +195,8 @@ mod tests {
     fn packed_product_masks_keep_a_live_desktop_unproven() {
         // Golden P1 vectors shared with smoke-product-ready.py, not runtime defaults.
         let obs = Observed { screen: true, display: true, wm: true, input: true, launcher: true,
-            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true };
+            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true,
+            ok: Confirmed { power: true, ..Confirmed::default() } };
         let r = run(b"desktop", 0xfbf1, 0x8000, obs);
         assert!(r.contains("state=UNREADY ") && r.contains("reason=PROBE_FAILED "));
         assert!(r.contains("screen=present gpu=pending appd=present launcher=present"));

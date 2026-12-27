@@ -85,25 +85,45 @@ unsafe fn fwcfg_read_exact(select: u16, out: &mut [u8]) -> bool {
     true
 }
 
-fn debug_gate() -> u8 {
+/// One boot-time decision for trace and the CPL3 RSP task. Never echo
+/// arbitrary fw_cfg bytes onto the shared console.
+pub(super) enum DebugGate {
+    Absent,
+    Refused(&'static [u8]),
+    Granted(&'static [u8]),
+}
+
+fn debug_gate() -> DebugGate {
+    use DebugGate::*;
     unsafe {
-        let Some((gift, gift_size)) = fwcfg_find(b"opt/berry/debug-gift") else { return 1 };
-        if gift_size != 1 { return 2; }
+        let Some((gift, gift_size)) = fwcfg_find(b"opt/berry/debug-gift") else { return Absent };
         let mut flag = [0u8; 1];
-        if !fwcfg_read_exact(gift, &mut flag) || flag != *b"1" { return 3; }
-        let Some((build, build_size)) = fwcfg_find(b"opt/berry/build-type") else { return 4 };
-        if build_size == 0 || build_size > 9 { return 5; }
+        if gift_size != 1 || !fwcfg_read_exact(gift, &mut flag) || flag != *b"1" {
+            return Refused(b"malformed");
+        }
+        let Some((build, build_size)) = fwcfg_find(b"opt/berry/build-type") else {
+            return Refused(b"build=absent");
+        };
         let mut value = [0u8; 9];
-        if !fwcfg_read_exact(build, &mut value[..build_size as usize]) { return 6; }
-        if matches!(&value[..build_size as usize], b"eng" | b"userdebug") { 0 } else { 7 }
+        if build_size > 9 || !fwcfg_read_exact(build, &mut value[..build_size as usize]) {
+            return Refused(b"build=invalid");
+        }
+        match &value[..build_size as usize] {
+            b"eng" => Granted(b"eng"),
+            b"userdebug" => Granted(b"userdebug"),
+            b"user" => Refused(b"build=user"),
+            _ => Refused(b"build=invalid"),
+        }
     }
 }
 
 /// Install the same explicit debug-gift + eng/userdebug gate as the AArch64
 /// trace family.  x86 OVMF exposes the legacy fw_cfg selector/data pair at
 /// 0x510/0x511; absent or malformed files leave the family unavailable.
-pub fn install() {
-    if debug_gate() == 0 { ARMED.store(true, Ordering::Release); }
+pub(super) fn install() -> DebugGate {
+    let gate = debug_gate();
+    if matches!(gate, DebugGate::Granted(_)) { ARMED.store(true, Ordering::Release); }
+    gate
 }
 
 /// Handle a 0x83 request block.  `None` means the caller should continue with

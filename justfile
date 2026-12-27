@@ -983,6 +983,8 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
     python3 -B tools/smoke-product-ready.py --self-test
+    # 方向 1.4：五形态 READY_DIAG 回执解析与机器生成矩阵 schema。
+    python3 -B tools/smoke-form-ready-matrix.py --self-test
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
     # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
@@ -1324,6 +1326,8 @@ test-host: check-contributor-links
     # 停止帧完整性源契约 + framing 自检（QEMU 四腿真靴：
     # python3 -B tools/smoke-rsp-target.py --output out/logs/rsp-target）。
     python3 -B tools/smoke-rsp-target.py --self-test
+    # 6.8 x86 OVMF/COM1：双门、真实 INT3/TF 停点与非靶 fatal 回执负例。
+    python3 -B tools/smoke-rsp-target-x86.py --self-test
     # 6.2 host 会话客户端：berry rsp 的离线 duplex 自检（帧/ACK/停点/g 块/
     # pc 单调/移除后继续；其单测已随上方 tools/berry nextest 进链，此行钉 CLI 出口）。
     cargo run --manifest-path tools/berry/Cargo.toml --target {{host}} --bin berry -- --json rsp --self-test
@@ -2775,6 +2779,10 @@ test-host: check-contributor-links
     # smoke-desktop-steady.py --fault 实靴取证——host 契约不冒充客机。
     python3 -B tools/test-desktop-rollback.py --self-test
     python3 -B tools/test-desktop-rollback.py
+    # 切片 4.7：四 GUI CHILD 作为一个监督集合——崩溃 reaping、4.3 ledger
+    # 逆序回滚、START_ORDER 重启、零残留与三次重试耗尽 DEGRADED 回执。
+    # QEMU legs 另由 smoke-desktop-selfheal.py 在 EFI/pflash 逐子靴取证。
+    python3 -B tools/smoke-desktop-selfheal.py --self-test
     # 切片 4.4：steady endpoint 在线桌面层事务（签名包→stage→4.3
     # StartTxn→installed+started；卸载逆序停机/有界排空/文件挂载与字体缓存
     # 清理→显式零残留 receipt）。仅 matching non-production fixture；生产在线

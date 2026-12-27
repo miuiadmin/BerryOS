@@ -15,9 +15,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use berry_rspproto::aarch64;
 use berry_rspproto::packet::{self, Hex, Reason, StopInfo};
 use berry_rspproto::probe::{ByteTransport, DebugTarget, ExecutionResult, Session, SessionState};
+use berry_rspproto::{aarch64, x86_64};
 use berry_trapface::debug::{DebugStopRecord, EC_BRK_AARCH64, EC_SW_STEP_LOWER};
 use serde::Serialize;
 
@@ -177,9 +177,11 @@ impl ByteTransport for HostStream {
 #[derive(Debug, Serialize)]
 struct HostReceipt {
     schema: &'static str,
+    arch: &'static str,
     status: &'static str,
     endpoint: String,
     breakpoint: Option<u64>,
+    attach: Option<HitReceipt>,
     hit: Option<HitReceipt>,
     registers: Option<RegisterReceipt>,
     steps: Vec<StepReceipt>,
@@ -204,6 +206,23 @@ struct HitReceipt {
 
 #[derive(Debug, Serialize)]
 struct RegisterReceipt {
+    #[serde(flatten)]
+    core: CoreRegisters,
+    sp: u64,
+    pc: u64,
+    /// Exact core `g` block, without padding to the other ISA's length.
+    g_block_hex: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum CoreRegisters {
+    Aarch64(ArmRegisters),
+    X86(std::collections::BTreeMap<&'static str, u64>),
+}
+
+#[derive(Debug, Serialize)]
+struct ArmRegisters {
     x0: u64,
     x1: u64,
     x2: u64,
@@ -215,15 +234,12 @@ struct RegisterReceipt {
     cpsr: u64,
     /// x8..x30 from the same 268-byte `g` block.
     x8_x30: [u64; 23],
-    sp: u64,
-    pc: u64,
-    /// The raw 268-byte `g` block (536 hex chars) exactly as received.
-    g_block_hex: String,
 }
 
 #[derive(Debug, Serialize)]
 struct StepReceipt {
     pc: u64,
+    g_block_hex: String,
     /// `thread:` id from the step stop reply.
     thread: Option<u64>,
 }
@@ -232,9 +248,11 @@ impl HostReceipt {
     fn new(endpoint: String, breakpoint: Option<u64>) -> Self {
         Self {
             schema: "berry.rsp-host-session.v1",
+            arch: "unknown",
             status: "PASS",
             endpoint,
             breakpoint,
+            attach: None,
             hit: None,
             registers: None,
             steps: Vec::new(),
@@ -346,23 +364,64 @@ fn run_script<T: Read + Write>(
         reject_error(&supported, "qSupported")?;
 
         let initial = client.request(b"?")?;
-        parse_stop_reply(&initial, "initial stop")?;
-
-        let initial_regs = read_registers(client)?;
+        let initial = parse_stop_reply(&initial, "initial stop")?;
+        // The same RSP session negotiates the register layout and Z0 kind.
+        // Legacy servers without target.xml used the ARM64 layout exclusively.
+        let x86 = if supported
+            .split(|&b| b == b';')
+            .any(|f| f == b"qXfer:features:read+")
+        {
+            let xml = client.request(b"qXfer:features:read:target.xml:0,3ff")?;
+            let arch = xml
+                .strip_prefix(b"l")
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|xml| xml.split_once("<architecture>"))
+                .and_then(|(_, tail)| tail.split_once("</architecture>"))
+                .map(|(name, _)| name);
+            match arch {
+                Some(x86_64::ARCH) => true,
+                Some("aarch64") => false,
+                _ => return Err(BerryError::protocol("unsupported RSP target architecture")),
+            }
+        } else {
+            false
+        };
+        receipt.arch = if x86 { "x86_64" } else { "aarch64" };
+        let kind = if x86 { 1 } else { 4 };
+        if x86
+            && (initial.signal != 5
+                || initial.thread.is_none()
+                || initial.reason != Some(Reason::SwBreak))
+        {
+            return Err(BerryError::protocol("invalid AMD64 attach stop"));
+        }
+        let attach = read_registers(client, x86)?;
+        receipt.attach = Some(HitReceipt {
+            pc: attach.pc,
+            sp: attach.sp,
+            reason: reason_name(initial.reason),
+            thread: initial.thread.map(|t| t.tid),
+        });
         let expected_pc = expect_pc.unwrap_or(breakpoint);
 
-        let insert = client.request(format!("Z0,{breakpoint:x},4").as_bytes())?;
+        let insert = client.request(format!("Z0,{breakpoint:x},{kind}").as_bytes())?;
         expect_ok(&insert, "insert software breakpoint")?;
 
         let hit = client.request(b"c")?;
         let hit_info = parse_stop_reply(&hit, "continue stop")?;
+        if x86 && (hit_info.signal != 5 || hit_info.thread != initial.thread) {
+            return Err(BerryError::protocol(
+                "wrong AMD64 breakpoint signal or thread",
+            ));
+        }
         if hit_info.reason != Some(Reason::SwBreak) {
             return Err(BerryError::protocol(format!(
                 "continue stop reason was {}, expected swbreak",
                 reason_name(hit_info.reason)
             )));
         }
-        let (hit_regs, hit_pc, hit_sp) = read_registers(client)?;
+        let hit_regs = read_registers(client, x86)?;
+        let (hit_pc, hit_sp) = (hit_regs.pc, hit_regs.sp);
         if hit_pc != expected_pc {
             return Err(BerryError::protocol(format!(
                 "continue pc {hit_pc:#x} did not match expected {expected_pc:#x}"
@@ -380,7 +439,15 @@ fn run_script<T: Read + Write>(
         for _ in 0..steps {
             let stopped = client.request(b"s")?;
             let step_info = parse_stop_reply(&stopped, "single-step stop")?;
-            let (_regs, pc, _sp) = read_registers(client)?;
+            if x86
+                && (step_info.signal != 5
+                    || step_info.thread != initial.thread
+                    || step_info.reason.is_some())
+            {
+                return Err(BerryError::protocol("invalid AMD64 single-step stop"));
+            }
+            let regs = read_registers(client, x86)?;
+            let pc = regs.pc;
             if pc <= previous_pc {
                 receipt.pc_monotonic = false;
                 return Err(BerryError::protocol(format!(
@@ -389,12 +456,13 @@ fn run_script<T: Read + Write>(
             }
             receipt.steps.push(StepReceipt {
                 pc,
+                g_block_hex: regs.g_block_hex,
                 thread: step_info.thread.map(|t| t.tid),
             });
             previous_pc = pc;
         }
 
-        let remove = client.request(format!("z0,{breakpoint:x},4").as_bytes())?;
+        let remove = client.request(format!("z0,{breakpoint:x},{kind}").as_bytes())?;
         expect_ok(&remove, "remove software breakpoint")?;
         receipt.removed = true;
 
@@ -402,7 +470,6 @@ fn run_script<T: Read + Write>(
         // breakpoint the target is running and has no stop packet to return.
         client.send(b"c")?;
         receipt.continued = true;
-        let _ = initial_regs;
         Ok(())
     })();
     if let Err(error) = outcome {
@@ -444,10 +511,21 @@ fn parse_stop_reply(reply: &[u8], operation: &str) -> Result<StopInfo> {
     })
 }
 
-fn read_registers<T: Read + Write>(client: &mut Client<T>) -> Result<(RegisterReceipt, u64, u64)> {
+fn read_registers<T: Read + Write>(client: &mut Client<T>, x86: bool) -> Result<RegisterReceipt> {
     let reply = client.request(b"g")?;
     reject_error(&reply, "read registers")?;
     let hex = Hex::new(&reply).ok_or_else(|| BerryError::protocol("g reply is not hexadecimal"))?;
+    let g_block_hex = String::from_utf8_lossy(&reply).into_owned();
+    if x86 {
+        let values = x86_64::decode(&hex.iter().collect::<Vec<_>>())
+            .ok_or_else(|| BerryError::protocol("invalid AMD64 register block"))?;
+        return Ok(RegisterReceipt {
+            core: CoreRegisters::X86(x86_64::NAMES.into_iter().zip(values).collect()),
+            pc: values[x86_64::PC],
+            sp: values[x86_64::SP],
+            g_block_hex,
+        });
+    }
     if hex.len() != aarch64::G_LEN {
         return Err(BerryError::protocol(format!(
             "g reply has {} bytes, expected {}",
@@ -465,8 +543,8 @@ fn read_registers<T: Read + Write>(client: &mut Client<T>) -> Result<(RegisterRe
     };
     let pc = get(aarch64::PC)?;
     let sp = get(aarch64::SP)?;
-    Ok((
-        RegisterReceipt {
+    Ok(RegisterReceipt {
+        core: CoreRegisters::Aarch64(ArmRegisters {
             x0: get(0)?,
             x1: get(1)?,
             x2: get(2)?,
@@ -477,13 +555,11 @@ fn read_registers<T: Read + Write>(client: &mut Client<T>) -> Result<(RegisterRe
             x7: get(7)?,
             cpsr: get(aarch64::CPSR)?,
             x8_x30: core::array::from_fn(|i| get(8 + i as u32).expect("register index in range")),
-            sp,
-            pc,
-            g_block_hex: String::from_utf8_lossy(&reply).into_owned(),
-        },
-        pc,
+        }),
         sp,
-    ))
+        pc,
+        g_block_hex,
+    })
 }
 
 fn reason_name(reason: Option<Reason>) -> &'static str {

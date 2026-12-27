@@ -11,7 +11,7 @@
 //! 也不开——内核上下文里没有堆。`cfg_attr(not(test), no_std)`：库本体 no_std
 //! （workspace none-target 全量构建可编），test 构建放开 std 仅为测试挂具。host 测试经
 //! justfile test-host 显式行跑。三个模块：[`frame`] 是帧层，[`packet`] 是请求包、拒包
-//! 应答与停止应答，[`aarch64`] 是寄存器号位。
+//! 应答与停止应答，[`aarch64`] 与 [`x86_64`] 是寄存器号位。
 //!
 //! ## 帧与字节流（Overview 一节的要点）
 //!
@@ -43,7 +43,7 @@
 //! - `c [addr]`、`s [addr]`：继续、单步，可带恢复地址。
 //! - `D`、`D;pid`：分离；带进程号时只分离那个进程。
 //! - `qSupported [:特性…]`：互通有无。特性写成 `名字+`、`名字-` 或 `名字=值`。
-//! - `qXfer:features:read:target.xml:offset,length`：读取最小 AArch64 目标描述。
+//! - `qXfer:features:read:target.xml:offset,length`：读取目标描述（默认 AArch64，亦支持 AMD64）。
 //! - `Z 类型,addr,kind`、`z 类型,addr,kind`：插入、删去断点与观察点。类型 `0` 是软件断点、
 //!   `1` 是硬件执行断点、`2` 是写观察点、`3` 是读观察点、`4` 是读写观察点；`kind` 是十六
 //!   进制，观察点是盯的字节数，断点由目标解释（没有架构专用的取值就是 `0`）。类型不认识
@@ -89,3 +89,4 @@ pub mod aarch64;
 pub mod frame;
 pub mod packet;
 pub mod probe;
+pub mod x86_64;

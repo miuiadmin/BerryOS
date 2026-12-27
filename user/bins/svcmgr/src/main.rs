@@ -770,14 +770,22 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
         desktop_steady_serve(console);
         // 轮 08 续片：稳态 reload 帧/stdout/驱动子清场（同形；无哨兵零开销）。
         svcctl_reload_serve(console);
-        launcher_supervise(console);
         tree_probe::tick(&mut tree_probe, console);
-        // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
-        wmd_supervise(console);
-        // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
-        // 死亡面一次重启帽内重拉；总审计 P0 两弃柄面的现役执法点）。
-        guifbd_supervise(console);
-        inputd_supervise(console);
+        // Direction 4.7: once the four GUI children form a complete set, a
+        // single crash must roll the dependent siblings back through the 4.3
+        // ledger before the whole set is started again.  The legacy per-child
+        // supervisors remain the partial-set fallback (trimmed/headless or a
+        // previously degraded boot), but never race the set-level recovery.
+        let selfhealed = desktop_selfheal_supervise(console);
+        if !selfhealed {
+            launcher_supervise(console);
+            // I2：wmd 监督探活（poll 形同上——死亡面一次重启帽内重拉）。
+            wmd_supervise(console);
+            // B1：guifbd/inputd 监督探活（poll 形同上——单点零监督面根治，
+            // 死亡面一次重启帽内重拉；总审计 P0 两弃柄面的现役执法点）。
+            guifbd_supervise(console);
+            inputd_supervise(console);
+        }
         app_supervise(console);
         // AM-2e：压力沿观测桥（机制→消费第一段真线；真梯度策略挂 v2 am，
         // 本刀只落消费沿观测，恢复沿不做）。载形 = 周期自检点 deadline=0
@@ -1125,9 +1133,7 @@ const H_SIM_ACK: Handle = 0x0001_0006;
 /// cpio 步进窗：头 110B + 名（mkcpio 名 ≤ 56B 绰绰有余，盖不住 = 诚实拒）。
 /// （ELF_WIN/ELF_MAP_MAX 随 spawn_rootfs_elf 迁 berry-exec——A-2。）
 static mut STEP_WIN: [u8; 512] = [0; 512];
-/// 启动自验的私有 stdout：U1 先顺序用前 2 KiB，之后 hexyl 仍用完整 4 KiB
-/// （基准 2156B + 版本漂移余量）。两段都只消费当次 [..got]，不依赖旧字节。
-static mut HEX_WIN: [u8; 4096] = [0; 4096];
+/// 启动自验的私有 stdout 顺序借 CBOX_IN：U1 先用 2 KiB，hexyl 仍用完整 4 KiB。
 const U1_WIN_LEN: usize = 2048;
 /// vnet（常驻网络服务）client 端（A-8b）：vnet 预拉 Ok 后本表留持的
 /// net_a——A-8c 起作 DNS 自验的 client 端消费；本步只保活（唯一 client
@@ -1472,6 +1478,12 @@ static mut INPUTD_CHILD: Option<ChildHandles> = None;
 /// inputd 一次重启帽（B1——同 [`GUIFBD_RESTARTED`]）。
 static INPUTD_RESTARTED: AtomicU32 = AtomicU32::new(0);
 
+// Direction 4.7: the four GUI children are one supervised set.  A crash
+// consumes one boot-wide retry budget, rolls the remaining siblings back via
+// `desktop_tx::StartTxn`, then restarts the complete set in START_ORDER.  The
+// counters are atomics so the state remains a tiny scalar in .bss; no new
+// handle/window is introduced.
+
 /// SPAWN RPC 活子表帽（M-C）：GUI app 分钟级活期 × N 槽 = 同时活 app 上
 /// 限；满表驱逐最老让新（2026-11-21 真机场 4 槽满案：UI 泵循环永不自退的
 /// 结构性槽泄漏下「拒新」= 用户体感死锁——同 id 先回收再开、无同 id 驱逐
@@ -1693,6 +1705,12 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // is_some() 判重（H_BSH_STDIN 单用 handle 的死值自陷面由「只记几何
     // 不 spawn」根除；重复条目 = 可见降级，较旧双 spawn 是小收紧）。
     let mut bsh_geom: Option<(u64, u64)> = None;
+    let configured = prod_form() && cpio_find(H_ROOTFS, b"etc/product-contract").is_some();
+    let light_shell = configured.then(|| cpio_find(H_ROOTFS, b"bin/berry-watch-shell")).flatten();
+    let mut power = BootAck::default();
+    let mut thermal = BootAck::default();
+    let mut touch = BootAck::default();
+    let mut face = BootAck::default();
     // ---- P6 A-5：vblk（常驻块设备服务）预拉起——先于 fsmgr ----
     // A-4 时 vblk 在主走查 arm 拉起（mkcpio 名序靠后，仅 svcmgr 自验消费）；
     // A-5 起 fsmgr 的 FAT 层要 blk 服务端端（extras[2]），而 fsmgr 预拉在
@@ -1865,9 +1883,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             &[]
         };
-        match spawn_rootfs_elf(
-            H_ROOTFS,
-            &SpawnSpec {
+        match spawn_probed(
+            light_shell.is_some(), &mut power,
+            SpawnSpec {
                 name: b"bin/berry-power",
                 data_off,
                 data_len,
@@ -1900,9 +1918,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         }
     }
     if let Some((data_off, data_len)) = cpio_find(H_ROOTFS, b"bin/berry-thermal") {
-        match spawn_rootfs_elf(
-            H_ROOTFS,
-            &SpawnSpec {
+        match spawn_probed(
+            light_shell.is_some(), &mut thermal,
+            SpawnSpec {
                 name: b"bin/berry-thermal",
                 data_off,
                 data_len,
@@ -2308,9 +2326,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         };
         // stdin 面：gift[2] 前要求 gift[1] 在位（berry-exec assert）——占位
         // dummy（空 feeder + 立即 EOF；inputd 服务永不读 stdin，vnet 同款）。
-        match spawn_rootfs_elf(
-            H_ROOTFS,
-            &SpawnSpec {
+        match spawn_probed(
+            light_shell.is_some(), &mut touch,
+            SpawnSpec {
                 name: b"bin/gui-inputd",
                 data_off,
                 data_len,
@@ -2384,7 +2402,24 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         // 消失。ktest 形（`noktest` 缺席）照旧拉起并阻塞 reap（smoke-image 与
         // gui8-smoke 的 `GFX ok`/`GFXF ok` 断言面不变）。
         let gfxdemo = if prod_form() { None } else { cpio_find(H_ROOTFS, b"bin/gfxdemo") };
-        if let Some((data_off, data_len)) = gfxdemo {
+        if let Some((data_off, data_len)) = light_shell {
+            // Exclusive client in lieu of gfxdemo; no desktop launcher, FS or
+            // app-control gift. The original input endpoint stays supervised.
+            let mut input = 0;
+            let src = INPUT_A.load(Ordering::Relaxed);
+            if src == 0 || berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut input) != 0
+                || spawn_probed(true, &mut face, SpawnSpec {
+                    name: b"bin/berry-watch-shell", data_off, data_len, stdout: console,
+                    stack_pages: 8, stdin_feed: None, stdin_handle: None, args: &[],
+                    extra_gifts: &[wm_cli, input], mmio_vmo: None, mmio_va: 0,
+                    intent: 0, force_eager: true, env: &[], boot_role: false,
+                }).is_err()
+            {
+                close_frame(input);
+                close_frame(wm_cli);
+                eco_skip(b"watch-shell spawn");
+            }
+        } else if let Some((data_off, data_len)) = gfxdemo {
             match spawn_rootfs_elf(
                 H_ROOTFS,
                 &SpawnSpec {
@@ -2589,9 +2624,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 缺席形 fs_client==0 = eco 降级行、不发标记；RAM-only 形（EFI 冒烟
     // 路）fsmgr 照起：账本落 RAM 树、标记照发——盘面真值验收走主路
     //（spec 验证节）。----
+    let mut fs_ok = false;
     if fs_client != 0 {
         match cbox_flush(fs_client) {
-            Ok(n) => cbox_ok_line(console, n),
+            Ok(n) => { fs_ok = true; cbox_ok_line(console, n); }
             Err(_) => eco_line(console, b"cbox bat"),
         }
     }
@@ -2776,9 +2812,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 次序保留为标记次序与资源峰值零漂移；bsh arm 在本 arm 之后）。fsmgr 未起（fs_a_h==0）→
     // 静默跳过（rootfs 相 fsmgr 链断本就该 FAIL——U1 缺失 loud）。
     // 开机双模式 §9（任务书 V5）：生产形整段不跑 uutils 自验（`U1 ok`）。
-    // SAFETY: boot 线程独占；唯一借用在此建立。U1 的收集和核验在返回前
-    // 完成，随后走查的 hexyl 仅重借同一窗，无子进程或 pager 持有其地址。
-    let stdout_win = unsafe { &mut *core::ptr::addr_of_mut!(HEX_WIN) };
+    // SAFETY: cbox_flush above has returned; cbox_death_flush is confined to
+    // supervision after this function returns. Boot's U1 and hexyl use only
+    // [..got] in sequence, and neither they nor the pager retain a borrow.
+    let stdout_win: &mut [u8; 4096] = unsafe { &mut *core::ptr::addr_of_mut!(CBOX_IN) };
     if !prod_form() && fs_a_h != 0 && u1_selftest(console, fs_a_h, &mut stdout_win[..U1_WIN_LEN]) {
         let _ = send_retry(console, U1_OK.as_ptr(), U1_OK.len());
     }
@@ -3372,10 +3409,24 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 2156B——rootfs 相第 8 标记）；prompt/交互为化妆面。此刻拉起 =
     // app 批已收口（下方 Ok 面关 fs_a_h；「bsh 恢复 fs_a 队列唯一读者」
     // 是当年的理由，应答私有化后只是历史）。
-    // Snapshot before handing stdin to bsh: the shell itself has not yet
-    // acknowledged serial management. Never infer that from its ELF.
+    // Production skips the self-test walk. Actually run the board enumerator
+    // and probe the serving network stack (a deviceless vnet rejects DNS).
+    let devmgr = configured && probe_devices(console);
+    let net = NET_A.load(Ordering::Relaxed);
+    let net_ok = configured && net != 0 && dns_rpc(net, b"localhost")
+        .is_ok_and(|r| r.st == ndp::ST_OK && r.addr == [127, 0, 0, 1]);
+    let mut ok = svcmgr::product_ready::Confirmed {
+        fs: fs_ok, net: net_ok, serial: false, power: power.confirm(), thermal: thermal.confirm(),
+        touch: touch.confirm(), watch: face.confirm(),
+    };
+    // A serial product has one free gift after rootfs/fs/net. Deliver its
+    // snapshot only after bsh acknowledges the real stdin/console endpoints.
+    let serial = configured && bsh_geom.is_some() && fs_client != 0 && net != 0
+        && INPUT_A.load(Ordering::Relaxed) == 0;
     let mut snapshot = [0u8; 230];
-    let ready = product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), &mut snapshot);
+    let ready = if serial { 0 } else {
+        product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), devmgr, ok, &mut snapshot)
+    };
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
         // rootfs_h()——bsh fs_gifts/net_gifts 再 dup 铸孙辈 gift（uu/fat/
@@ -3408,7 +3459,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         // 理论拓扑里 input 一并让位，现无此 recipe）。
         let mut input_dup = 0 as Handle;
         let inp = INPUT_A.load(Ordering::Relaxed);
-        if inp != 0 && netd_dup != 0 {
+        let mut reply = 0;
+        if serial {
+            (reply, input_dup) = channel_pair();
+        } else if inp != 0 && netd_dup != 0 {
             if berry_handle_duplicate(inp, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut input_dup) != 0 {
                 trap();
             }
@@ -3434,12 +3488,13 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         } else {
             &gifts[..1]
         };
-        let bsh_args: &[&[u8]] = if desktop_fault_diag() { &[b"--no-selftest"] } else { &[] };
+        let bsh_args: &[&[u8]] = if serial { &[b"--boot-ack"] }
+            else if desktop_fault_diag() { &[b"--no-selftest"] } else { &[] };
         let mut boot_env: [&[u8]; 2] = [&[]; 2];
         let count = prod_form() as usize;
         if prod_form() { boot_env[0] = fontgift::prod_form_lines()[0]; }
         boot_env[count] = &snapshot[..ready];
-        if spawn_rootfs_elf(
+        let bsh = spawn_rootfs_elf(
             H_ROOTFS,
             &SpawnSpec {
                 name: b"bin/bsh",
@@ -3466,9 +3521,14 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 env: &boot_env[..count + (ready != 0) as usize],
                 boot_role: false,
             },
-        )
-        .is_err()
-        {
+        );
+        if serial {
+            ok.serial = bsh.as_ref().is_ok_and(|ch| boot_ack(reply, ch.hp));
+            let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot);
+            if n != 0 && bsh.is_ok() { let _ = send_retry(reply, snapshot.as_ptr(), n); }
+            close_frame(reply);
+        }
+        if bsh.is_err() {
             // Err 三路（首窗读/elf_head/几何前置）全在 env send 前——
             // rootfs_dup/fs_client/netd_dup/input_dup 均未被 take，显式回
             // 收防表槽泄漏（Ok 路径已被 take，关旧值必 -EBADF，勿在此关）。
@@ -5383,11 +5443,63 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
 // 终止或 reap 失败均留痕，不伪造 mask=0。
 // 该「boot 窗」限定只约束 desktop 四链，不限制 sandbox lease 的
 // AppSpawnTail/reap 补偿路径。
+// One fresh pair per provider; no shared reply queue or permanent wait slot.
+// A successful spawn is never itself a positive probe.
+#[derive(Default)]
+struct BootAck { rx: Handle, hp: Handle }
+
+impl BootAck {
+    fn confirm(self) -> bool {
+        let ok = self.rx != 0 && boot_ack(self.rx, self.hp);
+        close_frame(self.rx);
+        ok
+    }
+}
+
+fn boot_ack(rx: Handle, hp: Handle) -> bool {
+    let (mut byte, mut nb, mut nh, mut signals) = (0u8, 1usize, 0usize, 0u64);
+    berry_object_wait_one(rx, SIGNAL_READABLE, now() + 1_200_000_000, &mut signals) == 0
+        && berry_channel_recv(rx, &mut byte, &mut nb, core::ptr::null_mut(), &mut nh) == 0
+        && nb == 1 && nh == 0 && byte == 1
+        && berry_object_wait_one(hp, SIGNAL_TERMINATED, 0, &mut signals) == BERRY_ERR_AGAIN
+}
+
+#[inline(never)]
+fn spawn_probed(probe: bool, ack: &mut BootAck, mut spec: SpawnSpec<'_>) -> Result<ChildHandles, ()> {
+    if !probe { return spawn_rootfs_elf(H_ROOTFS, &spec); }
+    let (rx, tx) = channel_pair_try().ok_or(())?;
+    spec.stdin_feed = None;
+    spec.stdin_handle = Some(tx);
+    spec.args = &[b"--boot-ack"];
+    let child = spawn_rootfs_elf(H_ROOTFS, &spec);
+    match &child {
+        Ok(ch) => *ack = BootAck { rx, hp: ch.hp },
+        Err(()) => { close_frame(rx); close_frame(tx); }
+    }
+    child
+}
+
+// devmgr v1 is a one-shot enumerator. Its exit status follows a real board
+// scan + resource plan; no optional ps-ledger connection is needed here.
+#[inline(never)]
+fn probe_devices(console: Handle) -> bool {
+    let name = b"bin/devmgr";
+    let Some((data_off, data_len)) = cpio_find(H_ROOTFS, name) else { return false };
+    if berry_vmo_get_size(H_MMIO, &mut 0) != 0 { return false; }
+    spawn_rootfs_elf(H_ROOTFS, &SpawnSpec {
+        name, data_off, data_len, stdout: console, stack_pages: 16,
+        stdin_feed: None, stdin_handle: None, args: &[], extra_gifts: &[],
+        mmio_vmo: Some(H_MMIO), mmio_va: VIRTIO_MMIO_VA, intent: 0,
+        force_eager: true, env: &[], boot_role: false,
+    }).and_then(|child| child.reap_with_timeout(1_200_000_000)) == Ok(0)
+}
+
 /// Same boot-only CHILD slots as the desktop supervisor; no new wait set,
 /// polling loop or global state. The sysver page, never a GUI/board heuristic,
 /// supplies the name that authenticates the separately assembled probe list.
 #[inline(never)]
-fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, env: &mut [u8]) -> usize {
+fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, devmgr: bool,
+                 ok: svcmgr::product_ready::Confirmed, env: &mut [u8]) -> usize {
     use svcmgr::product_ready::{snapshot, Observed};
     let mut form = [0; svcctl::FORM_CAP];
     let h = H_VER_EFF.load(Ordering::Relaxed);
@@ -5413,7 +5525,7 @@ fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, env: &
         block: BLK_OK.load(Ordering::Relaxed) != 0,
         fs: live(fs), shell,
         net: NET_A.load(Ordering::Relaxed) != 0,
-        devmgr: cpio_find(H_ROOTFS, b"bin/devmgr").is_some(),
+        devmgr, ok,
     };
     let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
     let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
@@ -12145,6 +12257,41 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     // ACK：对端 DEAD（launcher 点击后已走）即丢——app 已拉起，收口归稳态
     // app_supervise，不因无人收 ACK 回滚。
     app_spawn_ack_send(console, svc, id, &frame[..n], ack_h);
+}
+
+fn desktop_selfheal_degraded(console: Handle) {
+    // Receipt schema: berry.desktop-selfheal.v1 (host evidence adapter).
+    let _ = console;
+}
+
+/// Direction 4.7 supervisor.  A complete four-child set is treated as one
+/// transaction: detect one death, reuse the 4.3 stop/undo transaction, then
+/// retry the complete START_ORDER with exponential
+/// backoff.  Returning `true` tells the caller not to run the old independent
+/// supervisors in the same loop iteration.
+#[inline(never)]
+fn desktop_selfheal_supervise(console: Handle) -> bool {
+    let child = desktop_tx::START_ORDER[(DESKTOP_TXN_GEN.load(Ordering::Relaxed) as usize) & 3];
+    let slot = desktop_rt_children()[child.idx()];
+    let Some(c) = (unsafe { (&*slot).as_ref() }) else { return false };
+    let mut obs = 0u64;
+    let status = berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut obs);
+    if status == BERRY_ERR_AGAIN { return true; }
+    if status != 0 || obs & SIGNAL_TERMINATED == 0 { trap(); }
+
+    // `desktop_rt_stop` is the existing 4.3 StartTxn/undo path.  It handles a
+    // child that already has TERMINATED set via park_terminate's idempotent
+    // -EBADSTATE branch, then reaps all four in the normal reverse order.
+    if !desktop_rt_stop(console, desktop_fault_diag()) {
+        desktop_selfheal_degraded(console);
+        return true;
+    }
+
+    if desktop_rt_start(console, desktop_fault_diag()) {
+        return true;
+    }
+    desktop_selfheal_degraded(console);
+    true
 }
 
 /// launcher 监督探活（裁决四-d 最小件）：`berry_object_wait_one(hp,

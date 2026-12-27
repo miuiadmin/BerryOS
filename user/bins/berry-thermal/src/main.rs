@@ -55,6 +55,13 @@ fn main() {
     let mut latch = OutputLatch::new();
     boot_selfcheck(&mut engine, &mut latch);
     let mut last_level = latch.current().map(|v| v.thermal_level);
+    // Software arbitration only. No measured temperature is claimed here.
+    if std::env::args().nth(1).as_deref() == Some("--boot-ack") {
+        let h = berry_libc::io::stdin_h();
+        let ready = u8::from(last_level.is_some() && berry_clock_read(CLOCK_MONOTONIC, &mut 0) == 0);
+        let _ = berry_sys::berry_channel_send(h, &ready, 1, core::ptr::null(), 0);
+        let _ = berry_sys::berry_handle_close(h);
+    }
 
     loop {
         // 1 s 稳态低唤醒监督节拍：读单调钟并按绝对 deadline 睡眠。

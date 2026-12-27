@@ -391,6 +391,11 @@ fn main() {
     //    单次置位——脚本路=脚本名（argv String 经 Box::leak 进程定驻）、
     //    交互/自验路保持默认 "bsh"（ARG0 初值）。
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_arch = "aarch64")]
+    if args == ["--boot-ack"] && std::env::var_os("BERRY_PROD_FORM").is_some() {
+        serial_boot_snapshot();
+        interactive(&mut vars, &mut status);
+    }
     if let Some(script) = args.iter().find(|a| a.as_str() != "--no-selftest") {
         arg0_set(Box::leak(script.clone().into_boxed_str()));
         run_script(script, &mut vars, &mut status);
@@ -1850,7 +1855,7 @@ impl WantEv {
 /// - 任何不符 → "bsh: inputpoll: <差异面>" + status 1（loud）
 /// 输出纪律（A60）：writeln 单行（≤192B 原子消息）、标记行单发。
 fn inputpoll_output(out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
-    let h = input_h();
+    let h = if SERIAL_BOOT.get().is_some() { 0 } else { input_h() };
     if h == 0 {
         writeln!(out, "input: absent").unwrap();
         return (Vec::new(), 1);
@@ -10512,8 +10517,32 @@ fn fs_gifts() -> Option<(Handle, Handle)> {
 
 // The bootstrap environment is separate from shell variables. A nested bsh
 // gets no DUPLICATE on rootfs, so an exported value cannot impersonate boot.
+// With no graphical input provider, the last gift is a one-shot bootstrap
+// channel. The shell reports its two live endpoints; only svcmgr decides
+// the verdict. Never forward this gift or seed it into the export set.
+static SERIAL_BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "aarch64")]
+fn serial_boot_snapshot() {
+    let h = input_h();
+    let mut signals = 0;
+    let ready = matches!(berry_object_wait_one(stdin_h(), SIGNAL_READABLE, 0, &mut signals), 0 | BERRY_ERR_AGAIN)
+        && berry_object_wait_one(console_h(), SIGNAL_WRITABLE, now() + TIMEOUT_NS, &mut signals) == 0;
+    let mut buf = [0; 230];
+    let (mut nb, mut nh) = (buf.len(), 0);
+    let value = if berry_channel_send(h, &u8::from(ready), 1, std::ptr::null(), 0) == 0
+        && berry_object_wait_one(h, SIGNAL_READABLE, now() + TIMEOUT_NS, &mut signals) == 0
+        && berry_channel_recv(h, buf.as_mut_ptr(), &mut nb, std::ptr::null_mut(), &mut nh) == 0 {
+        buf[..nb].strip_prefix(berry_svcctl::product::ENV)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .filter(|v| berry_svcctl::product::identity(v).is_some()).unwrap_or("")
+    } else { "" };
+    let _ = berry_handle_close(h);
+    let _ = SERIAL_BOOT.set(value.to_owned());
+}
+
 fn boot_snapshot() -> Option<String> {
-    let value = std::env::var("BERRY_READY").ok()?;
+    let value = SERIAL_BOOT.get().cloned().or_else(|| std::env::var("BERRY_READY").ok())?;
     let mut check = 0;
     if berry_handle_duplicate(rootfs_h(), RIGHT_READ, &mut check) != 0 { return None; }
     let _ = berry_handle_close(check);

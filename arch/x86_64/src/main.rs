@@ -61,6 +61,8 @@ mod mini_data;
 mod mini_disk;
 #[cfg(feature = "bsh-trace")]
 mod x86_trace;
+#[cfg(all(feature = "bsh-start", feature = "bsh-trace"))]
+mod debug_target;
 mod efi_user_stack;
 mod efi_user_tls;
 mod efi_window;
@@ -292,8 +294,6 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
         }
         #[cfg(feature = "bsh-start")]
         if user_len == bsh_start::SIZE {
-            #[cfg(feature = "bsh-trace")]
-            x86_trace::install();
             #[cfg(feature = "bsh-input")]
             if let Some(gop) = window {
                 gop.start(format);
@@ -1051,6 +1051,10 @@ fn exc_dump(f: &ExcFrame) {
 /// 「别处 #UD 被误恢复」的可达路径（release 代码零 ud2/unreachable 指令）。
 #[no_mangle]
 extern "C" fn x86_exception(frame: &mut ExcFrame) {
+    #[cfg(all(feature = "bsh-start", feature = "bsh-trace"))]
+    if matches!(frame.vec, 1 | 3) && frame.cs & 3 == 3 && debug_target::trap(frame) {
+        return;
+    }
     exc_dump(frame);
     if frame.vec == 6 && frame.cs & 3 == 0 && EXC_SELFTEST.swap(false, Ordering::SeqCst) {
         frame.rip += 2; // 恢复点 = ud2 后第一条（asm 块内/编译器代码皆续行）
