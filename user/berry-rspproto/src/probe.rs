@@ -83,6 +83,17 @@ pub trait DebugTarget {
     fn read_registers(&mut self, _out: &mut [u8; crate::aarch64::G_LEN]) -> bool {
         false
     }
+
+    /// Target description for the existing qXfer feature reader.
+    fn target_xml(&self) -> &'static [u8] {
+        TARGET_XML
+    }
+
+    /// Return the actual `g` byte count. Preserve the existing ARM hook by default.
+    fn read_register_block(&mut self, out: &mut [u8]) -> Option<usize> {
+        let arm = out.get_mut(..crate::aarch64::G_LEN)?.try_into().ok()?;
+        self.read_registers(arm).then_some(crate::aarch64::G_LEN)
+    }
 }
 
 /// 会话运行状态。
@@ -104,6 +115,9 @@ struct BreakpointRecord {
 }
 
 const BREAKPOINTS: usize = 8;
+// Both targets share one bounded packet encoder. Only emit initialized bytes.
+const G_CAP: usize = crate::aarch64::G_LEN;
+const _: () = assert!(crate::x86_64::G_LEN <= G_CAP && G_CAP * 2 <= frame::CAP);
 const ERR_CONTEXT: u8 = 0x22;
 const ERR_RECORD: u8 = 0x23;
 const ERR_BREAKPOINT: u8 = 0x24;
@@ -281,13 +295,13 @@ impl Session {
                 self.negotiated = packet::Negotiated::from_features(&features);
                 self.emit_body(transport, SUPPORTED)
             }
-            Packet::FeaturesRead { offset, length } => self.emit_features(transport, offset, length),
+            Packet::FeaturesRead { offset, length } => self.emit_features(transport, target.target_xml(), offset, length),
             Packet::WhyHalted => self.emit_stop(transport),
             Packet::ReadRegs => {
-                let mut block = [0u8; crate::aarch64::G_LEN];
-                if target.read_registers(&mut block) {
-                    let mut body = [0u8; 2 * crate::aarch64::G_LEN];
-                    let n = packet::put_hex(&block, &mut body).unwrap_or(0);
+                let mut block = [0u8; G_CAP];
+                if let Some(data) = target.read_register_block(&mut block).and_then(|n| block.get(..n)) {
+                    let mut body = [0u8; 2 * G_CAP];
+                    let n = packet::put_hex(data, &mut body).unwrap_or(0);
                     self.emit_body(transport, &body[..n])
                 } else {
                     self.emit_reply(transport, PacketReply::Unsupported)
@@ -424,16 +438,16 @@ impl Session {
         self.emit_body(transport, &body[..len])
     }
 
-    fn emit_features<T: ByteTransport>(&self, transport: &mut T, offset: u64, length: u64) -> Result<(), T::Error> {
+    fn emit_features<T: ByteTransport>(&self, transport: &mut T, xml: &[u8], offset: u64, length: u64) -> Result<(), T::Error> {
         let offset = usize::try_from(offset).ok();
         let length = usize::try_from(length).ok();
         let Some((offset, length)) = offset.zip(length) else {
             return self.emit_reply(transport, PacketReply::Err(ERR_CONTEXT));
         };
-        let Some(slice) = TARGET_XML.get(offset..offset.saturating_add(length).min(TARGET_XML.len())) else {
+        let Some(slice) = xml.get(offset..offset.saturating_add(length).min(xml.len())) else {
             return self.emit_reply(transport, PacketReply::Err(ERR_CONTEXT));
         };
-        let marker = if offset.saturating_add(length) < TARGET_XML.len() { b'm' } else { b'l' };
+        let marker = if offset.saturating_add(length) < xml.len() { b'm' } else { b'l' };
         let mut body = [0u8; frame::CAP];
         if slice.len() + 1 > body.len() {
             return self.emit_reply(transport, PacketReply::Err(ERR_CONTEXT));

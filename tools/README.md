@@ -486,6 +486,17 @@ debuggable /debug gift 三门。两代成功须得到 generation/frame `1/1 → 
 `semantic-stable`，坏包与陈旧代拒绝且保持旧树，终行 `dev-loop: PASS iterations=2`。
 ARM64 无 FAT16 依赖；真实设备、任意第三方应用与 Rust 原生代码替换仍 `NOT_PROVEN`。
 
+### x86_64 软件断点与单步（6.8）
+
+```sh
+python3 -B tools/smoke-rsp-target-x86.py --self-test
+python3 -B tools/smoke-rsp-target-x86.py --output out/logs/rsp-target-x86
+```
+
+默认重建 `x86-headless` 产品盘和宿主 `berry`；刚构建过可用 `--no-build`。固件路径可设 `OVMF_CODE`、`OVMF_VARS`。单核 OVMF/TCG 通过 COM1 公布地址后，脚本用透明 Unix socket 转发原始串口字节，驱动 `berry rsp --unix SOCKET --breakpoint ADDR --steps 4 --json`（1–32 步）。`userdebug.host.json` 为 `berry.rsp-host-session.v1`，`receipt.json` 为 `berry.rsp-target-x86.v1`；同时保留双向日志，对拍 `#BP`/`#DB`、线程号、每步 RIP/RAX 和 148B `g`。不使用 QEMU gdbstub。
+
+`opt/berry/debug-gift` 恰一字节 `1` 且 `opt/berry/build-type` 为 `userdebug` 或 `eng` 才装配专用靶。验收含 userdebug 命中、移除后继续到 `bsh>`，user 与缺 build 两种拒绝、无 gift 零标记，另用独立临时盘上 `bin/true` 入口 INT3 验证非靶仍触发原 `#GP → EXC panic`。仅仿真；硬件断点、观察点、真机 `NOT_PROVEN`。
+
 ### Desktop-env receipt 摘要链
 
 回执中的 `base/before/after_manifest_sha256` 是对应最终写盘 manifest 文件的原始字节 SHA-256（不是另一份 canonical render）；因此 install 的 `after` 必须等于后续 uninstall 的 `before`。重复安装允许且必须生成 `added=[]/removed=[]` 空 delta。`--receipt` 仅接受 `server-headless`/`server-with-desktop` 的 current manifest 事务；仍固定 `runtime_chain=false`、`assets_semantics=manifest-only`、`rollback=not-runtime`。

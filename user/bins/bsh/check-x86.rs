@@ -46,9 +46,12 @@ fn main() {
         Some(arg) if arg == "--guest-stdio" => owned(&STUBS[..3]),
         Some(arg) if arg == "--guest-input" => owned(&STUBS[..4]),
         Some(arg) if arg == "--guest-exec" => owned(&STUBS[..7]),
-        Some(arg) if arg == "--guest-clock" => owned(&STUBS[..9]),
-        Some(arg) if arg == "--guest-archive" => owned(&STUBS[..11]),
-        Some(arg) if arg == "--guest-pipe" => owned(&STUBS[..14]),
+        // CLOCK_DATE (19) is linked by every clock variant. Pipe uses
+        // SPAWN_CAPTURE instead of direct spawn (4), just like the product.
+        Some(arg) if arg == "--guest-clock" => STUBS[..9].iter().chain([&STUBS[19]]).collect(),
+        Some(arg) if arg == "--guest-archive" => STUBS[..11].iter().chain([&STUBS[19]]).collect(),
+        Some(arg) if arg == "--guest-pipe" => STUBS[..4].iter()
+            .chain(&STUBS[5..14]).chain([&STUBS[19]]).collect(),
         Some(arg) if arg == "--guest-ramfs" => RAMFS_STUBS.to_vec(),
         Some(arg) if arg == "--guest-trace" => TRACE_STUBS.to_vec(),
         // Product bsh uses the capturing spawn path (direct spawn is absent)

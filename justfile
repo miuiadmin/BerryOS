@@ -1326,6 +1326,8 @@ test-host: check-contributor-links
     # 停止帧完整性源契约 + framing 自检（QEMU 四腿真靴：
     # python3 -B tools/smoke-rsp-target.py --output out/logs/rsp-target）。
     python3 -B tools/smoke-rsp-target.py --self-test
+    # 6.8 x86 OVMF/COM1：双门、真实 INT3/TF 停点与非靶 fatal 回执负例。
+    python3 -B tools/smoke-rsp-target-x86.py --self-test
     # 6.2 host 会话客户端：berry rsp 的离线 duplex 自检（帧/ACK/停点/g 块/
     # pc 单调/移除后继续；其单测已随上方 tools/berry nextest 进链，此行钉 CLI 出口）。
     cargo run --manifest-path tools/berry/Cargo.toml --target {{host}} --bin berry -- --json rsp --self-test

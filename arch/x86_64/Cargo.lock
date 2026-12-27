@@ -11,7 +11,18 @@ name = "berry-loader"
 version = "0.2.1-beta.17"
 
 [[package]]
+name = "berry-rspproto"
+version = "0.2.1-beta.17"
+dependencies = [
+ "berry-trapface",
+]
+
+[[package]]
 name = "berry-telface"
+version = "0.2.1-beta.17"
+
+[[package]]
+name = "berry-trapface"
 version = "0.2.1-beta.17"
 
 [[package]]
@@ -20,5 +31,7 @@ version = "0.2.0"
 dependencies = [
  "berry-confont",
  "berry-loader",
+ "berry-rspproto",
  "berry-telface",
+ "berry-trapface",
 ]
