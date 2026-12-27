@@ -356,15 +356,18 @@ fn json_value<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn parse_messages(data: &[u8], convs: &mut [ConvState; MAX_CONVS]) -> usize {
-    if !data.starts_with(b"{\"schema\":1,\"records\":[") || !data.ends_with(b"]}") {
-        return 0;
-    }
-    let needle = b"{\"thread\":";
+    // Local saves are schema-first; berry.fixture.v1 sorts object keys,
+    // including peer/text/thread within each record.
+    let Some(data) = data.strip_prefix(b"{\"schema\":1,\"records\":[").and_then(|b| b.strip_suffix(b"]}"))
+        .or_else(|| data.strip_prefix(b"{\"records\":[").and_then(|b| b.strip_suffix(b"],\"schema\":1}")))
+    else { return 0 };
+    let needle = b"{";
     let Some(mut at) = data.windows(needle.len()).position(|w| w == needle) else { return 0 };
     let mut count = 0usize;
     while count < MAX_CONVS {
         let Some(end) = data[at..].iter().position(|&b| b == b'}').map(|n| at + n) else { break };
         let object = &data[at..=end];
+        if !object.windows(9).any(|w| w == b"\"thread\":") { break; }
         let (Some(peer), Some(text)) = (json_value(object, b"peer"), json_value(object, b"text")) else { break };
         if peer.is_empty() || text.is_empty() { break; }
         set_conv_name(&mut convs[count], peer);
@@ -1404,12 +1407,8 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         Ok(a) => a,
         Err(e) => fail(&format!("build err={e:?}")),
     };
-    eprintln!("mms: conversations n={}", a.conv_n);
-    eprintln!("mms: outsider CONTACTS {}", if outsider_contacts_are_hidden() { "not found" } else { "visible" });
-    for i in 0..a.conv_n {
-        eprintln!("mms: conversation {} peer={}", i + 1,
-                  core::str::from_utf8(a.convs[i].name()).unwrap_or("?"));
-    }
+    eprintln!("mms: conversations n={} [appdata]", a.conv_n);
+    eprintln!("mms: outsider CONTACTS {} [appdata]", if outsider_contacts_are_hidden() { "not found" } else { "visible" });
 
     // —— 帧循环（常驻义务——永不返回）。
     run(&mut gui, ui, &mut a)
@@ -1872,7 +1871,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
 
             presented += 1;
             if presented == 1 {
-                println!("mms: first frame");
+                println!("mms: first frame [appdata]");
             }
         }
 

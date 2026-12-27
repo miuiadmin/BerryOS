@@ -40,6 +40,8 @@ SECTOR = 512
 RESERVED = 16
 KINDS = ("contacts", "sms")
 LABELS = {"contacts": "Contacts", "sms": "Messages"}
+APPS = {"contacts": "CONTACTS", "sms": "MMS"}
+DISPLAY = (720, 1280)  # fit every seeded row above the navigation band
 MARKERS = {"contacts": "contacts: records n=", "sms": "mms: conversations n="}
 OUTSIDER = {"contacts": "contacts: outsider MMS not found", "sms": "mms: outsider CONTACTS not found"}
 
@@ -80,6 +82,7 @@ def generate_bundle(work: Path, seed: int = 17) -> tuple[Path, dict]:
         require(row["path"] == f"DATA/{row['app_id']}/{row['app_id']}.JSN", "private path drift")
         blob = (out / row["path"]).read_bytes()
         require(sha(blob) == row["sha256"], f"fixture digest mismatch: {row['path']}")
+        require(len(json.loads(blob)["records"]) == row["count"], "fixture count mismatch")
     return out, manifest
 
 
@@ -132,11 +135,23 @@ def build_private_disk(path: Path, bundle: Path) -> dict[str, bytes]:
     volume[root_off + 4 * 32:root_off + 5 * 32] = entry(b"SBX        ", 0x10, 7)
     disk[RESERVED * SECTOR:] = volume
     path.write_bytes(disk)
+    # Select English via the real public settings path; grid labels are localized.
+    expected["/SETTINGS.CFG"] = (b'{"wifi":1,"bt":0,"bright":800,"sync":0,"dark":0,"lang":"en",'
+                                  b'"region":"US","hour":0,"zone":"","recents":0,"dscale":100,"fscale":100,"radius":100}')
+    GUI["Fat12Volume"](path).add_file(b"SETTINGSCFG", expected["/SETTINGS.CFG"])
+    disk = path.read_bytes()
     require(struct.unpack_from("<I", volume, 28)[0] == RESERVED, "private disk hidden-sector drift")
     require(path.stat().st_size == (RESERVED + 2032) * SECTOR, "private disk geometry drift")
     ledger = runpy.run_path(str(TOOLS / "imgledger.py"))
-    got = ledger["_volume_files"](path, bytes(disk), tuple(expected), RESERVED * SECTOR, 2032, False)
+    got = ledger["_volume_files"](path, disk, tuple(expected), RESERVED * SECTOR, 2032, False)
     require(got == expected, "private FAT readback mismatch")
+    outsider = "/SBX/APPQUIET/CONTACTS.JSN"
+    try:
+        ledger["_volume_files"](path, disk, (outsider,), RESERVED * SECTOR, 2032, False)
+    except ledger["LedgerError"] as exc:
+        require(f"镜像内无目录 {outsider}：" in str(exc), f"unexpected outsider failure: {exc}")
+    else:
+        raise ValueError("outsider private path unexpectedly present")
     return expected
 
 
@@ -144,11 +159,6 @@ def static_probe(work: Path) -> dict:
     bundle, manifest = generate_bundle(work)
     disk = work / "private.img"
     expected = build_private_disk(disk, bundle)
-    # The physical volume has only CONTACTS and MMS owner domains.  APPQUIET is
-    # deliberately absent: an APPQUIET endpoint maps NOTE.TXT to SBX/APPQUIET,
-    # never to either existing owner's tree.
-    outsider = "/SBX/APPQUIET/CONTACTS.JSN"
-    require(outsider not in expected, "outsider private path unexpectedly present")
     return {
         "fixture": {"seed": manifest["seed"], "files": manifest["files"]},
         "disk": {"sha256": sha(disk.read_bytes()), "bytes": disk.stat().st_size,
@@ -157,54 +167,64 @@ def static_probe(work: Path) -> dict:
     }
 
 
-def launcher_target(cli: Path, text: str, label: str, work: Path) -> int:
+def launcher_targets(cli: Path, text: str, work: Path) -> dict[str, int]:
     before, _, _ = text.partition("launcher: click ready")
     records = GUI["RE_SEMTREE"].findall(before)
     ids = [int(i) for i, _ in records]
-    print(f"launcher semantic records for {label}: {len(records)}")
     require(records, "launcher semantic tree absent")
-    require(len(ids) == len(set(ids)), "launcher semantic frame drift")
-    p0 = work / f"launcher-{label}.p0"
+    ends = GUI["RE_SEMTREE_END"].findall(before)
+    require(len(ends) == 1 and int(ends[0][0]) == len(ids) and ids == list(range(len(ids))),
+            "launcher semantic frame drift")
+    p0 = work / "launcher.p0"
     p0.write_bytes(b"".join(bytes.fromhex(record) for _, record in records))
     tree = json.loads(subprocess.check_output([cli, "semantic-tree", "--input", p0, "--json"], cwd=ROOT))
-    for node in tree["nodes"]:
-        if node.get("label") == label:
-            require(node["w"] > 0 and node["h"] > 0, f"{label} button has no bounds")
-            print(f"launcher target {label}: node={node['node_id']} bounds={node['x']},{node['y']}+{node['w']}x{node['h']}")
-            require(node.get("role") == GUI["A11Y_ROLE_BUTTON"], f"{label} semantic role drift")
-            require(node.get("actions", 0) & GUI["A11Y_ACTION_ACTIVATE"], f"{label} semantic action drift")
-            require(node.get("state", 0) & GUI["A11Y_STATE_VISIBLE"], f"{label} semantic visibility drift")
-            require(not node.get("state", 0) & GUI["A11Y_STATE_DISABLED"], f"{label} semantic disabled")
-            return node["node_id"]
-    raise ValueError(f"launcher button absent: {label}")
+    targets = {}
+    for label in LABELS.values():
+        matches = [node for node in tree["nodes"] if node.get("label") == label]
+        require(len(matches) == 1, f"missing or duplicate {label}")
+        node = matches[0]
+        require(node["w"] > 0 and node["h"] > 0, f"{label} button has no bounds")
+        require(node.get("role") == GUI["A11Y_ROLE_BUTTON"], f"{label} semantic role drift")
+        require(node.get("actions", 0) & GUI["A11Y_ACTION_ACTIVATE"], f"{label} semantic action drift")
+        require(node.get("state", 0) & GUI["A11Y_STATE_VISIBLE"], f"{label} semantic visibility drift")
+        require(not node.get("state", 0) & GUI["A11Y_STATE_DISABLED"], f"{label} semantic disabled")
+        targets[label] = node["node_id"]
+    return targets
 
 
 def semantic_dispatch(vm, node_id: int) -> None:
-    """Send the launcher node-id sentinel through the normal VNC key chain.
-
-    The launcher scanner's wire spelling is ``SEMDISPATCH <node>\\n`` (the
-    serial receipt is ``launcher: SEMDISPATCH ...``); this is the same command
-    used by ``berry semdispatch`` and deliberately avoids QMP pointer events.
-    """
+    """Type the berry semdispatch sentinel via virtio-keyboard, never a pointer."""
     require(vm.qmp is not None, "QMP must be connected for semantic key dispatch")
-    if vm.args.input_path == "vnc":
-        port = GUI["vnc_port_from_qmp"](vm.qmp)
-        rfb = GUI["RfbClient"]("127.0.0.1", port)
-        try:
-            for byte in f"SEMDISPATCH {node_id}\n".encode("ascii"):
-                rfb.sock.sendall(struct.pack(">BBHI", 4, 1, 0, byte))
-                rfb.sock.sendall(struct.pack(">BBHI", 4, 0, 0, byte))
-                time.sleep(0.02)
-        finally:
-            rfb.close()
-    else:
-        for byte in f"SEMDISPATCH {node_id}\n".encode("ascii"):
-            vm.qmp.input_send([{"type": "key", "data": {"down": True, "key": {"type": "number", "data": byte}}}])
-            vm.qmp.input_send([{"type": "key", "data": {"down": False, "key": {"type": "number", "data": byte}}}])
-            time.sleep(0.02)
+
+    def key(code: str, down: bool) -> dict:
+        return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}}
+
+    gap = GUI["prod_smoke"]().KEY_GAP_S
+    for c in f"SEMDISPATCH {node_id}\n":
+        code = {" ": "spc", "\n": "ret"}.get(c, c.lower())
+        events = [key(code, True), key(code, False)]
+        if c.isupper():
+            events = [key("shift", True), *events, key("shift", False)]
+        for event in events:
+            vm.qmp.input_send([event])
+            time.sleep(gap)
 
 
-def runtime_leg(args, work: Path, kind: str) -> dict:
+def visible_rows(width: int, height: int, pixels: bytes) -> list[list[int]]:
+    """Count the apps' 48px initial tiles, not the wide blue tab or trailing stars."""
+    bands = []
+    for y in range(height):
+        row = pixels[y * width * 3:(y * width + 120) * 3]
+        blue = sum(row[x:x + 3] == b"\x00\x7d\xff" for x in range(0, len(row), 3))
+        if 5 <= blue <= 50:
+            if not bands or y - bands[-1][1] > 8:  # bridge the white initial
+                bands.append([y, y])
+            else:
+                bands[-1][1] = y
+    return [[a, b] for a, b in bands if 40 <= b - a + 1 <= 48]
+
+
+def runtime_leg(args, work: Path, kind: str, count: int) -> dict:
     """EFI/pflash GUI leg.  The app itself prints the records after Storage load."""
     cli = cli_path()
     image = work / "system.img"
@@ -212,41 +232,55 @@ def runtime_leg(args, work: Path, kind: str) -> dict:
     disk = work / "private.img"
     run_dir = work / f"run-{kind}"
     run_dir.mkdir()
-    cfg = SimpleNamespace(image=image, code=args.code, qemu=args.qemu, input_path="qmp", tmp_dir="/tmp")
+    cfg = SimpleNamespace(image=image, code=args.code, qemu=args.qemu, input_path="qmp", tmp_dir="/tmp",
+                          keyboard=True, demo_off=True, display_mode=f"{DISPLAY[0]}x{DISPLAY[1]}@60")
     vm = GUI["Boot"](kind, cfg, run_dir, disk, kind)
     GUI["install_signal_handlers"]()
-    qemu_command = GUI["qemu_command"]
-    GUI["qemu_command"] = lambda *argv: qemu_command(*argv) + [
-        "-fw_cfg", "name=opt/berry/demo-face,string=off"
-    ]
     try:
         vm.start()
-        vm.wait_markers(["BERRYBOOT ok", "ROOTFS ok src=handoff", "launcher: display"], args.timeout)
+        vm.wait_markers(["BERRYBOOT ok", "ROOTFS ok src=handoff", "DEMO gate off", "kb=slot ", "launcher: display"], args.timeout)
         vm.wait_regex(r"LAUNCH v=\d+ wmax=\d+ \d+x\d+", args.timeout)
         vm.wait_regex(r"APPUI ok n=\d+", args.timeout)
         vm.qmp_connect()
+        vm.wait_markers(["launcher: input poll armed", "launcher: click ready"], min(args.timeout, 60.0))
         text = vm.log.text
-        vm.wait_any(["launcher: click ready"], min(args.timeout, 60.0))
-        text = vm.log.text
-        node_id = launcher_target(cli, text, LABELS[kind], work)
+        layout = "LAYOUTW ok" if kind == "contacts" else "LAYOUT ok n=2"
+        require(layout in text, "FAT layout write/readback missing")
+        targets = launcher_targets(cli, text, run_dir)
+        node_id = targets[LABELS[kind]]
+        # ramfb aligns the scanout stride; trust the launcher's observed extent.
+        w, h, _ = GUI["geometry_from_log"](vm.log)
+        base = GUI["baseline_shot"](vm, w, h)
         semantic_dispatch(vm, node_id)
-        vm.wait_markers([f"launcher: SEMDISPATCH {node_id} ok"], args.timeout)
-        marker = MARKERS[kind]
-        vm.wait_regex(r"app " + ("CONTACTS" if kind == "contacts" else "MMS") + r".*" + marker + r"[0-9]+", args.timeout)
-        vm.wait_markers([OUTSIDER[kind]], args.timeout)
-        first = "app CONTACTS: contacts: first frame" if kind == "contacts" else "app MMS: mms: first frame"
-        vm.wait_markers([first], args.timeout)
+        app = APPS[kind]
+        dispatch = f"launcher: SEMDISPATCH {node_id} ok"
+        eco = f"eco: app {app} it 03"
+        marker = f"app {app}: {MARKERS[kind]}{count} [appdata]"
+        outsider = f"app {app}: {OUTSIDER[kind]} [appdata]"
+        first = f"app {app}: {app.lower()}: first frame [appdata]"
+        expected = [dispatch, eco, marker, outsider, first]
+        vm.wait_markers(expected, args.timeout)
+        fresh = vm.log.text[len(text):].splitlines()
+        require(all(fresh.count(line) == 1 for line in expected), f"missing or duplicate {app} receipts")
+        require([line for line in fresh if line in expected] == expected, f"{app} receipt order drift")
         text = vm.log.text
-        lines = [line for line in text.splitlines() if marker in line]
-        records = [line for line in text.splitlines() if ("contacts: record" in line or "mms: conversation" in line)]
-        outsider = [line for line in text.splitlines() if OUTSIDER[kind] in line]
+        require(text.index(layout) < text.index("DPGN ok n=4"), "APP_LIST still blocked by post-boot checks")
         width, height, pixels = GUI["screen_shot"](vm, kind)
-        return {"status": "PROVEN", "marker": marker, "records": records,
-                "record_lines": lines, "outsider": outsider, "screenshot": {"width": width, "height": height,
-                "sha256": sha(pixels)}, "serial_sha256": sha(text.encode())}
+        changed = GUI["verify_screen_open"](base, (width, height, pixels), GUI["content_rect"](width, height))
+        bands = visible_rows(width, height, pixels)
+        require(len(bands) == count, f"{app} screen rows {bands} != {count} fixture records")
+        return {"status": "PROVEN(sim)", "targets": targets, "marker": marker, "count": count,
+                "markers": [layout, *[line for line in text.splitlines() if line.startswith(
+                    ("launcher: input poll armed", "launcher: SEMTREE end", "launcher: click ready"))], *expected],
+                "records": [marker], "record_lines": [marker], "outsider": [outsider],
+                "screenshot": {"width": width, "height": height, "rows": len(bands), "bands": bands,
+                               "changed": changed, "sha256": sha(pixels)}, "serial_sha256": sha(text.encode())}
+    except Exception:
+        if vm.qmp is not None:
+            GUI["screen_shot"](vm, "failure")
+        raise
     finally:
         vm.stop()
-        GUI["qemu_command"] = qemu_command
 
 
 def self_test() -> None:
@@ -271,24 +305,30 @@ def main() -> int:
         parser.error("--output is required unless --self-test")
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
-    receipt = {"schema": SCHEMA, "host": {}, "guest": {"CONTACTS": "NOT_RUN", "MMS": "NOT_RUN"}}
+    guest = {"status": "NOT_RUN", "CONTACTS": "NOT_RUN", "MMS": "NOT_RUN"}
+    receipt = {"schema": SCHEMA, "host": {}, "guest": guest}
+    (args.output / "evidence.json").unlink(missing_ok=True)
     work = Path(tempfile.mkdtemp(prefix="berry-app-private-", dir=args.output))
     try:
         receipt["host"] = static_probe(work)
         if not (shutil.which(args.qemu) and args.code.is_file() and (ROOT / "rootfs.cpio").is_file()):
-            receipt["guest"] = {"CONTACTS": "NOT_RUN", "MMS": "NOT_RUN", "reason": "missing QEMU/EFI/rootfs"}
+            guest["reason"] = "missing QEMU/EFI/rootfs"
         else:
-            for kind in KINDS:
-                receipt["guest"][kind] = runtime_leg(args, work, kind)
+            for row in receipt["host"]["fixture"]["files"]:
+                kind = row["kind"]
+                guest[APPS[kind]] = "NOT_PROVEN"
+                guest[kind] = runtime_leg(args, work, kind, row["count"])
+                guest[APPS[kind]] = guest[kind]["status"]
+            guest["status"] = "PROVEN(sim)"
     except Exception as exc:
-        receipt["guest"] = {"CONTACTS": "NOT_PROVEN", "MMS": "NOT_PROVEN", "reason": str(exc)}
+        guest.update(status="NOT_PROVEN", reason=str(exc))
     (args.output / "evidence.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     if not os.environ.get("BERRY_KEEP_PRIVATE_SMOKE"):
         shutil.rmtree(work, ignore_errors=True)
     else:
         print(f"private smoke work retained: {work}")
     print(json.dumps(receipt, sort_keys=True))
-    return 0
+    return 0 if guest["status"] == "PROVEN(sim)" else 1
 
 
 if __name__ == "__main__":

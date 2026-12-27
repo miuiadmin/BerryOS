@@ -283,9 +283,10 @@ fn field<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn parse_contacts(data: &[u8], out: &mut [Contact; MAX_CONTACTS]) -> usize {
-    if !data.starts_with(b"{\"schema\":1,\"records\":[") || !data.ends_with(b"]}") {
-        return 0;
-    }
+    // Local saves are schema-first; berry.fixture.v1 sorts object keys.
+    let Some(data) = data.strip_prefix(b"{\"schema\":1,\"records\":[").and_then(|b| b.strip_suffix(b"]}"))
+        .or_else(|| data.strip_prefix(b"{\"records\":[").and_then(|b| b.strip_suffix(b"],\"schema\":1}")))
+    else { return 0 };
     let needle = b"{\"name\":\"";
     let Some(mut at) = data.windows(needle.len()).position(|w| w == needle) else { return 0 };
     let mut count = 0usize;
@@ -895,12 +896,8 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
         Ok(a) => a,
         Err(e) => fail(&format!("build err={e:?}")),
     };
-    eprintln!("contacts: records n={}", a.contacts_n);
-    eprintln!("contacts: outsider MMS {}", if outsider_mms_is_hidden() { "not found" } else { "visible" });
-    for i in 0..a.contacts_n {
-        eprintln!("contacts: record {} name={}", i + 1,
-                  core::str::from_utf8(a.contacts[i].name()).unwrap_or("?"));
-    }
+    eprintln!("contacts: records n={} [appdata]", a.contacts_n);
+    eprintln!("contacts: outsider MMS {} [appdata]", if outsider_mms_is_hidden() { "not found" } else { "visible" });
 
     // —— 帧循环（常驻义务——永不返回）。
     run(&mut gui, ui, &mut a)
@@ -1261,7 +1258,7 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, a: &mut App) -> ! {
 
             presented += 1;
             if presented == 1 {
-                println!("contacts: first frame");
+                println!("contacts: first frame [appdata]");
             }
         }
 

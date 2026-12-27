@@ -311,9 +311,12 @@ fn sem_dispatch(host: &mut LoopHost, ui: &mut UiMain, node_id: u32, t_now: u64) 
         u32::from(region.x) + u32::from(region.w) / 2,
         u32::from(region.y) + u32::from(region.h) / 2,
     );
+    // The accessible button is the cell; hit testing returns its deepest
+    // painted child. Accept only that very slot, just like a pointer click.
     match ui.node_at(cx, cy) {
-        Some(hit) if hit == node => {
-            host.dispatch_desktop_click(ui, node, t_now);
+        Some(hit) if hit == node || host.desktop.slots[host.desktop.pager.page() as usize]
+            .iter().any(|s| s.cell == node && s.app.is_some() && s.owns(hit)) => {
+            host.dispatch_desktop_click(ui, hit, t_now);
             elog!("launcher: SEMDISPATCH {node_id} ok");
         }
         _ => {
@@ -1666,6 +1669,12 @@ impl appshell::pump::HostHooks for LoopHost {
         true
     }
 
+    // The virtio pump calls the trait hook, not an inherent method of the
+    // same name. Native channel input and keyboard frames share this path.
+    fn on_key(&mut self, ui: &mut UiMain, code: u8, ts_ns: u64) {
+        self.desktop_key(ui, code, ts_ns);
+    }
+
     /// 撞上 present 让位的帧直接丢、不进重试环：前台态下启动器只画带内帧（呼吸灯与时钟），连续出帧
     /// 的应用（相机 10 fps）在前台时每秒都可能撞忙——进了 8 秒重试环，回环顶的输入收发与代答就停
     /// 8 秒，到帽再 `fail` 就是进程活着却永不再响应；丢一帧只是灯晚一拍。
@@ -1734,7 +1743,7 @@ impl LoopHost {
     /// wake 归 pump 键帧批后统一 wake（on_key continue 不 push_pointer，
     /// 该 wake 是键盘路径唯一起振面）——本覆写零 wake 笔零打印（翻页
     /// 非冒烟断言件，PAGE ok 是 swipe 自测标记）。
-    fn on_key(&mut self, ui: &mut UiMain, code: u8, ts_ns: u64) {
+    fn desktop_key(&mut self, ui: &mut UiMain, code: u8, ts_ns: u64) {
         if bui_reload_gate(self.smoke, self.prod_form)
             && bui_reload_scan(&mut self.bui_reload_buf, &mut self.bui_reload_len, code)
         {

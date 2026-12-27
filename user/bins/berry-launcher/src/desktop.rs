@@ -472,20 +472,27 @@ pub fn build(
         .cells()
         .iter()
         .any(|c| !is_test_app(c.app_bytes()) && !is_dock_app(c.app_bytes()));
-    for c in layout.cells() {
-        if cursor >= PAGES * cells || is_dock_app(c.app_bytes()) || (official_present && is_test_app(c.app_bytes())) {
+    // A persisted layout can predate installed apps (including the two-cell
+    // GUI8 layout). Keep its order and append unplaced live icons in registry
+    // order; neither rewrite the file nor add test apps to a normal desktop.
+    let placed = layout.cells().iter().map(|c| c.app_bytes());
+    let unplaced = reg.iter().map(|e| e.id_bytes()).filter(|id| {
+        !is_test_app(id) && !layout.cells().iter().any(|c| c.app_bytes() == *id)
+    });
+    for id in placed.chain(unplaced) {
+        if cursor >= PAGES * cells || is_dock_app(id) || (official_present && is_test_app(id)) {
             continue;
         }
         let page = cursor / cells;
         let slot = cursor % cells;
         cursor += 1;
-        plan[page][slot] = match reg.iter().position(|e| e.id_bytes() == c.app_bytes()) {
+        plan[page][slot] = match reg.iter().position(|e| e.id_bytes() == id) {
             Some(i) => SlotPlan {
                 label: berry_locale::app_name(lang, reg[i].id_bytes()).unwrap_or_else(|| reg[i].label_bytes()),
                 icon: icon_of(&reg[i]),
                 app: Some(i),
             },
-            None => SlotPlan { label: c.app_bytes(), icon: None, app: None },
+            None => SlotPlan { label: id, icon: None, app: None },
         };
     }
 

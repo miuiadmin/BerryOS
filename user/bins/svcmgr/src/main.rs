@@ -575,6 +575,13 @@ pub extern "C" fn _start(console: Handle, env: usize) -> ! {
     let mut fs_child = None;
     run_rootfs_child(console, &mut fs_child);
 
+    // The FAT desktop has already sent APP_LIST, ahead of its first fs RPC.
+    // The catalog is now measured and the walk's four scratch windows are free.
+    // Give that one read a turn before the long post-boot probes; never wait for
+    // a late launcher, or accept a spawn before supervision starts.
+    if !prod_form() {
+        app_serve_one(console, true);
+    }
     post_boot_checks(console);
     supervise(console, end0, fs_child)
 }
@@ -755,7 +762,7 @@ fn supervise(console: Handle, end0: Handle, mut fs_child: Option<ChildHandles>) 
                 fs_diag = console != 0;
             }
             svcmgr::fs_watch::flush(&mut fs_diag, &mut ConsolePort(console));
-            if !app_serve_one(console) {
+            if !app_serve_one(console, false) {
                 break;
             }
         }
@@ -11625,7 +11632,7 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {
 /// `parse_spawn_request`（25B + NUL 补齐纪律），余者 1B `[ST_BAD]`
 /// （appproto 烘焙线不变量：非 OK 应答恒 1B）。非 -EAGAIN 错码 trap
 /// （断链/野柄 = 死亡面——guifbd serve 同口径，v1 无对端关闭检测）。
-fn app_serve_one(console: Handle) -> bool {
+fn app_serve_one(console: Handle, list_only: bool) -> bool {
     let svc = APP_SVC.load(Ordering::Relaxed);
     if svc == 0 {
         return false;
@@ -11650,11 +11657,11 @@ fn app_serve_one(console: Handle) -> bool {
         && appp::parse_request(&buf, nbytes) == Some(appp::OP_APP_LIST_REQ)
     {
         app_serve_list(console, svc);
-    } else if nbytes == appp::REQUEST_LEN
+    } else if !list_only && nbytes == appp::REQUEST_LEN
         && appp::parse_request(&buf, nbytes) == Some(appp::OP_APP_LIVE_REQ)
     {
         app_serve_live(svc);
-    } else if buf[0] == appp::OP_APP_SPAWN_REQ {
+    } else if !list_only && buf[0] == appp::OP_APP_SPAWN_REQ {
         // **op 门先行**（对抗审查 M-B 裁定）：parse_spawn_request 只验帧长
         // + NUL 补齐、op 字节不参与（段① 冻结面）——无此门则任意 op 的
         // 25B 合法补齐帧（含 LIST 尾随形/APP_EVENT 留位/野 op）都被收作
@@ -12807,7 +12814,7 @@ fn app_supervise_drain(console: Handle, t: &mut AppSpawnTail) {
             break;
         }
         apptail::app_tail_push(&mut t.tail, &mut t.tail_len, &msg[..nb]);
-        t.diag.push(&t.id[..t.id_len], &msg[..nb], &mut ConsolePort(console));
+        t.diag.push_with_storage(&t.id[..t.id_len], &msg[..nb], &mut ConsolePort(console), !prod_form());
     }
 }
 
