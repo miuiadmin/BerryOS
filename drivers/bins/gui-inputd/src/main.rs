@@ -368,6 +368,14 @@ mod guest {
         // `gui-inputd: up` 同一时刻投一条——本进程由 svcmgr 经 SpawnSpec.boot_role
         // 授予角色；返回非零一律忽略（无角色 -EACCES / 老内核无 0x43 号），零新增串口行。
         let _ = berry_boot_event(0, STAGE_SYS_INPUTD, 0);
+        // Only a negotiated absolute pointer with calibrated axes proves
+        // touch on this reference board. Keyboard/mouse alone cannot do so.
+        if std::env::args().nth(1).as_deref() == Some("--boot-ack") {
+            let h = berry_libc::io::stdin_h();
+            let ready = u8::from(cal.is_some() && pointer.is_some());
+            let _ = berry_channel_send(h, &ready, 1, core::ptr::null(), 0);
+            let _ = berry_handle_close(h);
+        }
         let mut kpump = KeyPump::new();
         serve(pointer.as_mut(), kb.as_mut(), &mut pump, &mut kpump);
     }

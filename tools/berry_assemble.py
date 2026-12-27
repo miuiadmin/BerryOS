@@ -2079,7 +2079,7 @@ def serialize_boot_params(prod: Product) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-# P1 probe mask, in svcmgr::product_ready::PROBES order. Unknown claims set
+# P2 extends the P1 probe mask in svcmgr::product_ready::PROBES order. Unknown claims set
 # the uninstrumented bit instead of disappearing from the runtime contract.
 PROBE_KEYS = (
     ("storage:block", "drv-block"), ("mgmt:net", "mgmt-net"),
@@ -2088,6 +2088,8 @@ PROBE_KEYS = (
     ("guifbd",), ("gui-inputd",), ("gui-wmd",), ("watch-shell",),
     ("berry-launcher", "desktop-shell", "phone-shell", "tablet-shell"),
     ("berry-launcher",), ("berry-power", "power:arbiter"), ("svcmgr",),
+    (),  # P1 unknown; never satisfied by a known probe
+    ("berry-thermal", "thermal:arbiter"), ("input:touch",), ("input:crown",),
 )
 
 
@@ -2096,7 +2098,7 @@ def probe_mask(keys):
     bits = sum(1 << i for i, group in enumerate(PROBE_KEYS) if names.intersection(group))
     if names.difference(*PROBE_KEYS):
         bits |= 1 << 15
-    return bits.to_bytes(2, "little")
+    return bits.to_bytes(4, "little")
 
 
 def product_files(form, name, board, services, capabilities, layer_install="none"):
@@ -2107,7 +2109,7 @@ def product_files(form, name, board, services, capabilities, layer_install="none
         raise Reject(f"invalid desktop layer_install policy: {layer_install!r}")
     stamp = form.encode("ascii")
     masks = b"".join(probe_mask([*services[p], *capabilities[p]]) for p in ("required", "optional"))
-    body = b"P1" + masks + bytes([len(board)]) + (board + name).encode("ascii")
+    body = b"P2" + masks + bytes([len(board)]) + (board + name).encode("ascii")
     # Bind both files, without another copy of the form or a runtime verdict.
     contract = hashlib.sha256(stamp + b"\n" + body).digest() + body
     if len(contract) > 128:

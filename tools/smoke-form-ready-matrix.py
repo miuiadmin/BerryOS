@@ -23,6 +23,7 @@ simulation evidence; real hardware, R11s and desktop input stay NOT_PROVEN.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -163,7 +164,11 @@ def parse_sysinfo(data: bytes | str, *, expected_form: str | None = None,
 def _service_observed(data: bytes, fields: dict[str, str] | None,
                       required: list[str], optional: list[str]) -> tuple[list[str], list[str]]:
     """Derive a conservative observed-service list from explicit log evidence."""
-    text = data.decode("utf-8", "replace")
+    # Do not count the READY_DIAG target itself as a provider observation: a
+    # missing optional/required item is named by that line precisely because
+    # its provider was not observed. Keep the rest of the serial evidence.
+    text = "\n".join(line for line in data.decode("utf-8", "replace").splitlines()
+                      if "READY_DIAG " not in line)
     low = text.lower()
     observed: set[str] = set()
     if b"bsh> " in data:
@@ -341,12 +346,17 @@ def _wait_for(log: Path, process: subprocess.Popen[Any], marker: bytes, deadline
 
 
 def _boot_arm(spec: FormProduct, image: Path, output: Path, args: argparse.Namespace) -> tuple[bytes, str]:
+    with tempfile.TemporaryDirectory(prefix=f"form-ready-{spec.key}-", dir="/tmp") as temp:
+        return _arm_session(spec, image, output, args, Path(temp))
+
+
+def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Namespace,
+                 run_dir: Path) -> tuple[bytes, str]:
     code, vars_source = Path(args.aavmf_code), Path(args.aavmf_vars)
     require(shutil.which(args.qemu_arm) is not None, f"QEMU not found: {args.qemu_arm}")
     require(code.is_file() and vars_source.is_file(), "AAVMF code/vars missing")
     gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
-    run_dir = Path(tempfile.mkdtemp(prefix=f"form-ready-{spec.key}-", dir="/tmp"))
-    vars_path, disk, serial, qmp = run_dir / "vars.fd", run_dir / "data.img", run_dir / "serial.log", run_dir / "qmp.sock"
+    vars_path, disk, serial, qmp = run_dir / "vars.fd", run_dir / "data.img", output / "serial.log", run_dir / "qmp.sock"
     shutil.copyfile(vars_source, vars_path)
     gui["create_data_disk"](disk, with_smoke=False)
     holder = argparse.Namespace(qemu=args.qemu_arm, code=str(code), image=str(image), input_path="qmp")
@@ -354,11 +364,26 @@ def _boot_arm(spec: FormProduct, image: Path, output: Path, args: argparse.Names
     command[command.index("-serial") + 1] = "stdio"
     if "-accel" not in command:
         command += ["-accel", "tcg"]
+    network = nullcontext()
+    if spec.form == "server-headless":
+        # The reference server has neither a framebuffer nor local input.
+        # vnet's real cold-start check needs both an echo peer and hostfwd.
+        for value in ("virtio-tablet-device,id=tab0", "ramfb", "name=opt/berry/display,string=800x600@60"):
+            at = command.index(value)
+            del command[at - 1:at + 1]
+        command[command.index("-m") + 1] = "128M"
+        command += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18081-:18081",
+                    "-device", "virtio-net-device,netdev=net0"]
+        network = runpy.run_path(str(TOOLS / "smoke-product-ready.py"))["network_fixture"]()
+    else:
+        command += ["-net", "none"]
+    if spec.form == "watch":
+        command[command.index("-m") + 1] = "192M"
     if spec.form == "desktop":
         command += ["-icount", "shift=1,sleep=off"]
-    command += ["-net", "none", "-fw_cfg", "name=opt/berry/noktest,string=1",
+    command += ["-fw_cfg", "name=opt/berry/noktest,string=1",
                 "-fw_cfg", "name=opt/berry/demo-face,string=off"]
-    with serial.open("wb") as stream, subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE,
+    with network, serial.open("wb") as stream, subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE,
                                                         stdout=stream, stderr=subprocess.STDOUT) as process:
         try:
             data = _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
@@ -377,7 +402,6 @@ def _boot_arm(spec: FormProduct, image: Path, output: Path, args: argparse.Names
                 except subprocess.TimeoutExpired:
                     process.kill(); process.wait()
     data = serial.read_bytes().replace(b"\r", b"")
-    shutil.rmtree(run_dir, ignore_errors=True)
     return data, "AAVMF/pflash + QEMU/TCG"
 
 
@@ -468,7 +492,10 @@ def render_doc_block(receipt: dict[str, Any]) -> str:
     ]
     for row in receipt["forms"]:
         digest = row["image_sha256"] or "—"
-        notes = row["not_proven"]
+        notes = list(row["not_proven"])
+        diag = row.get("ready_diag")
+        if isinstance(diag, dict) and diag.get("state") == "DEGRADED":
+            notes.insert(0, "DEGRADED reason={reason} target={target} cap={cap} policy={policy} detail={detail}".format(**diag))
         lines.append("| {form} | {product} | {arch} / {boot} | {digest} | {state} | {required} | {optional} | {notes} |".format(
             form=row["matrix_key"], product=row["product"], arch=row["arch"], boot=row["boot"],
             digest=digest, state=row["ready_state"],

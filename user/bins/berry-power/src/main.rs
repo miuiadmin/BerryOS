@@ -160,6 +160,13 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let mut last_hint = have_util.then_some((first.placement, first.weight_delta, first.epp_flags));
     let mut commit_seq_ok = 0u32;
     let mut gen_echo = submit_policy4(&mut line, console, auth, have_util.then_some(&first), quiet);
+    // Acknowledge only the live software arbiter: real kernel sample and
+    // policy status. Synthetic frames alone never prove a battery or sensor.
+    if nh >= 2 && &blob[..nb] == b"bin/berry-power\0--boot-ack\0" {
+        let ok = have_util && gen_echo.is_ok() && applied == 4 && rejected == 0 && acks == 4;
+        let _ = berry_channel_send(hs[1], &u8::from(ok), 1, core::ptr::null(), 0);
+        let _ = berry_sys::berry_handle_close(hs[1]);
+    }
 
     // —— 常驻事件循环 ——
     let mut tick: u32 = 0;

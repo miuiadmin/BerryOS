@@ -45,6 +45,11 @@ x86-guest-env = ["berry-sys/x86-guest-env"]
 
 [workspace]
 
+[[bin]]
+name = "berry-watch-shell"
+path = "src/watch_shell.rs"
+required-features = ["watch-small"]
+
 [dependencies]
 berry-sys = { path = "../../berry-sys" }
 berry-svcctl = { path = "../../berry-svcctl" }
