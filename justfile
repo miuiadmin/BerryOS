@@ -875,6 +875,10 @@ test-host: check-contributor-links
     python3 -B tools/release_notes.py --self-test
     python3 -B tools/release_notes.py --check-all
     python3 -B tools/release_assets.py --self-test
+    # Beta release closure: exact tag/commit/run/build-record and five raw IMG
+    # artifact bundles; the rehearsal stays offline and never creates a tag.
+    python3 -B tools/beta_release.py --self-test
+    python3 -B tools/beta_release.py --rehearsal > /dev/null
     python3 -B tools/test-release-data-disk.py --self-test
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test

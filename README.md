@@ -34,6 +34,8 @@ At its core is **Meihe (莓核)**. Scheduling, memory, IPC, and capability enfor
 | **BerryOS Desktop** | ARM64 | `berryos-<version>-desktop-arm64.img` | Graphical desktop with launcher, Files and Settings |
 | **BerryOS Core** | ARM64 | `berryos-<version>-core-arm64.img` | Direct `bsh>` console without GUI services |
 | BerryOS Core Preview | x86_64 | `berryos-<version>-core-preview-x86_64.img` | Experimental `mini>`, not full `bsh` |
+| BerryOS Core | x86_64 | `berryos-<version>-core-x86_64.img` | Pure-Shell `bsh>` product disk with optional FAT16 data disk |
+| BerryOS Desktop (CI closure artifact) | x86_64 | `berryos-<version>-desktop-x86_64.img` | x86 desktop product image; runtime GUI proof remains separate |
 | BerryOS Diagnostics | x86_64 | `berryos-<version>-diagnostics-x86_64.img` | EFI hardware diagnostics, not a daily-use OS |
 
 **Download one edition** (Python 3.11+, `just`, no GitHub login):
@@ -50,11 +52,11 @@ Pick one command. It downloads the image and its own verification files into `ou
 
 **Verify downloads:** fetch every file sharing your image's stem, including its `.sha256`, plus the common `build-record.json`. In a fresh directory run `shasum -a 256 -c <stem>.sha256` or `sha256sum -c <stem>.sha256` on Linux. Keep each release in a separate directory.
 
-**Build locally:** `just images` builds all four editions into `out/editions/local/`, including `SHA256SUMS.txt`. Use `just images out/editions/second` for a fresh destination. The full matrix needs both guest toolchains. Local builds are not GitHub assets. `just export-vm-images core` (also `desktop`, `core-preview`, `diagnostics`) or `just export-vm-images <disk.img>` creates VDI, VMDK and QCOW2 files in `out/vm/` with the edition name. Existing disks are never replaced. Use `just export-vm-images core '' out/second` for a different directory. Verify conversions with `qemu-img compare`; conversion does not prove boot compatibility.
+**Build locally:** `just images` builds the currently published edition set into `out/editions/local/`, including `SHA256SUMS.txt`. Use `just images out/editions/second` for a fresh destination. The full matrix needs both guest toolchains. Local builds are not GitHub assets. `just export-vm-images core` (also `desktop`, `core-preview`, `diagnostics`) or `just export-vm-images <disk.img>` creates local VDI, VMDK and QCOW2 conversions in `out/vm/`; conversions are not release variants. Existing disks are never replaced. Use `just export-vm-images core '' out/second` for a different directory. Verify conversions with `qemu-img compare`; conversion does not prove boot compatibility.
 
 **Older releases and local builds:** beta.9 and earlier retain their published names. `just image-gpt` still produces `out/gpt/berryos.img` (Desktop) and `out/gpt/berryos-shell.img` (Core). Both share the same EFI loader and kernel. The root filesystem selects startup. Build paths, CI artifact keys and `etc/berry-variant` remain internal interfaces.
 
-ARM64 desktop and console boots were tested on specific VirtualBox 7.2.22 and Parallels Desktop 27 profiles. See the [beta.9 notes](https://github.com/miuiadmin/BerryOS/releases/tag/v0.2.1-beta.9) for VirtualBox USB Tablet support. If required, use `just export-vm-images <disk.img>` to convert to VDI or VMDK locally. Conversion does not change the guest CPU architecture. VMware guest boot has not been verified.
+The release workflow binds the exact merged commit, successful public CI run, build records and raw IMG SHA-256 values in a `berry.beta-release.v1` receipt. Run `python3 -B tools/beta_release.py --self-test` for the offline closure rehearsal. VMware and VirtualBox front-window boot/keyboard interaction remain `NOT_PROVEN`; local VDI/VMDK conversion does not add a release variant or certify either hypervisor.
 
 ### Convert the verified IMG in your browser
 
