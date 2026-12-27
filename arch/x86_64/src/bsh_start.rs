@@ -206,6 +206,10 @@ pub(super) unsafe fn ipc_req(
     if nr != u64::from(x86_wire::IPC) {
         return None;
     }
+    let stub = env!("BERRY_BSH_IPC").parse::<u64>().ok()?;
+    if rip != stub + 7 {
+        return Some(-13);
+    }
     let (owner, base, end, table) = ipc_owner(rip)?;
     let leaf = |i: usize| table.add(i).read_volatile();
     if !bsh_channel::writable(ptr, core::mem::size_of::<x86_wire::X86IpcRequest>(), base, end, leaf) {
