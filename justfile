@@ -983,6 +983,8 @@ test-host: check-contributor-links
     cargo nextest run --manifest-path tools/berryassemble/Cargo.toml --target {{host}}
     python3 -B tools/test-product-contract.py --self-test
     python3 -B tools/smoke-product-ready.py --self-test
+    # 方向 1.4：五形态 READY_DIAG 回执解析与机器生成矩阵 schema。
+    python3 -B tools/smoke-form-ready-matrix.py --self-test
     cargo nextest run --manifest-path tools/bctsrun/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path bootloader/berryboot/Cargo.toml -p berry-efi -p berry-slot --target {{host}}
     # berryboot 的 lib 里有 18 处 aarch64 专用 asm（tlbi / dsb / isb / dc / mrs 计数器）——
