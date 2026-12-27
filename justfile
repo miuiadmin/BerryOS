@@ -1677,6 +1677,10 @@ test-host: check-contributor-links
     # mkapp 门禁自检（a-3 U4：mkfat --check-fixture 同位前置——打包器门禁
     # 面此前只在 build-user 产物链上被动覆盖，门禁自身坏 = 产物链静默劣化）。
     python3 tools/mkapp.py --selftest
+    # 方向 7.6：官方 app scaffold GUI/headless 模板与 SEMTREE 语义选择器
+    # 自检（零 QEMU）；真 EFI/pflash 链由 smoke-app-scaffold.py --output
+    # 另行执行。改 scaffold_* 模板或 semantic 解析契约必跑。
+    python3 -B tools/smoke-app-scaffold.py --self-test
     # 十维 Wave 20：mkbui（BUI1 TLV 热重载编译器）门禁自检——TLV 编解码、热重载
     # 门控（build_type != user 且 debuggable）与坏输入拒面；与 mkapp 同族打包工具。
     python3 tools/mkbui.py --selftest

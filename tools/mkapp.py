@@ -1544,16 +1544,24 @@ def do_new(app_dir: str, app_id: str, *, gui: bool = False, emit: bool = True) -
         "README.md": _scaffold(f"{prefix}readme.md.tpl", app_id, slug),
     }
     if gui:
+        files["icons/icon.png"] = open(
+            os.path.join(os.path.dirname(os.path.realpath(__file__)), "mkapp", "src", "scaffold_gui_icon.png"),
+            "rb",
+        ).read()
         files["views/main.bui"] = _scaffold("scaffold_gui_main.bui.tpl", app_id, slug)
     os.makedirs(os.path.join(app_dir, "src"), exist_ok=True)
     for rel, text in files.items():
         os.makedirs(os.path.dirname(os.path.join(app_dir, rel)), exist_ok=True)
-        with open(os.path.join(app_dir, rel), "w", encoding="utf-8") as f:
-            f.write(text)
+        if isinstance(text, bytes):
+            with open(os.path.join(app_dir, rel), "wb") as f:
+                f.write(text)
+        else:
+            with open(os.path.join(app_dir, rel), "w", encoding="utf-8") as f:
+                f.write(text)
     # 自产自证：脚手架 manifest 必须过全量门禁（防模板漂移——§4.5 尾约）
     check_manifest_text(files["manifest.toml"])
     if emit:
-        shape = " GUI 五件" if gui else "四件"
+        shape = " GUI 六件" if gui else "四件"
         print(f"mkapp: {app_dir} 脚手架{shape}就绪（{app_id}；构建步骤见 {app_dir}/README.md）")
     return {"dir": app_dir, "id": app_id, "files": sorted(files)}
 

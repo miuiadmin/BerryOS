@@ -14,8 +14,9 @@ compile = "0.1.0"
 console = true
 
 [runtime]
-stack_pages = 8
+stack_pages = 64
 
 [ui]
+icon = "icons/icon.byi"
 label = "{app_id}"
 views = "views/main.bui"
