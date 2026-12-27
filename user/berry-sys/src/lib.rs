@@ -647,12 +647,12 @@ core::arch::global_asm!(
     ".balign 4",
     ".global berry_svc_trampoline_start",
     ".global __berry_svc_trampoline",
-    ".global berry_svc_trampoline_end",
+    ".global berry_svc_trampoline_end\n.type __berry_svc_trampoline,@function",
     "berry_svc_trampoline_start:",
     "__berry_svc_trampoline:",
     "    svc #0",
     "    ret",
-    "berry_svc_trampoline_end:",
+    "berry_svc_trampoline_end:\n.size __berry_svc_trampoline, .-__berry_svc_trampoline",
 );
 
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]

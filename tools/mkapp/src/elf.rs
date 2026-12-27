@@ -4,13 +4,14 @@
 //! 1. **头与段表界检**：必须是 64-bit little-endian ELF，且 `phoff + phnum * 56` 在文件边界内；
 //! 2. **禁外部解释器 (`PT_INTERP`)**：`.bap` 载荷必须是静态受控产物，严禁挂外部动态链接器；
 //! 3. **强制 `W^X`**：任何 `PT_LOAD` 段严禁同时置位 `PF_W (0x2)` 与 `PF_X (0x1)`；
-//! 4. **AArch64 特权陷入扫描**：在 `e_machine == 183` 的可执行 `PT_LOAD` 段中，禁止出现
-//!    `HVC #imm`（`0xD400_0002`）与 `SMC #imm`（`0xD400_0003`）指令；并统计 `SVC #imm`
-//!    （`0xD400_0001`）出现次数供审计。
+//! 4. **AArch64 特权陷入扫描**：legacy 路径在 `e_machine == 183` 的可执行 `PT_LOAD` 段中
+//!    禁止 `HVC #imm`/`SMC #imm`，并统计 `SVC #imm`；SDK 路径把这些指令交给
+//!    `SHF_EXECINSTR` + `.symtab` 函数归属扫描（见 `inline` 模块）。
 
 use crate::gate::Reject;
 
 mod imports;
+mod inline;
 
 const EI_CLASS: usize = 4;
 const EI_DATA: usize = 5;
@@ -26,6 +27,7 @@ const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 const EHDR64_SIZE: usize = 64;
 const PHDR64_SIZE: usize = 56;
+const EM_X86_64: u16 = 62;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ElfAudit {
@@ -66,6 +68,21 @@ fn u64_le(b: &[u8], off: usize) -> u64 {
 /// 校验 ELF64 头、W^X、`PT_INTERP` 与 AArch64 非法特权陷入指令。
 /// 4..63B 的合成测试桩只过 `\x7fELF` 魔数（保持与既有对拍向量兼容），≥64B 全量强制。
 pub fn check_elf_security(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> {
+    check_elf_security_impl(elf, where_, true, false)
+}
+
+/// SDK 载荷使用同一结构/W^X 门，但把特权陷入的归属判断交给 `.symtab`
+/// 函数范围扫描器。x86_64 只在 SDK 面开启（legacy 的 AArch64 约束保持不变）。
+fn check_elf_security_sdk(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> {
+    check_elf_security_impl(elf, where_, false, true)
+}
+
+fn check_elf_security_impl(
+    elf: &[u8],
+    where_: &str,
+    reject_priv_traps: bool,
+    accept_x86_64: bool,
+) -> Result<ElfAudit, Reject> {
     if elf.len() < EHDR64_SIZE {
         return Ok(ElfAudit::default());
     }
@@ -85,7 +102,7 @@ pub fn check_elf_security(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> 
             where_,
         ));
     }
-    if e_machine != EM_AARCH64 {
+    if e_machine != EM_AARCH64 && !(accept_x86_64 && e_machine == EM_X86_64) {
         return Err(rej(
             format!("{where_}: 不支持的架构 e_machine={e_machine}（须 EM_AARCH64=183）"),
             "bap.elf.arch",
@@ -176,7 +193,7 @@ pub fn check_elf_security(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> 
                 while pos + 4 <= code.len() {
                     let inst = u32_le(code, pos);
                     let masked = inst & 0xFFE0_001F;
-                    if masked == 0xD400_0002 || masked == 0xD400_0003 {
+                    if reject_priv_traps && (masked == 0xD400_0002 || masked == 0xD400_0003) {
                         let kind = if masked == 0xD400_0002 { "HVC" } else { "SMC" };
                         return Err(rej(
                             format!(
@@ -208,9 +225,14 @@ pub fn check_elf_security(elf: &[u8], where_: &str) -> Result<ElfAudit, Reject> 
 
 /// Surface metadata exists at packaging time, not in the v1 wire manifest.
 pub(crate) fn check_for_pack(elf: &[u8], entry: &str, sdk_surface: bool) -> Result<(), Reject> {
-    check_elf_security(elf, entry)?;
+    if sdk_surface {
+        check_elf_security_sdk(elf, entry)?;
+    } else {
+        check_elf_security(elf, entry)?;
+    }
     if sdk_surface {
         imports::check(elf, entry)?;
+        inline::check(elf, entry)?;
     }
     Ok(())
 }
