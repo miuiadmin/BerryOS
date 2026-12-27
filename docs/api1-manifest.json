@@ -2870,14 +2870,14 @@
     {
       "public_path": "berry_sdk::app",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:11",
+      "source": "user/berry-sdk/src/lib.rs:13",
       "cfg": "always",
       "wiring": "external:user/berry-sdk/src/app.rs"
     },
     {
       "public_path": "berry_sdk::gui",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:13",
+      "source": "user/berry-sdk/src/lib.rs:15",
       "cfg": "feature = \"ui\"",
       "wiring": "external:user/berry-sdk/src/gui.rs"
     },
@@ -2891,56 +2891,56 @@
     {
       "public_path": "berry_sdk::lifecycle",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:26",
+      "source": "user/berry-sdk/src/lib.rs:28",
       "cfg": "target_env = \"musl\"",
       "wiring": "inline:berry_libc::lifecycle::*"
     },
     {
       "public_path": "berry_sdk::metrics",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:15",
+      "source": "user/berry-sdk/src/lib.rs:17",
       "cfg": "feature = \"ui\"",
       "wiring": "external:user/berry-sdk/src/metrics.rs"
     },
     {
       "public_path": "berry_sdk::reload",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:22",
+      "source": "user/berry-sdk/src/lib.rs:24",
       "cfg": "feature = \"ui\"",
       "wiring": "external:user/berry-sdk/src/reload.rs"
     },
     {
       "public_path": "berry_sdk::storage",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:18",
+      "source": "user/berry-sdk/src/lib.rs:20",
       "cfg": "always",
       "wiring": "external:user/berry-sdk/src/storage.rs"
     },
     {
       "public_path": "berry_sdk::time",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:35",
+      "source": "user/berry-sdk/src/lib.rs:37",
       "cfg": "always",
       "wiring": "external:user/berry-sdk/src/time.rs"
     },
     {
       "public_path": "berry_sdk::ui",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:32",
+      "source": "user/berry-sdk/src/lib.rs:34",
       "cfg": "feature = \"ui\"",
       "wiring": "inline:berry_ui::sdk::*"
     },
     {
       "public_path": "berry_sdk::window",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:20",
+      "source": "user/berry-sdk/src/lib.rs:22",
       "cfg": "feature = \"ui\"",
       "wiring": "external:user/berry-sdk/src/window.rs"
     },
     {
       "public_path": "berry_sdk::window_migration",
       "kind": "module",
-      "source": "user/berry-sdk/src/lib.rs:17",
+      "source": "user/berry-sdk/src/lib.rs:19",
       "cfg": "feature = \"ui\"",
       "wiring": "external:user/berry-sdk/src/window_migration.rs"
     }
