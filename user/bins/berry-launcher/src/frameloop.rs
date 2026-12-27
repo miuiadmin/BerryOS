@@ -352,6 +352,7 @@ struct LoopHost {
     /// input gift 在场（run 参数定格——hi 后续在 pump 内可因输入面失效
     /// 置 0，门仍真）。
     has_input: bool,
+    input_armed: bool,
     /// APP_SPAWN ok 回执计数（CLICK ok 恰一次）。
     spawn_ok: u32,
     /// `LAUNCH ok` 恰一次。
@@ -551,6 +552,7 @@ pub fn run(
         prod_form,
         selftest,
         has_input: hi != 0,
+        input_armed: false,
         spawn_ok: 0,
         launched: false,
         first_frame_ns: None,
@@ -1088,6 +1090,8 @@ impl LoopHost {
 }
 
 impl appshell::pump::HostHooks for LoopHost {
+    fn on_input_armed(&mut self) { self.input_armed = true; }
+
     /// 字形存储区：整个启动器只有这一个界面树，帧循环独占这一块。
     fn text_arena(&mut self) -> &'static mut [u8] {
         // SAFETY: 这块静态只有本函数往外借，帧循环启动时借一次、此后独占。
@@ -1451,6 +1455,24 @@ impl appshell::pump::HostHooks for LoopHost {
             let (hx, hy) = centre(self.desktop.nav.home);
             let (rx, ry) = centre(self.desktop.nav.recents);
             elog!("launcher: navgeom w={vw} h={vh} back={bx},{by} home={hx},{hy} recents={rx},{ry} end");
+            // Only the separately assembled touch shells receive this boot
+            // role. APP_LIST rejects incomplete replies (empty registry).
+            // This hook runs after FRAME_CALLBACK and buffer return, never at
+            // spawn. No desktop key or TREE_QUERY endpoint is reused.
+            #[cfg(any(feature = "phone-shell", feature = "tablet-shell"))]
+            if self.prod_form && std::env::args().nth(1).as_deref() == Some("--boot-ack") {
+                let h = berry_libc::io::stdin_h();
+                let apps = icons::registry().len();
+                let nav = [(bx, by), (hx, hy), (rx, ry)].iter().all(|&(x, y)|
+                    (0..vw as i32).contains(&x) && (0..vh as i32).contains(&y));
+                let ready = self.input_armed && self.evt_h != 0 && apps != 0 && nav;
+                #[cfg(feature = "tablet-shell")]
+                let ready = ready && self.desktop.panel.valid(ui);
+                let shell = if cfg!(feature = "tablet-shell") { "tablet-shell" } else { "phone-shell" };
+                elog!("launcher: shell={shell} presented={presented} apps={apps} ack={ready}");
+                let _ = berry_channel_send(h, &u8::from(ready), 1, core::ptr::null(), 0);
+                let _ = berry_handle_close(h);
+            }
             // 开机事件环（契约 §6.1 第 28 行「DESKTOP | 桌面首帧已呈现；终态，
             // 1000 只由它置」）：**与 `LAUNCH ok` 同一时刻**——首帧 FRAME_CALLBACK
             // 过链、presented ≥ 1 的这一拍，早一拍都不行（上一站 LAUNCH_ROUTE 在
@@ -2121,6 +2143,14 @@ impl LoopHost {
     fn dispatch_desktop_click(&mut self, ui: &mut UiMain, node: NodeId, t_now: u64) {
         if self.fg_gate_tap(ui, t_now) {
             return;
+        }
+        #[cfg(feature = "tablet-shell")]
+        if self.desktop.tabs.cur == 0 {
+            match self.desktop.panel.click(ui, node) {
+                Ok(Some(id)) => { self.queue_spawn(ui, id, t_now); return; }
+                Ok(None) => (),
+                Err(e) => fail(&format!("tablet panel err={e:?}")),
+            }
         }
         let dedup_hit = spawn_dedup_hit(
             self.spawn_dedup

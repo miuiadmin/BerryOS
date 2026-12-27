@@ -4,8 +4,8 @@
 The product contract is the only source of required/optional services.  This
 program records what the boot log reports and never turns a missing marker into
 a READY claim.  ARM64 legs use the existing AAVMF/pflash command shape from
-``gui8-smoke.py``; x86 uses an OVMF/USB-disk shape.  Phone and tablet currently
-have plan-only routes and are recorded as ``NOT_RUN``.
+``gui8-smoke.py``; x86 uses an OVMF/USB-disk shape. Only the R11s hardware
+declaration is plan-only; it is never passed to QEMU.
 
 Host contract::
 
@@ -14,7 +14,7 @@ Host contract::
 Evidence run::
 
     python3 -B tools/smoke-form-ready-matrix.py \
-        --forms server-headless watch phone tablet desktop x86-headless x86-desktop \
+        --forms server-headless watch phone tablet r11s-phone desktop x86-headless x86-desktop \
         --output out/logs/form-ready-matrix --write-doc
 
 The JSON receipt schema is ``berry.form-ready-matrix.v1``.  QEMU/TCG is
@@ -78,8 +78,9 @@ class FormProduct:
 FORM_PRODUCTS: dict[str, FormProduct] = {
     "server-headless": FormProduct("server-headless", "qemu-virt-headless", "server-headless", "aarch64", "AAVMF/pflash"),
     "watch": FormProduct("watch", "qemu-virt-watch", "watch", "aarch64", "AAVMF/pflash"),
-    "phone": FormProduct("phone", "qcom-sdm660-r11s-phone", "phone", "aarch64", "AAVMF/pflash"),
+    "phone": FormProduct("phone", "qemu-virt-phone", "phone", "aarch64", "AAVMF/pflash"),
     "tablet": FormProduct("tablet", "qemu-virt-tablet", "tablet", "aarch64", "AAVMF/pflash"),
+    "r11s-phone": FormProduct("r11s-phone", "qcom-sdm660-r11s-phone", "phone", "aarch64", "L1_ASSEMBLABLE"),
     "desktop": FormProduct("desktop", "qemu-virt-rich", "desktop", "aarch64", "AAVMF/pflash"),
     "x86-headless": FormProduct("x86-headless", "x86-headless", "server-headless", "x86_64", "OVMF"),
     "x86-desktop": FormProduct("x86-desktop", "x86-desktop", "desktop", "x86_64", "OVMF"),
@@ -184,8 +185,8 @@ def _service_observed(data: bytes, fields: dict[str, str] | None,
             observed.add("berry-launcher")
         if fields.get("net") == "ok":
             observed.update({"drv-net", "vnet"})
-        if fields.get("state") == "READY":
-            # READY is emitted only after required-contract verification.  It
+        if fields.get("state") in {"READY", "DEGRADED"}:
+            # Both verdicts follow required-contract verification. This
             # is machine evidence, not a second hand-maintained service list.
             observed.update(required)
     for service in (*required, *optional):
@@ -220,14 +221,30 @@ def parse_boot_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], *,
                        boot: str | None = None) -> dict[str, Any]:
     """Turn one serial capture into one schema-checked matrix row."""
     name, board, required, optional = _plan_contract(plan)
+    require(plan["product"]["form"] == spec.form and plan["platform"]["arch"] == spec.arch,
+            "plan/leg identity mismatch")
     diag = parse_ready_diag(data, expected_form=spec.form)
     identity = parse_sysinfo(data, expected_form=spec.form, expected_board=board)
     if identity is not None and identity["machine"] != spec.arch:
         raise MatrixError(f"sysinfo machine {identity['machine']!r} != expected {spec.arch!r}")
+    if diag:
+        require((diag["product"], diag["board"]) == (name, board), "READY_DIAG product/board mismatch")
+        if diag["state"] in {"READY", "DEGRADED"}:
+            require(identity is not None, "missing sysinfo for a positive verdict")
+            if diag["state"] == "DEGRADED":
+                caps = plan["product"].get("capabilities", {}).get("optional", [])
+                require(diag["reason"] == "OPTIONAL_DEGRADED" and diag["policy"] == "optional"
+                        and (diag["cap"] in caps or diag["target"] in optional),
+                        "degradation not covered by optional contract")
+            else:
+                require(diag["reason"] == "OK" and diag["policy"] == "required", "invalid READY verdict")
+            if spec.key in ("phone", "tablet"):
+                _verify_touch_receipt(data, spec, plan, diag)
     observed_required, observed_optional = _service_observed(data, diag, required, optional)
     notes = ["QEMU/TCG simulation evidence; real hardware=NOT_PROVEN"]
-    if spec.product_id == "qcom-sdm660-r11s-phone":
-        notes.append("R11s real hardware and vendor HAL/runtime cage=NOT_PROVEN")
+    if spec.key in ("phone", "tablet"):
+        notes.append("virtio-tablet ABS only; no external keyboard/mouse. GUI acceptance and physical touch=NOT_PROVEN")
+        notes.append("boot-time budget=NOT_PROVEN (TCG instruction clock includes vnet TCP/LSN self-tests)")
     if spec.arch == "x86_64":
         notes.extend(("READY_DIAG=NOT_PROVEN (x86 product has no svcmgr READY_DIAG producer)",
                       "desktop/input/GUI services=NOT_PROVEN"))
@@ -247,7 +264,32 @@ def parse_boot_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], *,
     }
     if log_sha256:
         row["serial_sha256"] = log_sha256
+    if spec.key in ("phone", "tablet") and state in {"READY", "DEGRADED"}:
+        row["shell_receipt"] = next(line for line in data.decode("utf-8", "replace").splitlines()
+                                    if "launcher: shell=" in line)
     return row
+
+
+def _verify_touch_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], diag: dict[str, str]) -> None:
+    """This topology offers calibrated ABS, not an external keyboard or mouse."""
+    require(diag["state"] == "DEGRADED" and diag["target"] == "keyboard" and diag["cap"] == "input:keyboard",
+            "touch-only topology must report the first unavailable optional input")
+    require(diag["screen"] == diag["appd"] == diag["launcher"] == "present"
+            and diag["gpu"] == diag["net"] == "ok", "unconfirmed touch provider")
+    data = data.replace(b"\r", b"")
+    pre, _, post = data.partition(b"READY_DIAG ")
+    apps = len(plan["apps"]["preset"])
+    marker = f"launcher: shell={spec.form}-shell presented=1 apps={apps} ack=true".encode()
+    require(apps > 0 and pre.count(b"launcher: shell=") == 1 and marker in pre
+            and all(token in pre for token in (b"FBSERVE ok", b"NET ok ping=", b"TCP ok echo=64",
+                    b"LSN ok n=7", b"cal=x[", b"kb=none", b"launcher: table subscribed",
+                    b"launcher: input poll armed", b"LAUNCH ok\n")), "missing touch shell handshake evidence")
+    if spec.key == "tablet":
+        require(b"tablet-shell: width_vp=800 split=true selected=0 placed=true" in pre,
+                "missing tablet split-layout evidence")
+    reply = post.partition(b"berryctl ready\n")[2]
+    require(b"sysinfo\n" in post and reply.startswith(post.split(b"\n", 1)[0] + b"\n")
+            and b"bsh> " in reply, "berryctl snapshot does not match READY_DIAG")
 
 
 def _not_run_note(reason: str) -> str:
@@ -360,6 +402,8 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
     shutil.copyfile(vars_source, vars_path)
     gui["create_data_disk"](disk, with_smoke=False)
     holder = argparse.Namespace(qemu=args.qemu_arm, code=str(code), image=str(image), input_path="qmp")
+    if spec.key == "phone":
+        holder.display_mode = "480x1000@60"
     command = gui["qemu_command"](holder, disk, vars_path, qmp, serial)
     command[command.index("-serial") + 1] = "stdio"
     if "-accel" not in command:
@@ -372,6 +416,7 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
             at = command.index(value)
             del command[at - 1:at + 1]
         command[command.index("-m") + 1] = "128M"
+    if spec.key in ("server-headless", "phone", "tablet"):
         command += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18081-:18081",
                     "-device", "virtio-net-device,netdev=net0"]
         network = runpy.run_path(str(TOOLS / "smoke-product-ready.py"))["network_fixture"]()
@@ -381,6 +426,10 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
         command[command.index("-m") + 1] = "192M"
     if spec.form == "desktop":
         command += ["-icount", "shift=1,sleep=off"]
+    if spec.key in ("phone", "tablet"):
+        # Keep host scheduling stalls out of the fixed guest ACK window. This
+        # is instruction-clock simulation, not a wall-time budget measurement.
+        command += ["-icount", "shift=0,sleep=off"]
     command += ["-fw_cfg", "name=opt/berry/noktest,string=1",
                 "-fw_cfg", "name=opt/berry/demo-face,string=off"]
     with network, serial.open("wb") as stream, subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE,
@@ -402,7 +451,8 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
                 except subprocess.TimeoutExpired:
                     process.kill(); process.wait()
     data = serial.read_bytes().replace(b"\r", b"")
-    return data, "AAVMF/pflash + QEMU/TCG"
+    clock = " -icount " + command[command.index("-icount") + 1] if "-icount" in command else ""
+    return data, "AAVMF/pflash + QEMU/TCG" + clock
 
 
 def _ovmf_path(name: str, candidates: tuple[str, ...]) -> Path:
@@ -494,7 +544,12 @@ def render_doc_block(receipt: dict[str, Any]) -> str:
         digest = row["image_sha256"] or "—"
         notes = list(row["not_proven"])
         diag = row.get("ready_diag")
-        if isinstance(diag, dict) and diag.get("state") == "DEGRADED":
+        if "shell_receipt" in row:
+            fields = " ".join(f"{k}={diag[k]}" for k in DIAG_FIELDS)
+            identity = row["sysinfo"]
+            notes[:0] = [f"`{row['shell_receipt']}`", f"`READY_DIAG {fields}`",
+                         "`sysinfo: BerryOS {version} / {machine} / {board} / {form}`".format(**identity)]
+        elif isinstance(diag, dict) and diag.get("state") == "DEGRADED":
             notes.insert(0, "DEGRADED reason={reason} target={target} cap={cap} policy={policy} detail={detail}".format(**diag))
         lines.append("| {form} | {product} | {arch} / {boot} | {digest} | {state} | {required} | {optional} | {notes} |".format(
             form=row["matrix_key"], product=row["product"], arch=row["arch"], boot=row["boot"],
@@ -541,8 +596,10 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
         try:
             plan = _assemble_plan(spec, leg / "plan")
             require(plan["product"]["form"] == spec.form, f"{key}: plan form drift")
-            if spec.arch == "aarch64" and key in {"phone", "tablet"}:
-                row = plan_only_row(spec, plan, "image-product plan-only route; no rootfs/EFI image")
+            if key == "r11s-phone":
+                row = plan_only_row(spec, plan, "R11s L1 declaration only; no hardware or vendor firmware boot evidence")
+            elif key in ("phone", "tablet") and plan["product"]["board"] != "qemu-virt":
+                raise MatrixError("not a qemu-virt reference board")
             elif args.no_build:
                 row = plan_only_row(spec, plan, "NOT_RUN(--no-build)")
             else:
@@ -619,7 +676,33 @@ def self_test() -> None:
         except MatrixError:
             continue
         raise AssertionError("parser mutation accepted")
-    not_run = plan_only_row(FORM_PRODUCTS["tablet"], _fixture_plan("tablet"), "plan-only")
+    for key in ("phone", "tablet"):
+        spec = FORM_PRODUCTS[key]
+        plan = _fixture_plan(key)
+        plan["apps"] = {"preset": ["app/FILES.bap"]}
+        plan["product"]["capabilities"] = {"optional": ["input:keyboard", "input:pointer"]}
+        body = ("state=DEGRADED product=fixture board=qemu-virt reason=OPTIONAL_DEGRADED "
+                f"target=keyboard cap=input:keyboard policy=optional detail=unavailable form={key} "
+                "screen=present gpu=ok appd=present launcher=present net=ok\n")
+        capture = ("FBSERVE ok\nNET ok ping=32\nTCP ok echo=64\nLSN ok n=7\n"
+                   "gui-inputd: up cal=x[0,32767] kb=none\nlauncher: table subscribed\n"
+                   "launcher: input poll armed h=9\nLAUNCH ok\n"
+                   + ("tablet-shell: width_vp=800 split=true selected=0 placed=true\n" if key == "tablet" else "")
+                   + f"launcher: shell={key}-shell presented=1 apps=1 ack=true\nREADY_DIAG {body}"
+                   + f"bsh> sysinfo\nos BerryOS 1\nmachine aarch64\nboard qemu-virt\nform {key}\n"
+                   + f"bsh> berryctl ready\n{body}bsh> ").encode()
+        positive = parse_boot_receipt(capture, spec, plan)
+        require(positive["ready_state"] == "DEGRADED" and
+                positive["required_services_observed"] == positive["required_services"], "touch fixture")
+        for token in [b"ack=true", b"apps=1", b"LAUNCH ok", b"TCP ok", b"LSN ok", b"poll armed",
+                      b"table subscribed", b"berryctl ready", b"product=fixture", b"net=ok", b"gpu=ok",
+                      b"input:keyboard", b"policy=optional", b"machine aarch64", f"{key}-shell".encode()]:
+            try:
+                parse_boot_receipt(capture.replace(token, b"wrong"), spec, plan)
+            except MatrixError:
+                continue
+            raise AssertionError(f"touch mutation accepted: {token}")
+    not_run = plan_only_row(FORM_PRODUCTS["r11s-phone"], _fixture_plan("phone"), "plan-only")
     receipt = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts", "forms": [row, not_run],
                "hardware": "NOT_PROVEN"}
     validate_receipt(receipt)
@@ -652,7 +735,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qemu-arm", default=os.environ.get("QEMU_AARCH64", "qemu-system-aarch64"))
     parser.add_argument("--qemu-x86", default=os.environ.get("QEMU_X86_64", "qemu-system-x86_64"))
     parser.add_argument("--aavmf-code", default=os.environ.get("AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"))
-    parser.add_argument("--aavmf-vars", default=os.environ.get("AAVMF_VARS", "/opt/homebrew/share/qemu/edk2-aarch64-vars.fd"))
+    parser.add_argument("--aavmf-vars", default=_ovmf_path(
+        "AAVMF_VARS", ("/opt/homebrew/share/qemu/edk2-aarch64-vars.fd", "/opt/homebrew/share/qemu/edk2-arm-vars.fd")))
     parser.add_argument("--ovmf-code", type=Path, default=_ovmf_path(
         "OVMF_CODE", ("/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/usr/share/OVMF/OVMF_CODE.fd")))
     parser.add_argument("--ovmf-vars", type=Path, default=_ovmf_path(
@@ -667,6 +751,11 @@ def main(argv: list[str] | None = None) -> int:
         receipt = run_matrix(args)
         if args.receipt:
             Path(args.receipt).write_text(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if not (args.no_build or args.no_boot):
+            for row in receipt["forms"]:
+                if row["matrix_key"] in ("phone", "tablet"):
+                    require(row["ready_state"] in {"READY", "DEGRADED"},
+                            f"{row['matrix_key']} did not prove its required providers: {row['ready_state']}")
     except (MatrixError, OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"smoke-form-ready-matrix: FAIL: {exc}", file=sys.stderr)
         return 1

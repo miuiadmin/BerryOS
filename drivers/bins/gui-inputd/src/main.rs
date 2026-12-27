@@ -372,7 +372,11 @@ mod guest {
         // touch on this reference board. Keyboard/mouse alone cannot do so.
         if std::env::args().nth(1).as_deref() == Some("--boot-ack") {
             let h = berry_libc::io::stdin_h();
-            let ready = u8::from(cal.is_some() && pointer.is_some());
+            // Private boot ACK: calibrated absolute input, keyboard, relative
+            // pointer. Never count the same virtio-tablet as an external mouse.
+            let ready = u8::from(cal.is_some() && pointer.is_some())
+                | (u8::from(kb_ok.is_some()) << 1)
+                | (u8::from(cal.is_none() && pointer.is_some()) << 2);
             let _ = berry_channel_send(h, &ready, 1, core::ptr::null(), 0);
             let _ = berry_handle_close(h);
         }

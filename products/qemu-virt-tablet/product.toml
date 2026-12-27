@@ -1,6 +1,4 @@
-# products/qemu-virt-tablet/product.toml —— Tablet 静态计划配方
-# 本片只接 image-product 的 tablet plan-only 路由；不产 rootfs、EFI 或 .img。
-# 当前无 tablet rootfs 变体；分屏/宽窄切换/触控/GUI ready/真机证据归后续独立门。
+# qemu-virt 平板：独立正选 tablet-shell，触控必需，外接键鼠可选。
 
 schema = 1
 
@@ -27,7 +25,8 @@ kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000
 
 [platform.boot.params]
 sched_slice_hz = 64
-intent_default = "interactive"
+# Leave unspecified tasks at the scheduler default, not all in the UI band.
+gui = true
 
 [platform.storage]
 image_size_mib = 96
@@ -35,20 +34,20 @@ rootfs_split_mib = 32
 min_power_atomicity = "p0"
 
 [product.apps]
-preset = []
+preset = ["app/FILES.bap", "app/SETTINGS.bap", "app/TERMINAL.bap"]
 
 [product.defaults]
 launcher = "bin/berry-launcher"
 
 [product.capabilities]
-required = ["display:primary", "input:touch", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+required = ["display:primary", "input:touch", "net:stack", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
 optional = ["input:keyboard", "input:pointer"]
 
 [product.services]
 selection = "explicit"
-required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "guifbd", "gui-inputd", "gui-wmd", "svcmgr", "svc-fs", "tablet-shell"]
+required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "drv-net", "guifbd", "gui-inputd", "gui-wmd", "svcmgr", "svc-fs", "tablet-shell"]
 optional = []
-forbidden = []
+forbidden = ["bin/berry-watch-shell", "bin/gfxdemo", "selftest/"]
 
 [product.budget]
 max_image_mib = 96

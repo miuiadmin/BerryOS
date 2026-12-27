@@ -339,6 +339,10 @@ pub fn input_dispatch(is_key: bool, host_takes: bool) -> InputAction {
 /// 分发；on_tick = SwipePager 步进；on_presented = 首帧标记；on_frame
 /// = 自测状态机 + click-ready 谓词；extra_deadline = armed 窗）。
 pub trait HostHooks {
+    /// The input server accepted the first poll; a donated handle alone is
+    /// not evidence of an armed input route.
+    fn on_input_armed(&mut self) {}
+
     /// 循环头（每迭代首拍——时钟续摆/armed 过期复位类「读钟改树」面）。
     fn on_head(&mut self, ui: &mut UiMain, t_now: u64);
 
@@ -820,6 +824,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             } else if input_arm(hi) {
                 input_pending = true;
                 input_arm_ns = now();
+                if input_polls == 0 { hooks.on_input_armed(); }
                 // armed 行同走采样门（旗退役后无独立一次性节拍——与应答
                 //    行共用 input_polls 计数；input_polls==0 的首挂恒打
                 //    一行 = 启动活性证据）。

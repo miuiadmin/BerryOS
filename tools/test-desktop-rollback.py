@@ -122,7 +122,7 @@ def check_source(main_text: str | None = None, lib_text: str | None = None,
     assert 'desktop_undo_all(console, &mut tx, steady)' in stop, 'stop must share the reverse-order teardown'
 
     # ---- FONT_VMO 所有权：launcher 失败路径不关 cache 源 ----
-    assemble = fn_body(main, 'fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {')
+    assemble = fn_body(main, 'fn launcher_assemble(console: Handle, fs_gift: Handle, ack: Option<&mut BootAck>) -> Result<(), bool> {')
     # The spawn Err arm is the last `Err(()) =>` of the function (the earlier
     # one belongs to the attach RPC, before the font is ever borrowed).
     err_arm = assemble[assemble.rindex('Err(()) => {'):]
@@ -404,7 +404,7 @@ def self_test() -> None:
     lib = LIB.read_text(encoding='utf-8')
     tx = TX.read_text(encoding='utf-8')
     ctl = BERRYCTL.read_text(encoding='utf-8')
-    assemble = fn_body(main, 'fn launcher_assemble(console: Handle, fs_gift: Handle) -> Result<(), bool> {')
+    assemble = fn_body(main, 'fn launcher_assemble(console: Handle, fs_gift: Handle, ack: Option<&mut BootAck>) -> Result<(), bool> {')
     wmd = fn_body(main, 'fn wmd_respawn(console: Handle, stranded: bool) {')
     start = fn_body(main, 'fn desktop_rt_start(console: Handle, steady: bool) -> bool {')
     child = fn_body(main, 'fn desktop_undo_child(console: Handle, child: Child, gen: u32, steady: bool) -> bool {')

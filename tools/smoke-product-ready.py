@@ -202,9 +202,10 @@ def run(args, gui, kernel, product_id, form):
 
 
 def self_test():
-    # Cross-language P1 vectors: see svcmgr::product_ready's mask fixtures.
+    # Cross-language P2 vectors: see svcmgr::product_ready's mask fixtures.
     for name, want in [('qemu-virt-headless', (0x406d, 0x2)), ('qemu-virt-watch', (0x367f1, 0x40000)),
-                       ('qemu-virt-rich', (0x1fbf1, 0x20000))]:
+                       ('qemu-virt-rich', (0x197bf1, 0x20000)),
+                       ('qemu-virt-phone', (0x37bf9, 0x180000)), ('qemu-virt-tablet', (0x37bf9, 0x180000))]:
         p, _, _ = assembler.resolve_product(name)
         contract = assembler.product_files(p.form, p.name, p.board, p.services, p.capabilities)[assembler.CONTRACT_ENTRY]
         require(contract[32:34] == b'P2' and tuple(int.from_bytes(contract[i:i+4], 'little') for i in (34, 38)) == want,

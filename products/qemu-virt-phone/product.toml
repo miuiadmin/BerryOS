@@ -1,0 +1,55 @@
+# Touch-first reference phone. This is not a board alias for the L1 R11s plan.
+schema = 1
+
+[product]
+name = "berryos-qemu-phone"
+vendor = "berryos"
+board = "qemu-virt"
+form = "phone"
+desktop_env = true
+
+[product.desktop]
+layer_install = "none"
+
+[platform]
+arch = "aarch64"
+feature_level = "rich"
+build_type = "userdebug"
+sideload = false
+profile = "t3"
+tier_mode = "berry-tierface"
+
+[platform.boot]
+kernel = "KERNEL.ELF@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[platform.boot.params]
+sched_slice_hz = 64
+# Leave unspecified tasks at the scheduler default, not all in the UI band.
+gui = true
+
+[platform.storage]
+image_size_mib = 96
+rootfs_split_mib = 32
+min_power_atomicity = "p0"
+
+[product.apps]
+preset = ["app/CONTACTS.bap", "app/FILES.bap", "app/PHOTOS.bap", "app/SETTINGS.bap", "app/TERMINAL.bap"]
+
+[product.defaults]
+launcher = "bin/berry-launcher"
+
+[product.capabilities]
+required = ["display:primary", "input:touch", "net:stack", "power:arbiter", "storage:block", "storage:fs", "thermal:arbiter"]
+optional = ["input:keyboard", "input:pointer"]
+
+[product.services]
+selection = "explicit"
+required = ["berry-launcher", "berry-power", "berry-thermal", "devmgr", "drv-block", "drv-net", "guifbd", "gui-inputd", "gui-wmd", "phone-shell", "svcmgr", "svc-fs"]
+optional = []
+forbidden = ["bin/berry-watch-shell", "bin/gfxdemo", "selftest/"]
+
+[product.budget]
+max_image_mib = 96
+max_ram_mib = 1024
+max_boot_ready_ms = 1800
+max_idle_wakeups_per_min = 120

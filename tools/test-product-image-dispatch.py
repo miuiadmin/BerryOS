@@ -56,8 +56,8 @@ class DispatchTest(unittest.TestCase):
             "phone": None, "tablet": None, "watch": "build build-boot",
             "phablet": None,
         }
-        # plan-only 形态 → static-route.txt 的 (rootfs_variant, build_recipe)；
-        # phone/tablet 无 rootfs 变体，固定 none。watch 已走 MBR 实产臂。
+        # The unregistered fixture must stay plan-only even for a phone or
+        # tablet. Only the two reference products on their own board build.
         plan_only = {"phone": ("none", "none"), "tablet": ("none", "none")}
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -75,7 +75,7 @@ class DispatchTest(unittest.TestCase):
     dir="out/products/$3"
     if [ "${4:-}" = --out-dir ]; then dir=$5; fi
     mkdir -p "$dir"
-    printf '{"product":{"form":"%s"},"platform":{"arch":"%s"},"storage":{"image_size_mib":%s}}\n' "$FIXTURE_FORM" "${FIXTURE_ARCH:-aarch64}" "${FIXTURE_SIZE:-96}" \
+    printf '{"product":{"form":"%s","board":"%s"},"platform":{"arch":"%s"},"storage":{"image_size_mib":%s}}\n' "$FIXTURE_FORM" "${FIXTURE_BOARD:-other}" "${FIXTURE_ARCH:-aarch64}" "${FIXTURE_SIZE:-96}" \
       > "$dir/resolved-plan.json" ;;
   *) exec "$REAL_PYTHON" "$@" ;;
 esac
@@ -115,6 +115,24 @@ esac
                         if form == "phablet":
                             self.assertFalse((published / "static-route.txt").exists())
 
+            for form, product, board, arch, build in (
+                ("phone", "qemu-virt-phone", "qemu-virt", "aarch64", True),
+                ("tablet", "qemu-virt-tablet", "qemu-virt", "aarch64", True),
+                ("phone", "qcom-sdm660-r11s-phone", "qcom-sdm660-r11s", "aarch64", False),
+                ("phone", "qemu-virt-phone", "other", "aarch64", False),
+                ("tablet", "qemu-virt-tablet", "qemu-virt", "x86_64", False),
+                ("tablet", "qemu-virt-phone", "qemu-virt", "aarch64", False),
+            ):
+                with self.subTest(product=product, board=board, form=form, arch=arch):
+                    trace.unlink(missing_ok=True)
+                    script = subprocess.run(["just", "--dry-run", "image-product", product], cwd=ROOT,
+                                            capture_output=True, text=True, check=True).stderr
+                    run = subprocess.run(["sh", "-c", script], cwd=root, text=True, capture_output=True,
+                                         env=env | {"FIXTURE_FORM": form, "FIXTURE_BOARD": board, "FIXTURE_ARCH": arch})
+                    self.assertEqual(run.returncode, 42 if build else 0, run.stdout + run.stderr)
+                    self.assertEqual(trace.read_text().strip() if trace.exists() else None,
+                                     "build build-boot" if build else None)
+
     def test_product_storage_matches_supported_recipe(self):
         justfile = (ROOT / "justfile").read_text(encoding="utf-8")
         headless_recipe = justfile[justfile.index("build-user-server-headless:"):]
@@ -141,6 +159,7 @@ esac
         self.assertLess(emit_at, add_at, "params must be emitted before injection")
         self.assertLess(add_at, image_product.index("release/mkimage"), "params must be injected before mkimage")
         self.assertIn("*:phone|*:tablet)", image_product)
+        self.assertIn('pack_mbr_product "build-user-$ROUTE" "rootfs-$ROUTE.cpio"', image_product)
         self.assertIn("x86_64:server-headless)", image_product)
         # x86_64 产品盘实产臂：GPT 三件、size+17MiB 几何、三条 --entry 对账、sources --arch；
         # 绝不借 ARM MBR 臂的任何一件（--emit/boot-params/INITRD/BOOTAA64/pack_mbr_product）。

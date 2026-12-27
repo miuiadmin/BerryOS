@@ -554,6 +554,25 @@ build-user-watch: build-user build-watch-bsh
         --split 32
     python3 ../tools/tlsscan.py --check ../rootfs-watch.cpio
 
+# Keep both the ordinary launcher and the other touch product untouched.
+build-user-phone: (build-user-touch "phone")
+build-user-tablet: (build-user-touch "tablet")
+
+build-user-touch form: build-user
+    #!/bin/sh
+    set -eu
+    form={{quote(form)}}
+    case "$form" in phone|tablet) ;; *) exit 2 ;; esac
+    ROOT=$(pwd)
+    python3 tools/rootfs_variant.py "$form" --out "out/rootfs-$form-manifest.toml"
+    cd user
+    CARGO_TARGET_DIR="cargo-target/$form" RUSTFLAGS="-C linker=$ROOT/tools/berry-ld -C linker-flavor=ld.lld -C link-arg=-zmax-page-size=4096" \
+        cargo build --locked --release --manifest-path bins/berry-launcher/Cargo.toml \
+        --features "$form-shell" --target aarch64-unknown-linux-musl
+    "$ROOT/tools/mkcpio/cargo-target/{{host}}/release/mkcpio" "../rootfs-$form.cpio" \
+        --manifest "../out/rootfs-$form-manifest.toml" --split 32
+    python3 ../tools/tlsscan.py --check "../rootfs-$form.cpio"
+
 # SDK-2 集成化（P3 前置刀）：现役签名链「在签」——rootfs-manifest 九 app
 # dev 签发一键化。流程 = berry-sign keygen（tools/testkeys/dev 缺则产——
 # dev 密钥纪律 = tools/testkeys/README.md，钥本体不入仓）→ 逐 app 条目
@@ -3616,14 +3635,14 @@ image-product product:
     #   desktop（历史 pc）→ 基座 rootfs.cpio 的产品 MBR 镜像（独立产物目录，
     #                   不覆盖裸 just image 独占的 out/berryos.img）
     #   watch → MBR 镜像实产（rootfs-watch.cpio + plan size，几何门 size+16MiB）
-    #   phone / tablet → 仅 resolved-plan（无 rootfs 变体，不生成 .img）
+    #   phone / tablet → 仅 qemu-virt 参考产品实产；R11s 仍只出 L1 计划
     #   x86_64/server-headless → GPT 三件产品盘（pack_gpt_x86_product，bsh> 串口 + 归档清单外部命令）
     FORM=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"]["form"])' "$plan_dir/resolved-plan.json")
     ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "$plan_dir/resolved-plan.json")
     SIZE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["storage"]["image_size_mib"])' "$plan_dir/resolved-plan.json")
     ROUTE=$(PYTHONPATH=tools python3 -c 'import sys; from berry_assemble import normalize_form; print(normalize_form(sys.argv[1]))' "$FORM")
     echo "image-product: arch=$ARCH form=$FORM size=${SIZE}MiB"
-    # MBR 产品镜像实产（server-headless / desktop / watch 共用）：rootfs 配方 → 产品
+    # MBR 产品镜像实产（ARM64 参考产品共用）：rootfs 配方 → 产品
     # [platform.boot.params] 经 --emit 序列化并注入主档 → 四件套 mkimage →
     # 盘长几何门（legacy MBR = size + 16MiB keymeta 尾槽，与
     # tools/mkimage/src/lib.rs build_image 的 total 同源）→ 打包清单定稿
@@ -3903,6 +3922,12 @@ image-product product:
         pack_mbr_product build-user rootfs.cpio
         ;;
       *:phone|*:tablet)
+        board=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["product"].get("board", ""))' "$plan_dir/resolved-plan.json")
+        if [ "$ARCH:$board:$product" = "aarch64:qemu-virt:qemu-virt-$ROUTE" ]; then
+          pack_mbr_product "build-user-$ROUTE" "rootfs-$ROUTE.cpio"
+          rm -f "$product_dir/static-route.txt"
+          exit 0
+        fi
         cp "$plan_dir/resolved-plan.json" "$product_dir/resolved-plan.json"
         {
           echo "schema=berry.image-product-route.v1"
@@ -3940,7 +3965,7 @@ verify-image image="out/berryos.img":
 
 # 产品盘复核（零构建/零 QEMU/不写 out/，与裸盘 verify-image 分离）：几何 → 盘内四件
 # ↔ 清单 → 清单 ↔ 现场源件；INITRD 以同一 product.toml 重跑 --emit + cpio_filter 重建
-# （发布目录不留瞬态件）。退出 0 全符；1 缺件/不符（含 phone/tablet plan-only、源件
+# （发布目录不留瞬态件）。退出 0 全符；1 缺件/不符（含 R11s plan-only、源件
 # 已变更 = 盘陈旧，请重新 just image-product）；2 用法错。
 verify-product-image product:
     #!/bin/sh

@@ -43,6 +43,8 @@ FORM_ROOTFS = {
     "server-headless": "rootfs-server-headless.cpio",
     "desktop": "rootfs.cpio",
     "watch": "rootfs-watch.cpio",
+    "phone": "rootfs-phone.cpio",
+    "tablet": "rootfs-tablet.cpio",
 }
 MIB = 1024 * 1024
 KEYMETA_MIB = 16            # legacy MBR keymeta 尾槽（tools/mkimage META_SECTORS）
@@ -217,7 +219,9 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
         print(f"verify-product-image: plan platform.arch={arch!r} 无现役产品盘布局")
         return 1
     entries, tail_mib = layout
-    if arch == "aarch64" and form not in FORM_ROOTFS:
+    unregistered_touch = form in ("phone", "tablet") and (
+        plan["product"].get("board") != "qemu-virt" or product != f"qemu-virt-{form}")
+    if arch == "aarch64" and (form not in FORM_ROOTFS or unregistered_touch):
         print(f"verify-product-image: form={form} 无现役 MBR 产链（plan-only），无盘可核")
         return 1
     want_bytes = (size + tail_mib) * MIB
