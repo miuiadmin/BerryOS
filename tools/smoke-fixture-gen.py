@@ -86,8 +86,9 @@ def generate(cli, work, seed):
                     '--out', directory], cwd=ROOT, check=True)
     manifest = verify_bundle(directory, seed, BOOT_KINDS)
     photos = manifest['files'][2]
-    require([f['fs'] for f in manifest['files']] == [None, None, 'rootfs']
-            and all(f['admission'] == 'refused' for f in manifest['files']), 'revisit fixture grants')
+    require([f['fs'] for f in manifest['files']] == ['$appdata', '$appdata', 'rootfs']
+            and [f['admission'] for f in manifest['files']] == ['allowed', 'allowed', 'refused'],
+            'private fixture grants')
     data = (directory / photos['path']).read_bytes()
     require(digest(data) == photos['sha256'], 'album changed after validation')
     return manifest, data, photo_slots(data, photos['count'])

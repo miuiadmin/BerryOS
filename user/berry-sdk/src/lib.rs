@@ -8,6 +8,8 @@
 //! - `gui`: GUI 运行时收编（ui-sdk 设计第七节）——窗内坐标帧视图、已解码输入、送帧相位；
 //! - `ui`: 再导出 `berry_ui::sdk` 冻结组件接口。
 
+extern crate alloc;
+
 pub mod app;
 #[cfg(feature = "ui")]
 pub mod gui;
