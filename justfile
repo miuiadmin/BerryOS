@@ -951,6 +951,8 @@ test-host: check-contributor-links
     python3 -B tools/smoke-dev-loop-service.py --self-test
     python3 -B tools/test-test-plan.py --self-test
     python3 -B tools/test-fixture-gen.py --self-test
+    # 方向 5.8：应用私树数据面冒烟（夹具授权/嵌套 SBX/外来者负腿）宿主自检。
+    python3 -B tools/smoke-app-private-data.py --selftest
     cargo nextest run --manifest-path user/berry-ksproto/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path rootface/Cargo.toml --target {{host}}
     cargo nextest run --manifest-path user/berry-softime/Cargo.toml --target {{host}}
