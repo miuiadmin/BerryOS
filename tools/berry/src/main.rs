@@ -919,6 +919,10 @@ struct DevLoopCmd {
     /// Optional JSON report path.
     #[arg(long)]
     output: Option<PathBuf>,
+    /// Native RustStaticElf child service.  This selects the 6.6 controlled
+    /// warm-restart loop and uses the rootfs-reemit transport.
+    #[arg(long, value_name = "CHILD_ELF")]
+    service: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -1048,6 +1052,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             c.self_test,
             c.output.as_deref(),
             c.source.as_deref(),
+            c.service.as_deref(),
         ),
         Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {
             berry::test_plan::command(file.as_deref(), console.as_deref(), verify.as_deref())
