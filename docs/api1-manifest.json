@@ -5,7 +5,7 @@
   "summary": {
     "syscalls": 73,
     "wire_protos": 7,
-    "wire_ops": 85,
+    "wire_ops": 86,
     "sdk_items": 225,
     "sdk_stable": 115,
     "sdk_experimental": 110,
@@ -841,6 +841,11 @@
           "op": 113,
           "name": "OP_WM_STYLE",
           "stability": "frozen"
+        },
+        {
+          "op": 114,
+          "name": "OP_WM_GFX_FEATURE",
+          "stability": "experimental"
         }
       ]
     },
