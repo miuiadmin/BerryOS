@@ -21,6 +21,7 @@ pub const SCAFFOLD_GUI_MAIN: &str = include_str!("scaffold_gui_main.rs.tpl");
 pub const SCAFFOLD_GUI_CARGO: &str = include_str!("scaffold_gui_cargo.toml.tpl");
 pub const SCAFFOLD_GUI_README: &str = include_str!("scaffold_gui_readme.md.tpl");
 pub const SCAFFOLD_GUI_VIEWS: &str = include_str!("scaffold_gui_main.bui.tpl");
+pub const SCAFFOLD_GUI_ICON: &[u8] = include_bytes!("scaffold_gui_icon.png");
 
 /// 脚手架产物摘要（`--json --new` result 舱 = Python `do_new` 返回 dict
 /// 镜像：dir/id/files——files = `sorted()` 形）。
@@ -208,7 +209,7 @@ pub fn do_new(app_dir: &str, app_id: &str, gui: bool) -> Result<NewSummary, Reje
             Some("\"换新目录或先清空\"".to_string()),
         ));
     }
-    // 写序 = Python dict 插入序（manifest → src/main.rs → Cargo → README → GUI views）
+    // 写序 = Python dict 插入序（manifest → src/main.rs → Cargo → README → GUI icon/views）
     let (manifest_tpl, main_tpl, cargo_tpl, readme_tpl) = if gui {
         (
             SCAFFOLD_GUI_MANIFEST,
@@ -226,7 +227,20 @@ pub fn do_new(app_dir: &str, app_id: &str, gui: bool) -> Result<NewSummary, Reje
         ("Cargo.toml", render(cargo_tpl, app_id, &slug)),
         ("README.md", render(readme_tpl, app_id, &slug)),
     ];
+    let mut extra_files: Vec<&str> = Vec::new();
     if gui {
+        let icon_path = p.join("icons/icon.png");
+        if let Some(parent) = icon_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&icon_path, SCAFFOLD_GUI_ICON).map_err(|e| {
+            new_reject(
+                format!("--new: {} 写失败 {e}", icon_path.display()),
+                "io.write",
+                &icon_path.display().to_string(),
+            )
+        })?;
+        extra_files.push("icons/icon.png");
         files.push(("views/main.bui", render(SCAFFOLD_GUI_VIEWS, app_id, &slug)));
     }
     for (rel, text) in &files {
@@ -249,6 +263,7 @@ pub fn do_new(app_dir: &str, app_id: &str, gui: bool) -> Result<NewSummary, Reje
         id: app_id.to_string(),
         files: {
             let mut v: Vec<String> = files.iter().map(|(r, _)| r.to_string()).collect();
+            v.extend(extra_files.into_iter().map(str::to_string));
             v.sort();
             v
         },
@@ -279,7 +294,7 @@ impl NewSummary {
     /// 人读行（Python `emit=True` 打印镜像）。
     pub fn line(&self) -> String {
         let shape = if self.files.iter().any(|f| f == "views/main.bui") {
-            " GUI 五件"
+            " GUI 六件"
         } else {
             "四件"
         };
@@ -324,6 +339,17 @@ mod new_tests {
         assert!(rd.contains("# X9_ —— BerryOS 应用"));
         assert!(rd.contains("bins/x9_/Cargo.toml"));
         assert!(rd.contains("$OUT/X9_.bap"));
+
+        let gui = render(SCAFFOLD_GUI_MAIN, "GUIAPP", "guiapp");
+        assert!(gui.contains("SEMTREE window id=GUIAPP title=GUIAPP control=GUIAPP"));
+        assert!(gui.contains("SCAFFOLD stable id=GUIAPP control=GUIAPP"));
+        assert!(gui.contains("berry_sdk::ui::"));
+        for forbidden in ["berry_appwin", "berry_guiproto", "berry_sys", "unsafe"] {
+            assert!(!gui.contains(forbidden), "unexpected low-level GUI dependency: {forbidden}");
+        }
+        let gui_readme = render(SCAFFOLD_GUI_README, "GUIAPP", "guiapp");
+        assert!(gui_readme.contains("experimental"));
+        assert!(gui_readme.contains("SEMTREE window id=GUIAPP"));
     }
 
     #[test]
