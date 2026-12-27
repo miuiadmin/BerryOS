@@ -418,6 +418,30 @@ BSP §6.1–6.2 规定逐阶证据，BCTS §四级状态与产品组合规范规
 
 JSON 精确字段：`schema="berry.bringup-record.v1"`、上述六个身份字段、`stage/kind/log`；L2 的 ready 加 `topology` 对拍 `sim_topology`，L4 的 bcts 加 `frozen_version` 对拍 `bcts_frozen_version`。逐槽件另有 `conformance` 对象，`positive/degraded/disclosure/isolation` 须各为 `"pass"`，不抵消锁本身的 SMMU 要求。参考合成器 `board_evidence_fixture.py`。省略 `--release-lock` 仅检查包内一致性。每阶 PASS/NOT_RUN 只描述静态对拍；`hardware=NOT_PROVEN` 始终保留，不证明日志来源、实机启动或厂商件运行效果。
 
+### SDM660 / R11s 组合锁与逐阶探测（方向 3.6，离线）
+
+```sh
+# 两条均接 just test-host。默认只核本仓声明；自检在临时目录用合成件走发行分支。
+python3 -B tools/vendor_bringup.py --check
+python3 -B tools/vendor_bringup.py --self-test
+
+# 有实际交付包后，独立提供经审阅的组合锁、发行锁和四份原始输入：
+python3 -B tools/vendor_bringup.py --check bundle/bringup.lock.toml \
+  --release-lock bundle/release.lock.toml --input-file core="$CORE" --input-file soc="$SOC" \
+  --input-file board="$BOARD" --input-file product="$PRODUCT"
+```
+
+[`berry.vendor-bringup.v1` 本地清单](../boards/qcom-sdm660-r11s/bringup.lock.toml)是复核用的摘要和探测项清单，**不是**第二份板表、发行锁或实机报告。校验器不写回摘要。字段按以下闭集解析；重复、漏项、越级、未知字段或不匹配均非零退出。清单和结构化记录各限 1 MiB，包内证据路径禁越界与符号链接。
+
+- `[target]` 对照唯一的 `tools/boards/qcom-sdm660-r11s.toml`、板修、`qcom-sdm660`、`aarch64`、手机产品和 `tools/abi.toml` 的整数 `platform_level`。R11s 走 EL1、x0 运行时 FDT 和严格 no-map。`[bindings]` 共同锁 `soc/qcom-sdm660/src/lib.rs`、`user/berry-hal/src/lib.rs`、`user/berry-driver/src/hal_cap.rs`、当前代 `bcts-t2@N.toml` 的原始字节 SHA-256，依次为 `soc_sha256`、`hal_sha256`、`hal_cap_sha256`、`bcts_sha256`。共享 HAL 在核心仓，板包不得另建同名 crate。
+- `scope="local-declarations"`：另锁 `local_inputs_sha256`，即 `products/qcom-sdm660-r11s-phone/local-inputs.toml` 的原始摘要，沿用其中的板表和产品双指纹。L1 只有声明，`release_lock=NOT_RUN`；更新声明须人工复核后逐层重钉。
+- `scope="release-bundle"`：用 `board_sha256`（板表原始字节）、`release_lock_sha256`（发行锁文件字节，非 canonical 摘要）、`source_manifest_sha256`（发行锁 `[supply_chain]` 必须绑定的 `berry.source-topology.v1` 清单）替代 `local_inputs_sha256`。复用 `board_check` 联合口、四份显式输入和四个独立 URL 身份门，实算锁旁制品。Core 版本须等于根 `Cargo.toml` 工作区版本；SoC / Board / Product 可各自发版，但 `platform_level` 区间须含 Core，板层区间须等价于板表约束。来源拓扑的同仓例外不豁免四源发行准入；本工具不查 Git 镜像。
+- `[bridge_api.<slot>]` 恰覆盖板表有 `slot` 的外设；`l1_wire` 与 `ops`（名称 → 号）逐项对拍同槽冻结合同。无合同用 `"NOT_PROVEN"` 与空表。未交付时 `bridge="NOT_PROVEN"`；启用时用 `bridge = { path = "vendor-bridges/<name>/bridge.toml", sha256 = "<sha256>" }`（仓根相对路径与原始摘要），另核 crate 声明、硬件匹配、L1 正负例、同槽库、隔离及缺席/崩溃策略。仍须单跑上面的桥依赖图和 PIL 布局检查。
+- `[firmware]` 固定 `modem/adsp/cdsp/venus/wlan`。缺席填 `"NOT_PROVEN"`（板表可选的零摘要、零长度也属缺席），实件填路径到摘要的表，如 `adsp = { "fw/adsp.mbn" = "<sha256>" }`。逐文件对照板表与发行锁的子系统、路径和披露五字段，禁止重复路径或默带未登记件。
+- `[[stages]]` 必须顺序列出整数 `stage=0..5`。`probes` 的键恰为上表该阶所有 kind；阶段 5 还须列出每个已交付桥和实件固件子系统的 `slot:<名>`。无记录时值为 `"NOT_PROVEN"`，有记录时为已验 `berry.bringup.v1` 包内该 JSON 的 SHA-256。仅核连续 `source="hw"` 记录，L2 模拟包不抵实机；声明锁中的 0 不代表恢复演练通过。
+
+JSON 回执 `berry.vendor-bringup-result.v1` 中 `static=PASS` 只表示离线一致。`stages` 按 0–5 排列，仅有 `RECORDS_BOUND` / `NOT_PROVEN`；Stage 5 之前不采信 BCTS 通过声明。`hardware`、`runtime_cage`、`runtime_pil`、`source_independence` 恒为 `NOT_PROVEN`。本仓 R11s 已绑定桥数 `inventory=0`，Adreno 仅预留，ADSP 仍为占位，六阶皆缺证，保持 `L1_ASSEMBLABLE`。
+
 ### BUI update owner 原子事务
 
 

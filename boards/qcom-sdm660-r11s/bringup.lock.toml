@@ -1,0 +1,62 @@
+# Reviewed host inputs only. Not a release.lock, a second board descriptor or a device log.
+schema = "berry.vendor-bringup.v1"
+scope = "local-declarations"
+
+[target]
+board_id = "qcom-sdm660-r11s"
+board_rev = "r11s-pvt"
+soc = "qcom-sdm660"
+arch = "aarch64"
+product = "berryos-r11s-phone"
+platform_level = 1
+
+[bindings]
+# local-inputs already pins the only board descriptor and the product recipe.
+local_inputs_sha256 = "581f8448c6d555b3a3fccf518ab837d0aa3670070f78b7cc9152cb8d70833731"
+soc_sha256 = "6f5940adb87f2f891327049932eed225a445f848fd328a7b37cda523aa7cd81a"
+hal_sha256 = "38eea41d4a48a6858ed5a925096a5c6dd07c0539a79e30372b185f88241e42c1"
+hal_cap_sha256 = "08d1e0ddbafcaffb36eba7bf0fab83d52d0c5eb7a4fb284a8e305fb6ceddf3fa"
+bcts_sha256 = "adead282feb13b0c43afd953317e9077fde5387c336c6f34972d083357d799fb"
+
+# A frozen interface is not a vendor bridge. Adreno has neither today.
+[bridge_api.drv-display-backend]
+l1_wire = "berry-guiproto/hdi"
+ops = { REG_VBLANK = 0x40, VBLANK_WAIT = 0x41, PREPARE = 0x42, COMMIT = 0x43 }
+bridge = "NOT_PROVEN"
+
+[bridge_api.drv-gpu-adreno]
+l1_wire = "NOT_PROVEN"
+ops = {}
+bridge = "NOT_PROVEN"
+
+[firmware]
+modem = "NOT_PROVEN"
+adsp = "NOT_PROVEN"
+cdsp = "NOT_PROVEN"
+venus = "NOT_PROVEN"
+wlan = "NOT_PROVEN"
+
+# Stage 0 of a declaration is NOT a recovery drill. No simulated substitution.
+[[stages]]
+stage = 0
+probes = { runbook = "NOT_PROVEN", recovery = "NOT_PROVEN" }
+
+[[stages]]
+stage = 1
+probes = { cold_boot = "NOT_PROVEN", fdt = "NOT_PROVEN", dram = "NOT_PROVEN", reserved_no_map = "NOT_PROVEN" }
+
+[[stages]]
+stage = 2
+probes = { irq = "NOT_PROVEN", devmgr_dtb = "NOT_PROVEN", shell = "NOT_PROVEN", ready = "NOT_PROVEN", unready = "NOT_PROVEN" }
+
+[[stages]]
+stage = 3
+probes = { smp_sgi = "NOT_PROVEN", storage_reboot = "NOT_PROVEN", network = "NOT_PROVEN", headless_negative = "NOT_PROVEN" }
+
+[[stages]]
+stage = 4
+probes = { compositor = "NOT_PROVEN", touch_resume = "NOT_PROVEN", screen_off = "NOT_PROVEN" }
+
+[[stages]]
+stage = 5
+probes = { bcts = "NOT_PROVEN", budget = "NOT_PROVEN" }

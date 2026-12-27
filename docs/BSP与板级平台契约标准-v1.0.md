@@ -424,6 +424,8 @@ python3 tools/release_lock.py --verify "$LOCK" \
 
 实施注：L1 无阶段证据时该入口仅检查声明；带阶段证据时另核对锁旁证据包与所列文件字节（格式见 [工具说明](../tools/README.md)），不替代签名、实机回执真实性及其内容审查。R11s 的现有板表仅声明 L1；联合检查通过不会证明该具体组合已做依赖闭环、冷启动或恢复演练。
 
+**SDM660 / R11s 实施记录（方向 3.6）**：`python3 -B tools/vendor_bringup.py --check` 用[组合锁](../boards/qcom-sdm660-r11s/bringup.lock.toml)联验唯一板表、手机配方、共享 HAL、冻结槽位接口、PIL 摘要与 Stage 0–5 探测项。仓内 `local-declarations` 仅钉住现有声明，非第二份板表或四仓发行锁。外部 `release-bundle` 另验 §5.2 发行锁、四份显式工件和锁内绑定的来源清单；Core 版本与平台代次取本仓单源，外层各自版本独立、区间须覆盖 Core。逐阶只核记录绑定，缺证为 `NOT_PROVEN`，仿真不抵实机。格式与命令见[工具说明](../tools/README.md)。
+
 ---
 
 ## 7. 关联规范与索引

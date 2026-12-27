@@ -2295,6 +2295,9 @@ test-host: check-contributor-links
     # reserved-memory。无真实库存时 inventory=0，合成自检仍覆盖全负例。
     python3 -B tools/check-pil-firmware.py --self-test
     python3 -B tools/check-pil-firmware.py
+    # 方向 3.6：R11s 四层来源、共享 HAL、逐槽接口和六阶证据联验；静态检查不升档。
+    python3 -B tools/vendor_bringup.py --self-test
+    python3 -B tools/vendor_bringup.py --check
     # 方向 10：私钥不入仓、trust-pk 仅公钥、生产路径不带 .sig；
     # 静态门不冒充运行期内存/寄存器证明。
     python3 -B tools/check-secrets-isolation.py --self-test
