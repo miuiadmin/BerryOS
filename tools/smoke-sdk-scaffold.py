@@ -63,7 +63,9 @@ def prepare(app, berry, *, gui=False):
             and manifest['capabilities'] == {'console': True},
             'unexpected scaffold identity or capabilities')
     if gui:
-        require(manifest.get('ui') == {'label': identity, 'views': 'views/main.bui'},
+        # 方向 7.6：官方 GUI 脚手架声明内嵌 icon（无 icon 的包不进 launcher 列表）。
+        require(manifest.get('ui') == {'label': identity, 'views': 'views/main.bui',
+                                       'icon': 'icons/icon.byi'},
                 'GUI [ui] declaration')
     else:
         require('ui' not in manifest, 'unexpected no-UI declaration')
