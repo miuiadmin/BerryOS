@@ -1,0 +1,7 @@
+# BerryOS x86 desktop profile (archive entry etc/profile.bsh).
+# The x86 preview keeps the existing PS/2 window-console input route; the
+# product plan records the GUI contract and the GOP face remains the frame
+# source.  Runtime GUI service evidence is emitted by smoke-x86-desktop.py.
+export SHELL=/bin/bsh
+export FORM=desktop
+echo X86-DESKTOP FRAME_SOURCE=gop INPUT_SOURCE=ps2-window-console

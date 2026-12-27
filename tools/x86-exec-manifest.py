@@ -20,7 +20,11 @@ import sys
 from pathlib import Path
 
 CHILD_CAP = 6
-NAME = re.compile(r"[a-z0-9_-]{1,11}\Z")
+# GUI service names are longer than the original shell preview's 11-byte
+# window.  Keep the manifest closed-set rule, but allow the production
+# launcher name (``berry-launcher``) and the four desktop children.
+NAME_MAX = 16
+NAME = re.compile(rf"[a-z0-9_-]{{1,{NAME_MAX}}}\Z")
 STUBS = (("__berry_x86_process_exit", "exit"), ("__berry_x86_channel_send", "send"),
          ("__berry_x86_channel_recv", "recv"))
 
@@ -36,7 +40,7 @@ def row(pair: str) -> str:
     spec, _, rest = pair.partition("=")
     elf_path, _, map_path = rest.partition(":")
     if not (NAME.fullmatch(spec) and spec != "bsh" and elf_path and map_path):
-        raise ValueError(f"条目须为 name=<elf>:<map> 且 name ∈ [a-z0-9_-]{{1,11}} ≠ bsh：{pair}")
+        raise ValueError(f"条目须为 name=<elf>:<map> 且 name ∈ [a-z0-9_-]{{1,{NAME_MAX}}} ≠ bsh：{pair}")
     data = Path(elf_path).read_bytes()
     rows = Path(map_path).read_text(encoding="utf-8").splitlines()
     if data[:4] != b"\x7fELF" or data[4] != 2 or struct.unpack_from("<H", data, 18)[0] != 62:

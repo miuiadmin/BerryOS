@@ -47,6 +47,22 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8）
+
+```sh
+python3 -B tools/smoke-x86-desktop.py --self-test
+python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
+python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+```
+
+`smoke-x86-desktop.py` 读取 `products/x86-desktop` 产物，使用 OVMF/q35/TCG
+启动 GPT 盘，通过 QMP `screendump` 保存 PPM、串口提取 GUI/SEMTREE 行，并把
+`FRAME_SOURCE=gop` 与 `INPUT_SOURCE=ps2-window-console` 作为既有 x86 路径的
+事实戳。清单必须闭合登记 `guifbd`、`gui-inputd`、`gui-wmd`、`berry-launcher`；
+缺少 launcher、窗口、SEMTREE 或非空帧时回执为 `NOT_PROVEN`，不会将 host 自测
+或静态清单当作 GUI 运行期通过。QEMU、固件与像素证据均限仿真环境，VMware、
+VirtualBox、真机与运行期 VMO/帧通知完整链另行取证。
+
 ### SDK 组件版本单源一致性（方向 11）
 
 ```sh

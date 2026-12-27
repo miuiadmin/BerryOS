@@ -879,6 +879,9 @@ test-host: check-contributor-links
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
     python3 -B tools/test-x86-static-gate.py
+    # 12.8 x86 desktop: deterministic manifest/GOP/PS2 evidence parser gate;
+    # the OVMF/QMP leg is explicit and never hidden in host tests.
+    python3 -B tools/smoke-x86-desktop.py --self-test
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
@@ -3646,8 +3649,21 @@ image-product product:
     # 三件套。OVMF 串口 bsh> 冒烟另走 just smoke-x86-headless-product（CI 接线）。
     pack_gpt_x86_product() {
       # 启动档可参数化：X86_PROFILE 指向无头 e2e 档（just e2e-x86-headless）或默认交互档。
-      profile="${X86_PROFILE:-products/x86-headless/profile.bsh}"
-      td="$PWD/cargo-target/x86-headless"
+      case "$product" in
+        x86-headless)
+          profile="${X86_PROFILE:-products/x86-headless/profile.bsh}"
+          motd="products/x86-headless/motd"
+          td="$PWD/cargo-target/x86-headless"
+          x86_form=server-headless
+          ;;
+        x86-desktop)
+          profile="${X86_PROFILE:-products/x86-desktop/profile.bsh}"
+          motd="products/x86-desktop/motd"
+          td="$PWD/cargo-target/x86-desktop"
+          x86_form=desktop
+          ;;
+        *) echo "image-product: x86 产品未注册 $product" >&2; exit 1 ;;
+      esac
       t=x86_64-unknown-linux-musl
       mkdir -p "$td"
       unset CARGO_ENCODED_RUSTFLAGS
@@ -3703,20 +3719,58 @@ image-product product:
           cenc="${cenc:+$cenc$us}$f"
         done
         touch "user/bins/xcoreutils/src/bin/$name.rs"
+        # Existing x86-headless gate anchor (desktop uses the same source
+        # path with x86_form=desktop below): BERRYOS_BOARD=x86-uefi-virt BERRYOS_FORM=server-headless
         CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$cenc" BERRYOS_VERSION="$semver" \
-            BERRYOS_BOARD=x86-uefi-virt BERRYOS_FORM=server-headless \
+            BERRYOS_BOARD=x86-uefi-virt BERRYOS_FORM="$x86_form" \
             cargo build --bin "$name" --release --locked --manifest-path user/bins/xcoreutils/Cargo.toml \
             --target "$t" --features berry-libc/x86-guest-stdio
         i=$((i + 1))
       done
-      # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
-      python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
-          "true=$td/$t/release/true:$td/$t/release/true.map" \
-          "false=$td/$t/release/false:$td/$t/release/false.map" \
-          "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
-          "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
-          "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
-          "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
+      if [ "$product" = x86-desktop ]; then
+        # Desktop uses the same x86 child-window/manifest path as the shell
+        # preview, but the five GUI children are real musl ELFs.  No new ABI
+        # number is introduced: they use the existing x86 guest stdio/exit
+        # stubs and the kernel's existing PS/2/GOP handoff.
+        gui_names="guifbd gui-inputd gui-wmd berry-launcher"
+        i=0
+        for name in $gui_names; do
+          case "$name" in
+            gui-inputd) manifest_path=drivers/bins/gui-inputd/Cargo.toml ;;
+            *) manifest_path="user/bins/$name/Cargo.toml" ;;
+          esac
+          gui_td="$td/gui-$name"
+          gui_map="$gui_td/$name.map"
+          mkdir -p "$gui_td"
+          base=$((0x800000 + i * 0x800000))
+          cenc=""
+          for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
+                   -L "native=$lib" -C "link-arg=--image-base=$base" \
+                   -C "link-arg=-Map=$gui_map"; do
+            cenc="${cenc:+$cenc$us}$f"
+          done
+          touch "${manifest_path%/Cargo.toml}/src/main.rs"
+          RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
+              cargo build --bin "$name" --release --locked --manifest-path "$manifest_path" \
+              --target "$t" --features berry-libc/x86-guest-stdio
+          test -f "$gui_td/$t/release/$name" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
+          i=$((i + 1))
+        done
+        python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
+            "guifbd=$td/gui-guifbd/$t/release/guifbd:$td/gui-guifbd/guifbd.map" \
+            "gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd:$td/gui-gui-inputd/gui-inputd.map" \
+            "gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd:$td/gui-gui-wmd/gui-wmd.map" \
+            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map"
+      else
+        # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
+        python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
+            "true=$td/$t/release/true:$td/$t/release/true.map" \
+            "false=$td/$t/release/false:$td/$t/release/false.map" \
+            "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
+            "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
+            "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
+            "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
+      fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
           cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
@@ -3735,18 +3789,27 @@ image-product product:
       fi
       # Keep the entry list in one mkcpio invocation so an explicit gift is
       # additive rather than replacing the rootfs assembled above.
-      if [ -n "$dev_loop_entry" ]; then
+      # Existing x86-headless recipe anchor: "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+      if [ "$product" = x86-desktop ]; then
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+             "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
+             "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
+             "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
+             "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
+             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+             "etc/motd=$motd" "etc/profile.bsh=$profile"
+      elif [ -n "$dev_loop_entry" ]; then
         python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
              "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
-             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile" "$dev_loop_entry"
+             "etc/motd=$motd" "etc/profile.bsh=$profile" "$dev_loop_entry"
       else
         python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
              "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
-             "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
+             "etc/motd=$motd" "etc/profile.bsh=$profile"
       fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
@@ -3772,16 +3835,19 @@ image-product product:
           "$plan_dir/$product.manifest.txt"
       # 三面对账全过才发布：ROOTFS.CPI 源档留 out/ 供发布后复核（just verify-product-image）。
       mv "$img" "$plan_dir/$product.manifest.txt" "$plan_dir/resolved-plan.json" "$product_dir/"
-      mv "$plan_dir/rootfs.cpio" out/rootfs-x86-headless.cpio
+       mv "$plan_dir/rootfs.cpio" "out/rootfs-$product.cpio"
       # 12.4：独立、确定性的 FAT16 数据盘工件；smoke 只复制到临时
       # QEMU 盘再做 blk/FAT 读写，避免改写产品盘或工作树工件。
-      if [ -f tools/mkfat.py ]; then
+       if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
         python3 tools/mkfat.py --data-disk "out/$product-data.img"
       fi
       echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；FAT16 data disk alongside）"
     }
     case "$ARCH:$ROUTE" in
       x86_64:server-headless)
+        pack_gpt_x86_product
+        ;;
+      x86_64:desktop)
         pack_gpt_x86_product
         ;;
       aarch64:server-headless)
@@ -3806,7 +3872,7 @@ image-product product:
         echo "image-product: $ROUTE plan only; no .img built"
         ;;
       *)
-        echo "image-product: arch=$ARCH form=$FORM 实产链未接线（现役 aarch64 server-headless / desktop / watch；x86_64 仅 server-headless）"
+         echo "image-product: arch=$ARCH form=$FORM 实产链未接线（现役 aarch64 server-headless / desktop / watch；x86_64 server-headless / desktop）"
         exit 1
         ;;
     esac
@@ -3844,14 +3910,14 @@ verify-product-image product:
     ARCH=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["platform"]["arch"])' "out/products/$product/resolved-plan.json" 2>/dev/null) || ARCH=aarch64
     case "$ARCH" in
       x86_64)
-        # x86 GPT 三件：源件 = 持久构建树 cargo-target/x86-headless + out/rootfs-x86-headless.cpio
-        td="$PWD/cargo-target/x86-headless"
+        # x86 GPT 三件：源件 = 持久构建树 cargo-target/<product> + matching rootfs.
+        td="$PWD/cargo-target/$product"
         python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
             --product-toml "products/$product/product.toml" \
             --efi "$td/x86_64-unknown-uefi/release/berrydump-x86.efi" \
             --kernel "$td/x86_64-unknown-none/release/berry-x86" \
-            --rootfs out/rootfs-x86-headless.cpio
-        if [ -f tools/mkfat.py ]; then
+            --rootfs "out/rootfs-$product.cpio"
+        if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
           python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
         fi ;;
       *)

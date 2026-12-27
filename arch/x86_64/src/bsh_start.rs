@@ -89,7 +89,10 @@ impl ChildSpec {
     }
 }
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_NAME_MAX: usize = 11;
+/// Manifest names include the production ``berry-launcher`` child (14 bytes),
+/// so the shell preview's former 11-byte cap is widened without changing the
+/// manifest ABI or child-window geometry.
+pub(super) const CHILD_NAME_MAX: usize = 16;
 /// child_pt carries three page-table pages per window (6 MiB window + 2 MiB
 /// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
 /// list at most this many programs.
