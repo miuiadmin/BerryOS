@@ -7,4 +7,4 @@ description = "BerryOS runtime tier projection consumers"
 
 [dependencies]
 berry-sys = { path = "../berry-sys" }
-berry-tierface = { path = "../../tierface", version = "=0.2.1-beta.17" }
+berry-tierface = { path = "../../tierface", version = "=0.2.1-beta.18" }

@@ -8,30 +8,30 @@ version = "0.1.0"
 
 [[package]]
 name = "berry-hofface"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 
 [[package]]
 name = "berry-loader"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 
 [[package]]
 name = "berry-rspproto"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 dependencies = [
  "berry-trapface",
 ]
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 
 [[package]]
 name = "berry-trapface"
-version = "0.2.1-beta.17"
+version = "0.2.1-beta.18"
 
 [[package]]
 name = "berry-x86"
