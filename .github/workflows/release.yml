@@ -363,6 +363,8 @@ jobs:
           python3 tools/smoke-x86-desktop.py --self-test
           python3 tools/smoke-x86-desktop.py \
             --image out/x86-desktop/berryos-x86-desktop.img \
+            --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.fd \
+            --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.fd \
             --output out/x86-desktop/evidence
           cp out/x86-desktop/evidence/receipt.json out/x86-desktop/x86-desktop-receipt.json
           if [ -f out/x86-desktop/evidence/serial.log ]; then

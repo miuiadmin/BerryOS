@@ -44,6 +44,8 @@ GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
+FIRMWARE_CODE_NAMES = ("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd")
+FIRMWARE_VARS_NAMES = ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd")
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
 
 
@@ -272,6 +274,9 @@ def _firmware(value: str | None, names: tuple[str, ...]) -> Path | None:
 
 
 def _self_test() -> int:
+    # Ubuntu's ovmf package ships OVMF_CODE_4M.fd / OVMF_VARS_4M.fd; the default
+    # lookup must find them on hosted runners without explicit flags.
+    assert "OVMF_CODE_4M.fd" in FIRMWARE_CODE_NAMES and "OVMF_VARS_4M.fd" in FIRMWARE_VARS_NAMES
     rows = "\n".join(f"{name} 64 1000 1010 1020 1030 1040" for name in GUI_CHILDREN) + "\n"
     assert _manifest_names(rows + "svcmgr 64 1000 1010 1020 1030 1040\n") == [*GUI_CHILDREN, "svcmgr"]
     for bad in (rows + rows, rows + "svcmgr 64 1000 1010 1020 1030\n", rows.replace(" 1040", "", 1)):
@@ -413,10 +418,8 @@ def _run(args: argparse.Namespace) -> int:
     if not image.is_file():
         raise SmokeError(f"镜像不存在: {image}（先 just image-product x86-desktop）")
     artifact = _artifact(image)
-    code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"),
-                     ("edk2-x86_64-code.fd", "OVMF_CODE.fd"))
-    vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"),
-                         ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd"))
+    code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), FIRMWARE_CODE_NAMES)
+    vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), FIRMWARE_VARS_NAMES)
     if code is None or vars_src is None:
         raise SmokeError("OVMF_CODE/OVMF_VARS 缺席；未运行 QEMU（NOT_RUN: firmware missing）")
     var_copy = out / "OVMF_VARS.fd"
