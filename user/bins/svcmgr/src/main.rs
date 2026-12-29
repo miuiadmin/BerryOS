@@ -1588,6 +1588,7 @@ const APP_SLOT_ZERO: AppSlot =
 
 /// app 槽表（APP_SLOTS 帽）：超帽条目 `eco: app too many` 可见降级——
 /// v1 单 boot 批 4 app 绰绰有余，扩容随 appd 正式化（v2）。
+#[cfg(not(feature = "watch-semantic-consumer"))]
 static mut APP_SLOTS_TBL: [AppSlot; APP_SLOTS] = [APP_SLOT_ZERO; APP_SLOTS];
 
 /// manifest 读窗（MANIFEST_MAX）：.bss 静态——1KiB 级缓冲不进栈
@@ -1677,12 +1678,19 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     };
     // SAFETY: app 槽表/manifest 窗同款——本进程独占、单线程顺序读写
     // （走查收集 + 启动两段共用；MANIFEST_MAX 同窗长）。
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let apps: &mut [AppSlot] = unsafe {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(APP_SLOTS_TBL) as *mut AppSlot,
             APP_SLOTS,
         )
     };
+    // Watch has an explicit empty app preset. Keep the scan/contract path
+    // intact, but do not reserve the desktop app-slot table in the Watch
+    // svcmgr image; any unexpected app entry is rejected by the zero-capacity
+    // collection slice without changing the product's selected rootfs.
+    #[cfg(feature = "watch-semantic-consumer")]
+    let apps: &mut [AppSlot] = &mut [];
     let mf: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(APP_MF_WIN) as *mut u8,
@@ -11980,9 +11988,12 @@ fn app_serve_list(console: Handle, svc: Handle) {
         )
     };
     let account = unsafe { core::ptr::addr_of!(APP_ACCOUNT_N).read() };
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let tbl: &[AppSlot] = unsafe {
         core::slice::from_raw_parts(core::ptr::addr_of!(APP_SLOTS_TBL) as *const AppSlot, APP_SLOTS)
     };
+    #[cfg(feature = "watch-semantic-consumer")]
+    let tbl: &[AppSlot] = &[];
     let mut frame = [0u8; appp::FRAME_MAX];
     let mut sent = 0u32;
     for i in 0..account {
@@ -12174,9 +12185,12 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     let mut frame = [0u8; appp::FRAME_MAX];
     let account = unsafe { core::ptr::addr_of!(APP_ACCOUNT_N).read() };
     // SAFETY: 同 app_serve_list（只读面）。
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let tbl: &[AppSlot] = unsafe {
         core::slice::from_raw_parts(core::ptr::addr_of!(APP_SLOTS_TBL) as *const AppSlot, APP_SLOTS)
     };
+    #[cfg(feature = "watch-semantic-consumer")]
+    let tbl: &[AppSlot] = &[];
     let mut hit: Option<(u64, u64)> = None;
     for i in 0..account {
         if tbl[i].content_ok && &tbl[i].id[..tbl[i].id_len] == id {
