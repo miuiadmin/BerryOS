@@ -20,6 +20,75 @@ def record(node, role=6, actions=0, state=1, parent=0):
     return struct.pack('<II4H4B32s', node, parent, 4, 4, 120, 40, role, actions, state, 4, b'same')
 
 
+def consumer_cli_matrix(cli, root):
+    """Exercise the thin host-fixture consumer CLI, never a guest transport."""
+    input_record = bytearray.fromhex(
+        '010000000000000000000000c800300002020106'
+        '5365617263680000000000000000000000000000000000000000000000000000')
+    # The live fixture snapshot advertises Activate; the planned input frame
+    # carries the independently granted Focus+TextEdit and focused state.
+    input_record[17] = 9
+    input_record[18] = 3
+    input_frame = struct.pack('<Q', 1) + bytes(input_record)
+    page_record = bytes.fromhex(
+        '020000000100000000000000400101000602010470616765'
+        '00000000000000000000000000000000000000000000000000000000')
+    page_frame = struct.pack('<Q', 2) + page_record
+
+    def invoke(kind, request, context, frame, expected):
+        req = root / f'{kind}-consume-request.json'
+        ctx = root / f'{kind}-consume-context.json'
+        cap = root / f'{kind}-consume-frame.bin'
+        req.write_bytes(request if isinstance(request, bytes) else encode(request))
+        ctx.write_bytes(context if isinstance(context, bytes) else encode(context))
+        cap.write_bytes(frame)
+        command = [cli, '--json', 'semantic-action-consume', '--fixture', kind,
+                   '--request', req, '--context', ctx, '--frame', cap]
+        result = subprocess.run(command, cwd=root, timeout=5, capture_output=True)
+        if result.returncode != expected:
+            raise AssertionError((kind, request, context, result))
+        try:
+            receipt = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AssertionError((kind, result.stdout, result.stderr)) from exc
+        if expected == 0:
+            if (receipt.get('status') != 'consumed'
+                    or receipt.get('target') != 'host_fixture'
+                    or receipt.get('guest_dispatch') != 'NOT_RUN'
+                    or receipt.get('guest_dispatch_reason')
+                    != 'GUI8 has no semantic action consumer'):
+                raise AssertionError(receipt)
+        elif receipt.get('t') != 'error' or receipt.get('code') != 7:
+            raise AssertionError(receipt)
+
+    input_request = {'schema': 'berry.semantic-action.v1', 'seq': 4, 'frame_id': 1,
+                     'node_id': 1, 'action': {'kind': 'input', 'text': 'new'}}
+    input_context = {'schema': 'berry.semantic-action-context.v1', 'form': 'desktop',
+                     'screen_on': True, 'gui8': True, 'production': False,
+                     'frame_sha256': sha256(input_frame).hexdigest(), 'node_id': 1,
+                     'capability': 'text-edit'}
+    invoke('input', input_request, input_context, input_frame, 0)
+
+    swipe_request = {'schema': 'berry.semantic-action.v1', 'seq': 4, 'frame_id': 2,
+                     'node_id': 2, 'action': {'kind': 'swipe', 'direction': 'left'}}
+    swipe_context = {'schema': 'berry.semantic-action-context.v1', 'form': 'desktop',
+                     'screen_on': True, 'gui8': True, 'production': False,
+                     'frame_sha256': sha256(page_frame).hexdigest(), 'node_id': 2,
+                     'capability': 'swipe'}
+    invoke('swipe', swipe_request, swipe_context, page_frame, 0)
+
+    # Each reject is a complete operation failure; no receipt may claim a
+    # consumed action after malformed, over-cap, stale, or wrong-gate input.
+    invoke('input', b'[', input_context, input_frame, 7)
+    invoke('input', encode(input_request).ljust(1025), input_context, input_frame, 7)
+    stale = bytearray(input_frame)
+    stale[0] ^= 1
+    invoke('input', input_request, input_context, stale, 7)
+    for mutation in ({'capability': 'swipe'}, {'form': 'watch'},
+                     {'form': 'server-headless'}, {'screen_on': False}):
+        invoke('input', input_request, dict(input_context, **mutation), input_frame, 7)
+
+
 def self_test():
     cli = runpy.run_path(str(Path(__file__).with_name('smoke-test-plan.py')))['build_cli']()
     header = struct.pack('<Q', 41)
@@ -134,6 +203,8 @@ def self_test():
         # A signed Adjust projection would advertise bit 4, still not a Swipe grant.
         data = header + record(23, actions=4)
         check(swipe, dict(page_grant, capability='adjust', frame_sha256=sha256(data).hexdigest()), data)
+
+        consumer_cli_matrix(cli, root)
 
     print(f'PASS semantic actions: {accepted} deterministic plans, {rejected} rejections; host only')
 
