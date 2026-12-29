@@ -544,6 +544,18 @@ build-user-watch: build-user build-watch-bsh
     set -e
     ROOT_ABS=$(pwd)
     HOST_TRIPLE="{{host}}"
+    # The resident TREE_QUERY consumer is a Watch-only svcmgr feature.  The
+    # ordinary build-user invocation above deliberately emits the desktop
+    # svcmgr flat; overwrite that one kernel userbin only after compiling the
+    # Watch feature so desktop-family products keep their original bytes.
+    cd user
+    CARGO_TARGET_DIR=cargo-target/watch RUSTFLAGS="" \
+        cargo build --locked --release --manifest-path bins/svcmgr/Cargo.toml \
+        --target aarch64-unknown-none --features watch-semantic-consumer
+    "$ROOT_ABS/tools/elf2flat/cargo-target/$HOST_TRIPLE/release/elf2flat" \
+        cargo-target/watch/aarch64-unknown-none/release/svcmgr \
+        ../kernel/src/userbins/svcmgr.bin --max 212992
+    cd "$ROOT_ABS"
     python3 tools/rootfs_variant.py watch --out out/rootfs-watch-manifest.toml
     CARGO_TARGET_DIR="$ROOT_ABS/tools/mkcpio/cargo-target" \
         cargo build --release --manifest-path "$ROOT_ABS/tools/mkcpio/Cargo.toml" \
@@ -3657,8 +3669,18 @@ image-product product:
     pack_mbr_product() {
       rootfs_recipe=$1
       initrd=$2
-      just build build-boot
-      just "$rootfs_recipe"
+      # The kernel embeds kernel/src/userbins/svcmgr.bin at compile time.  A
+      # Watch build must therefore install the Watch-feature flat *before*
+      # compiling the kernel; calling `just build` first would run the default
+      # desktop build-user and bake the desktop svcmgr into the Watch EFI.
+      if [ "$rootfs_recipe" = "build-user-watch" ]; then
+        just build-user-watch
+        cargo build
+        just build-boot
+      else
+        just build build-boot
+        just "$rootfs_recipe"
+      fi
       test -f "{{KERNEL}}" || { echo "kernel ELF 缺失（{{KERNEL}}）——先 just build"; exit 1; }
       test -f "$initrd" || { echo "$initrd 缺失——先 just $rootfs_recipe"; exit 1; }
       # 参数可空；产品戳与探测合同必备。核对实际注入的主档与计划后才打包。
@@ -3688,8 +3710,14 @@ image-product product:
       # 吃进的四源（注入后的 $initrd 瞬态件此刻仍在）。不符即退出，不落 packed
       # plan、不发布。发布后复核口：just verify-product-image <id>（重建期望 initrd）。
       python3 tools/imgledger.py verify "$img" "$plan_dir/$product.manifest.txt"
-      python3 tools/verify-product-image.py sources "$plan_dir/$product.manifest.txt" \
-          --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" --initrd "$initrd"
+      if [ "$rootfs_recipe" = "build-user-watch" ]; then
+        python3 tools/verify-product-image.py sources "$plan_dir/$product.manifest.txt" \
+            --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" --initrd "$initrd" \
+            --watch-svcmgr-flat kernel/src/userbins/svcmgr.bin
+      else
+        python3 tools/verify-product-image.py sources "$plan_dir/$product.manifest.txt" \
+            --efi {{BOOT_EFI}} --hello {{BOOT_DIR}}/hello.txt --kernel "{{KERNEL}}" --initrd "$initrd"
+      fi
       python3 tools/berry_assemble.py --finalize-packed-plan "$plan_dir/resolved-plan.json" \
           "$plan_dir/$product.manifest.txt"
       mv "$img" "$plan_dir/$product.manifest.txt" "$product_dir/"

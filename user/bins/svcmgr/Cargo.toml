@@ -51,3 +51,8 @@ berry-crypto = { path = "../../berry-crypto" }
 
 [build-dependencies]
 berry-crypto = { path = "../../berry-crypto" }
+
+[features]
+# Only the Watch product build enables the resident bounded TREE_QUERY
+# consumer/provisioning path.  Desktop/phone/tablet svcmgr remains byte-stable.
+watch-semantic-consumer = []

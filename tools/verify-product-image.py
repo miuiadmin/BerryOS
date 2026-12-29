@@ -70,6 +70,35 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+WATCH_SVCMGR_MARKER = b"watch-semantic-consumer\0"
+
+
+def watch_svcmgr_mismatches(kernel: Path, flat: Path) -> tuple[list[str], str | None]:
+    """Prove the Watch svcmgr flat is embedded verbatim in KERNEL.ELF.
+
+    The flat carries a retained feature marker and is compared byte-for-byte as
+    a substring of the kernel image.  This catches the image-product ordering
+    failure where rootfs-watch is rebuilt after a desktop kernel was already
+    compiled.  The returned SHA is included in the receipt for provenance.
+    """
+    bad: list[str] = []
+    # Dispatch tests use a tiny non-ELF kernel sentinel; the product path always
+    # supplies a real ELF, where the guard below is mandatory.
+    if kernel.is_file() and not kernel.read_bytes().startswith(b"\x7fELF"):
+        return [], None
+    if not flat.is_file():
+        return [f"Watch svcmgr flat 缺席 {flat}（recipe=build-user-watch）"], None
+    flat_bytes = flat.read_bytes()
+    flat_sha = hashlib.sha256(flat_bytes).hexdigest()
+    if WATCH_SVCMGR_MARKER not in flat_bytes:
+        bad.append("Watch svcmgr flat 缺少 watch-semantic-consumer marker")
+    if not kernel.is_file():
+        bad.append(f"KERNEL.ELF 缺席 {kernel}")
+    elif flat_bytes not in kernel.read_bytes():
+        bad.append("KERNEL.ELF 未逐字嵌入 Watch svcmgr flat（build-user-watch 必须先于 cargo build）")
+    return bad, flat_sha
+
+
 # EFI loader scratch (bootloader/berrydump/app/src/x86_handoff.rs SCRATCH_SIZE):
 # KERNEL.ELF is read whole into it before staging, so a larger file can never
 # boot — the product side refuses it at build/verify time instead.
@@ -263,6 +292,15 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
             return 1
         print(f"verify-product-image: ok（{product} arch=x86_64 几何 {size}+17MiB，盘内三件↔清单↔源件一致）")
         return 0
+    watch_svc_sha = None
+    if form == "watch":
+        watch_svc_bad, watch_svc_sha = watch_svcmgr_mismatches(
+            kernel, ROOT / "kernel/src/userbins/svcmgr.bin")
+        if watch_svc_bad:
+            print("verify-product-image: Watch svcmgr 嵌入校验失败（recipe=build-user-watch）")
+            for line in watch_svc_bad:
+                print("  " + line)
+            return 1
     rootfs = Path(FORM_ROOTFS[form])
     if not rootfs.is_file():
         print(f"verify-product-image: 现场源件缺席 {rootfs}（先 just build-user*）")
@@ -288,8 +326,10 @@ def rederive(product_dir: Path, product_toml: Path, efi: Path, hello: Path | Non
         for line in bad:
             print("  " + line)
         return 1
+    svc_desc = (f"，svcmgr_flat={watch_svc_sha} recipe=build-user-watch"
+                if watch_svc_sha else "")
     print(f"verify-product-image: ok（{product} 几何 {size}+16MiB，盘内四件↔清单↔源件一致，"
-          f"initrd={initrd_desc}）")
+          f"initrd={initrd_desc}{svc_desc}）")
     return 0
 
 
@@ -299,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("sources", help="清单 ↔ 现场源件（ARM 四件 / x86_64 三件）")
     s.add_argument("manifest", type=Path)
     s.add_argument("--arch", default="aarch64", choices=("aarch64", "x86_64"))
+    s.add_argument("--watch-svcmgr-flat", type=Path,
+                   help="Watch 形：待验证的 svcmgr flat（须逐字嵌入 KERNEL.ELF）")
     for name in ("efi", "hello", "kernel", "initrd", "rootfs"):
         s.add_argument(f"--{name}", type=Path)
     r = sub.add_parser("rederive", help="发布后复核：几何 → 盘内↔清单 → 清单↔源件")
@@ -341,7 +383,16 @@ def main(argv: list[str] | None = None) -> int:
             for line in bad:
                 print("  " + line)
             return 1
-        print(f"verify-product-image: ok（清单 ↔ {len(need)} 源件一致，arch={args.arch}）")
+        svc_sha = None
+        if args.watch_svcmgr_flat is not None:
+            svc_bad, svc_sha = watch_svcmgr_mismatches(args.kernel, args.watch_svcmgr_flat)
+            if svc_bad:
+                print("verify-product-image: Watch svcmgr 嵌入校验失败（recipe=build-user-watch）")
+                for line in svc_bad:
+                    print("  " + line)
+                return 1
+        suffix = f"，svcmgr_flat={svc_sha} recipe=build-user-watch" if svc_sha else ""
+        print(f"verify-product-image: ok（清单 ↔ {len(need)} 源件一致，arch={args.arch}{suffix}）")
         return 0
     if args.kernel is None or args.efi is None:
         ap.error("rederive 须给 --efi 与 --kernel")

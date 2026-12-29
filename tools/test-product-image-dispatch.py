@@ -53,7 +53,7 @@ class DispatchTest(unittest.TestCase):
             # 清单已迁移正式值，别名只可能来自外部注入 plan——兼容面照读）。
             "server": "build build-boot", "server-headless": "build build-boot",
             "pc": "build build-boot", "desktop": "build build-boot",
-            "phone": None, "tablet": None, "watch": "build build-boot",
+            "phone": None, "tablet": None, "watch": "build-user-watch",
             "phablet": None,
         }
         # The unregistered fixture must stay plan-only even for a phone or
@@ -618,7 +618,7 @@ if os.environ.get("TAMPER_MANIFEST"):
         executable(bindir / "just", f'''#!/bin/sh
 set -eu
 case "$*" in
-  'build build-boot')
+  'build build-boot'|'build-boot')
     cp out/products/{product}/.plan.*/resolved-plan.json before.json
     printf 'new packed kernel' > kernel.elf ;;
   {rootfs_recipe}) cp fixture.cpio {initrd} ;;

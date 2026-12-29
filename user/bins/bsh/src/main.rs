@@ -137,7 +137,8 @@
 use std::io::{Read, Write};
 
 use berry_libc::io::{
-    close, console_h, fs_h, input_h, netd_cli_h, netd_h, read, rootfs_h, stdin_h, write,
+    app_cli_h, close, console_h, fs_h, input_h, netd_cli_h, netd_h, read, rootfs_h, stdin_h,
+    write,
 };
 use berry_libc::{
     EACCES, EEXIST, EIO, EISDIR, EINVAL, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM,
@@ -5412,7 +5413,7 @@ fn run_output(
     // 进程 fs_h()==0，libc 文件 op 全体降级 ENOENT（与文件缺失不可区分）
     //；uu 家族文件参数面（cat <f>/grep <f>/df …）自此真可达）。fs 缺席
     // = 裸形态降级（无 fsmgr 不死 shell——零漂移面）。
-    let mut gift_buf = [0 as Handle; 2];
+    let mut gift_buf = [0 as Handle; 4];
     let gifts = command_gifts(&mut gift_buf, name, args);
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     let spec = SpawnSpec {
@@ -5479,8 +5480,9 @@ fn run_output(
         // gifts 未被 take（早退点全在 env send 前）——显式补关防泄漏
         //（未装配/未成的 0 值关返 -EBADF 无害，照关省一分支）。
         if gifts.is_some() {
-            let _ = berry_handle_close(gift_buf[0]);
-            let _ = berry_handle_close(gift_buf[1]);
+            for &gift in &gift_buf {
+                if gift != 0 { let _ = berry_handle_close(gift); }
+            }
         }
         writeln!(out, "bsh: run: {}: spawn failed", name).unwrap();
         (Vec::new(), 126)
@@ -9771,7 +9773,7 @@ fn pipe_capture(
     // C-2c 挂账刀：首段 fs gift 装配（挂账文档 §②；v1 约束「单管道至多
     // 一个 fs 消费段」的结构化落法——gifts 只骑首段，fs 缺席 = 裸形态
     // 降级零漂移）。fail-fast 已过 = 名字全命中，dup 失败不影响 spawn 面。
-    let mut gift_buf = [0 as Handle; 2];
+    let mut gift_buf = [0 as Handle; 4];
     let gifts = command_gifts(&mut gift_buf, segs[0].name, segs[0].args);
     // pipes[i] = 段 i 与段 i+1 之间的通道对（(写端, 读端)）。
     let mut children: Vec<ChildHandles> = Vec::with_capacity(segs.len());
@@ -10551,7 +10553,7 @@ fn boot_snapshot() -> Option<String> {
 
 // Only the explicit query gets this one-shot frame, never the rootfs/fs gifts
 // or a writable service endpoint. Do not consult the command's export set.
-fn command_gifts<'a>(buf: &'a mut [Handle; 2], name: &str, args: &[&str]) -> Option<&'a [Handle]> {
+fn command_gifts<'a>(buf: &'a mut [Handle; 4], name: &str, args: &[&str]) -> Option<&'a [Handle]> {
     if name == "berryctl" && matches!(args, ["trace", "--syscalls", "--dump", _]) {
         // Only this exact foreground command may request the one-shot gift.
         // Some(empty) preserves self_proc on denial, never falls back to FS.
@@ -10571,10 +10573,38 @@ fn command_gifts<'a>(buf: &'a mut [Handle; 2], name: &str, args: &[&str]) -> Opt
         }
         buf[0] = rx;
         Some(&buf[..1])
+    } else if name == "berryctl" && args.first() == Some(&"tree-query") {
+        // Watch 2.10: svcmgr places a duplicate of the existing TREE_QUERY
+        // channel in the otherwise unused third extra slot (GIFT_H[4]).  Do
+        // not make that slot a new libc surface: app_cli_h() is the existing
+        // extras[2] accessor.  Pass three channel duplicates so berryctl can
+        // distinguish the 208B watch budget while its gift2_h() still sees
+        // the query endpoint at extras[0].  A zero slot preserves every
+        // desktop/phone/tablet spawn path byte-for-byte.
+        let query = app_cli_h();
+        if query == 0 {
+            let (root, fs) = fs_gifts()?;
+            *buf = [root, fs, 0, 0];
+            return Some(&buf[..2]);
+        }
+        for i in 0..3 {
+            if berry_handle_duplicate(
+                query,
+                RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER,
+                &mut buf[i],
+            ) != 0
+            {
+                for old in buf[..i].iter() {
+                    let _ = berry_handle_close(*old);
+                }
+                return None;
+            }
+        }
+        Some(&buf[..3])
     } else {
         let (root, fs) = fs_gifts()?;
-        *buf = [root, fs];
-        Some(buf)
+        *buf = [root, fs, 0, 0];
+        Some(&buf[..2])
     }
 }
 

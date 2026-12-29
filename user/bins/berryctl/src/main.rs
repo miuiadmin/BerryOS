@@ -40,7 +40,7 @@
 
 use std::process::exit;
 
-use berry_libc::io::{gift2_h, self_proc_h};
+use berry_libc::io::{app_cli_h, gift2_h, self_proc_h};
 use berry_guiproto::tree_query as tq;
 use tq::swipe::{self, Direction, Status as SwipeStatus, Swipe};
 use berry_svcctl as svcctl;
@@ -1262,6 +1262,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
+    // The watch consumer reuses TREE_QUERY v1 but deliberately exposes only
+    // the frozen 2.7 208B wire cap.  svcmgr marks that existing channel by
+    // carrying a duplicate in extras[2]; app_cli_h() is the existing generic
+    // accessor, so no libc ABI or new message type is introduced.
+    let watch_budget = app_cli_h() != 0;
+    const WATCH_MAX_WIRE_BYTES: usize = 4 * tq::RECORD_LEN;
     let mut page = 0;
     if ch == 0 || berry_vmo_create(4096, 0, &mut page) != 0 || berry_vmo_commit(page, 0, 4096) != 0 {
         return None;
@@ -1278,7 +1284,9 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
     let mut swipe_check = None;
     for seq in (1..=rounds).chain((adjust.is_some() || text_edit.is_some() || swipe.is_some()).then_some(5))
         .chain(activate.then_some(7)).chain(focus_only.then_some(9)) {
-        let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
+        let cap = if watch_budget {
+            if seq == 2 { capacity.min(WATCH_MAX_WIRE_BYTES) } else { WATCH_MAX_WIRE_BYTES }
+        } else if seq == 2 { capacity } else { tq::MAX_BYTES };
         let request = tq::Request { seq, capacity: cap as u32 };
         let req = request.encode()?;
         // 原柄留作读回；send 消费的仅为写副本，禁止转授读权。
@@ -1298,7 +1306,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
         if berry_vmo_read(page, data.as_mut_ptr(), 0, data.len()) != 0 { return None; }
         match reply {
             tq::Reply::Snapshot { frame_seq, tree_seq, bytes } => {
-                if tree_seq != tree + 1 || frame_seq <= frame || bytes == 0
+                // Watch snapshots are on-demand reads of one already-presented
+                // raster face; a second query may legitimately observe the
+                // same frame without polling or re-presenting.  Desktop keeps
+                // its strict new-frame contract.
+                let frame_regressed = if watch_budget { frame_seq < frame } else { frame_seq <= frame };
+                if tree_seq != tree + 1 || frame_regressed || bytes == 0
                     || !data[bytes..].iter().all(|&b| b == 0xa5)
                     || !data[..bytes].chunks_exact(tq::RECORD_LEN).all(tq::valid_record) {
                     return None;
