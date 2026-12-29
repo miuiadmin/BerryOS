@@ -550,6 +550,29 @@ python3 -B tools/smoke-treeq-wire.py --adjust --output out/logs/treeq-adjust
 
 GUI8 对照只验原始语义点击及取屏。后两条是**无 `GUI8.SMK`** 的签名诊断双靴，分别验证搜索输入格和调页的错签拒绝及正签 P0 回读。`SEMDISPATCH` 未接 TextEdit/Swipe，Adjust 和 RFB 手势都不替代 Swipe，故 GUI8 新动作 `NOT_PROVEN`。
 
+### 签名会话的节点 Swipe（5.12）
+
+`--swipe` 独立验收生产形桌面 TREE_QUERY，不启动 GUI8。要求 ARM64 QEMU/TCG、pflash 固件、支持 Ed25519 的 OpenSSL 和 `just image` 工具链。`AAVMF_CODE`、`AAVMF_VARS` 按本机安装位置设置。构建期间保持同一源码和 HEAD，`eco: VER mix` 会使本组失败。
+
+```sh
+export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
+export AAVMF_CODE=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+export AAVMF_VARS=/opt/homebrew/share/qemu/edk2-aarch64-vars.fd
+df -h .
+just image
+python3 -B tools/test-treeq-wire.py
+python3 -B tools/smoke-treeq-wire.py --swipe --accel tcg --output out/logs/treeq-swipe
+for wire in out/logs/treeq-swipe/*.ts; do
+  base=${wire%.ts}
+  "cargo-target/$(rustc --print host-tuple)/debug/berry" semantic-swipe-proof \
+    --log "$base.log" --signed "$wire" --key "$base.pk" --json || exit 1
+done
+```
+
+七靴共用同一套内核、启动器和基础 rootfs；临时 GPT 只加诊断文件，`noktest=1`、`demo-face=off`、固定 RTC，数据盘无 `GUI8.SMK`。先以过期请求发现真实节点与帧，再验正确签名、签名翻位、旧帧号、摘要翻位、超限距离和错节点。`etc/tree-query=1`、`etc/tree-activate=2`、`etc/product-form=desktop`、`etc/trust-pk` 和 124 B `etc/tree-swipe` 是显式装配条件。私钥只在宿主签名时使用；`berryctl` 仅持只读请求副本。协议见 [AI 工程面 §6.4](../docs/AI工程面设计-v1.0.md#64-签名会话的节点-swipe512)。
+
+`treeq-wire.json` 汇总逐靴 `.receipt.json`、串口 `.log`、动作 `.ts`、公钥 `.pk` 与前后 `.ppm` 的证据。`berry.semantic-swipe-proof.v1` 对照公钥、签名原帧、launcher 的实际命中和 berryctl 回读；日志本身不是远程证明。拒绝也必须有更新的呈现帧号，故比对的是**不含帧号的整份 P0** 和 QMP 取得的完整 RGB，二者都应逐字节不变。通过时还须节点、页号、P0 和 RGB 全部改变。离线命令不读屏，截图核对由启动脚本完成。宿主 `semantic-action` 与 `semantic-action-consume` 的合同不变。
+
 ### x86 dev-loop E2E（6.4）
 
 `tools/berry dev-loop --self-test` 运行 host 侧 ARQ/AAK golden 与拒绝矩阵；`tools/berry dev-loop --source DIR` 可把目录中的 `*.toml` 编辑快照映射为显式迭代；`tools/test-dev-loop.py --self-test` 另验坏 BUI 不发送、陈旧代拒绝、ACK 缺失保旧树并停环、语义漂移变红及生产形无 debug gift/marker。真靴命令为：

@@ -2,6 +2,10 @@
 //! not a device credential. GUI8's keyboard sentinel currently only activates;
 //! never translate these actions to an Activate, Adjust or pointer gesture.
 
+/// Independent verifier for signed TREE_QUERY captures. It does not upgrade
+/// any planner or fixture result into a guest receipt.
+pub mod swipe_proof;
+
 use crate::bounded_file::read;
 use crate::error::{BerryError, Result};
 use crate::{semantic_snapshot, semantic_tree};

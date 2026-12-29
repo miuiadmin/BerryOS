@@ -200,6 +200,10 @@ impl Gesture {
         self.slots.iter().any(|s| s.active && s.dragging)
     }
 
+    pub(crate) fn any_pressed(&self) -> bool {
+        self.slots.iter().any(|s| s.active)
+    }
+
     /// DOWN 占槽：同 pointer_id 重复 DOWN（无 UP 的防御面）复用槽重开
     /// 手势；无空槽 → None（调用方计 lost_events）。
     fn acquire(&mut self, pid: u16) -> Option<usize> {
@@ -411,13 +415,27 @@ pub(crate) fn dispatch(
     ev: PtrEvent,
     out: &mut MsgBuf,
 ) {
+    let hit = if ev.phase == berry_guiproto::PHASE_DOWN {
+        node_at(nodes, root, transparent, u32_to_i32_sat(ev.x), u32_to_i32_sat(ev.y))
+    } else { None };
+    dispatch_target(gesture, drag_slop_px, hit, ev, out);
+}
+
+/// A physical DOWN resolves its hit above; a node-bound pager already owns
+/// its live target. Both use the same press, slop, axis and release referee.
+pub(crate) fn dispatch_target(
+    gesture: &mut Gesture,
+    drag_slop_px: i64,
+    hit: Option<NodeId>,
+    ev: PtrEvent,
+    out: &mut MsgBuf,
+) {
     // wire u32 → 内部 i32（slop 几何用）；Msg 载荷仍携 wire u32 原值
     let x = u32_to_i32_sat(ev.x);
     let y = u32_to_i32_sat(ev.y);
 
     match ev.phase {
         berry_guiproto::PHASE_DOWN => {
-            let hit = node_at(nodes, root, transparent, x, y);
             let i = match gesture.acquire(ev.pointer_id) {
                 Some(i) => i,
                 None => {

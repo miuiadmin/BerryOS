@@ -49,7 +49,7 @@ def _markers(data: bytes):
 
 
 def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=False,
-           adjust=False, signed_node=None, text_case=None, search_node=None) -> dict:
+           adjust=False, signed_node=None, text_case=None, search_node=None, swipe_proof=None) -> dict:
     """Verify the ordered production wire receipts and capacity contract."""
     search = search_node is not None
     if search:
@@ -58,11 +58,13 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     else:
         require(b"launcher: input verified" not in data, f"{log}: unexpected input verification")
     require(text_case in (None, "mode1", "tampered", "signed"), f"{log}: unknown text case")
-    require(sum((activate, adjust, text_case is not None)) <= 1, f"{log}: conflicting action modes")
+    swipe = swipe_proof is not None
+    require(sum((activate, adjust, text_case is not None, swipe)) <= 1, f"{log}: conflicting action modes")
+    require(swipe or b": ts " not in data, f"{log}: unexpected Swipe output")
     require(adjust or b"tadj" not in data, f"{log}: unexpected Adjust output")
     require(text_case or b": tte " not in data, f"{log}: unexpected TextEdit output")
     require(b"tf node=" not in data, f"{log}: unexpected focus dispatch")
-    has_action = activate or adjust or text_case is not None
+    has_action = activate or adjust or text_case is not None or swipe
     # Inspect the original lines before _markers strips scheduler noise.
     # An action and a query receipt on one line are not a valid prefix.
     for line in data.replace(b"\r", b"").splitlines():
@@ -132,6 +134,18 @@ def verify(data: bytes, log: Path | str = Path("treeq-wire.log"), *, activate=Fa
     focus_skip = [i for i, line in enumerate(lines) if b"berryctl: focus skipped" in line]
     require(len(focus_skip) == int(activate), f"{log}: wrong focus skip count")
     actions = [line for line in lines if b"ta node=" in line]
+    if swipe:
+        after = trees[2]
+        require(not actions and swipe_proof["schema"] == "berry.semantic-swipe-proof.v1"
+                and swipe_proof["log_sha256"] == hashlib.sha256(data).hexdigest()
+                and (t3[3], after[3]) == (swipe_proof["before"]["frame_id"], swipe_proof["after"]["frame_id"])
+                and after[1:3] == (5, 3) and after[3] > t3[3] and 0 < after[4] <= 40,
+                f"{log}: missing or stale signed Swipe readback")
+        result.update(schema="berry.treeq-swipe-arm.v1", swipe=swipe_proof,
+                      status=swipe_proof["status"], roundtrips=5, seq_roundtrips=5)
+        result["frames"].append(after[3])
+        result["entries"]["tree3"] = after[4]
+        return result
     if text_case:
         require(not actions and b"eco: app CONTACTS it " not in data and CLOCK_TEXT not in data,
                 f"{log}: foreign action or plaintext in text-edit trace")
@@ -274,7 +288,11 @@ def sign_message(msg: Path, key: bytes, body: bytes) -> tuple[bytes, bytes]:
 
 def fixture_files(args, signed):
     files = {"tree-query": b"1"}
-    if getattr(args, "text_case", None):
+    if getattr(args, "swipe", False):
+        pk, wire = signed
+        require(len(pk) == 32 and len(wire) == 124, "invalid TS key or signed envelope length")
+        files.update({"tree-activate": b"2", "trust-pk": pk, "tree-swipe": wire, "product-form": b"desktop"})
+    elif getattr(args, "text_case", None):
         pk, sig = signed
         mode = b"1" if args.text_case == "mode1" else b"2"
         files.update({"tree-activate": mode, "trust-pk": pk,
@@ -320,19 +338,46 @@ def boot(args, tmp: Path, log: Path, *, signed=None) -> list[str]:
     if args.accel == "hvf":
         cmd[cmd.index("cortex-a72")] = "host"
     cmd += ["-accel", args.accel]
+    swipe = getattr(args, "swipe", False)
+    if swipe:
+        # The complete signed P0 includes the visible clock. Use the same RTC
+        # on every leg; do not redact records or accept approximate hashes.
+        cmd += ["-rtc", "base=2026-12-27T12:00:00,clock=vm"]
+        args.image_sha256 = gui["sha256_file"](image)
     log.write_bytes(b"")
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
+    qmp = None
     try:
+        if swipe:
+            qmp = gui["QmpClient"](tmp / "qmp")
+            args.pixels = {}
+
+            def capture(name):
+                ppm = log.with_suffix(f".{name}.ppm")
+                ppm.unlink(missing_ok=True)
+                qmp.screendump(ppm)
+                w, h, rgb = gui["prod_smoke"]().read_ppm(ppm)
+                require((w, h) == (800, 600) and len(rgb) == w * h * 3 and len(set(rgb)) > 8,
+                        f"{log}: invalid RAMFB sample")
+                args.pixels[name] = hashlib.sha256(rgb).hexdigest()
+
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
             data = log.read_bytes()
+            if swipe and b"LAUNCH ok" in data and "before" not in args.pixels:
+                capture("before")
+                require(b"launcher: ts " not in log.read_bytes(), f"{log}: missed pre-action frame")
             if b"eco: tq done\n" in data or b"KERNEL PANIC" in data or b"eco: tq error" in data:
+                if swipe and b"eco: tq done\n" in data:
+                    capture("after")
                 break
             require(vm.poll() is None, f"QEMU exited early: {log}")
-            time.sleep(0.25)
+            time.sleep(0.005 if swipe else 0.25)
         else:
             raise TimeoutError(f"tree-query done not seen: {log}")
     finally:
+        if qmp is not None:
+            qmp.close()
         if vm.poll() is None:
             vm.terminate()
             try:
@@ -346,10 +391,79 @@ def run_case(args, tmp, log, *, signed=None, signed_node=None):
     cmd = boot(args, tmp, log, signed=signed)
     log.with_suffix(".cmd.txt").write_text(" ".join(cmd) + "\n", encoding="utf-8")
     data = log.read_bytes()
+    proof = None
+    if getattr(args, "swipe", False):
+        require(b"KERNEL PANIC" not in data and b"eco: tq error" not in data,
+                f"{log}: guest failed before producing a complete TS receipt")
+        require(data.count(b"eco: VER ok ") == 1 and b"eco: VER mix" not in data,
+                f"{log}: kernel and rootfs must have matching build identifiers")
+        pk, wire = signed
+        key_path, wire_path = log.with_suffix(".pk"), log.with_suffix(".ts")
+        key_path.write_bytes(pk)
+        wire_path.write_bytes(wire)
+        proof = json.loads(subprocess.check_output([
+            args.cli, "semantic-swipe-proof", "--log", log, "--signed", wire_path, "--key", key_path, "--json",
+        ], cwd=ROOT))
+        require(proof["status"] == args.expected and proof["guest_dispatch"] == (args.expected == "Ok"),
+                f"{log}: wrong signed Swipe outcome: {proof}")
+        require(set(args.pixels) == {"before", "after"} and
+                (args.pixels["before"] != args.pixels["after"]) == proof["guest_dispatch"],
+                f"{log}: unexpected RAMFB difference {args.pixels}")
+        proof["ramfb_rgb_sha256"] = args.pixels
+        proof["image_sha256"] = args.image_sha256
     result = verify(data, log, activate=args.activate, adjust=args.adjust, signed_node=signed_node,
-                    text_case=getattr(args, "text_case", None), search_node=getattr(args, "search_node", None))
+                    text_case=getattr(args, "text_case", None), search_node=getattr(args, "search_node", None),
+                    swipe_proof=proof)
     result["sha256"] = hashlib.sha256(data).hexdigest()
     return result
+
+
+def signed_swipe(tmp, key, node, frame, digest, *, distance=600, tamper=False):
+    raw = struct.pack("<4sIIQ32sBBHH2x", b"TS\1\0", 4, node, frame, digest, 7, 1, distance, 120)
+    pk, sig = sign_message(tmp / "swipe.msg", key, b"BerrySwipe-v1:\0" + raw)
+    if tamper:
+        sig = bytes([sig[0] ^ 1]) + sig[1:]
+    return pk, raw + sig
+
+
+def run_swipe(args, tmp: Path, log: Path):
+    args.cli = runpy.run_path(str(TOOLS / "smoke-test-plan.py"))["build_cli"]()
+    args.demo_off = True  # production launch, no scheduler/demo serial noise
+    key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+
+    def run(name, expected, node, frame, digest, **kw):
+        target = log if name == "signed" else log.with_name(f"treeq-wire-{name}.log")
+        with tempfile.TemporaryDirectory(dir=tmp) as td:
+            opts = argparse.Namespace(**vars(args), expected=expected)
+            signed = signed_swipe(Path(td), key, node, frame, digest, **kw)
+            result = run_case(opts, Path(td), target, signed=signed)
+        # Persist a complete per-leg receipt only after QEMU has stopped and
+        # both the signed transcript and independent display have been checked.
+        target.with_suffix(".receipt.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(f"{name}: {result['status']} {result['sha256']}", flush=True)
+        return result
+
+    try:
+        # Discovery is a signed stale request. Every subsequent leg changes
+        # just one field relative to the exact observed page/frame binding.
+        discovery = run("discovery", "StaleFrame", 1, 1, bytes(32))
+        current = discovery["swipe"]["before"]
+        node, frame, digest = current["node_id"], current["frame_id"], bytes.fromhex(current["frame_sha256"])
+        result = run("signed", "Ok", node, frame, digest)
+        probes = {
+            "discovery": discovery,
+            "tampered": run("tampered", "SignatureRequired", node, frame, digest, tamper=True),
+            "stale": run("stale", "StaleFrame", node, frame - 1, digest),
+            "digest": run("digest", "StaleFrame", node, frame, bytes([digest[0] ^ 1]) + digest[1:]),
+            "oversize": run("oversize", "MotionOutOfRange", node, frame, digest, distance=751),
+            "node": run("node", "NoSuchNode", node + 1, frame, digest),
+        }
+        require(all(r["swipe"]["before"] == current for r in [*probes.values(), result]),
+                "swipe legs did not start with identical presented semantics")
+        result["probes"] = probes
+        return result
+    finally:
+        del key
 
 
 def run_adjust(args, tmp, log):
@@ -403,6 +517,7 @@ def main() -> None:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--activate", action="store_true", help="仅在临时 EFI 盘显式授权 SEM-A2 点击")
     mode.add_argument("--adjust", action="store_true", help="两次启动，验证错节点签名被拒及正确签名翻页")
+    mode.add_argument("--swipe", action="store_true", help="签名 TS 手势及负例，核对完整 P0 与独立 RAMFB")
     mode.add_argument("--text-edit", action="store_true", help="四次启动，复查签名时钟编辑与模式隔离")
     ap.add_argument("--search-node", type=int, help="配合 --text-edit 用两靴复查搜索输入；0 自动探号，正数指定节点")
     ap.add_argument("--output", type=Path, required=True)
@@ -418,7 +533,7 @@ def main() -> None:
     log = out / "treeq-wire.log"; report = out / "treeq-wire.json"
     report.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="tqw-", dir="/tmp") as td:
-        runner = run_text_edit if args.text_edit else run_adjust if args.adjust else run_case
+        runner = run_swipe if args.swipe else run_text_edit if args.text_edit else run_adjust if args.adjust else run_case
         result = runner(args, Path(td), log)
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("PASS treeq-wire", result)

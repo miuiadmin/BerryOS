@@ -1,5 +1,7 @@
 ### 方向 5.11 GUI8 semantic actions host consumer（2026-12-27）
 
+后续：[5.12 签名会话节点 Swipe](2026-12-27-signed-session-node-swipe.md) 已在独立生产形 TREE_QUERY 取证，未改变这里的 GUI8 边界。
+
 本轮把既有 `berry.semantic-action.v1` 规划器接到一个确定性的 BerryUI
 host fixture consumer。它只接收 `node_id` 和独立的 node-scoped capability：
 TextEdit 以整值提交到已聚焦的 Input/Edit 节点，Swipe 以 `left`/`right`

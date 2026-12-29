@@ -19,6 +19,12 @@ const PROBES: &[u8] = b"vblk storage:block mgmt-net mgmt:net \
 
 const PROBE_COUNT: usize = 21;
 
+/// A signed desktop gesture additionally requires the kernel's real framebuffer
+/// slot and explicit, canonical sysver form. No legacy/unknown form fallback.
+pub fn swipe_desktop(form: &[u8; berry_svcctl::FORM_CAP], screen: bool) -> bool {
+    screen && form == b"desktop\0\0\0\0\0\0\0\0\0"
+}
+
 fn probe(index: usize) -> Option<(&'static [u8], &'static [u8])> {
     let mut fields = PROBES.split(|&b| b == b' ');
     Some((fields.nth(index * 2)?, fields.next()?))
@@ -278,6 +284,16 @@ mod tests {
                 assert!(diag(bad).contains("state=UNREADY "));
             }
             assert_eq!(obs.verified() & (1 << 10), 0);
+        }
+    }
+
+    #[test]
+    fn swipe_needs_explicit_desktop_and_screen() {
+        for name in [b"desktop".as_slice(), b"watch", b"server-headless", b"phone", b"desktop\0x", b""] {
+            let mut form = [0; berry_svcctl::FORM_CAP];
+            form[..name.len()].copy_from_slice(name);
+            assert_eq!(swipe_desktop(&form, true), name == b"desktop");
+            assert!(!swipe_desktop(&form, false));
         }
     }
 

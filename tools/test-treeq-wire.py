@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-only tests for smoke-treeq-wire.verify (no build, QEMU, or image start)."""
 import runpy
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -21,6 +22,30 @@ GOOD = (b"eco: tq prod armed\nLAUNCH ok\n"
 
 
 class TreeQueryWireHost(unittest.TestCase):
+    def test_swipe_golden_is_a_separate_signed_desktop_grant(self):
+        args = SimpleNamespace(swipe=True, adjust=False, activate=False)
+        key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519"])
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            signed = MODULE["signed_swipe"](d, key, 21, 4, b"\xab" * 32)
+            pk, wire = signed
+            raw = b"TS\x01\0" + struct.pack("<IIQ", 4, 21, 4) + b"\xab" * 32 + bytes([7, 1, 88, 2, 120, 0, 0, 0])
+            self.assertEqual(wire[:60], raw)
+            self.assertEqual((d / "swipe.msg").read_bytes(), b"BerrySwipe-v1:\0" + raw)
+            self.assertEqual(MODULE["fixture_files"](args, signed), {
+                "tree-query": b"1", "tree-activate": b"2", "trust-pk": pk,
+                "tree-swipe": wire, "product-form": b"desktop",
+            })
+            for bad in [wire[:-1], wire + b"\0", wire[60:]]:
+                with self.assertRaises(ValueError):
+                    MODULE["fixture_files"](args, (pk, bad))
+            tampered = MODULE["signed_swipe"](d, key, 21, 4, b"\xab" * 32, tamper=True)[1]
+            self.assertEqual(tampered[:60], raw)
+            self.assertNotEqual(tampered[60:], wire[60:])
+        for marker in [b"launcher: ts node=21 Ok vx=-1234", b"eco: ts frame=4"]:
+            with self.assertRaises(ValueError):
+                VERIFY(GOOD + marker + b"\n")
+
     def test_receipt(self):
         got = VERIFY(GOOD, Path("synthetic.log"))
         self.assertEqual(got["schema"], "berry.treeq-arm.v1")

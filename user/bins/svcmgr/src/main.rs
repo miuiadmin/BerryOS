@@ -3673,15 +3673,13 @@ fn cpio_catalog_scan(
 
 /// 读同一页的 v1 前缀与完整版本扩展；静态窗不占单页栈。
 const VER_WIN_LEN: usize = svcmgr::version::VMO_READ_LEN;
-static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
 /// .berryver：63B ident + level 段 + 64B 版本，留出结尾余量。
 const VER_BVER_LEN: usize = 160;
-static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
 /// ident（HEAD 固定前 12 位形 ~18B，历史 describe 形 ~25B）全宽容纳，
 /// 理论极长 ident 截断——宁截断不炸机，eco_note 同款）。
 const VER_LINE_LEN: usize = 256;
-static mut VER_LINE_WIN: [u8; VER_LINE_LEN] = [0; VER_LINE_LEN];
+const _: () = assert!(VER_WIN_LEN + VER_BVER_LEN + VER_LINE_LEN <= cbox::LEDGER_MAX);
 
 /// VMO 面 128B 解析——kernel/src/sysver.rs `parse` 同源口径逐字段镜像：
 /// magic u32@0 = 0x4256_4552 / hdr u16@4 = 1 / rsv@6 零 / level u32@8 /
@@ -3760,10 +3758,12 @@ fn ver_push_dec(line: &mut [u8], i: &mut usize, v: u32) {
 /// boot 插入原值恒持不关（H_FB 同款 v1 政策），错误清理 = 链断 trap
 /// 口径即全部。
 fn ver_check(console: Handle, h_ver: Handle) {
-    // SAFETY: boot 后本进程独占三窗；顺序读写，单线程（STEP_WIN 同口径）。
-    let vwin: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(VER_WIN) as *mut u8, VER_WIN_LEN)
-    };
+    // SAFETY: 单线程开机核对早于 stdout 自检与 cbox 排液；cpio_find 用独立
+    // STEP_WIN。三片互斥且原容量不变；返回后方可再借 CBOX_IN。
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CBOX_IN) };
+    let (vwin, rest) = scratch.split_at_mut(VER_WIN_LEN);
+    let (bwin, rest) = rest.split_at_mut(VER_BVER_LEN);
+    let line = &mut rest[..VER_LINE_LEN];
     if berry_vmo_read(h_ver, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
         trap();
     }
@@ -3773,24 +3773,12 @@ fn ver_check(console: Handle, h_ver: Handle) {
     let Some((off, len)) = cpio_find(H_ROOTFS, b".berryver") else {
         trap();
     };
-    let bwin: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(VER_BVER_WIN) as *mut u8,
-            VER_BVER_LEN,
-        )
-    };
     let want = len as usize;
     if want == 0 || want > VER_BVER_LEN || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
         trap();
     }
     let Some((bident, blevel, bsem, bversion)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
         trap();
-    };
-    let line: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(VER_LINE_WIN) as *mut u8,
-            VER_LINE_LEN,
-        )
     };
     let mut i = 0usize;
     let full_match = svcmgr::version::full_version_matches(vwin, bversion);

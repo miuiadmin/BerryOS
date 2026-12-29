@@ -56,6 +56,58 @@ fn page0_x(ui: &Ui<64>, pager: &SwipePager) -> i32 {
     ui.bounds(pager.page_node(0).unwrap()).unwrap().x
 }
 
+fn visible_pages() -> (Ui<64>, SwipePager, berry_ui::NodeId) {
+    let (mut ui, pager, track) = pager3();
+    for p in 0..3 { ui.add(pager.page_node(p).unwrap(), rect_spec(80, 80)).unwrap(); }
+    ui.layout();
+    (ui, pager, track)
+}
+
+#[test]
+fn bound_swipe_recognizes_real_drag_then_animates_in_both_directions() {
+    use berry_guiproto::tree_query::swipe::{Direction::*, Motion};
+    let (mut ui, mut pager, _) = visible_pages();
+    let now = 1_000_000_000;
+    for (dir, from, to) in [(Left, 0, 1), (Right, 1, 0)] {
+        let motion = Motion::new(dir, 600, 120).unwrap();
+        let node = pager.page_node(from).unwrap();
+        let vx = pager.swipe_node(&mut ui, node, motion, now)
+            .unwrap_or_else(|| panic!("{dir:?} page {:?} slop {}", ui.bounds(node), ui.drag_slop_px()));
+        assert_eq!(vx < 0, dir == Left);
+        assert_eq!(pager.page(), to);
+        assert!(!pager.settled());
+        let in_flight = page0_x(&ui, &pager);
+        assert!((-99..0).contains(&in_flight), "not a page jump");
+        assert!(pager.swipe_node(&mut ui, node, motion, now).is_none());
+        assert_eq!(in_flight, page0_x(&ui, &pager));
+        settle(&mut pager, &mut ui, now);
+        assert!(pager.settled());
+        assert_eq!(page0_x(&ui, &pager), -100 * i32::from(to));
+    }
+}
+
+#[test]
+fn bound_swipe_rejects_wrong_node_edge_time_and_busy_input_before_mutation() {
+    use berry_guiproto::{tree_query::swipe::{Direction::*, Motion}, PHASE_DOWN};
+    use berry_ui::hit::PtrEvent;
+    let (mut ui, mut pager, track) = visible_pages();
+    let now = 1_000_000_000;
+    let node = pager.page_node(0).unwrap();
+    let motion = Motion::new(Left, 600, 120).unwrap();
+    for wrong in [track, pager.page_node(1).unwrap(), ui.root()] {
+        assert!(pager.swipe_node(&mut ui, wrong, motion, now).is_none());
+    }
+    assert!(pager.swipe_node(&mut ui, node, motion, 0).is_none());
+    assert!(pager.swipe_node(&mut ui, node, Motion::new(Right, 600, 120).unwrap(), now).is_none());
+    ui.push_pointer(PtrEvent { phase: PHASE_DOWN, pointer_id: 1, x: 50, y: 50, ts_ns: now,
+        buttons: 1, pressure_mi: 500 }).unwrap();
+    assert!(pager.swipe_node(&mut ui, node, motion, now).is_none());
+    assert_eq!(ui.pump_input_at(now).len(), 1);
+    assert!(pager.swipe_node(&mut ui, node, motion, now).is_none());
+    assert!(pager.settled());
+    assert_eq!((pager.page(), page0_x(&ui, &pager)), (0, 0));
+}
+
 /// 收集 display list 里 16×16 @ y=0 的圆点填充：(x, color, radius) 序。
 /// 圆点是抗锯齿圆，发的是圆角填充命令；硬边的矩形填充也收（半径记 0
 /// ——形状钉 [`dots_are_antialiased_circles`] 见到即红）。

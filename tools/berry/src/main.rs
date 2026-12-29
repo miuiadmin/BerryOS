@@ -90,6 +90,17 @@ enum Cmd {
         #[arg(long)]
         frame: PathBuf,
     },
+    /// Check signed TREE_QUERY Swipe evidence offline, never dispatch an action.
+    SemanticSwipeProof {
+        #[arg(long)]
+        log: PathBuf,
+        /// Exactly one TS request plus its 64-byte signature.
+        #[arg(long)]
+        signed: PathBuf,
+        /// 32-byte Ed25519 public key provisioned for this session.
+        #[arg(long)]
+        key: PathBuf,
+    },
     /// Consume one semantic action in a deterministic host BerryUI fixture.
     /// This never contacts a guest and reports guest dispatch as NOT_RUN.
     SemanticActionConsume {
@@ -1099,6 +1110,9 @@ fn dispatch(cli: Cli) -> Result<()> {
         }) => semantic_tree::run(&input, whole_tree, expect.as_deref(), cli.json),
         Some(Cmd::SemanticAction { request, context, frame }) => {
             berry::semantic_action::run(&request, &context, &frame, cli.json)
+        }
+        Some(Cmd::SemanticSwipeProof { log, signed, key }) => {
+            berry::semantic_action::swipe_proof::run(&log, &signed, &key, cli.json)
         }
         Some(Cmd::SemanticActionConsume {
             fixture,

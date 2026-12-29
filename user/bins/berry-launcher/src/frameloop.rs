@@ -92,6 +92,7 @@
 use berry_appshell as appshell;
 use berry_appproto as ap;
 use berry_guiproto as gp;
+use gp::tree_query::swipe::{Status as SwipeStatus, Swipe};
 use berry_libc::io::{app_cli_h, self_vmar_h};
 use berry_sys::{
     berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close, berry_power_off, berry_vmo_get_size, berry_vmo_write, Handle,
@@ -333,6 +334,8 @@ struct LoopHost {
     adjust_key: Option<[u8; 32]>,
     clock_key: Option<[u8; 32]>,
     search_key: Option<[u8; 32]>,
+    swipe_key: Option<[u8; 32]>,
+    swipe_frame: Option<(u64, [u8; 32])>,
     tree_last_seq: u32,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
@@ -529,7 +532,11 @@ pub fn run(
     let adjust_key = mode.as_deref().and_then(crate::adjust::anchor);
     let clock_key = mode.as_deref().and_then(crate::adjust::clock_anchor);
     let search_key = mode.as_deref().and_then(crate::adjust::search_anchor);
+    let swipe_key = mode.as_deref().and_then(crate::adjust::swipe_anchor);
+    let signed = adjust_key.is_some() || clock_key.is_some() || search_key.is_some() || swipe_key.is_some();
     let mut host = LoopHost {
+        swipe_key,
+        swipe_frame: None,
         search_key,
         adjust_key,
         clock_key,
@@ -537,13 +544,12 @@ pub fn run(
         native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
             berry_libc::io::stdin_h()
         } else { 0 },
-        tree_query_h: if adjust_key.is_some() || clock_key.is_some() || search_key.is_some()
-            || matches!(mode.as_deref(), Some("1" | "activate")) {
+        tree_query_h: if signed || matches!(mode.as_deref(), Some("1" | "activate")) {
             berry_libc::io::stdin_h()
         } else { 0 },
         tree_activate: mode.as_deref() == Some("activate"),
         tree_last_seq: if mode.as_deref() == Some("activate") { 7 }
-            else if adjust_key.is_some() || clock_key.is_some() || search_key.is_some() { 5 } else { 3 },
+            else if signed { 5 } else { 3 },
         tree_query: gp::tree_query::Session::default(),
         tree_query_pending: None,
         hw,
@@ -949,6 +955,35 @@ impl LoopHost {
         S::Ok
     }
 
+    #[inline(never)]
+    fn swipe_live(&mut self, ui: &mut UiMain, req: Swipe, sig: &[u8; 64], now: u64) -> Result<(u32, i32), SwipeStatus> {
+        use SwipeStatus as S;
+        let page = self.desktop.pager.page();
+        let snap = SemSnapshot::dump(ui).ok_or(S::Unsupported)?;
+        let motion = crate::adjust::authorize_swipe(self.swipe_key.as_ref(), req, page, sig,
+            self.swipe_frame, &snap.wire[..snap.bytes])?;
+        if req.seq != 4 || self.tablet_down || !self.table_get().is_ok_and(|table| !foreground(&table)) {
+            return Err(S::Unsupported);
+        }
+        let i = self.pager_index(ui, &snap).ok_or(S::NoSuchNode)?;
+        let r = &snap.scratch[i];
+        if r.node_id != req.node_id || r.state & (A11Y_STATE_VISIBLE | A11Y_STATE_DISABLED) != A11Y_STATE_VISIBLE
+            || snap.scratch[..snap.entries()].iter().filter(|n| n.node_id == req.node_id).count() != 1 {
+            return Err(S::NoSuchNode);
+        }
+        // Recover the retained handle; never cast an untrusted id or hit-test
+        // an inferred location. Only a complete recognized drag reaches commit.
+        let node = self.desktop.pager.page_node(page).ok_or(S::NoSuchNode)?;
+        let vx = self.desktop.pager.swipe_node(ui, node, motion, now).ok_or(S::Unsupported)?;
+        if let Err(e) = desktop::rehang_view(ui, &mut self.desktop) {
+            fail(&format!("rehang view err={e:?}"));
+        }
+        ui.wake(now);
+        // Emit the retained page's identity independently of the requested
+        // id, and the velocity measured by the shared release recognizer.
+        Ok((r.node_id, vx))
+    }
+
     fn tree_query_recv(&mut self, ui: &mut UiMain, now: u64) {
         if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
         let mut raw = [0u8; 256];
@@ -958,8 +993,18 @@ impl LoopHost {
         let rc = berry_channel_recv(self.tree_query_h, raw.as_mut_ptr(), &mut n, hs.as_mut_ptr(), &mut nh);
         if rc != 0 { return; }
         if nh == 0 {
-            // TE v1 + 64B 伴签。先消费合法请求的序号，再验签和复核活树。
+            // TS/TE v1 + 64B 伴签。先消费合法请求的序号，再验签和复核活树。
             if let Some((frame, sig)) = raw[..n].split_last_chunk::<64>() {
+                if let Some(req) = self.tree_query.take_swipe(frame) {
+                    let (status, bound, vx) = match self.swipe_live(ui, req, sig, now) {
+                        Ok((bound, vx)) => (SwipeStatus::Ok, bound, vx),
+                        Err(status) => (status, 0, 0),
+                    };
+                    elog!("launcher: ts node={} {status:?} bound={bound} vx={vx}", req.node_id);
+                    let reply = req.reply(status);
+                    let _ = berry_channel_send(self.tree_query_h, reply.as_ptr(), reply.len(), core::ptr::null(), 0);
+                    return;
+                }
                 if let Some(req) = self.tree_query.take_text_edit(frame) {
                     let status = self.text_edit_live(ui, req, sig, now);
                     let mode = if self.clock_key.is_some() || self.search_key.is_some() { 2 } else if self.tree_activate { 1 } else { 0 };
@@ -1019,6 +1064,10 @@ impl LoopHost {
     // 在影子会话试算，写完带外页并成功回复才发布新树序号。
     #[inline(never)]
     fn tree_query_present(&mut self, ui: &UiMain, presented: u64) {
+        // Any later presentation invalidates the last grant, even if no
+        // query was pending. Hold the readback until the actual snap ends.
+        self.swipe_frame = None;
+        if self.swipe_key.is_some() && !self.desktop.pager.settled() { return; }
         let Some((vmo, raw)) = self.tree_query_pending.take() else { return; };
         let mut out = [0u8; gp::tree_query::MAX_BYTES];
         let mut snap = SemSnapshot::dump(ui);
@@ -1080,6 +1129,11 @@ impl LoopHost {
         }
         let _ = berry_handle_close(vmo);
         if berry_channel_send(self.tree_query_h, rep.as_ptr(), rep.len(), core::ptr::null(), 0) == 0 {
+            if self.swipe_key.is_some() && rep[8] == gp::ST_OK
+                && gp::tree_query::Request::parse(&raw).is_some_and(|r| r.seq == 3) {
+                let n = u16::from_le_bytes([rep[12], rep[13]]) as usize;
+                self.swipe_frame = Some((presented, crate::adjust::frame_hash(presented, &out[..n])));
+            }
             self.tree_query = next;
         }
         // 只读三轮或动作后复查结束后不再轮询；stdin 句柄仍由 libc 持有。

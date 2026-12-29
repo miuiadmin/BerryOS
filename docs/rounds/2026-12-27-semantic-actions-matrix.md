@@ -1,5 +1,7 @@
 ### 方向 5.9 AI 语义动作矩阵：文本输入、滑动与真靴分层证据（2026-12-27）
 
+后续：[5.12 签名会话节点 Swipe](2026-12-27-signed-session-node-swipe.md) 增加独立 TS 动作；Adjust 仍是调页，GUI8 仍只做 Activate。
+
 `berry semantic-action` 在宿主按编号 P0 帧、摘要、唯一节点号及独立单节点能力生成 `berry.semantic-action-receipt.v1`。只接受亮屏、非生产的 GUI8 desktop 夹具；watch、无屏、熄屏或缺能力在取帧前失败。输入复用 TE v1，要求唯一聚焦的可编辑文本节点，1–32 B UTF-8 一次提交；水平滑动只接受显式 swipe 能力和 Document 页节点。坏帧、坏载荷或超限整次失败。无坐标兜底，无新哨兵、syscall、P0 位或客机改动。宿主 `planned` 不等于发送或执行。
 
 - **宿主 PROVEN**：`python3 -B tools/test-semantic-actions.py --self-test` 验真实 CLI 的 6 个逐字节可重复计划、134 个拒绝样本及独立 TE 金样；`tools/berry` 离线 nextest 473/473，含真实 BerryUI Input / SwipePager 宿主接收测试和原 tap/tree/stable 回归。`gui8-smoke.py --self-test`、`test-test-plan.py --self-test`、`test-treeq-wire.py`、`test-watch-semantic-budget.py --self-test` 通过。

@@ -3,6 +3,7 @@
 //! 52B P0 流放在调用方独占的带外缓冲，不塞进 256B 消息。
 //! 接线方须先核验会话能力和实际映射范围，再提供同一呈现帧的完整快照。
 
+pub mod swipe;
 mod text_edit;
 pub use text_edit::{TextEdit, TEXT_EDIT_FRAME_MAX, TEXT_EDIT_MAX, TEXT_EDIT_MESSAGE_MAX};
 
@@ -25,6 +26,7 @@ pub const OP_SEM_FOCUS: u8 = 0x03;
 pub const OP_SEM_ADJUST: u8 = 0x04;
 pub const OP_SEM_TEXT_EDIT: u8 = 0x05;
 pub const OP_SEM_SEARCH_FILTER: u8 = 0x06;
+pub const OP_SEM_SWIPE: u8 = 0x07;
 pub const ST_TOO_SMALL: u8 = super::ST_FULL;
 
 /// 非 UI 客户端校验 P0 线形；不引入 UI 引擎或输出标签内容。

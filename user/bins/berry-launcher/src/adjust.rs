@@ -1,5 +1,6 @@
 //! SEM-A2：验证显式授予的动作域，不信任客户端携带的锚。
 use berry_guiproto::tree_query::{ActionStatus, Adjust, TextEdit, TEXT_EDIT_MESSAGE_MAX};
+use berry_guiproto::tree_query::swipe::{Motion, Status, Swipe};
 
 /// 原 2+公钥仅能调整页；2t+公钥仅能改诊断时钟。非法前缀或长度无权。
 pub fn anchor(mode: &str) -> Option<[u8; 32]> {
@@ -12,6 +13,34 @@ pub fn clock_anchor(mode: &str) -> Option<[u8; 32]> {
 
 pub fn search_anchor(mode: &str) -> Option<[u8; 32]> {
     decode_key(mode.strip_prefix("2s")?)
+}
+
+pub fn swipe_anchor(mode: &str) -> Option<[u8; 32]> {
+    decode_key(mode.strip_prefix("2w")?)
+}
+
+pub fn frame_hash(frame: u64, p0: &[u8]) -> [u8; 32] {
+    let mut hash = berry_crypto::sha256::Sha256::new();
+    hash.update(&frame.to_le_bytes());
+    hash.update(p0);
+    hash.finalize()
+}
+
+/// The grant, signed page and request, last successfully published frame and
+/// fresh live tree must *all* match. A newer presentation clears `published`.
+pub fn authorize_swipe(
+    key: Option<&[u8; 32]>, req: Swipe, page: u8, signature: &[u8; 64],
+    published: Option<(u64, [u8; 32])>, live: &[u8],
+) -> Result<Motion, Status> {
+    let pk = key.ok_or(Status::SignatureRequired)?;
+    if !berry_crypto::ed25519::verify(pk, signature, &req.message(page)) {
+        return Err(Status::SignatureRequired);
+    }
+    if published != Some((req.frame_id, req.frame_sha256)) || live.is_empty()
+        || frame_hash(req.frame_id, live) != req.frame_sha256 {
+        return Err(Status::StaleFrame);
+    }
+    req.motion().ok_or(Status::MotionOutOfRange)
 }
 
 // 节点号可能随建树次序复用，签名域还必须独立于诊断时钟。
@@ -69,6 +98,41 @@ pub fn authorize_clock(key: Option<&[u8; 32]>, req: TextEdit<'_>, page: u8, sign
 mod tests {
     use super::*;
     use berry_crypto::ed25519::{sign, public_key};
+
+    #[test]
+    fn swipe_requires_separate_key_and_both_published_and_live_digest() {
+        use berry_guiproto::tree_query::swipe::Direction;
+        let sk = [25; 32];
+        let pk = public_key(&sk);
+        let hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
+        let mode = format!("2w{hex}");
+        assert_eq!(swipe_anchor(&mode), Some(pk));
+        assert_eq!((anchor(&mode), clock_anchor(&mode), search_anchor(&mode)), (None, None, None));
+        for other in ["2", "2s", "2t", "activate", "1"] {
+            assert_eq!(swipe_anchor(&format!("{other}{hex}")), None);
+        }
+        let p0 = [1; 52];
+        let req = Swipe { seq: 4, node_id: 21, frame_id: 4, frame_sha256: frame_hash(4, &p0),
+            direction: Direction::Left, distance_permille: 600, duration_ms: 120 };
+        let published = Some((4, req.frame_sha256));
+        let sig = sign(&sk, &req.message(0));
+        let grant = Some(&pk);
+        let check = |r, sig, frame, live: &[u8]| authorize_swipe(grant, r, 0, sig, frame, live);
+        assert_eq!(check(req, &sig, published, &p0), Ok(req.motion().unwrap()));
+        for frame in [None, Some((5, req.frame_sha256)), Some((4, [0; 32]))] {
+            assert_eq!(check(req, &sig, frame, &p0), Err(Status::StaleFrame));
+        }
+        assert_eq!(check(req, &sig, published, &[2; 52]), Err(Status::StaleFrame));
+        let denied = Err(Status::SignatureRequired);
+        assert_eq!(authorize_swipe(None, req, 0, &sig, published, &p0), denied);
+        assert_eq!(authorize_swipe(grant, req, 1, &sig, published, &p0), denied);
+        for r in [Swipe { node_id: 22, ..req }, Swipe { frame_id: 3, ..req },
+                  Swipe { direction: Direction::Right, ..req }, Swipe { duration_ms: 121, ..req }] {
+            assert_eq!(check(r, &sig, published, &p0), denied);
+        }
+        let too_far = Swipe { distance_permille: 751, ..req };
+        assert_eq!(check(too_far, &sign(&sk, &too_far.message(0)), published, &p0), Err(Status::MotionOutOfRange));
+    }
 
     #[test]
     fn search_is_not_a_clock_grant() {

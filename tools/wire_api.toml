@@ -562,6 +562,13 @@ stability = "experimental"
 since = "api1"
 
 [[op]]
+proto = "berry-semproto"
+name = "OP_SEM_SWIPE"
+op = 0x07
+stability = "experimental"
+since = "api1"
+
+[[op]]
 proto = "berry-svcctl"
 name = "OP_SVC_LIST"
 op = 0x01
