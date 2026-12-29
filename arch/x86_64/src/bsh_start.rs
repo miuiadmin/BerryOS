@@ -1918,7 +1918,8 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             // `etc/` entries beside the manifest (each ≤ 4 KiB; the archive
             // view serves them to bsh, which runs the profile once per boot).
             #[cfg(feature = "bsh-archive")]
-            if matches!(item.name, "etc/motd" | "etc/profile.bsh" | "etc/dev-loop-debug")
+            if matches!(item.name, "etc/motd" | "etc/profile.bsh" | "etc/dev-loop-debug"
+                | "etc/x86-crash-rollback-debug")
                 && item.data.len() <= 4096
             {
                 continue;

@@ -3879,6 +3879,17 @@ image-product product:
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
              "etc/motd=$motd" "etc/profile.bsh=$profile"
       fi
+      # x86 crash-driven rollback is a non-production fixture only.  The
+      # marker is appended after product assembly so ordinary images remain
+      # sentinel-free; the guest still requires the existing debug-gift and
+      # eng/userdebug fw_cfg gate before svcmgr receives its trigger env.
+      if [ "$product" = x86-desktop ] && [ "${X86_CRASH_ROLLBACK_DEBUG:-0}" = 1 ]; then
+        crash_marker="$plan_dir/x86-crash-rollback-debug"
+        printf 'BerryOS x86 crash rollback debug v1\n' > "$crash_marker"
+        python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-debug.cpio" \
+            --add "etc/x86-crash-rollback-debug=$crash_marker"
+        mv "$plan_dir/rootfs-debug.cpio" "$plan_dir/rootfs.cpio"
+      fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \
           cargo build --release --manifest-path tools/mkimage/Cargo.toml \

@@ -43,9 +43,12 @@ fn call(op: u32, n: u64) -> Result<u64, i32> {
 
 #[derive(Default, Copy, Clone)]
 struct Service {
+    child: Option<Child>,
     process: u64,
     output: u64,
     eof: bool,
+    launch_seen: bool,
+    terminated: bool,
 }
 
 impl Service {
@@ -71,9 +74,12 @@ impl Service {
             return Err(rc);
         }
         Ok(Self {
+            child: Some(child),
             process: req.out,
             output,
             eof: false,
+            launch_seen: false,
+            terminated: false,
         })
     }
 
@@ -86,7 +92,15 @@ impl Service {
                 // Termination without an EOF is a failure too.
                 match call(IPC_WAIT_ONE, self.process) {
                     Err(-11) => return Ok(()),
-                    Ok(_) => self.eof = true,
+                    Ok(_) => {
+                        self.eof = true;
+                        if !self.terminated {
+                            self.terminated = true;
+                            if let Some(child) = self.child {
+                                println!("svcmgr: TERMINATED {}", program(child));
+                            }
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -102,7 +116,15 @@ impl Service {
                 };
                 match x86_ipc(&mut req) {
                     0 => self.eof = true,
-                    n @ 1..=256 => console_write(&bytes[..n as usize]),
+                    n @ 1..=256 => {
+                        let n = n as usize;
+                        if self.child == Some(Child::Launcher)
+                            && bytes[..n].windows(b"LAUNCH ok".len()).any(|w| w == b"LAUNCH ok")
+                        {
+                            self.launch_seen = true;
+                        }
+                        console_write(&bytes[..n])
+                    }
                     err => return Err(err),
                 }
             }
@@ -119,6 +141,16 @@ impl Service {
         call(IPC_CLOSE, self.process)?;
         call(IPC_CLOSE, self.output)?;
         Ok(code)
+    }
+
+    /// Trigger a real child death while retaining both handles for the normal
+    /// poll/reap path.  Only init owns process authority; rollback remains the
+    /// sole closer of the process/output handles.
+    fn terminate(&self) -> Result<(), i32> {
+        if self.process == 0 || call(IPC_WAIT_ONE, self.process).is_ok() {
+            return Err(-16);
+        }
+        call(IPC_TERMINATE, self.process).map(|_| ())
     }
 }
 
@@ -383,6 +415,13 @@ fn supervise(info: Handle) -> Result<(), i32> {
         }
     }
     if tx.complete() {
+        // The kernel only forwards this environment when the existing x86
+        // UserDebug fw_cfg gate and the non-production rootfs marker both pass.
+        // Wait until the launcher has emitted its real LAUNCH acknowledgement,
+        // then terminate that child through the existing syscall so the normal
+        // TERMINATED → reverse reap → undo path is exercised.
+        let crash_debug = std::env::var_os("BERRY_X86_CRASH_ROLLBACK").is_some();
+        let mut crash_fired = false;
         // Poll the cohort, not one synchronous spawn at a time. This bounded
         // boot probe is not steady-state supervision. An accepted WM client
         // cannot stand in for the missing input device or a presented frame.
@@ -391,6 +430,14 @@ fn supervise(info: Handle) -> Result<(), i32> {
                 if let Err(err) = service.poll() {
                     println!("svcmgr: output wait failed rc={err}");
                     break 'probe;
+                }
+            }
+            if crash_debug && !crash_fired && services[Child::Launcher.idx()].launch_seen {
+                println!("svcmgr: crash trigger armed child=berry-launcher");
+                if let Err(rc) = services[Child::Launcher.idx()].terminate() {
+                    println!("svcmgr: crash trigger failed rc={rc}");
+                } else {
+                    crash_fired = true;
                 }
             }
             if services[Child::Launcher.idx()].eof {
