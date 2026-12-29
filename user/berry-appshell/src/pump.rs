@@ -1605,12 +1605,12 @@ pub const FRAME_VA: usize = 0x7140_0000;
 #[cfg(target_arch = "x86_64")]
 pub const INK_FRAME_VA: usize = 0x7180_0000;
 
-#[cfg(all(not(test), target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_env = "musl"))]
 use berry_sys::{x86_ipc, IPC_VMO_MAP, X86IpcRequest};
 
 /// x86 桌面：取回赠的帧租约名并核对固定映射；任一环失败即 fail loud——没有回退的
 /// 创建路径，launcher 永远不触碰 VMO_CREATE/COMMIT。
-#[cfg(all(not(test), target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_env = "musl"))]
 fn frame_lease(ink: bool, vmar: Handle) -> Handle {
     // 首幅 = `vmar+1` 落 `FRAME_VA`，墨面 = `vmar+2` 落 `INK_FRAME_VA`（内核
     // `ServiceFb::map` 的固定 4MiB 槽位序，与 svcmgr 的 extras 排布互钉）。
@@ -1635,8 +1635,9 @@ fn frame_lease(ink: bool, vmar: Handle) -> Handle {
     h
 }
 
-/// 非 x86 目标的占位：调用点被 `cfg!` 常量折叠，永不执行，产物零代码。
-#[cfg(not(target_arch = "x86_64"))]
+/// 非 x86 guest 目标的占位（含 host x86_64 Linux 的 test-host 构建）：
+/// 调用点被 `cfg!` 常量折叠，永不执行，产物零代码。
+#[cfg(not(all(target_arch = "x86_64", target_env = "musl")))]
 fn frame_lease(_ink: bool, _vmar: Handle) -> Handle {
     0
 }
