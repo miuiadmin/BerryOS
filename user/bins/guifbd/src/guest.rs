@@ -2729,7 +2729,7 @@ impl<'a> Srv<'a> {
         // 几何门：SUBMIT 无 stride 域 → v1 假定 buffer 与 fb 同几何同
         // stride（gfxdemo 同源构造；容量面 vmo_get_size 执法）。
         let mut sz = 0u64;
-        if berry_vmo_get_size(hvmo, &mut sz) != 0 || sz < (self.stride * self.h) as u64 {
+        if !(cfg!(target_arch = "x86_64") && frame_lease_name(hvmo)) && (berry_vmo_get_size(hvmo, &mut sz) != 0 || sz < (self.stride * self.h) as u64) {
             let _ = berry_handle_close(hvmo);
             st_rep(ch, gp::ST_BAD);
             return;
@@ -5103,3 +5103,21 @@ fn trap() -> ! {
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_frames.rs"]
 mod x86_frames;
+
+// ---- x86 desktop（12.9f）：launcher 的 SUBMIT 随行帧句柄是 supervisor 合成的 ServiceFb 租约名 ----
+// 固定窗没有通用 VMO_GET_SIZE 面：租约帧的几何由内核按整幅固定映射（RW/NX、4MiB 槽位、
+// 恰 READ|WRITE）执法，`submit` 的容量门对它按名直取；像素仍走下方同一 blit 路——
+// `berry_vmo_read` → IPC_VMO_READ 由 supervisor 从 guifbd 自有的 backing 拷入 bounce。
+// 上面那行以 `cfg!` 同行折叠：ARM64 guifbd 须与基线逐字节一致（行号进 panic Location
+// 元数据），非 x86 产物零代码。
+#[cfg(target_arch = "x86_64")]
+fn frame_lease_name(h: Handle) -> bool {
+    const FRAME_VMAR: u32 = 0x1_6000; // arch/x86_64 efi_window.rs `ServiceFb::VMAR`
+    (FRAME_VMAR + 1..=FRAME_VMAR + 2).contains(&h)
+}
+
+/// 非 x86 目标的占位：调用点被 `cfg!` 常量折叠，永不执行。
+#[cfg(not(target_arch = "x86_64"))]
+fn frame_lease_name(_h: Handle) -> bool {
+    false
+}

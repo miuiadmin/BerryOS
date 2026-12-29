@@ -11,6 +11,8 @@ use x86_wire::{self as wire, X86IpcRequest as Request};
 #[path = "bsh_links.rs"]
 mod links;
 use links::Links;
+#[path = "bsh_lease.rs"]
+mod lease;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
@@ -18,6 +20,10 @@ const PROCESS_BASE: u64 = 0x1_3000;
 const SELF_BASE: u32 = 0x1_5000;
 const KEYBOARD_OWNER: u8 = 254; // outside all task IDs and Links::IN_FLIGHT
 const SOFT_PANEL_HZ: u16 = 60; // software panel policy, not measured scanout
+// Existing v1 right bits: abi_gen RIGHT_READ/RIGHT_WRITE, wire::TRANSFER (fifth).
+const RIGHT_READ: u64 = 1;
+const RIGHT_WRITE: u64 = 2;
+const RIGHT_TRANSFER: u64 = wire::TRANSFER;
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -90,6 +96,10 @@ struct Task {
     count: usize,
     wait: Option<[u64; 8]>,
     display: bool,
+    /// Launcher may borrow only the two ServiceFb frame leases granted by
+    /// init.  This bit enables the shared RW/NX service page-table slot but
+    /// never enables VMO creation or arbitrary mapping.
+    frame_lease: bool,
     phase: Phase,
     code: i32,
 }
@@ -107,6 +117,7 @@ impl Task {
         count: 2,
         wait: None,
         display: false,
+        frame_lease: false,
         phase: Phase::Free,
         code: 0,
     };
@@ -160,8 +171,27 @@ impl Task {
         frame
     }
 
+    /// Drop only this task's frame-lease names. The backing pair stays with
+    /// guifbd for the rest of the cohort; no other gift is touched. The RW/NX
+    /// mapping itself leaves with the task's address space on exit.
+    fn drop_frame_lease(&mut self) {
+        if self.frame_lease {
+            self.frame_lease = false;
+            lease::drop_all(&mut self.gifts);
+        }
+    }
+
+    /// Close exactly one frame-lease gift. Neighbours keep their values.
+    fn close_frame_gift(&mut self, h: u32) -> bool {
+        if self.frame_lease {
+            return lease::close_one(&mut self.gifts, h);
+        }
+        false
+    }
+
     fn stop(&mut self, code: i32) {
         self.session.finish(false);
+        self.drop_frame_lease();
         self.phase = Phase::Exited;
         self.code = code;
         self.output = 0;
@@ -274,17 +304,33 @@ impl Cohort<'_> {
                 }
                 u.put(req.aux, self.receipt)?;
             }
-            wire::IPC_VMO_READ if self.info == Some(h) => {
-                return Ok(ipc_checked(ptr as usize, frame[6]).unwrap_or(-13));
-            }
-            wire::IPC_VMO_CREATE | wire::IPC_VMO_MAP => {
-                // Pin authority to the staged window, NOT just the numeric
-                // VMAR gift. In particular a launcher may not create a frame.
-                if !self.tasks[index].display {
+            wire::IPC_VMO_READ => {
+                if self.info == Some(h) {
+                    return Ok(ipc_checked(ptr as usize, frame[6]).unwrap_or(-13));
+                }
+                let fb = &*core::ptr::addr_of!(SERVICE_FB);
+                // guifbd reads the leased planes back through its own blit path
+                // (it owns the backing); the launcher may only observe them.
+                if !(self.tasks[index].frame_lease || self.tasks[index].display)
+                    || fb.frame_handle(h).is_none()
+                {
                     return Err(-13);
                 }
+                let len = usize::try_from(req.out).map_err(|_| -22)?;
+                let u = User(&specs()[index]);
+                if !u.access(req.buf, len, true) {
+                    return Err(-14);
+                }
+                unsafe { fb.read(h, req.buf as *mut u8, req.aux as usize, len)?; }
+            }
+            wire::IPC_VMO_CREATE | wire::IPC_VMO_MAP => {
                 let fb = &mut *core::ptr::addr_of_mut!(SERVICE_FB);
                 if req.op == wire::IPC_VMO_CREATE {
+                    // Only guifbd owns frame creation. A launcher can receive
+                    // and map a lease but can never mint another pixel VMO.
+                    if !self.tasks[index].display {
+                        return Err(-13);
+                    }
                     if req.buf != 0 || req.aux != 0 {
                         return Err(-22);
                     }
@@ -304,7 +350,7 @@ impl Cohort<'_> {
                     reply.out = u64::from(fb.create(h as usize, holes)?);
                     reply.status = 0;
                     u.put(ptr, reply)?;
-                } else {
+                } else if self.tasks[index].display {
                     // IPC_VMO_MAP always uses the current root, never a
                     // caller-selected address space. Reload CR3 on re-entry.
                     fb.map(self.tasks[index].gifts[3], h, req.buf, req.aux)?;
@@ -313,6 +359,12 @@ impl Cohort<'_> {
                     serial_puts(b" va=0x");
                     put_hex32(req.buf as u32);
                     serial_puts(b"\n");
+                } else if !self.tasks[index].frame_lease
+                    || fb.frame_handle(h).is_none()
+                    || !fb.mapped_at(h, req.buf)
+                    || req.aux != (RIGHT_READ | RIGHT_WRITE)
+                {
+                    return Err(-13);
                 }
             }
             wire::CHANNEL_CREATE => {
@@ -331,6 +383,24 @@ impl Cohort<'_> {
                     return Err(-14);
                 }
                 u.put(req.aux, self.links.duplicate_transfer(owner, h)?)?;
+            }
+            wire::HANDLE_DUPLICATE
+                if self.tasks[index].frame_lease
+                    && (&*core::ptr::addr_of!(SERVICE_FB)).frame_handle(h).is_some()
+                    && req.buf & !(RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER) == 0
+                    && req.buf & (RIGHT_READ | RIGHT_TRANSFER) == (RIGHT_READ | RIGHT_TRANSFER) =>
+            {
+                if !u.access(req.aux, 4, true) {
+                    return Err(-14);
+                }
+                // Frame leases are global synthetic handles. Duplication only
+                // narrows rights; the supervisor remains the sole revoker.
+                u.put(req.aux, h)?;
+            }
+            wire::HANDLE_CLOSE
+                if (&*core::ptr::addr_of!(SERVICE_FB)).frame_handle(h).is_some() =>
+            {
+                let _ = self.tasks[index].close_frame_gift(h);
             }
             wire::HANDLE_CLOSE if self.links.close(owner, h).is_ok() => (),
             wire::CLOCK_READ if h == 0 => {
@@ -446,6 +516,13 @@ impl Cohort<'_> {
                 );
                 let display = specs()[index].name() == b"guifbd";
                 let input = specs()[index].name() == b"gui-inputd";
+                let launcher = specs()[index].name() == b"berry-launcher";
+                let fb = &*core::ptr::addr_of!(SERVICE_FB);
+                let frame_lease = launcher
+                    && count == 4
+                    && fb.frame_handle(grants[2]).is_some()
+                    && fb.frame_handle(grants[3]).is_some()
+                    && grants[2] != grants[3];
                 if input && grants[0] != 0 {
                     return -13; // stdin is reserved for the real PS/2 source
                 }
@@ -462,6 +539,9 @@ impl Cohort<'_> {
                     if display && pos == 1 {
                         continue;
                     }
+                    if frame_lease && pos >= 2 {
+                        continue;
+                    }
                     if self.links.endpoint(owner, h).is_err() {
                         return -9;
                     }
@@ -472,9 +552,10 @@ impl Cohort<'_> {
                 let child = (index + 1) as u8;
                 let task = &mut self.tasks[index];
                 task.display = display;
+                task.frame_lease = frame_lease;
                 task.gifts[1] = grants[0];
                 task.gifts[2] = SELF_BASE + index as u32;
-                if display {
+                if display || frame_lease {
                     task.gifts[3] = ServiceFb::VMAR;
                 }
                 if input && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) && efi_keyboard::start() {
@@ -487,11 +568,24 @@ impl Cohort<'_> {
                         }
                     }
                 }
-                task.count = count + 3;
-                task.gifts[4..task.count].copy_from_slice(&grants[1..count]);
+                // Lease names are an authority record, not processargs extras:
+                // libc would read extras[1]/[2] as its fs/app client slots. The
+                // launcher names the pair as VMAR+1/+2 (ServiceFb order); the
+                // task record keeps both for close/duplicate bookkeeping.
+                let extras = if frame_lease { count - 2 } else { count };
+                task.count = extras + 3;
+                task.gifts[4..task.count].copy_from_slice(&grants[1..extras]);
+                if frame_lease {
+                    task.gifts[5] = grants[2];
+                    task.gifts[6] = grants[3];
+                }
                 for (pos, &h) in grants[..count].iter().enumerate() {
                     if display && pos == 1 {
                         IPC_VMOS[(h - IPC_VMO_BASE) as usize].owner = child;
+                    } else if frame_lease && pos >= 2 {
+                        // Synthetic ServiceFb leases stay globally named and
+                        // are revoked with the cohort; no channel ownership
+                        // transfer is performed here.
                     } else if h != 0 {
                         // Already checked above, with no intervening execution.
                         let _ = self.links.transfer(owner, child, h);
@@ -721,7 +815,8 @@ impl Cohort<'_> {
                         .write_volatile(table.add(n * 512) as u64 | 7);
                 }
                 let display = task.display;
-                if display {
+                let lease = task.frame_lease;
+                if display || lease {
                     service_slot.write_volatile(self.display_entry.unwrap());
                 }
                 asm!("mov cr3, {}", in(reg) l4, options(nostack));
@@ -734,7 +829,7 @@ impl Cohort<'_> {
                 let status = self.dispatch(i, frame);
                 self.tasks[i].regs[2] = status as i64 as u64;
                 EXIT_RIP.store(0, Ordering::Relaxed);
-                if display {
+                if display || lease {
                     service_slot.write_volatile(0);
                 }
                 for n in spec.l2_n..spec.l2_n + 3 {

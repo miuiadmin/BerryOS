@@ -229,11 +229,48 @@ fn boot_frame(console: Handle, display: &mut Service, seq: u32) -> Result<(), i3
     Err(-110)
 }
 
+const FRAME_LEASE_MAGIC: &[u8] = b"X86_FRAME_LEASE\0";
+
+/// Receive the guifbd-owned pair over the existing supervisor hpipe.  The
+/// handles are synthetic ServiceFb leases; svcmgr keeps the numeric lease
+/// authority and only re-gifts the validated pair to berry-launcher.  guifbd
+/// sends this binary handoff ahead of its first FrameDoneRep on the same
+/// FIFO, so anything else on the channel here is a contract break.  Collected
+/// after the other windows are staged (guifbd borrows their stack tails for
+/// its two frames) and before init waits on gui-wmd (the slot is single, and
+/// guifbd's blocked reply send must drain before its serve loop is needed).
+fn recv_frame_lease(console: Handle, display: &mut Service) -> Result<[Handle; 2], i32> {
+    for _ in 0..256 {
+        display.poll()?;
+        let mut msg = [0u8; 64];
+        let (mut nb, mut nh) = (msg.len(), 0);
+        match berry_channel_recv(
+            console,
+            msg.as_mut_ptr(),
+            &mut nb,
+            core::ptr::null_mut(),
+            &mut nh,
+        ) {
+            -11 => continue,
+            0 if nh == 0 && nb == FRAME_LEASE_MAGIC.len() + 8
+                && &msg[..FRAME_LEASE_MAGIC.len()] == FRAME_LEASE_MAGIC => {
+                let a = u32::from_le_bytes(msg[FRAME_LEASE_MAGIC.len()..FRAME_LEASE_MAGIC.len() + 4].try_into().unwrap());
+                let b = u32::from_le_bytes(msg[FRAME_LEASE_MAGIC.len() + 4..FRAME_LEASE_MAGIC.len() + 8].try_into().unwrap());
+                if a == 0 || b == 0 || a == b { return Err(-22); }
+                return Ok([a, b]);
+            }
+            0 => return Err(-22),
+            _ => return Err(-22),
+        }
+    }
+    Err(-110)
+}
+
 // On launcher failure, show the real fallback and let the user dismiss it.
 // No controller -> no event; timeout still runs the same reverse rollback.
 fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<(), i32> {
     let display = &mut services[Child::Guifbd.idx()];
-    boot_frame(console, display, 1)?;
+    // seq=1 (splash) was consumed before the launcher spawn; this is seq=2.
     send(
         console,
         b"Launcher output closed. Press Enter to return to bsh.",
@@ -301,19 +338,32 @@ fn supervise(info: Handle) -> Result<(), i32> {
     let mut tx = StartTxn::begin(1);
     let mut services = [Service::default(); 4];
     let mut shell = None;
+    let mut frame_lease = [0; 2];
     for child in START_ORDER {
         let start = match child {
             Child::Guifbd => Service::start(child, &[stdin, info, pipe, present_srv, hdi_srv]),
             Child::Inputd => Service::start(child, &[0, input_srv, push]),
             Child::Wmd => Service::start(child, &[0, wm_srv, push_srv, present, hdi]),
-            Child::Launcher => shell_client(ctl, &mut services).and_then(|(client, server_id)| {
-                shell = Some(server_id);
-                let result = Service::start(child, &[0, client]);
-                if result.is_err() {
-                    let _ = berry_handle_close(client);
-                }
-                result
-            }),
+            Child::Launcher => {
+                // The other windows are Running, so guifbd's two frames already
+                // have their borrowed holes. Its lease handoff and first boot-
+                // frame reply share the single-slot console channel: collect
+                // both now, before gui-wmd needs guifbd's serve loop.
+                let display = &mut services[Child::Guifbd.idx()];
+                frame_lease = recv_frame_lease(console, display)?;
+                boot_frame(console, display, 1)?;
+                shell_client(ctl, &mut services).and_then(|(client, server_id)| {
+                    shell = Some(server_id);
+                    // Grants: stdin, wm client, then the two borrowed frame
+                    // names. The kernel validates and records the lease; it is
+                    // not a processargs extra on the child side.
+                    let result = Service::start(child, &[0, client, frame_lease[0], frame_lease[1]]);
+                    if result.is_err() {
+                        let _ = berry_handle_close(client);
+                    }
+                    result
+                })
+            }
         };
         match start {
             Ok(service) => {

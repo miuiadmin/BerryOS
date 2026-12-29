@@ -160,6 +160,33 @@ impl ServiceFb {
         self.bytes
     }
 
+    /// Synthetic frame handles are confined to the service-frame VMAR range.
+    /// They identify supervisor-owned RAM leases, not generic user-created
+    /// VMOs, and are never accepted as a creation authority.
+    pub(crate) fn frame_handle(&self, h: u32) -> Option<usize> {
+        let i = h.wrapping_sub(Self::VMAR + 1) as usize;
+        (i < self.created && self.backing[i] != 0).then_some(i)
+    }
+
+    pub(crate) fn mapped_at(&self, h: u32, va: u64) -> bool {
+        let Some(i) = self.frame_handle(h) else { return false };
+        va == (Self::VA + ((i + 1) << 22)) as u64
+            && self.pd[(va as usize >> 21) & 511] != 0
+    }
+
+    /// Read a leased frame through the existing VMO_READ request-block op.
+    /// This observes the supervisor-owned backing and does not create, resize,
+    /// or remap it.
+    pub(crate) unsafe fn read(&self, h: u32, dst: *mut u8, offset: usize, len: usize) -> Result<(), i32> {
+        let Some(i) = self.frame_handle(h) else { return Err(-9) };
+        let end = offset.checked_add(len).ok_or(-22)?;
+        if end > self.bytes || len == 0 || dst.is_null() {
+            return Err(-22);
+        }
+        core::ptr::copy_nonoverlapping((self.backing[i] + offset) as *const u8, dst, len);
+        Ok(())
+    }
+
     // The fixed-window loader zeroes each whole window once. Borrow only the
     // unused tail BELOW its guard, never text, stack, TLS or a live user page.
     // The caller supplies already staged, distinct, non-display windows. Their
@@ -265,6 +292,40 @@ mod tests {
         assert!(ram.0[512..].iter().all(|&v| v == 0));
         assert!(fb.pd.iter().all(|&x| x == 0));
         assert_eq!(fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3), Err(-9));
+        assert_eq!(fb.frame_handle(h), None, "the lease name dies with the cohort");
+    }
+
+    #[test]
+    fn lease_names_are_bounded_backing_observations() {
+        let mut ro = FbTables::EMPTY;
+        let mut fb = ServiceFb::EMPTY;
+        ro.prepare(Window { base: 0xc000_0000, width: 1280, height: 800, stride: 1280 }, 4096000).unwrap();
+        fb.prepare(&ro).unwrap();
+        let mut ram = Pages([0u64; 1024]);
+        let base = ram.0.as_mut_ptr() as usize;
+        // One hole only: the second lease name must stay absent.
+        let a = fb.create(4096000, [(base, &[0u64; 1000][..])].into_iter()).unwrap();
+        assert_eq!(a, ServiceFb::VMAR + 1);
+        assert_eq!(fb.frame_handle(a), Some(0));
+        assert_eq!(fb.frame_handle(ServiceFb::VMAR), None, "the VMAR is not a lease");
+        assert_eq!(fb.frame_handle(ServiceFb::VMAR + 2), None, "no backing, no lease");
+        assert_eq!(fb.frame_handle(0), None);
+        assert!(!fb.mapped_at(a, 0x7140_0000), "mapping not published yet");
+        fb.map(ServiceFb::VMAR, a, 0x7140_0000, 3).unwrap();
+        assert!(fb.mapped_at(a, 0x7140_0000));
+        assert!(!fb.mapped_at(a, 0x7180_0000), "fixed 4 MiB slot per object");
+        let mut out = [0u8; 8];
+        // SAFETY: dst is a live 8-byte caller buffer; the backing hole is
+        // this test's own aligned storage.
+        unsafe {
+            assert_eq!(fb.read(ServiceFb::VMAR + 2, out.as_mut_ptr(), 0, 8), Err(-9));
+            assert_eq!(fb.read(a, out.as_mut_ptr(), 4096000, 1), Err(-22));
+            assert_eq!(fb.read(a, out.as_mut_ptr(), 0, 0), Err(-22));
+            assert_eq!(fb.read(a, core::ptr::null_mut(), 0, 8), Err(-22));
+            ram.0[0] = u64::from_le_bytes(*b"lease123");
+            assert_eq!(fb.read(a, out.as_mut_ptr(), 0, 8), Ok(()));
+        }
+        assert_eq!(&out, b"lease123");
     }
 
     #[test]

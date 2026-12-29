@@ -3,10 +3,15 @@
 //! before notifying init on the reverse side of the console channel.
 use super::*;
 use berry_libc::io::self_vmar_h;
-use berry_sys::{x86_ipc, X86IpcRequest, IPC_VMO_CREATE, IPC_VMO_MAP, RIGHT_READ, RIGHT_WRITE};
+use berry_sys::{berry_channel_send, x86_ipc, X86IpcRequest, IPC_VMO_CREATE, IPC_VMO_MAP, RIGHT_READ, RIGHT_WRITE};
+
+const FRAME_LEASE_MAGIC: &[u8] = b"X86_FRAME_LEASE\0";
 
 pub(super) struct Frames {
     planes: [&'static mut [u8]; 2],
+    // Supervisor names of the two planes (ServiceFb::VMAR + 1/+2 as returned
+    // by IPC_VMO_CREATE); handed to init for the launcher's lease grant.
+    handles: [u32; 2],
     seq: u32,
     w: usize,
     h: usize,
@@ -14,7 +19,7 @@ pub(super) struct Frames {
     fmt: PixelFormat,
 }
 
-fn plane(index: usize, bytes: usize) -> &'static mut [u8] {
+fn plane(index: usize, bytes: usize) -> (&'static mut [u8], u32) {
     let len = bytes.next_multiple_of(4096);
     let base = FB_VA as usize + ((index + 1) << 22);
     // Same request shape as bsh's eagerly committed VMO, including implicit
@@ -27,6 +32,8 @@ fn plane(index: usize, bytes: usize) -> &'static mut [u8] {
     if self_vmar_h() == 0
         || len > 4 << 20
         || x86_ipc(&mut create) != 0
+        || create.out == 0
+        || create.out > u64::from(u32::MAX)
         || x86_ipc(&mut X86IpcRequest {
             op: IPC_VMO_MAP,
             n: create.out,
@@ -39,8 +46,10 @@ fn plane(index: usize, bytes: usize) -> &'static mut [u8] {
         berry_libc::park();
     }
     // SAFETY: disjoint fixed VA, committed by this process. Both handles and
-    // mappings remain pinned until the supervisor revokes the whole window.
-    unsafe { core::slice::from_raw_parts_mut(base as *mut u8, bytes) }
+    // mappings remain pinned until the supervisor revokes the whole window;
+    // the returned name is the kernel's for this exact object.
+    let plane = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, bytes) };
+    (plane, create.out as u32)
 }
 
 impl Frames {
@@ -53,8 +62,11 @@ impl Frames {
         ch: Handle,
     ) -> Self {
         let bytes = stride * h;
+        let (plane0, handle0) = plane(0, bytes);
+        let (plane1, handle1) = plane(1, bytes);
         let mut pair = Self {
-            planes: [plane(0, bytes), plane(1, bytes)],
+            planes: [plane0, plane1],
+            handles: [handle0, handle1],
             seq: 0,
             w,
             h,
@@ -68,6 +80,10 @@ impl Frames {
             eprintln!("guifbd: boot face unavailable; park");
             berry_libc::park();
         }
+        // The supervisor is the only consumer of this binary handoff. It
+        // re-gifts the validated pair to launcher; no user-facing marker is
+        // emitted and the existing FrameDoneRep sequence follows unchanged.
+        pair.lease(ch);
         pair.present(ch);
         pair
     }
@@ -139,5 +155,23 @@ impl Frames {
             self.seq
         );
         send_rep(ch, &rep[..n]);
+    }
+
+    fn lease(&self, ch: Handle) {
+        debug_assert!(self.handles[0] != self.handles[1]);
+        let mut msg = [0u8; 24];
+        msg[..FRAME_LEASE_MAGIC.len()].copy_from_slice(FRAME_LEASE_MAGIC);
+        let handles = [
+            self.handles[0].to_le_bytes(),
+            self.handles[1].to_le_bytes(),
+        ];
+        msg[FRAME_LEASE_MAGIC.len()..FRAME_LEASE_MAGIC.len() + 4]
+            .copy_from_slice(&handles[0]);
+        msg[FRAME_LEASE_MAGIC.len() + 4..FRAME_LEASE_MAGIC.len() + 8]
+            .copy_from_slice(&handles[1]);
+        if berry_channel_send(ch, msg.as_ptr(), FRAME_LEASE_MAGIC.len() + 8, core::ptr::null(), 0) != 0 {
+            eprintln!("guifbd: frame lease handoff failed");
+            berry_libc::park();
+        }
     }
 }

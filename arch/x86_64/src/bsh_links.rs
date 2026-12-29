@@ -4,6 +4,13 @@
 //! No handle or window index is reused during a generation.
 
 const BASE: u32 = 0x1_4000;
+// ServiceFb::VMAR + 1/+2. These are supervisor-owned frame leases, not
+// channel endpoints. They may accompany an existing channel message (a client
+// SUBMIT alias) and are returned unchanged to the receiving task; the kernel
+// alone validates them and revokes the names per task (bsh_lease.rs) and the
+// backing with the cohort.
+const FRAME_LEASE_BASE: u32 = 0x1_6001;
+const FRAME_LEASE_LIMIT: u32 = 0x1_6003;
 const ENDS: usize = 32;
 const ALIASES: usize = 8;
 const CLOSED: u8 = 0;
@@ -127,7 +134,9 @@ impl Links {
             if a == h || a == BASE + peer as u32 {
                 return Err(-22);
             }
-            self.transfer(owner, IN_FLIGHT, a)?;
+            if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a) {
+                self.transfer(owner, IN_FLIGHT, a)?;
+            }
         }
         let mut msg = Message {
             bytes: [0; 256],
@@ -153,7 +162,9 @@ impl Links {
         let rc = copy(&m.bytes[..m.len], m.attached.as_slice());
         if rc == 0 {
             if let Some(a) = m.attached {
-                self.owners[(a - BASE) as usize] = owner;
+                if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a) {
+                    self.owners[(a - BASE) as usize] = owner;
+                }
             }
             self.inbox[i] = None;
         }

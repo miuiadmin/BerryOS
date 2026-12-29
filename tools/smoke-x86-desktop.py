@@ -5,6 +5,10 @@ The product image uses the existing x86 EFI GOP face and PS/2 window-console
 input path.  This tool keeps the evidence split explicit: host self-test and
 manifest checks are deterministic; a real OVMF run records GUI/SEMTREE and QMP
 screendump observations and marks any absent runtime proof as ``NOT_PROVEN``.
+Since 12.9f the launcher borrows guifbd's two ServiceFb frames (a spawn-time
+grant recorded by the kernel, not processargs extras; bootstrap stays
+``gifts=5``) instead of creating a VMO; the rollback leg is only reachable
+when the launcher really dies, which a sentinel-free disk does not provoke.
 
 Usage::
 
@@ -39,11 +43,13 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v4"
+SCHEMA = "berry.x86-desktop.v5"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
+LAUNCHER_GIFTS = "X86 bootstrap berry-launcher gifts=5"
+LAUNCHER_GIFT_COUNTS = [2, 8, 6, 8, 5]
 FIRMWARE_CODE_NAMES = ("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd")
 FIRMWARE_VARS_NAMES = ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd")
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
@@ -120,6 +126,8 @@ def _boot_face(boot: list[str], fb: str | None) -> dict:
 
     The console channel carries boot-face feedback, never a WM client token.
     Ignore messages after rollback even if the shell prints an exact copy.
+    One flip (splash) proves the face when the launcher lives; the 12.9e
+    fallback added a second one.
     """
     end = next((i for i, line in enumerate(boot) if line.startswith("svcmgr: reap ")), len(boot))
     lines = boot[:end]
@@ -141,16 +149,21 @@ def _boot_face(boot: list[str], fb: str | None) -> dict:
         rf"guifbd: GOP flip seq={i+1} slot={i} rgb=([0-9a-f]{{8}})", l))]
     ns = [int(m[1]) for i, l in enumerate(presented) if (m := re.fullmatch(
         rf"svcmgr: boot frame presented seq={i+1} ns=(\d+)", l))]
-    flipped = (mapped and len(flips) == len(presented) == len(ns) == len(rgb) == 2
-               and rgb[0] != rgb[1] and ns[0] <= ns[1]
+    n = len(flips)
+    ordered = (len(maps) == 2 and n >= 1 and len(presented) == n
                and lines.index(maps[1]) < lines.index(flips[0]) < lines.index(presented[0])
-               < lines.index(flips[1]) < lines.index(presented[1]))
+               and (n == 1 or lines.index(presented[0]) < lines.index(flips[1]) < lines.index(presented[1])))
+    flipped = (mapped and n in (1, 2) and len(presented) == len(ns) == len(rgb) == n
+               and len(set(rgb)) == n and ns == sorted(ns) and ordered)
     key = re.fullmatch(r"svcmgr: INPUT_POLL DEV_KEYBOARD enter ns=([1-9]\d*)", keyboard[0]) if len(keyboard) == 1 else None
-    bridge = (flipped and lines.count(KEYBOARD) == lines.count(AWAIT_INPUT) == 1 and key is not None
+    bridge = (flipped and n == 2 and lines.count(KEYBOARD) == lines.count(AWAIT_INPUT) == 1 and key is not None
               and lines.index(KEYBOARD) < lines.index(AWAIT_INPUT) < lines.index(keyboard[0])
               and lines.index(presented[1]) < lines.index(AWAIT_INPUT) and int(key[1]) >= ns[1])
+    # 12.9f: the QMP boot capture is the splash (seq=1) unless the fallback face
+    # (AWAIT_INPUT) superseded it, in which case it must match the seq=2 flip.
+    expected = (rgb[1] if AWAIT_INPUT in lines else rgb[0]) if flipped else None
     return dict(frame_windows=maps, frame_vmar=mapped, boot_flips=flips, boot_feedback=presented,
-                boot_present=flipped, expected_rgb=rgb[1] if flipped else None,
+                boot_present=flipped, expected_rgb=expected,
                 input_poll=keyboard, ps2_input_poll=bridge)
 
 
@@ -189,14 +202,14 @@ def _marker_state(serial: str) -> dict[str, object]:
         r"LAUNCH v=1 wmax=[1-9]\d* ([1-9]\d*)x([1-9]\d*) input=(\d+)", line))]
     wm = (started and fb is not None and len(attach) == len(launch) == 1 and "gui-wmd: up" in boot
           and fb.split()[3] == f"{launch[0][1]}x{launch[0][2]}"
-          and "X86 bootstrap berry-launcher gifts=5" in boot
+          and LAUNCHER_GIFTS in boot
           and boot.index("gui-wmd: up") < boot.index(attach[0])
-          < boot.index("X86 bootstrap berry-launcher gifts=5") < boot.index(launch[0][0]))
+          < boot.index(LAUNCHER_GIFTS) < boot.index(launch[0][0]))
     windows = [line for line in boot if re.fullmatch(
         r"gui-wmd: win \+ id=[1-9]\d* layer=[01] [1-9]\d*x[1-9]\d*\+\d+\+\d+", line)]
     subscribed = "launcher: table subscribed" in boot
     panel = "PANEL ok hz=60 ns=16666667" in boot
-    negotiation = (wm and tier and [int(g) for _, g in gifts] == [2, 8, 6, 8, 5]
+    negotiation = (wm and tier and [int(g) for _, g in gifts] == LAUNCHER_GIFT_COUNTS
                    and len(windows) == 3 and len({w.split()[3] for w in windows}) == 3
                    and subscribed and panel and boot.index(launch[0][0]) < boot.index(windows[0])
                    and boot.index(windows[-1]) < boot.index("launcher: table subscribed")
@@ -205,7 +218,14 @@ def _marker_state(serial: str) -> dict[str, object]:
     if negotiation and VMO_FAILURE in boot and boot.index(VMO_FAILURE) > boot.index("PANEL ok hz=60 ns=16666667"):
         size = int(launch[0][1]) * int(launch[0][2]) * 4
         frame_gap = dict(diagnostic=VMO_FAILURE, required_bytes=(size + 4095) & ~4095,
-                         launcher_frame_vmar=False)
+                         launcher_frame_vmar=False, lease_regressed=True)
+    # 12.9f: the two ServiceFb leases are a kernel-recorded spawn grant (the
+    # bootstrap stays gifts=5); the raw VMO path must stay silent after PANEL ok.
+    frame_lease = bool(negotiation) and VMO_FAILURE not in boot
+    # 12.9f: guifbd's verbose frame trace for the launcher's system face with
+    # blitted pixels, echoed before the launcher's first FRAME_CALLBACK.
+    faces = [i for i, line in enumerate(boot) if re.match(r"guifbd: F sid=ffff .* px=([1-9]\d*)", line)]
+    client_frame = "LAUNCH ok" in boot and bool(faces) and faces[0] < boot.index("LAUNCH ok")
     return {
         **_boot_face(boot, fb),
         "frame_source": fb is not None, "gop_vmo": fb,
@@ -215,7 +235,7 @@ def _marker_state(serial: str) -> dict[str, object]:
         "wm_shell_attach": attach, "wm_client_accepted": wm,
         "wm_getinfo": launch[0][0] if len(launch) == 1 else None, "windows": windows,
         "table_subscribed": subscribed, "panel_60": panel, "negotiation": negotiation,
-        "frame_vmo_gap": frame_gap,
+        "frame_vmo_gap": frame_gap, "frame_lease": frame_lease, "client_frame": client_frame,
         "launcher_start": "LAUNCH ok" in boot,
         "semtree": _semtree(boot),
         "gui_children": children, "four_bootstraps": started,
@@ -307,6 +327,10 @@ def _self_test() -> int:
     negotiated += "launcher: table subscribed\nPANEL ok hz=60 ns=16666667\n" + VMO_FAILURE + "\n"
     state = _marker_state(negotiated)
     assert state["negotiation"] and state["frame_vmo_gap"]["required_bytes"] == 4096000
+    assert not state["frame_lease"], "the raw VMO path after PANEL ok is a lease regression"
+    leased = _marker_state(negotiated.replace(VMO_FAILURE + "\n", ""))
+    assert leased["negotiation"] and leased["frame_lease"] and leased["frame_vmo_gap"] is None
+    assert not _marker_state(negotiated.replace(LAUNCHER_GIFTS, LAUNCHER_GIFTS.replace("5", "4")))["negotiation"]
     assert not any(state[k] for k in ("ps2_input_poll", "boot_present", "frame_vmar", "launcher_start", "semtree"))
     face = ("X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000\n"
             "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000\n"
@@ -316,6 +340,20 @@ def _self_test() -> int:
             "svcmgr: boot frame presented seq=2 ns=200\n"
             f"{AWAIT_INPUT}\nsvcmgr: INPUT_POLL DEV_KEYBOARD enter ns=300\n")
     assert _marker_state(negotiated + face)["ps2_input_poll"]
+    assert _marker_state(negotiated + face)["expected_rgb"] == "22222222"  # fallback face
+    splash = negotiated + face.replace(f"{AWAIT_INPUT}\n", "")
+    assert _marker_state(splash)["expected_rgb"] == "11111111"  # live launcher: splash capture
+    # 12.9f live launcher: one splash flip only, guifbd's client-frame trace then LAUNCH ok.
+    live = negotiated.replace(VMO_FAILURE + "\n", "") + "\n".join(face.splitlines()[:4]) + "\n" + (
+        "guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0\n"
+        "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1\nLAUNCH ok\n")
+    live_state = _marker_state(live)
+    assert live_state["boot_present"] and live_state["boot_flips"] == ["guifbd: GOP flip seq=1 slot=0 rgb=11111111"]
+    assert live_state["expected_rgb"] == "11111111" and not live_state["ps2_input_poll"]
+    assert live_state["frame_lease"] and live_state["launcher_start"] and live_state["client_frame"]
+    assert not _marker_state(live.replace("px=1024000", "px=0"))["client_frame"], "zero pixels is not a frame"
+    assert not _marker_state(live.replace("LAUNCH ok\n", ""))["client_frame"], "no callback, no client frame"
+    assert not _marker_state(live.replace("guifbd: F sid=ffff", "guifbd: F sid=1"))["client_frame"], "other surface"
     for missing in face.splitlines():
         assert not _marker_state(negotiated + face.replace(missing, ""))["ps2_input_poll"]
     for old, new in (("71800000", "71400000"), ("4096000", "4096"), ("rw-nx", "rwx"),
@@ -363,42 +401,69 @@ def _receipt(out: Path, artifact: dict) -> dict:
     state["boot_sha256"] = hashlib.sha256(_read(face)).hexdigest() if face.is_file() else None
     state["boot_rgb"] = _boot_rgb(face, state["gop_vmo"])
     state["boot_pixels"] = state["boot_present"] and state["boot_rgb"] == state["expected_rgb"]
+    # 12.9f: one QMP screendump right after the serial "LAUNCH ok" (first client
+    # FRAME_CALLBACK) — the launcher is the only writer at that point.
+    launch = out / "launch.ppm"
+    state["launch_sha256"] = hashlib.sha256(_read(launch)).hexdigest() if launch.is_file() else None
+    state["launch_nonblank"] = _frame_nonblank(launch)
     state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", text))
     state.update(artifact)
     # A nonblank post-rollback console is not a launcher frame. The supervisor
-    # leg independently proves the bounded failure path, not a working desktop.
+    # leg independently proves the bounded failure path whenever the launcher
+    # really dies (12.9e: vmo create; 12.9f: any exit), not a working desktop.
     diag = state["ready_diag"]
     gap = state["frame_vmo_gap"]
     failed_preload = (state["negotiation"] and state["closed_one"] and state["rollback"] and state["wm_detached"]
                       and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
-                      and state["input_source"] and gap and not state["launcher_start"]
+                      and state["input_source"] and not state["launcher_start"]
                       and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                       and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
                       and diag.get("policy") == "required" and diag.get("form") == "desktop")
-    proven = (state["negotiation"] and state["launcher_start"] and state["semtree"] and not gap
+    proven = (state["negotiation"] and state["frame_lease"] and state["launcher_start"] and state["semtree"]
+              and state["launch_nonblank"] and not gap
               and state["frame_source"] and state["input_service"] and state["frame_nonblank"]
               and not state["rollback"] and not state["shell_restored"])
     state["launcher_frame"] = bool(proven)
+    # 12.9f: with the lease the launcher lives through the bounded boot probe,
+    # which still tears the cohort down in reverse order (closed=0, every child
+    # reaped -9). That is the probe's design, not a failure path nor steady state.
+    teardown_live = (state["negotiation"] and state["launcher_start"] and state["rollback"] and state["wm_detached"]
+                     and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
+                     and state["input_source"] and not state["closed_one"]
+                     and all(c["reap_code"] == -9 for c in state["gui_children"].values())
+                     and diag.get("state") == "UNREADY" and diag.get("target") == "vblk")
+    state["bounded_teardown"] = bool(teardown_live)
+    state["client_present"] = bool(state["negotiation"] and state["frame_lease"] and state["client_frame"]
+                                   and state["launcher_start"] and state["launch_nonblank"])
     reasons = []
     if not state["ps2_input_poll"]:
         reasons.append("No PS/2 DEV_KEYBOARD response to init INPUT_POLL")
     if not state["boot_pixels"]:
         reasons.append("No matched pre-rollback GOP boot frame")
     if gap:
-        reasons.append(f"{VMO_FAILURE}: only guifbd owns the writable pair; no launcher frame VMAR, "
-                       "client FRAME_CALLBACK or LAUNCH ok")
+        reasons.append(f"{VMO_FAILURE}: the launcher fell back to the raw VMO path (lease not granted), "
+                       "no client FRAME_CALLBACK or LAUNCH ok")
+    if not state["frame_lease"]:
+        reasons.append(f"Launcher did not bootstrap with the two-frame lease ({LAUNCHER_GIFTS})")
+    if not state["client_present"]:
+        reasons.append("No guifbd-presented launcher frame before LAUNCH ok, or blank launch screendump")
     if not state["semtree"]:
         reasons.append("No presented SEMTREE sample; the production disk has no GUI8 test sentinel")
     if state["shell_restored"]:
         reasons.append("Post-rollback QMP frame belongs to bsh, not launcher")
+    if state["bounded_teardown"]:
+        reasons.append("Bounded boot probe tore down the live cohort; steady state is not proven on this port")
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
                 input_bridge="PASS" if state["ps2_input_poll"] and state["input_source"] else "NOT_PROVEN",
-                supervisor_rollback="PASS" if failed_preload else "NOT_PROVEN", evidence=state,
+                supervisor_rollback="PASS" if failed_preload else "NOT_PROVEN",
+                bounded_teardown="PASS" if teardown_live else "NOT_PROVEN",
+                client_frame="PASS" if state["client_present"] else "NOT_PROVEN", evidence=state,
                 not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
                                             "frame_vmar", "boot_present", "boot_pixels", "ps2_input_poll",
-                                            "negotiation", "input_service", "launcher_start",
+                                            "negotiation", "input_service", "frame_lease", "client_frame",
+                                            "launcher_start", "bounded_teardown", "client_present",
                                             "semtree", "frame_nonblank", "launcher_frame") if not state[key]])
 
 
@@ -407,7 +472,8 @@ def _verify(out: Path, image: Path) -> int:
     if data != _receipt(out, _artifact(image)):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
     print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']} "
-          f"frame_present={data['frame_present']} input_bridge={data['input_bridge']}")
+          f"frame_present={data['frame_present']} input_bridge={data['input_bridge']} "
+          f"client_frame={data['client_frame']} bounded_teardown={data['bounded_teardown']}")
     return 0
 
 
@@ -427,8 +493,9 @@ def _run(args: argparse.Namespace) -> int:
     serial_path = out / "serial.log"
     frame_path = out / "frame.ppm"
     boot_path = out / "boot.ppm"
+    launch_path = out / "launch.ppm"
     qmp_path = out / "qmp.sock"
-    for path in (serial_path, frame_path, boot_path, out / "receipt.json"):
+    for path in (serial_path, frame_path, boot_path, launch_path, out / "receipt.json"):
         path.unlink(missing_ok=True)
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
     if shutil.which(qemu) is None:
@@ -442,15 +509,25 @@ def _run(args: argparse.Namespace) -> int:
            "-qmp", f"unix:{qmp_path},server=on,wait=off"]
     started = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    await_captured = False
     try:
         deadline = started + args.timeout
         while time.monotonic() < deadline:
             serial = serial_path.read_bytes() if serial_path.is_file() else b""
-            if (AWAIT_INPUT.encode() in serial and not boot_path.exists()
+            if (AWAIT_INPUT.encode() in serial and not await_captured
                     and b"svcmgr: reap " not in serial and b"X86 bsh pages ready" not in serial):
+                await_captured = True  # the fallback face supersedes the splash capture
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
                 if not args.no_enter and b"svcmgr: reap " not in serial_path.read_bytes():
                     GOP["send_keyboard"](qmp_path, b"")  # one real Return, no sentinel
+            # 12.9f: first client FRAME_CALLBACK reached the launcher — capture
+            # the frame while it is the only writer (no sentinel involved).
+            # The splash reply is echoed before the launcher spawn; capture the
+            # boot face then so frame_present is observable with a live launcher.
+            if b"svcmgr: boot frame presented seq=1" in serial and not boot_path.exists():
+                GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
+            if b"LAUNCH ok" in serial and not launch_path.exists():
+                GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(launch_path)}))
             if b"bsh> " in serial:
                 challenge = secrets.token_hex(6).encode()
                 GOP["send_keyboard"](qmp_path, b"echo " + challenge)
@@ -479,7 +556,8 @@ def _run(args: argparse.Namespace) -> int:
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
           f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "
-          f"input_bridge={receipt['input_bridge']} ({out})")
+          f"input_bridge={receipt['input_bridge']} client_frame={receipt['client_frame']} "
+          f"bounded_teardown={receipt['bounded_teardown']} ({out})")
     return 0
 
 

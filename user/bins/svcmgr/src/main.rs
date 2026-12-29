@@ -4785,12 +4785,10 @@ fn desktop_steady_arm(console: Handle) {
     if online_fixture {
         DESKTOP_ONLINE_MODE.store(1, Ordering::Relaxed);
     }
-    // 切片 4.3：一次性故障选择器 `etc/desktop-fault`——只在本门内
-    // （非生产 steady 专用端点）读入；正文须恰为 after-inputd 或
-    // before-launcher，否则 loud 拒装（不让拼错的哨兵把故障落到别段）。
+    // 非生产 steady 专用端点：精确匹配，缓冲覆盖最长的耗尽选择器。
     // 无此条目 = 普通稳态靴，零动作。
     if let Some((off, len)) = cpio_find(H_ROOTFS, b"etc/desktop-fault") {
-        let mut body = [0u8; 16];
+        let mut body = [0u8; FaultPoint::KILL_GUIFBD_EXHAUST.len()];
         let fault = if len as usize <= body.len()
             && berry_vmo_read(H_ROOTFS, body.as_mut_ptr(), off, len as usize) == 0
         {
@@ -5615,38 +5613,17 @@ fn desktop_fault_take(stage: Child) -> bool {
 /// selector.  The selector is only effective behind the existing steady,
 /// non-production sentinel gate; production never reaches this helper.
 fn desktop_runtime_fault_take(stage: Child) -> bool {
-    if !desktop_fault_diag() {
+    let raw = DESKTOP_FAULT.load(Ordering::Relaxed);
+    if raw == 0 || !desktop_fault_diag() {
         return false;
+    }
+    if raw == FaultPoint::KillGuifbdExhaust as u32 + 1 {
+        return stage == FaultPoint::KillGuifbdExhaust.stage();
     }
     let Some(want) = desktop_tx::runtime_fault_point_of(stage) else { return false };
-    let raw = DESKTOP_FAULT.load(Ordering::Relaxed);
-    if raw != want as u32 + 1 {
-        return false;
-    }
-    if want.is_exhaustion() {
-        return true;
-    }
     DESKTOP_FAULT
-        .compare_exchange(raw, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .compare_exchange(want as u32 + 1, 0, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
-}
-
-/// Inject one real child termination into the already armed non-production
-/// fixture.  The complete-set supervisor observes SIGNAL_TERMINATED on the
-/// following poll and performs the actual reap/undo/restart transaction.
-fn desktop_runtime_fault_inject() {
-    for child in desktop_tx::START_ORDER {
-        if !desktop_runtime_fault_take(child) {
-            continue;
-        }
-        let slot = desktop_rt_children()[child.idx()];
-        let Some(ch) = (unsafe { (&*slot).as_ref() }) else { return };
-        let rc = berry_process_terminate(ch.hp, 9);
-        if rc != 0 && rc != BERRY_ERR_BAD_STATE {
-            trap();
-        }
-        return;
-    }
 }
 
 /// 诊断行开关：仅带故障选择器的诊断靴置 1（steady arm 内）。普通稳态靴与
@@ -12340,19 +12317,21 @@ fn desktop_selfheal_degraded(console: Handle) {
 
 /// Direction 4.7 supervisor.  A complete four-child set is treated as one
 /// transaction: detect one death, reuse the 4.3 stop/undo transaction, then
-/// retry the complete START_ORDER with exponential
-/// backoff.  Returning `true` tells the caller not to run the old independent
+/// retry the complete START_ORDER up to three times per boot.
+/// Returning `true` tells the caller not to run the old independent
 /// supervisors in the same loop iteration.
 #[inline(never)]
 fn desktop_selfheal_supervise(console: Handle) -> bool {
-    // The selector is a non-production fixture only.  Real unexpected deaths
-    // still enter the same poll below; no selector is consulted on production
-    // boots.
-    desktop_runtime_fault_inject();
     let mut crashed = None;
     for child in desktop_tx::START_ORDER {
         let slot = desktop_rt_children()[child.idx()];
         let Some(c) = (unsafe { (&*slot).as_ref() }) else { return false };
+        // Use this generation's live handle, never one cached across a stop.
+        // The injection itself isn't evidence; only the poll below is.
+        if desktop_runtime_fault_take(child) {
+            let rc = berry_process_terminate(c.hp, 9);
+            if rc != 0 && rc != BERRY_ERR_BAD_STATE { trap(); }
+        }
         let mut obs = 0u64;
         let status = berry_object_wait_one(c.hp, SIGNAL_TERMINATED, 0, &mut obs);
         if status == BERRY_ERR_AGAIN {

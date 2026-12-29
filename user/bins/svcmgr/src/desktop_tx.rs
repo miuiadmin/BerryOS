@@ -115,7 +115,7 @@ pub enum Borrowed {
     WmdService,
 }
 
-/// 一次性故障点（`etc/desktop-steady-fault` 哨兵正文，精确字节匹配）。
+/// 故障点（`etc/desktop-fault` 哨兵正文，精确字节匹配）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPoint {
     /// inputd 启动之后、wmd 之前：wmd 段真实 spawn 失败。
@@ -145,16 +145,17 @@ impl FaultPoint {
 
     /// 哨兵正文解析：恰等（不剥空白、不认大小写变体）。
     pub fn parse(body: &[u8]) -> Option<Self> {
-        match body {
-            Self::AFTER_INPUTD => Some(Self::AfterInputd),
-            Self::BEFORE_LAUNCHER => Some(Self::BeforeLauncher),
-            Self::KILL_GUIFBD => Some(Self::KillGuifbd),
-            Self::KILL_INPUTD => Some(Self::KillInputd),
-            Self::KILL_WMD => Some(Self::KillWmd),
-            Self::KILL_LAUNCHER => Some(Self::KillLauncher),
-            Self::KILL_GUIFBD_EXHAUST => Some(Self::KillGuifbdExhaust),
-            _ => None,
-        }
+        // Share one exact byte comparison across all lengths (pager budget).
+        const POINTS: &[(&[u8], FaultPoint)] = &[
+            (FaultPoint::AFTER_INPUTD, FaultPoint::AfterInputd),
+            (FaultPoint::BEFORE_LAUNCHER, FaultPoint::BeforeLauncher),
+            (FaultPoint::KILL_GUIFBD, FaultPoint::KillGuifbd),
+            (FaultPoint::KILL_INPUTD, FaultPoint::KillInputd),
+            (FaultPoint::KILL_WMD, FaultPoint::KillWmd),
+            (FaultPoint::KILL_LAUNCHER, FaultPoint::KillLauncher),
+            (FaultPoint::KILL_GUIFBD_EXHAUST, FaultPoint::KillGuifbdExhaust),
+        ];
+        POINTS.iter().find_map(|&(name, point)| (body == name).then_some(point))
     }
 
     /// 该故障点落在哪一段（= 真实 spawn 失败的子进程）。

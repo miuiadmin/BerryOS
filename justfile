@@ -2139,6 +2139,10 @@ test-host: check-contributor-links
     target-cargo/efi_gop_test
     rustc --edition 2021 --test arch/x86_64/src/bsh_links.rs -o target-cargo/bsh_links_test
     target-cargo/bsh_links_test
+    # 12.9f：launcher 帧租约名的撤销律（退出整对 + HANDLE_CLOSE 单槽，邻居不动）——
+    # bsh_links 同形独立 host 件（supervisor 依赖 crate 根，不可单文件 cargo test）。
+    rustc --edition 2021 --test arch/x86_64/src/bsh_lease.rs -o target-cargo/bsh_lease_test
+    target-cargo/bsh_lease_test
     python3 -B tools/smoke-x86-fb.py --self-test
     # 切片 4.2：x86 bsh 视图统一冒烟（cwd/归档回读/空目录/Tab 同一张目录视图 + 键长边界）
     # 的宿主自检（期望对话钉点、轨迹判据正负例、离线复核拒面）；真盘腿见
