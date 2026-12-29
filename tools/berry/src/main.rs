@@ -90,6 +90,22 @@ enum Cmd {
         #[arg(long)]
         frame: PathBuf,
     },
+    /// Consume one semantic action in a deterministic host BerryUI fixture.
+    /// This never contacts a guest and reports guest dispatch as NOT_RUN.
+    SemanticActionConsume {
+        /// Host fixture kind: input or swipe.
+        #[arg(long, value_parser = ["input", "swipe"])]
+        fixture: String,
+        /// One strict berry.semantic-action.v1 JSON request.
+        #[arg(long)]
+        request: PathBuf,
+        /// Independent host fixture for the form, screen and node-scoped capability.
+        #[arg(long)]
+        context: PathBuf,
+        /// LE u64 presentation number followed by the complete P0 frame.
+        #[arg(long)]
+        frame: PathBuf,
+    },
     /// Read an offline P0 semantic snapshot file, without contacting a device.
     SemanticSnapshot {
         /// File containing consecutive 52-byte P0 region records.
@@ -1084,6 +1100,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Cmd::SemanticAction { request, context, frame }) => {
             berry::semantic_action::run(&request, &context, &frame, cli.json)
         }
+        Some(Cmd::SemanticActionConsume {
+            fixture,
+            request,
+            context,
+            frame,
+        }) => berry::semantic_action::consume_fixture_paths(
+            &fixture,
+            &request,
+            &context,
+            &frame,
+            cli.json,
+        ),
         Some(Cmd::SemanticStable {
             frame,
             expect,
