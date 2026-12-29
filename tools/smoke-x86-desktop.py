@@ -43,13 +43,29 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v5"
+SCHEMA = "berry.x86-desktop.v6"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
 LAUNCHER_GIFTS = "X86 bootstrap berry-launcher gifts=5"
 LAUNCHER_GIFT_COUNTS = [2, 8, 6, 8, 5]
+CRASH_MARKER = "etc/x86-crash-rollback-debug"
+CRASH_MARKER_BYTES = b"BerryOS x86 crash rollback debug v1\n"
+NEGATIVE_ROLLBACK = "NOT_RUN(reason=production-form negative: trigger inert by design)"
+
+
+def _debug_baseline(lines: list[str]) -> bool:
+    """Allow exactly the four pre-existing 6.8 UserDebug selector lines."""
+    if len(lines) != 4:
+        return False
+    patterns = (
+        r"DEBUG gate on build=(?:eng|userdebug)",
+        r"DEBUG target entry=0x[0-9a-f]+ addr=0x[0-9a-f]+ cr3=0x[0-9a-f]+ tid=0x[0-9a-f]+",
+        r"DEBUG stop kind=swbreak vec=3(?: [a-z0-9]+=(?:0x[0-9a-f]+|[0-9]+))+",
+        r"DEBUG target exited",
+    )
+    return all(re.fullmatch(pattern, line) for pattern, line in zip(patterns, lines))
 FIRMWARE_CODE_NAMES = ("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd")
 FIRMWARE_VARS_NAMES = ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd")
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
@@ -83,7 +99,7 @@ def _manifest_names(text: str) -> list[str]:
     return rows
 
 
-def _artifact(image: Path) -> dict:
+def _artifact(image: Path, allow_crash_debug: bool = False) -> dict:
     """Bind the receipt to the actual boot disk, including --image overrides."""
     rootfs = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
     entries = parse_entries_typed(rootfs)
@@ -92,6 +108,12 @@ def _artifact(image: Path) -> dict:
         raise SmokeError("duplicate rootfs entry")
     if files.keys() & {"etc/dev-loop-debug", "etc/desktop-steady", "etc/desktop-fault", "GUI8.SMK"}:
         raise SmokeError("unexpected test sentinel on desktop disk")
+    crash_debug = CRASH_MARKER in files
+    if crash_debug:
+        if files[CRASH_MARKER] != CRASH_MARKER_BYTES:
+            raise SmokeError("malformed x86 crash debug marker")
+        if not allow_crash_debug:
+            raise SmokeError("x86 crash debug marker requires --crash-debug")
     text = files.get("etc/x86-exec.manifest", b"").decode("ascii")
     names = _manifest_names(text)
     if names != [*GUI_CHILDREN, "svcmgr"]:
@@ -106,7 +128,8 @@ def _artifact(image: Path) -> dict:
     if any(files.get(name) != data for name, data in expected.items()):
         raise SmokeError("boot disk P1 / product mismatch")
     return dict(image_sha256=hashlib.sha256(_read(image)).hexdigest(),
-                rootfs_sha256=hashlib.sha256(rootfs).hexdigest(), manifest_names=names)
+                rootfs_sha256=hashlib.sha256(rootfs).hexdigest(), manifest_names=names,
+                crash_debug=crash_debug)
 
 
 def _semtree(lines: list[str]) -> bool:
@@ -226,6 +249,9 @@ def _marker_state(serial: str) -> dict[str, object]:
     # blitted pixels, echoed before the launcher's first FRAME_CALLBACK.
     faces = [i for i, line in enumerate(boot) if re.match(r"guifbd: F sid=ffff .* px=([1-9]\d*)", line)]
     client_frame = "LAUNCH ok" in boot and bool(faces) and faces[0] < boot.index("LAUNCH ok")
+    lease_line = next((line for line in boot if line.startswith("X86 launcher leases revoked ")), None)
+    lease_revoked = lease_line == "X86 launcher leases revoked gifts[5]=0 gifts[6]=0 backing=retained"
+    debug_lines = [line for line in boot if line.startswith("DEBUG ")]
     return {
         **_boot_face(boot, fb),
         "frame_source": fb is not None, "gop_vmo": fb,
@@ -237,6 +263,12 @@ def _marker_state(serial: str) -> dict[str, object]:
         "table_subscribed": subscribed, "panel_60": panel, "negotiation": negotiation,
         "frame_vmo_gap": frame_gap, "frame_lease": frame_lease, "client_frame": client_frame,
         "launcher_start": "LAUNCH ok" in boot,
+        "crash_trigger": "svcmgr: crash trigger armed child=berry-launcher" in boot,
+        "terminated": "svcmgr: TERMINATED berry-launcher" in boot,
+        "lease_revoked": lease_revoked,
+        "lease_backing_retained": lease_line is not None and lease_line.endswith("backing=retained"),
+        "debug_lines": debug_lines,
+        "debug_baseline": _debug_baseline(debug_lines),
         "semtree": _semtree(boot),
         "gui_children": children, "four_bootstraps": started,
         "closed_one": "svcmgr: preload unready closed=1" in boot,
@@ -354,6 +386,19 @@ def _self_test() -> int:
     assert not _marker_state(live.replace("px=1024000", "px=0"))["client_frame"], "zero pixels is not a frame"
     assert not _marker_state(live.replace("LAUNCH ok\n", ""))["client_frame"], "no callback, no client frame"
     assert not _marker_state(live.replace("guifbd: F sid=ffff", "guifbd: F sid=1"))["client_frame"], "other surface"
+    crash_undo = ("svcmgr: crash trigger armed child=berry-launcher\n"
+                  "svcmgr: TERMINATED berry-launcher\n"
+                  "X86 launcher leases revoked gifts[5]=0 gifts[6]=0 backing=retained\n"
+                  "svcmgr: reap berry-launcher code=-9\n"
+                  "svcmgr: WM shell detached\n"
+                  "svcmgr: reap gui-wmd code=-9\n"
+                  "svcmgr: reap gui-inputd code=-9\n"
+                  "svcmgr: reap guifbd code=-9\n"
+                  "svcmgr: preload rolled back\nX86 init grants revoked\n")
+    crash_state = _marker_state(live + crash_undo)
+    assert crash_state["crash_trigger"] and crash_state["terminated"]
+    assert crash_state["lease_revoked"] and crash_state["lease_backing_retained"]
+    assert crash_state["wm_detached"] and crash_state["rollback"]
     for missing in face.splitlines():
         assert not _marker_state(negotiated + face.replace(missing, ""))["ps2_input_poll"]
     for old, new in (("71800000", "71400000"), ("4096000", "4096"), ("rw-nx", "rwx"),
@@ -408,6 +453,12 @@ def _receipt(out: Path, artifact: dict) -> dict:
     state["launch_nonblank"] = _frame_nonblank(launch)
     state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", text))
     state.update(artifact)
+    crash_markers = (state["crash_trigger"] or state["terminated"] or state["lease_revoked"])
+    state["debug_gate_negative"] = (
+        "PASS" if state["debug_selector"] and not state["crash_debug"] and not crash_markers
+        and state["debug_baseline"]
+        else "NOT_RUN" if not state["debug_selector"] or state["crash_debug"] else "FAIL"
+    )
     # A nonblank post-rollback console is not a launcher frame. The supervisor
     # leg independently proves the bounded failure path whenever the launcher
     # really dies (12.9e: vmo create; 12.9f: any exit), not a working desktop.
@@ -416,6 +467,15 @@ def _receipt(out: Path, artifact: dict) -> dict:
     failed_preload = (state["negotiation"] and state["closed_one"] and state["rollback"] and state["wm_detached"]
                       and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
                       and state["input_source"] and not state["launcher_start"]
+                      and all(c["reap_code"] == -9 for c in state["gui_children"].values())
+                      and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
+                      and diag.get("policy") == "required" and diag.get("form") == "desktop")
+    crash_recovery = (state["negotiation"] and state["frame_lease"] and state["launcher_start"]
+                      and state["crash_debug"] and state["crash_trigger"] and state["terminated"]
+                      and state["closed_one"] and state["rollback"] and state["wm_detached"]
+                      and state["lease_revoked"] and state["lease_backing_retained"]
+                      and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
+                      and state["input_source"]
                       and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                       and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
                       and diag.get("policy") == "required" and diag.get("form") == "desktop")
@@ -454,22 +514,29 @@ def _receipt(out: Path, artifact: dict) -> dict:
     if state["bounded_teardown"]:
         reasons.append("Bounded boot probe tore down the live cohort; steady state is not proven on this port")
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
+                crash_debug=bool(state["crash_debug"]), debug_selector=bool(state["debug_selector"]),
+                debug_gate_negative=state["debug_gate_negative"],
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
                 input_bridge="PASS" if state["ps2_input_poll"] and state["input_source"] else "NOT_PROVEN",
-                supervisor_rollback="PASS" if failed_preload else "NOT_PROVEN",
+                supervisor_rollback=(NEGATIVE_ROLLBACK if state["debug_gate_negative"] == "PASS"
+                                     else "PASS" if failed_preload or crash_recovery else "NOT_PROVEN"),
                 bounded_teardown="PASS" if teardown_live else "NOT_PROVEN",
                 client_frame="PASS" if state["client_present"] else "NOT_PROVEN", evidence=state,
                 not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
                                             "frame_vmar", "boot_present", "boot_pixels", "ps2_input_poll",
                                             "negotiation", "input_service", "frame_lease", "client_frame",
                                             "launcher_start", "bounded_teardown", "client_present",
-                                            "semtree", "frame_nonblank", "launcher_frame") if not state[key]])
+                                             "semtree", "frame_nonblank", "launcher_frame", "crash_trigger",
+                                             "terminated", "lease_revoked", "lease_backing_retained")
+                            if not state[key]])
 
 
 def _verify(out: Path, image: Path) -> int:
     data = json.loads(_read(out / "receipt.json"))
-    if data != _receipt(out, _artifact(image)):
+    artifact = _artifact(image, bool(data.get("crash_debug")))
+    artifact["debug_selector"] = bool(data.get("debug_selector"))
+    if data != _receipt(out, artifact):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
     print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']} "
           f"frame_present={data['frame_present']} input_bridge={data['input_bridge']} "
@@ -483,7 +550,8 @@ def _run(args: argparse.Namespace) -> int:
     image = args.image
     if not image.is_file():
         raise SmokeError(f"镜像不存在: {image}（先 just image-product x86-desktop）")
-    artifact = _artifact(image)
+    artifact = _artifact(image, args.crash_debug)
+    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug)
     code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), FIRMWARE_CODE_NAMES)
     vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), FIRMWARE_VARS_NAMES)
     if code is None or vars_src is None:
@@ -507,6 +575,9 @@ def _run(args: argparse.Namespace) -> int:
            "-display", "none", "-device", "VGA,vgamem_mb=16",
            "-serial", f"file:{serial_path}",
            "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+    if args.crash_debug or args.negative_debug:
+        cmd += ["-fw_cfg", "name=opt/berry/debug-gift,string=1",
+                "-fw_cfg", "name=opt/berry/build-type,string=userdebug"]
     started = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     await_captured = False
@@ -571,6 +642,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ovmf-vars")
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--no-enter", action="store_true", help="negative control: let the fallback time out")
+    parser.add_argument("--crash-debug", action="store_true",
+                        help="non-production fixture: trigger launcher termination after LAUNCH ok")
+    parser.add_argument("--negative-debug", action="store_true",
+                        help="negative control: pass UserDebug fw_cfg to a production image without marker")
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()

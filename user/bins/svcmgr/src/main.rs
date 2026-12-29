@@ -44,6 +44,15 @@ use berry_pkgtx::desktop::{
     DESKTOP_LAYER_PACKAGE_ID,
 };
 
+// Product-image guard: this marker is retained only by the Watch feature flat
+// and lets verify-product-image prove that the exact Watch svcmgr bytes were
+// embedded in KERNEL.ELF, rather than merely seeing a Watch rootfs beside a
+// desktop svcmgr kernel.
+#[cfg(feature = "watch-semantic-consumer")]
+#[used]
+#[link_section = ".rodata.watch_semantic_consumer"]
+static WATCH_SEMANTIC_CONSUMER_MARKER: [u8; 24] = *b"watch-semantic-consumer\0";
+
 use berry_sys::{
     BERRY_ERR_ACCESS_DENIED,
     BERRY_ERR_AGAIN,
@@ -1707,6 +1716,20 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     let mut bsh_geom: Option<(u64, u64)> = None;
     let configured = prod_form() && cpio_find(H_ROOTFS, b"etc/product-contract").is_some();
     let light_shell = configured.then(|| cpio_find(H_ROOTFS, b"bin/berry-watch-shell")).flatten();
+    // 2.10: reuse the existing TREE_QUERY v1 channel framing on the idle
+    // extras[2] slot.  The watch shell receives one endpoint; bsh receives a
+    // duplicate of the peer and only forwards it to berryctl.  No new syscall
+    // ABI or processargs slot is introduced.  This block is compiled only in
+    // the Watch product feature build; other product binaries retain the
+    // previous svcmgr image.
+    #[cfg(feature = "watch-semantic-consumer")]
+    let (mut watch_query_host, mut watch_query_child) = if light_shell.is_some() {
+        channel_pair_try().unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    let (_watch_query_host, _watch_query_child): (Handle, Handle) = (0, 0);
     let mut power = BootAck::default();
     let mut thermal = BootAck::default();
     let mut touch = BootAck::default();
@@ -2408,17 +2431,55 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             // app-control gift. The original input endpoint stays supervised.
             let mut input = 0;
             let src = INPUT_A.load(Ordering::Relaxed);
-            if src == 0 || berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut input) != 0
-                || spawn_probed(true, &mut face, SpawnSpec {
+            #[cfg(feature = "watch-semantic-consumer")]
+            let mut shell_gifts = [wm_cli, 0, watch_query_child, 0];
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            let mut shell_gifts = [wm_cli, 0, 0, 0];
+            #[cfg(feature = "watch-semantic-consumer")]
+            let shell_gift_count = if watch_query_child != 0 { 3 } else { 2 };
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            let shell_gift_count = 2;
+            #[cfg(feature = "watch-semantic-consumer")]
+            let shell_args: &[&[u8]] = if cpio_find(H_ROOTFS, b"etc/watch-screen-off").is_some() {
+                &[b"--boot-ack", b"--screen-off"]
+            } else {
+                &[b"--boot-ack"]
+            };
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            let shell_args: &[&[u8]] = &[];
+            let shell_spawn = if src == 0 || berry_handle_duplicate(src, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut input) != 0 {
+                Err(())
+            } else {
+                shell_gifts[1] = input;
+                #[cfg(feature = "watch-semantic-consumer")]
+                let shell_result = spawn_watch_probed(SpawnSpec {
                     name: b"bin/berry-watch-shell", data_off, data_len, stdout: console,
-                    stack_pages: 8, stdin_feed: None, stdin_handle: None, args: &[],
-                    extra_gifts: &[wm_cli, input], mmio_vmo: None, mmio_va: 0,
+                    // The retained Ui<5> semantic face is stack-only; keep it
+                    // inside a bounded 16-page guest stack without touching
+                    // the watch heap/dynamic allocation contract.
+                    stack_pages: 16, stdin_feed: None, stdin_handle: None, args: shell_args,
+                    extra_gifts: &shell_gifts[..shell_gift_count], mmio_vmo: None, mmio_va: 0,
                     intent: 0, force_eager: true, env: &[], boot_role: false,
-                }).is_err()
-            {
+                }, &mut face);
+                #[cfg(not(feature = "watch-semantic-consumer"))]
+                let shell_result = spawn_probed(true, &mut face, SpawnSpec {
+                    name: b"bin/berry-watch-shell", data_off, data_len, stdout: console,
+                    stack_pages: 16, stdin_feed: None, stdin_handle: None, args: &[],
+                    extra_gifts: &shell_gifts[..shell_gift_count], mmio_vmo: None, mmio_va: 0,
+                    intent: 0, force_eager: true, env: &[], boot_role: false,
+                });
+                shell_result
+            };
+            if shell_spawn.is_err() {
                 close_frame(input);
                 close_frame(wm_cli);
+                #[cfg(feature = "watch-semantic-consumer")]
+                { close_frame(watch_query_child); watch_query_child = 0; }
                 eco_skip(b"watch-shell spawn");
+            } else {
+                // The successful env send transferred this endpoint.
+                #[cfg(feature = "watch-semantic-consumer")]
+                { watch_query_child = 0; }
             }
         } else if let Some((data_off, data_len)) = gfxdemo {
             match spawn_rootfs_elf(
@@ -3474,6 +3535,23 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 trap();
             }
         }
+        // Watch query endpoint is after fs and occupies the existing extras[2]
+        // slot (the watch product has no netd endpoint). Keep DUPLICATE so bsh
+        // can hand a per-command copy to berryctl.
+        #[cfg(feature = "watch-semantic-consumer")]
+        let mut watch_query_dup = 0;
+        #[cfg(not(feature = "watch-semantic-consumer"))]
+        let watch_query_dup: Handle = 0;
+        #[cfg(feature = "watch-semantic-consumer")]
+        if watch_query_host != 0 && fs_client != 0
+            && berry_handle_duplicate(
+                watch_query_host,
+                RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
+                &mut watch_query_dup,
+            ) != 0
+        {
+            trap();
+        }
         let mut gifts = [rootfs_dup, 0 as Handle, 0 as Handle, 0 as Handle];
         // GUI-8 段② 让位路由（R1 判别器 v2——BLK_OK）：交互相（数据盘在
         // 位）fs_client 已随 launcher extras take 迁入（arm 归零），此门走
@@ -3490,6 +3568,12 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                     &gifts[..3]
                 }
             } else {
+                #[cfg(feature = "watch-semantic-consumer")]
+                if watch_query_dup != 0 {
+                    gifts[2] = watch_query_dup;
+                    &gifts[..3]
+                } else { &gifts[..2] }
+                #[cfg(not(feature = "watch-semantic-consumer"))]
                 &gifts[..2]
             }
         } else {
@@ -3551,10 +3635,14 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             if input_dup != 0 && berry_handle_close(input_dup) != 0 {
                 trap();
             }
+            #[cfg(feature = "watch-semantic-consumer")]
+            close_frame(watch_query_dup);
             ps_reg(b"bsh", psp::STATE_SPAWNFAIL, 0);
             eco_skip(b"elf bad");
         } else {
             ps_reg(b"bsh", psp::STATE_ALIVE, 0);
+            #[cfg(feature = "watch-semantic-consumer")]
+            { close_frame(watch_query_host); watch_query_host = 0; }
             // Ok：fs_client/netd_dup/input_dup 已被 take 迁移（旧值必 -EBADF，勿关）；
             // 本表 fs_a 用毕关——bsh 的 dup 与本表别名共享同一 ObjRef 队列，
             // 关别名只减引用（队列由 bsh 侧撑着；「bsh 自此是 fs_a 队列唯一
@@ -3576,6 +3664,8 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     if !prod_form() {
         x6_mark(console);
     }
+    #[cfg(feature = "watch-semantic-consumer")]
+    { close_frame(watch_query_host); close_frame(watch_query_child); }
 }
 
 /// At most one pass over the immutable, read-only boot packages. This is not
@@ -3673,15 +3763,13 @@ fn cpio_catalog_scan(
 
 /// 读同一页的 v1 前缀与完整版本扩展；静态窗不占单页栈。
 const VER_WIN_LEN: usize = svcmgr::version::VMO_READ_LEN;
-static mut VER_WIN: [u8; VER_WIN_LEN] = [0; VER_WIN_LEN];
 /// .berryver：63B ident + level 段 + 64B 版本，留出结尾余量。
 const VER_BVER_LEN: usize = 160;
-static mut VER_BVER_WIN: [u8; VER_BVER_LEN] = [0; VER_BVER_LEN];
 /// VER eco 行窗（mix 形最坏 = 双 ident + 双 lvl/semver 片段；256B 内现实
 /// ident（HEAD 固定前 12 位形 ~18B，历史 describe 形 ~25B）全宽容纳，
 /// 理论极长 ident 截断——宁截断不炸机，eco_note 同款）。
 const VER_LINE_LEN: usize = 256;
-static mut VER_LINE_WIN: [u8; VER_LINE_LEN] = [0; VER_LINE_LEN];
+const _: () = assert!(VER_WIN_LEN + VER_BVER_LEN + VER_LINE_LEN <= cbox::LEDGER_MAX);
 
 /// VMO 面 128B 解析——kernel/src/sysver.rs `parse` 同源口径逐字段镜像：
 /// magic u32@0 = 0x4256_4552 / hdr u16@4 = 1 / rsv@6 零 / level u32@8 /
@@ -3760,10 +3848,12 @@ fn ver_push_dec(line: &mut [u8], i: &mut usize, v: u32) {
 /// boot 插入原值恒持不关（H_FB 同款 v1 政策），错误清理 = 链断 trap
 /// 口径即全部。
 fn ver_check(console: Handle, h_ver: Handle) {
-    // SAFETY: boot 后本进程独占三窗；顺序读写，单线程（STEP_WIN 同口径）。
-    let vwin: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(VER_WIN) as *mut u8, VER_WIN_LEN)
-    };
+    // SAFETY: 单线程开机核对早于 stdout 自检与 cbox 排液；cpio_find 用独立
+    // STEP_WIN。三片互斥且原容量不变；返回后方可再借 CBOX_IN。
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CBOX_IN) };
+    let (vwin, rest) = scratch.split_at_mut(VER_WIN_LEN);
+    let (bwin, rest) = rest.split_at_mut(VER_BVER_LEN);
+    let line = &mut rest[..VER_LINE_LEN];
     if berry_vmo_read(h_ver, vwin.as_mut_ptr(), 0, VER_WIN_LEN) != 0 {
         trap();
     }
@@ -3773,24 +3863,12 @@ fn ver_check(console: Handle, h_ver: Handle) {
     let Some((off, len)) = cpio_find(H_ROOTFS, b".berryver") else {
         trap();
     };
-    let bwin: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(VER_BVER_WIN) as *mut u8,
-            VER_BVER_LEN,
-        )
-    };
     let want = len as usize;
     if want == 0 || want > VER_BVER_LEN || berry_vmo_read(H_ROOTFS, bwin.as_mut_ptr(), off, want) != 0 {
         trap();
     }
     let Some((bident, blevel, bsem, bversion)) = svcmgr::version::parse_berryver(&bwin[..want]) else {
         trap();
-    };
-    let line: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(VER_LINE_WIN) as *mut u8,
-            VER_LINE_LEN,
-        )
     };
     let mut i = 0usize;
     let full_match = svcmgr::version::full_version_matches(vwin, bversion);
@@ -5480,6 +5558,22 @@ fn spawn_probed(probe: bool, ack: &mut BootAck, mut spec: SpawnSpec<'_>) -> Resu
     spec.stdin_feed = None;
     spec.stdin_handle = Some(tx);
     spec.args = &[b"--boot-ack"];
+    let child = spawn_rootfs_elf(H_ROOTFS, &spec);
+    match &child {
+        Ok(ch) => *ack = BootAck { rx, hp: ch.hp },
+        Err(()) => { close_frame(rx); close_frame(tx); }
+    }
+    child
+}
+
+/// Watch-only variant: retain a fixture's bounded argument list while sharing
+/// the same one-shot ACK channel and child supervision contract.
+#[cfg(feature = "watch-semantic-consumer")]
+#[inline(never)]
+fn spawn_watch_probed(mut spec: SpawnSpec<'_>, ack: &mut BootAck) -> Result<ChildHandles, ()> {
+    let (rx, tx) = channel_pair_try().ok_or(())?;
+    spec.stdin_feed = None;
+    spec.stdin_handle = Some(tx);
     let child = spawn_rootfs_elf(H_ROOTFS, &spec);
     match &child {
         Ok(ch) => *ack = BootAck { rx, hp: ch.hp },

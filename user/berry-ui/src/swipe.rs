@@ -277,6 +277,64 @@ impl SwipePager {
         self.pages[i as usize]
     }
 
+    /// A presented snapshot during a drag/snap isn't a settled page.
+    pub fn settled(&self) -> bool {
+        self.attached && !self.dragging && self.snap.is_none() && self.ox == self.page_ofs(self.page)
+    }
+
+    /// One bounded gesture on the exact current page. No hit test, no shared
+    /// pointer queue and no child-widget reactions. Stage four raw samples in
+    /// a private referee before touching the live track. Return release vx.
+    pub fn swipe_node<const N: usize>(
+        &mut self, ui: &mut Ui<N>, node: NodeId,
+        motion: berry_guiproto::tree_query::swipe::Motion, now_ns: u64,
+    ) -> Option<i32> {
+        use berry_guiproto::{tree_query::swipe::Direction, BUTTON_L, PHASE_DOWN, PHASE_MOVE, PHASE_UP};
+        use crate::hit::{dispatch_target, Gesture, PtrEvent};
+
+        if !self.settled() || self.page_node(self.page) != Some(node)
+            || ui.input_n != 0 || ui.gesture.any_pressed() { return None; }
+        let left = motion.direction() == Direction::Left;
+        let adjacent = if left { self.page.checked_add(1)? } else { self.page.checked_sub(1)? };
+        ui.bounds(self.page_node(adjacent)?).ok()?;
+        let (w, h) = ui.viewport();
+        let b = ui.bounds(node).ok()?;
+        if w != self.vp_w || w == 0 || w > u16::MAX as u32 || b.w != w as i32 || b.x != 0
+            || b.y < 0 || b.h <= 0 { return None; }
+        let y = (b.y as u32).checked_add(b.h as u32 / 2)?;
+        let distance = w * u32::from(motion.permille()) / 1000;
+        let step = u32::try_from(ui.drag_slop_px()).ok()?.checked_add(1)?;
+        // The first MOVE wins slop; the remaining excursion alone must
+        // exceed the pager's threshold, even without a usable velocity.
+        if y >= h || distance.checked_sub(step)? <= flip_threshold(w) as u32 { return None; }
+        let low = (w - distance) / 2;
+        let high = low + distance;
+        let (down, first, last) = if left { (high, high - step, low) } else { (low, low + step, high) };
+        if !self.in_page_strip(ui, first, y) { return None; }
+        let duration = u64::from(motion.duration_ms()) * 1_000_000;
+        let start = now_ns.checked_sub(duration)?;
+        let mut referee = Gesture::new();
+        let mut msgs = crate::desc::MsgBuf::new();
+        for (phase, x, ts_ns) in [
+            (PHASE_DOWN, down, start), (PHASE_MOVE, first, start + duration / 4),
+            (PHASE_MOVE, last, start + duration * 3 / 4), (PHASE_UP, last, now_ns),
+        ] {
+            let ev = PtrEvent { phase, pointer_id: 1, x, y, ts_ns, buttons: BUTTON_L, pressure_mi: 500 };
+            if phase == PHASE_MOVE { referee.note_sample(1, ts_ns, x as i32, y as i32); }
+            dispatch_target(&mut referee, ui.drag_slop_px, Some(node), ev, &mut msgs);
+        }
+        let (Some(Msg::Press { node: a, .. }), Some(Msg::DragStart { node: b, axis: Axis::X, .. }),
+             Some(Msg::DragMove { node: c, .. }), Some(Msg::DragEnd { node: d, vx, vy: 0 }))
+            = (msgs.at(0), msgs.at(1), msgs.at(2), msgs.at(3)) else { return None; };
+        if msgs.len() != 4 || [a, b, c, d] != [node; 4] || vx == 0 || (vx < 0) != left { return None; }
+
+        // Infallible commit: the track, axis, strip, adjacent page and
+        // displacement were checked above. DragEnd alone decides the page;
+        // the normal frame loop ticks the remaining snap animation.
+        for msg in msgs.iter() { self.on_msg(ui, msg); }
+        Some(vx)
+    }
+
     /// 直接落位到指定页（段④ 自测收尾用：合成翻页只验状态机，验完回
     /// page 0，避免用户开机落在空页；越界/未 attach 静默拒）。
     pub fn snap_to<const N: usize>(&mut self, ui: &mut Ui<N>, page: u8) {

@@ -191,6 +191,7 @@ name = "berry"
 version = "0.1.0"
 dependencies = [
  "berry-cbox",
+ "berry-crypto",
  "berry-dmface",
  "berry-fatfs",
  "berry-gfx",
@@ -227,6 +228,13 @@ version = "0.2.1-beta.18"
 [[package]]
 name = "berry-cbox"
 version = "0.1.0"
+
+[[package]]
+name = "berry-crypto"
+version = "0.2.1-beta.18"
+dependencies = [
+ "berry-manifest",
+]
 
 [[package]]
 name = "berry-dmface"
@@ -402,6 +410,7 @@ dependencies = [
 name = "berryctl"
 version = "0.2.0"
 dependencies = [
+ "berry-crypto",
  "berry-exec",
  "berry-guiproto",
  "berry-libc",

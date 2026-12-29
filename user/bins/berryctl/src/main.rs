@@ -40,8 +40,9 @@
 
 use std::process::exit;
 
-use berry_libc::io::{gift2_h, self_proc_h};
+use berry_libc::io::{app_cli_h, gift2_h, self_proc_h};
 use berry_guiproto::tree_query as tq;
+use tq::swipe::{self, Direction, Status as SwipeStatus, Swipe};
 use berry_svcctl as svcctl;
 use berry_psproto::{
     encode_request_op, parse_mem_reply, parse_reply, parse_ver_reply, OP_MEM, OP_PS_LIST, OP_VER,
@@ -1075,11 +1076,11 @@ struct EditCheck {
     status: tq::ActionStatus,
 }
 
-// TA2 和 TE 都只接收 svcmgr 授予的只读签名副本；签名不是写权限。
-fn tree_signature() -> Option<[u8; 64]> {
+// TA2/TE 接收签名，TS 接收完整请求和伴签；VMO 均只读，不交付密钥。
+fn tree_signature<const N: usize>() -> Option<[u8; N]> {
     let h = berry_libc::io::gift3_h();
     if h == 0 { return None; }
-    let mut signature = [0; 64];
+    let mut signature = [0; N];
     let ok = gift2_h() != 0 && berry_sys::berry_vmo_read(h, signature.as_mut_ptr(), 0, signature.len()) == 0;
     let _ = berry_handle_close(h);
     ok.then_some(signature)
@@ -1168,7 +1169,7 @@ impl TreeAdjust {
     }
 
     fn send(&self, ch: Handle, records: &[u8]) -> Option<(i32, tq::ActionStatus)> {
-        let (node_id, before) = tree_page(records)?;
+        let (node_id, before) = tree_page(records, true)?;
         if self.target.is_some_and(|id| id != node_id) { return None; }
         let delta = self.delta;
         let req = tq::Adjust { seq: 4, node_id, delta };
@@ -1190,10 +1191,10 @@ impl TreeAdjust {
 }
 
 // 桌面仅挂载当前页；输入记录已通过 valid_record 校验。
-fn tree_page(records: &[u8]) -> Option<(u32, i32)> {
+fn tree_page(records: &[u8], adjust: bool) -> Option<(u32, i32)> {
     const ROLE_LIST: u8 = 6;
     let mut pages = records.chunks_exact(tq::RECORD_LEN).filter_map(|r| {
-        if r[16] != ROLE_LIST || r[17] & 4 == 0 { return None; }
+        if r[16] != ROLE_LIST || (adjust && r[17] & 4 == 0) || (!adjust && r[18] & 5 != 1) { return None; }
         let [digit @ b'0'..=b'3'] = r[20..20 + r[19] as usize].strip_prefix(b"page ")? else { return None; };
         Some((u32::from_le_bytes(r[..4].try_into().ok()?), i32::from(*digit - b'0')))
     });
@@ -1201,10 +1202,72 @@ fn tree_page(records: &[u8]) -> Option<(u32, i32)> {
     pages.next().is_none().then_some(current)
 }
 
-fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adjust: Option<TreeAdjust>, text_edit: Option<TreeTextEdit>) -> Option<()> {
+// Digest the *returned* VMO, not request fields or a formatted page number.
+// The content-only hash can stay equal across distinct presented frame ids.
+struct SwipeRead {
+    node: u32,
+    page: i32,
+    p0: [u8; 32],
+    numbered: [u8; 32],
+}
+
+impl SwipeRead {
+    fn observe(frame: u64, records: &[u8]) -> Option<Self> {
+        use berry_crypto::sha256::{digest, Sha256};
+        let (node, page) = tree_page(records, false)?;
+        let p0 = digest(records);
+        let mut hash = Sha256::new();
+        hash.update(&frame.to_le_bytes());
+        hash.update(records);
+        let numbered = hash.finalize();
+        let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        println!("eco: ts frame={frame} node={node} page={page} sha256={} p0={}", hex(&numbered), hex(&p0));
+        Some(Self { node, page, p0, numbered })
+    }
+
+    fn send(&self, ch: Handle, frame: u64, wire: &[u8; swipe::SIGNED_LEN]) -> Option<(Swipe, SwipeStatus)> {
+        let req = Swipe::parse(&wire[..swipe::FRAME_LEN])?;
+        if req.seq != 4 { return None; }
+        // Forward even stale or over-limit signed requests unaltered; only
+        // the launcher can reject them and provide a real negative receipt.
+        if berry_channel_send(ch, wire.as_ptr(), wire.len(), core::ptr::null(), 0) != 0 { return None; }
+        let mut msg = [0; 256];
+        let n = tree_recv(ch, &mut msg)?;
+        let status = req.parse_reply(&msg[..n])?;
+        let fresh = req.frame_id == frame && req.frame_sha256 == self.numbered;
+        match status {
+            SwipeStatus::Ok if fresh && req.node_id == self.node && req.motion().is_some() => {}
+            SwipeStatus::SignatureRequired => {}
+            SwipeStatus::StaleFrame if !fresh => {}
+            SwipeStatus::MotionOutOfRange if fresh && req.node_id == self.node && req.motion().is_none() => {}
+            SwipeStatus::NoSuchNode if fresh && req.node_id != self.node => {}
+            _ => return None,
+        }
+        println!("eco: ts node={} status={status:?}", req.node_id);
+        Some((req, status))
+    }
+
+    fn confirms(&self, req: Swipe, status: SwipeStatus, after: Self) -> bool {
+        if status == SwipeStatus::Ok {
+            let delta = if req.direction == Direction::Left { 1 } else { -1 };
+            after.node != self.node && after.page == self.page + delta && after.p0 != self.p0
+        } else {
+            after.node == self.node && after.page == self.page && after.p0 == self.p0
+        }
+    }
+}
+
+fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adjust: Option<TreeAdjust>,
+                  text_edit: Option<TreeTextEdit>, swipe: Option<[u8; swipe::SIGNED_LEN]>) -> Option<()> {
     use berry_sys::{berry_handle_duplicate, berry_vmo_commit, berry_vmo_create, berry_vmo_read,
                     berry_vmo_write, RIGHT_TRANSFER, RIGHT_WRITE};
     let ch = gift2_h();
+    // The watch consumer reuses TREE_QUERY v1 but deliberately exposes only
+    // the frozen 2.7 208B wire cap.  svcmgr marks that existing channel by
+    // carrying a duplicate in extras[2]; app_cli_h() is the existing generic
+    // accessor, so no libc ABI or new message type is introduced.
+    let watch_budget = app_cli_h() != 0;
+    const WATCH_MAX_WIRE_BYTES: usize = 4 * tq::RECORD_LEN;
     let mut page = 0;
     if ch == 0 || berry_vmo_create(4096, 0, &mut page) != 0 || berry_vmo_commit(page, 0, 4096) != 0 {
         return None;
@@ -1218,9 +1281,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
     // 组合诊断中只允许先完成 TA 复查，焦点需单独会话读取新鲜输入节点。
     let focus_only = focus && !activate;
     let mut edit_check = None;
-    for seq in (1..=rounds).chain((adjust.is_some() || text_edit.is_some()).then_some(5))
+    let mut swipe_check = None;
+    for seq in (1..=rounds).chain((adjust.is_some() || text_edit.is_some() || swipe.is_some()).then_some(5))
         .chain(activate.then_some(7)).chain(focus_only.then_some(9)) {
-        let cap = if seq == 2 { capacity } else { tq::MAX_BYTES };
+        let cap = if watch_budget {
+            if seq == 2 { capacity.min(WATCH_MAX_WIRE_BYTES) } else { WATCH_MAX_WIRE_BYTES }
+        } else if seq == 2 { capacity } else { tq::MAX_BYTES };
         let request = tq::Request { seq, capacity: cap as u32 };
         let req = request.encode()?;
         // 原柄留作读回；send 消费的仅为写副本，禁止转授读权。
@@ -1240,7 +1306,12 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
         if berry_vmo_read(page, data.as_mut_ptr(), 0, data.len()) != 0 { return None; }
         match reply {
             tq::Reply::Snapshot { frame_seq, tree_seq, bytes } => {
-                if tree_seq != tree + 1 || frame_seq <= frame || bytes == 0
+                // Watch snapshots are on-demand reads of one already-presented
+                // raster face; a second query may legitimately observe the
+                // same frame without polling or re-presenting.  Desktop keeps
+                // its strict new-frame contract.
+                let frame_regressed = if watch_budget { frame_seq < frame } else { frame_seq <= frame };
+                if tree_seq != tree + 1 || frame_regressed || bytes == 0
                     || !data[bytes..].iter().all(|&b| b == 0xa5)
                     || !data[..bytes].chunks_exact(tq::RECORD_LEN).all(tq::valid_record) {
                     return None;
@@ -1254,6 +1325,16 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
                 if activate && focus && seq == 7 {
                     println!("berryctl: focus skipped: activation changed foreground");
                 }
+                if let Some(wire) = &swipe {
+                    if seq == 3 {
+                        let before = SwipeRead::observe(frame, &data[..bytes])?;
+                        let (req, status) = before.send(ch, frame, wire)?;
+                        swipe_check = Some((before, req, status));
+                    } else if seq == 5 {
+                        let (before, req, status) = swipe_check.take()?;
+                        if !before.confirms(req, status, SwipeRead::observe(frame, &data[..bytes])?) { return None; }
+                    }
+                }
                 if let Some(edit) = &text_edit {
                     if seq == 3 {
                         edit_check = Some(edit.send(ch, &data[..bytes])?);
@@ -1266,7 +1347,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
                         page_check = Some(action.send(ch, &data[..bytes])?);
                     } else if seq == 5 {
                         let (before, result) = page_check?;
-                        let (_, after) = tree_page(&data[..bytes])?;
+                        let (_, after) = tree_page(&data[..bytes], true)?;
                         println!("eco: tadj page={before}->{after}");
                         let expected = before.checked_add(action.delta)?;
                         match result {
@@ -1284,7 +1365,7 @@ fn tree_query_cmd(rounds: u32, capacity: usize, activate: bool, focus: bool, adj
             _ => return None,
         }
     }
-    if edit_check.is_some() { return None; }
+    if edit_check.is_some() || swipe_check.is_some() { return None; }
     let _ = berry_handle_close(page);
     println!("berryctl: tree-query done rounds={rounds} probe={capacity}");
     Some(())
@@ -1515,9 +1596,14 @@ fn main() {
             let Some(edit) = TreeTextEdit::from_args(&args) else {
                 eprintln!("berryctl: tree-query --text-edit unsupported: signed mode 2 required"); exit(2);
             };
-            if tree_query_cmd(3, 103, false, false, None, Some(edit)).is_none() {
+            if tree_query_cmd(3, 103, false, false, None, Some(edit), None).is_none() {
                 eprintln!("berryctl: tree-query text-edit failed"); exit(1);
             }
+            exit(0);
+        }
+        if matches!(options, [a] if a == "--swipe") && args[2] == "3" && args[3] == "103" {
+            let Some(wire) = tree_signature() else { exit(2) };
+            if tree_query_cmd(3, 103, false, false, None, None, Some(wire)).is_none() { exit(1); }
             exit(0);
         }
         let adjust = if let Some(action) = args.iter().find(|a| *a == "--adjust") {
@@ -1529,7 +1615,7 @@ fn main() {
         } else { None };
         match (rounds, cap) {
             (Some(n @ 1..=3), Some(c @ 1..=tq::MAX_BYTES)) if options.is_empty() || n == 3 && (activate || focus || adjust.is_some()) => {
-                if tree_query_cmd(n, c, activate, focus, adjust, None).is_none() {
+                if tree_query_cmd(n, c, activate, focus, adjust, None, None).is_none() {
                     eprintln!("berryctl: tree-query failed");
                     exit(1);
                 }

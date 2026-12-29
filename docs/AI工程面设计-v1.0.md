@@ -184,6 +184,14 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 **证据分层**：GUI8 `SEMDISPATCH <node_id>` 仅在 `smoke && !prod_form` 下执行 Activate；签名搜索格 TextEdit 走互斥的 `prod_form && !smoke` TREE_QUERY，签名 Adjust 是调页而非滑动。§6.2 的 RFB 按键/物理手势不作本命令后备。GUI8 节点输入与滑动分别为 `NOT_PROVEN`，详见[复验命令](../tools/README.md#节点动作矩阵59)。
 
+### 6.4 签名会话的节点 Swipe（5.12）
+
+这是独立于 §6.3 规划器的 **TREE_QUERY** 实验动作 `OP_SEM_SWIPE=0x07`，不是新 syscall 或 P0 位。沿用 `prod_form && !smoke`、专用通道、递增请求号和 Ed25519。`svcmgr` 只向显式 `desktop`、具有 framebuffer 的会话发 `2w` 专域锚；watch、无屏、未声明形态或伴签冲突都没有这项能力。`2`、`2t`、`2s` 和 Activate 不授予 Swipe。
+
+TS v1 固定 60 B，字段按偏移列出，多字节整数小端：`0: TS 01 00`、`4: seq u32`、`8: node_id u32`、`12: frame_id u64`、`20: SHA-256(LE64(frame_id) || 整个 P0)`、`52: 0x07`、`53: 1 左 / 2 右`、`54: 位移 u16（页宽的 550–750‰）`、`56: 采样跨度 u16（48–180 ms）`、`58: 两个零字节`。紧跟 64 B 伴签，覆盖 ASCII `BerrySwipe-v1:`、当前页号 u8 和完整请求。32 B 应答复用 TS 标签、seq、1 B 状态和全零尾部。越界载荷可以被验签并报告 `MotionOutOfRange`，但生成不了可执行的 Motion。
+
+派发前复核最近成功发布且未被新呈现取代的帧、现场全树、前台和 **当前页的真实句柄**。同一节点的按下、两次移动、抬起在独立的 BerryUI 手势判定器内一次校验，只有完整的 `Press → DragStart(X) → DragMove → DragEnd` 交给 `SwipePager::on_msg`。松手速度与位移决定翻页，帧循环推进吸附，落定后才回读。距离与时长是签名会话的采样参数，不是坐标或等待承诺。失败不修改页面；防重放序号照常消耗。[复验与证据边界](../tools/README.md#签名会话的节点-swipe512)。
+
 ## 7. 与既有文档的挂钩
 
 - `架构决策.md`：#48 本文索引；#38（红线）/ #46（活儿清单数据源）/ #44（manifest）。

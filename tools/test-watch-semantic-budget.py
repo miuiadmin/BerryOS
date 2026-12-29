@@ -41,6 +41,9 @@ class Facts:
     fallback_fonts_excluded: bool = True
     no_phone_desktop_heap_reuse: bool = True
     current_tree_query_abi: bool = True
+    guest_consumer_wired: bool = True
+    event_driven_query: bool = True
+    no_new_wire_abi: bool = True
     hardware: str = "NOT_PROVEN"
 
 
@@ -121,6 +124,10 @@ def static_facts() -> Facts:
     ui = (ROOT / "user/berry-ui/src/lib.rs").read_text(encoding="utf-8")
     tq = (ROOT / "user/berry-guiproto/src/tree_query.rs").read_text(encoding="utf-8")
     shell = (ROOT / "tools/test-watch-shell.py").read_text(encoding="utf-8")
+    watch_guest = (ROOT / "user/bins/bsh/src/watch_shell.rs").read_text(encoding="utf-8")
+    svcmgr = (ROOT / "user/bins/svcmgr/src/main.rs").read_text(encoding="utf-8")
+    bsh = (ROOT / "user/bins/bsh/src/main.rs").read_text(encoding="utf-8")
+    berryctl = (ROOT / "user/bins/berryctl/src/main.rs").read_text(encoding="utf-8")
     power = (ROOT / "user/bins/berry-power/src/lib.rs").read_text(encoding="utf-8")
     tier = (ROOT / "tierface/src/lib.rs").read_text(encoding="utf-8")
     product = (ROOT / "products/qemu-virt-watch/product.toml").read_text(encoding="utf-8")
@@ -158,6 +165,17 @@ def static_facts() -> Facts:
             "current TREE_QUERY ABI/session anchors missing")
     require("OP_TREE_QUERY" in tq and "OP_SEM_ACTIVATE" in tq,
             "current semantic operation anchors missing")
+    for needle in (
+        "Ui<5>", "dump_watch_a11y_snapshot", "WatchSemanticRequest",
+        "berry_object_wait_many", "app_cli_h()", "screen_off",
+    ):
+        require(needle in watch_guest, f"watch guest consumer anchor missing: {needle}")
+    for needle in ("watch_query_host", "watch_query_child", "shell_gifts", "watch-screen-off"):
+        require(needle in svcmgr, f"svcmgr watch provisioning anchor missing: {needle}")
+    for needle in ("app_cli_h()", 'args.first() == Some(&"tree-query")', "command_gifts"):
+        require(needle in bsh, f"bsh query forwarding anchor missing: {needle}")
+    for needle in ("watch_budget", "WATCH_MAX_WIRE_BYTES"):
+        require(needle in berryctl, f"berryctl watch capacity anchor missing: {needle}")
 
     return Facts()
 
@@ -175,6 +193,9 @@ def validate_facts(facts: Facts) -> None:
     require(facts.fallback_fonts_excluded, "desktop fallback fonts leaked into watch form")
     require(facts.no_phone_desktop_heap_reuse, "phone/desktop heap reuse detected")
     require(facts.current_tree_query_abi, "TREE_QUERY current ABI/session was changed")
+    require(facts.guest_consumer_wired, "watch guest consumer is not wired")
+    require(facts.event_driven_query, "watch query path must use the existing wait set")
+    require(facts.no_new_wire_abi, "watch consumer must reuse TREE_QUERY wire ABI")
 
 
 def mutation_self_test() -> int:
@@ -215,6 +236,9 @@ def mutation_self_test() -> int:
         ("fallback-font", replace(base, fallback_fonts_excluded=False)),
         ("heap-reuse", replace(base, no_phone_desktop_heap_reuse=False)),
         ("abi", replace(base, current_tree_query_abi=False)),
+        ("guest-consumer", replace(base, guest_consumer_wired=False)),
+        ("event-driven", replace(base, event_driven_query=False)),
+        ("wire-abi", replace(base, no_new_wire_abi=False)),
     )
     for label, mutated in mutations:
         try:

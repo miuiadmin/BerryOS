@@ -190,8 +190,33 @@ impl Task {
     }
 
     fn stop(&mut self, code: i32) {
+        let lease = if self.frame_lease {
+            Some((self.gifts[lease::FRAME_A], self.gifts[lease::FRAME_B]))
+        } else {
+            None
+        };
         self.session.finish(false);
         self.drop_frame_lease();
+        #[cfg(feature = "bsh-trace")]
+        if let Some((_a, _b)) = lease {
+            if crash_debug_armed() {
+                // The launcher names are cleared above while SERVICE_FB still
+                // owns the backing pair. Report actual post-drop slots and the
+                // backing lookup; this is a diagnostic receipt, not a sentinel.
+                let retained = unsafe {
+                    let fb = &*core::ptr::addr_of!(SERVICE_FB);
+                    // Lease names are fixed ServiceFb::VMAR+1/+2 even if the
+                    // child explicitly closed its aliases before crashing.
+                    fb.frame_handle(ServiceFb::VMAR + 1).is_some()
+                        && fb.frame_handle(ServiceFb::VMAR + 2).is_some()
+                };
+                serial_puts(b"X86 launcher leases revoked gifts[5]=");
+                put_dec(self.gifts[lease::FRAME_A]);
+                serial_puts(b" gifts[6]=");
+                put_dec(self.gifts[lease::FRAME_B]);
+                serial_puts(if retained { b" backing=retained\n" } else { b" backing=missing\n" });
+            }
+        }
         self.phase = Phase::Exited;
         self.code = code;
         self.output = 0;
@@ -203,6 +228,22 @@ impl Task {
 static mut BOOT_TASKS: [Task; CHILD_CAP] = [const { Task::EMPTY }; CHILD_CAP];
 static mut BOOT_LINKS: Links = Links::EMPTY;
 static mut SERVICE_FB: ServiceFb = ServiceFb::EMPTY;
+
+// x86 crash rollback is a diagnostic-only fixture. The bit is set only when
+// the existing UserDebug fw_cfg gate and the non-production rootfs marker both
+// match; ordinary product boots never publish this control path.
+#[cfg(feature = "bsh-trace")]
+static CRASH_DEBUG: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn crash_debug_armed() -> bool {
+    #[cfg(feature = "bsh-trace")]
+    {
+        return CRASH_DEBUG.load(Ordering::Acquire);
+    }
+    #[cfg(not(feature = "bsh-trace"))]
+    false
+}
 
 struct Cohort<'a> {
     init: usize,
@@ -678,10 +719,15 @@ impl Cohort<'_> {
             }
             #[cfg(feature = "bsh-env")]
             if task.session.raw() == bsh_channel::DELIVERED_WITH_ENV {
+                let env: &[u8] = if index == self.init && crash_debug_armed() {
+                    b"BERRY_X86_CRASH_ROLLBACK=1\0"
+                } else {
+                    b"BERRY_PROD_FORM=1\0"
+                };
                 return task.session.receive_env(
                     arg,
                     args,
-                    b"BERRY_PROD_FORM=1\0",
+                    env,
                     spec.stack,
                     stack,
                 );
@@ -913,6 +959,15 @@ pub(super) unsafe fn boot() {
     }
     asm!("mov cr3, {}", in(reg) l4, options(nostack));
     let owner = (init + 1) as u8;
+    #[cfg(feature = "bsh-trace")]
+    let crash_debug = crate::x86_trace::armed()
+        && entry(b"etc/x86-crash-rollback-debug").is_some();
+    #[cfg(feature = "bsh-trace")]
+    CRASH_DEBUG.store(crash_debug, Ordering::Release);
+    #[cfg(feature = "bsh-env")]
+    if crash_debug_armed() {
+        tasks[init].session.grant_once_env();
+    }
     let info = fbinfo(owner);
     // A supervisor identity mapping (e.g. an overlapping BAR) always wins.
     let slot = core::ptr::addr_of!(pdpt).cast::<u64>().add(ServiceFb::SLOT);

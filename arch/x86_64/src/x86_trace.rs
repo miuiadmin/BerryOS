@@ -126,6 +126,13 @@ pub(super) fn install() -> DebugGate {
     gate
 }
 
+/// Read-only projection of the existing UserDebug fw_cfg gate.  Callers cannot
+/// arm the gate or select a build from CPL3; the desktop fixture adds its own
+/// non-production rootfs marker before using this bit.
+pub(super) fn armed() -> bool {
+    ARMED.load(Ordering::Acquire)
+}
+
 /// Handle a 0x83 request block.  `None` means the caller should continue with
 /// the ordinary x86 dispatch table; `Some` is the signed status for op=12/13/14.
 pub fn control(request_ptr: u64) -> Option<i64> {

@@ -24,15 +24,29 @@ pub(super) fn provision() -> Option<(Handle, Handle)> {
 const ADJUST_SIG: &[u8] = b"etc/tree-adjust.sig";
 const EDIT_SIG: &[u8] = b"etc/tree-text-edit.sig";
 const EDIT_TEXT: &[u8] = b"etc/tree-text-edit.txt";
+const SWIPE: &[u8] = b"etc/tree-swipe";
+const SWIPE_LEN: usize = gp::tree_query::swipe::SIGNED_LEN;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Route { Read, Activate, Adjust, Clock, Search, Probe }
+enum Route { Read, Activate, Adjust, Clock, Search, Probe, Swipe }
 
 fn route() -> Route {
     let Some((off, 1)) = cpio_find(H_ROOTFS, b"etc/tree-activate") else { return Route::Read; };
     let mut flag = 0;
     if berry_vmo_read(H_ROOTFS, &mut flag, off, 1) != 0 { return Route::Read; }
     let size = |name| cpio_find(H_ROOTFS, name).map(|(_, n)| n);
+    // TS has its own grant, never inferred from TA2, a page role or a flag.
+    // The 124-byte read-only gift is the exact signed envelope, not a key.
+    if let Some(len) = size(SWIPE) {
+        let mut form = [0; svcctl::FORM_CAP];
+        let h = H_VER_EFF.load(Ordering::Relaxed);
+        return if flag == b'2' && len == SWIPE_LEN as u64 && size(ADJUST_SIG).is_none()
+            && size(EDIT_SIG).is_none() && size(EDIT_TEXT).is_none() && size(b"etc/tree-search").is_none()
+            && berry_vmo_read(h, form.as_mut_ptr(), svcctl::FORM_OFF as u64, form.len()) == 0
+            && svcmgr::product_ready::swipe_desktop(&form, h == H_VER) {
+            Route::Swipe
+        } else { Route::Read };
+    }
     // 独立选择器精确匹配；配置不完整时不能退回到改时钟或点击。
     if let Some((offset, len)) = cpio_find(H_ROOTFS, b"etc/tree-search") {
         let mut b = 0;
@@ -57,6 +71,7 @@ fn signed_env(route: Route, out: &mut [u8; 83]) -> Option<&[u8]> {
         Route::Adjust => b"BERRY_TREE_QUERY=2",
         Route::Clock => b"BERRY_TREE_QUERY=2t",
         Route::Search => b"BERRY_TREE_QUERY=2s",
+        Route::Swipe => b"BERRY_TREE_QUERY=2w",
         _ => return None,
     };
     let (pk, 32) = cpio_find(H_ROOTFS, b"etc/trust-pk")? else { return None; };
@@ -80,14 +95,16 @@ pub(super) fn query_env(out: &mut [u8; 83]) -> &[u8] {
 }
 
 fn signature(path: &[u8]) -> Option<Handle> {
-    let (off, 64) = cpio_find(H_ROOTFS, path)? else { return None; };
-    let mut bytes = [0; 64];
+    let (off, len) = cpio_find(H_ROOTFS, path)?;
+    let n = if path == SWIPE { SWIPE_LEN } else { 64 };
+    if len != n as u64 { return None; }
+    let mut bytes = [0; SWIPE_LEN];
     let mut src = 0;
-    if berry_vmo_read(H_ROOTFS, bytes.as_mut_ptr(), off, 64) != 0
+    if berry_vmo_read(H_ROOTFS, bytes.as_mut_ptr(), off, n) != 0
         || berry_vmo_create(4096, 0, &mut src) != 0 { return None; }
     let mut rd = 0;
     let ok = berry_vmo_commit(src, 0, 4096) == 0
-        && berry_vmo_write(src, bytes.as_ptr(), 0, 64) == 0
+        && berry_vmo_write(src, bytes.as_ptr(), 0, n) == 0
         && berry_handle_duplicate(src, RIGHT_READ | RIGHT_TRANSFER, &mut rd) == 0;
     close(src);
     ok.then_some(rd)
@@ -145,7 +162,7 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
         return None;
     };
     let mut route = route();
-    if matches!(route, Route::Clock | Route::Search | Route::Adjust) && signed_env(route, &mut [0; 83]).is_none() {
+    if matches!(route, Route::Clock | Route::Search | Route::Adjust | Route::Swipe) && signed_env(route, &mut [0; 83]).is_none() {
         route = Route::Read;
     }
     let failed = || {
@@ -155,6 +172,7 @@ pub(super) fn tree_steady_arm(console: Handle) -> Option<Probe> {
     };
     let mut text_buf = [0; gp::tree_query::TEXT_EDIT_MAX];
     let (args, sig_path): (&[&[u8]], Option<&[u8]>) = match route {
+        Route::Swipe => (&[b"tree-query", b"3", b"103", b"--swipe"], Some(SWIPE)),
         Route::Adjust => (&[b"tree-query", b"3", b"103", b"--adjust", b"auto", b"1"], Some(ADJUST_SIG)),
         Route::Clock | Route::Search | Route::Probe => {
             let Some(text) = edit_text(&mut text_buf) else { return failed(); };

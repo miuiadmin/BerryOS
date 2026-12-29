@@ -5,7 +5,7 @@
   "summary": {
     "syscalls": 73,
     "wire_protos": 7,
-    "wire_ops": 86,
+    "wire_ops": 87,
     "sdk_items": 225,
     "sdk_stable": 115,
     "sdk_experimental": 110,
@@ -950,6 +950,11 @@
         {
           "op": 6,
           "name": "OP_SEM_SEARCH_FILTER",
+          "stability": "experimental"
+        },
+        {
+          "op": 7,
+          "name": "OP_SEM_SWIPE",
           "stability": "experimental"
         }
       ]

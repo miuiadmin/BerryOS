@@ -7,6 +7,13 @@ name = "berry-argv"
 version = "0.2.1-beta.18"
 
 [[package]]
+name = "berry-crypto"
+version = "0.2.1-beta.18"
+dependencies = [
+ "berry-manifest",
+]
+
+[[package]]
 name = "berry-exec"
 version = "0.2.1-beta.18"
 dependencies = [
@@ -141,6 +148,7 @@ dependencies = [
 name = "berryctl"
 version = "0.2.0"
 dependencies = [
+ "berry-crypto",
  "berry-exec",
  "berry-guiproto",
  "berry-libc",

@@ -19,6 +19,7 @@ gui = []
 
 [dependencies]
 berry-cbox = { path = "../../user/berry-cbox" }
+berry-crypto = { path = "../../user/berry-crypto" }
 # Host-side RSP session transport.  The session state machine remains shared
 # with the guest/debug stub; this binary only supplies byte transports and a
 # host-side offline target fixture.
