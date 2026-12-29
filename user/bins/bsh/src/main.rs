@@ -10575,13 +10575,19 @@ fn command_gifts<'a>(buf: &'a mut [Handle; 4], name: &str, args: &[&str]) -> Opt
         Some(&buf[..1])
     } else if name == "berryctl" && args.first() == Some(&"tree-query") {
         // Watch 2.10: svcmgr places a duplicate of the existing TREE_QUERY
-        // channel in the otherwise unused third extra slot (GIFT_H[4]).  Do
-        // not make that slot a new libc surface: app_cli_h() is the existing
-        // extras[2] accessor.  Pass three channel duplicates so berryctl can
-        // distinguish the 208B watch budget while its gift2_h() still sees
-        // the query endpoint at extras[0].  A zero slot preserves every
-        // desktop/phone/tablet spawn path byte-for-byte.
-        let query = app_cli_h();
+        // channel in the third extra slot (libc `app_cli_h()`).  That slot is
+        // NOT watch-specific: desktop bsh carries its netd client duplicate
+        // there, so a non-zero slot alone must never route the watch branch
+        // (it would hand berryctl three netd duplicates instead of rootfs/fs).
+        // The only side-effect-free product fact in bsh is the boot snapshot
+        // identity; consult it read-only, and on any doubt keep the legacy
+        // rootfs/fs gifts byte-for-byte.  Pass three channel duplicates so
+        // berryctl can distinguish the 208B watch budget while its gift2_h()
+        // still sees the query endpoint at extras[0].
+        let watch_form = boot_snapshot()
+            .and_then(|s| berry_svcctl::product::identity(&s).map(|(_, form)| form == "watch"))
+            .unwrap_or(false);
+        let query = if watch_form { app_cli_h() } else { 0 };
         if query == 0 {
             let (root, fs) = fs_gifts()?;
             *buf = [root, fs, 0, 0];
