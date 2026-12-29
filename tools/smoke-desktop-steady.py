@@ -431,7 +431,9 @@ def boot(args, tmp, log):
         cmd[j] = 'stdio'
     log.write_bytes(b'')
     fault = getattr(args, 'fault', None)
-    runtime_fault = bool(getattr(args, 'runtime_fault', False))
+    # The self-heal supervisor can finish after the steady driver exits.
+    # Both waits share the same per-boot deadline. Other boots stop as before.
+    runtime_done = getattr(args, 'runtime_done', None)
     # Diagnostic boot: the serial becomes bidirectional so the host can drive
     # the original bsh (H_BSH_STDIN) with random challenges.
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE if fault else subprocess.DEVNULL,
@@ -492,21 +494,23 @@ def boot(args, tmp, log):
                     and re.search(rb'eco: steady: tx gen=\d+ ok mask=0x0f', data):
                 ask()
 
+        data = b''
         while time.monotonic() < deadline:
             data = log.read_bytes().replace(b'\r', b'')
-            if fault and not runtime_fault:
+            if fault and runtime_done is None:
                 challenges_step(data)
-            if FLOW_DONE + b'\n' in data:
+            if FLOW_DONE + b'\n' in data and (runtime_done is None or runtime_done(data)):
                 break
-            failed = (fault_boot_failed(data, FAULTS[fault][1]) if fault and not runtime_fault
+            failed = (fault_boot_failed(data, FAULTS[fault][1]) if fault and runtime_done is None
                       else any(x != DETACH_RECONCILED for ln in data.splitlines() for x in fail_hits(ln)))
             if failed:
                 break
             require(vm.poll() is None, f'QEMU 提前退出: {log}')
             time.sleep(.25)
         else:
-            raise TimeoutError(f'未见 steady done: {log}')
-        if fault and not runtime_fault:
+            missing = 'steady done' if FLOW_DONE + b'\n' not in data else 'self-heal completion'
+            raise TimeoutError(f'未见 {missing}: {log}')
+        if fault and runtime_done is None:
             require(first is not None, f'{log}: rollback-window challenge not reached')
             # The dedicated endpoint is one transaction wide and closes at
             # `steady: done`; bsh keeps serving its prompt.  Finish the second
@@ -539,7 +543,7 @@ def boot(args, tmp, log):
         'firmware_code_sha256': _sha256(Path(args.code)),
         'firmware_vars_sha256': _sha256(nvram),
     }
-    if getattr(args, 'fault', None) and not getattr(args, 'runtime_fault', False):
+    if fault and runtime_done is None:
         artifacts.update(challenges=challenges, challenge_attempts=len(attempts))
     return artifacts
 
