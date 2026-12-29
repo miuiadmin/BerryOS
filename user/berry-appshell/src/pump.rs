@@ -98,7 +98,7 @@ use crate::rpc::{close_h, enc_req, fail, now, rpc};
 /// - `+80MiB`（0x5500_0000）：启动器多任务虚化底图（`berry-launcher/src/wallcache.rs` `BLURCACHE_VA`）
 /// - `+96MiB`（0x5600_0000）：界面 SDK 透明系统墨面帧缓冲（[`INK_FRAME_VA`]）
 /// - `+112MiB`（0x5700_0000）：启动器多任务卡片缩略图池（`berry-launcher/src/wallcache.rs` `THUMBCACHE_VA`）
-pub const FRAME_VA: usize = 0x5100_0000;
+#[cfg(not(target_arch = "x86_64"))] pub const FRAME_VA: usize = 0x5100_0000;
 
 /// 透明系统墨面帧缓冲映射 VA（mmap VA 窗 [0x5000_0000,0x6000_0000) 内的固定
 /// 位 +96MiB——首次提交墨面时按需建 VMO，桌面态与无铺到边应用的靴零分配）。
@@ -106,7 +106,7 @@ pub const FRAME_VA: usize = 0x5100_0000;
 /// 用户态固定位单源对照表见 [`FRAME_VA`]（0x50–0x57 全列）。
 /// 2026-12-03 实抓：首版把墨面放在 0x5200_0000，与壁纸缓存同位，铺到边应用一开
 /// 启动器 `ink vmar map` 失败即 `fail` 退出（监督重启后桌面在、应用窗留在表里）。
-pub const INK_FRAME_VA: usize = 0x5600_0000;
+#[cfg(not(target_arch = "x86_64"))] pub const INK_FRAME_VA: usize = 0x5600_0000;
 
 /// 透明系统墨面的 SUBMIT `surface_id`（与 `guifbd::INK_SURFACE_ID` 同值互钉）。
 pub const INK_SURFACE_ID: u32 = 0xFFFE;
@@ -538,18 +538,18 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         .checked_add(0xFFF)
         .map(|v| v & !0xFFF)
         .unwrap_or_else(|| fail("page round overflow"));
-    let mut vmo: Handle = 0;
-    if berry_vmo_create(len as u64, 0, &mut vmo) != 0 || vmo == 0 {
+    let mut vmo: Handle = if cfg!(target_arch = "x86_64") { frame_lease(false, cfg.vmar) } else { 0 };
+    if !cfg!(target_arch = "x86_64") && berry_vmo_create(len as u64, 0, &mut vmo) != 0 || vmo == 0 {
         fail("vmo create");
     }
-    if berry_vmo_commit(vmo, 0, len as u64) != 0 {
+    if !cfg!(target_arch = "x86_64") && berry_vmo_commit(vmo, 0, len as u64) != 0 {
         fail("vmo commit");
     }
-    if cfg.vmar == 0 {
+    if cfg.vmar == 0 && !cfg!(target_arch = "x86_64") {
         fail("no self vmar gift");
     }
     let mut va = FRAME_VA;
-    if berry_vmar_map(cfg.vmar, 0, vmo, 0, &mut va, len, RIGHT_READ | RIGHT_WRITE) != 0
+    if (!cfg!(target_arch = "x86_64") && berry_vmar_map(cfg.vmar, 0, vmo, 0, &mut va, len, RIGHT_READ | RIGHT_WRITE) != 0)
         || va != FRAME_VA
     {
         fail("vmar map");
@@ -907,15 +907,15 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 let (ivmo, ifb, idesc) = match ink_slot.as_mut() {
                     Some(slot) => slot,
                     None => {
-                        let mut iv: Handle = 0;
-                        if berry_vmo_create(len as u64, 0, &mut iv) != 0 || iv == 0 {
+                        let mut iv: Handle = if cfg!(target_arch = "x86_64") { frame_lease(true, cfg.vmar) } else { 0 };
+                        if !cfg!(target_arch = "x86_64") && berry_vmo_create(len as u64, 0, &mut iv) != 0 || iv == 0 {
                             fail("ink vmo create");
                         }
-                        if berry_vmo_commit(iv, 0, len as u64) != 0 {
+                        if !cfg!(target_arch = "x86_64") && berry_vmo_commit(iv, 0, len as u64) != 0 {
                             fail("ink vmo commit");
                         }
                         let mut iva = INK_FRAME_VA;
-                        if berry_vmar_map(cfg.vmar, 0, iv, 0, &mut iva, len, RIGHT_READ | RIGHT_WRITE) != 0
+                        if (!cfg!(target_arch = "x86_64") && berry_vmar_map(cfg.vmar, 0, iv, 0, &mut iva, len, RIGHT_READ | RIGHT_WRITE) != 0)
                             || iva != INK_FRAME_VA
                         {
                             fail("ink vmar map");
@@ -1564,15 +1564,15 @@ mod tests {
         assert!(!should_pace_beat(false, false, false, last, last + 5_000_000, 800 * 600));
         // 用户态固定位互不重叠（mmap VA 窗 [0x5000_0000,0x6000_0000) 内每 16MiB 一格——
         // 撞位的实抓见 INK_FRAME_VA 文档）：帧缓冲 +16MiB、壁纸缓存 +32MiB、字库 +64MiB、墨面 +96MiB。
-        assert_eq!(INK_FRAME_VA, 0x5600_0000);
-        assert_eq!(FRAME_VA, 0x5100_0000);
+        assert_eq!(INK_FRAME_VA, if cfg!(target_arch = "x86_64") { 0x7180_0000 } else { 0x5600_0000 });
+        assert_eq!(FRAME_VA, if cfg!(target_arch = "x86_64") { 0x7140_0000 } else { 0x5100_0000 });
         assert_ne!(INK_FRAME_VA, FRAME_VA);
         assert_ne!(INK_FRAME_VA, 0x5200_0000, "ink VA must not overlap launcher wallcache");
         assert_ne!(INK_FRAME_VA, 0x5300_0000);
         assert_ne!(INK_FRAME_VA, 0x5400_0000, "ink VA must not overlap the system font gift");
         assert_ne!(INK_FRAME_VA, 0x5500_0000, "ink VA must not overlap launcher blur cache");
         assert_ne!(INK_FRAME_VA, 0x5700_0000, "ink VA must not overlap launcher thumb cache");
-        assert!(INK_FRAME_VA % 0x0100_0000 == 0 && INK_FRAME_VA < 0x6000_0000);
+        assert!(INK_FRAME_VA % 0x0040_0000 == 0);
         let mut out = [7 as Handle; EXTRA_WAKE_MAX];
         assert_eq!(h.extra_wake_handles(&mut out), 0);
         assert_eq!(out, [7 as Handle; EXTRA_WAKE_MAX], "默认实现不写窗");
@@ -1586,4 +1586,57 @@ mod tests {
         // 写窗与活应用名额同值（启动器 feeder 表帽 6）——写窗小于名额时多出的应用进不了并等集。
         assert_eq!(EXTRA_WAKE_MAX, 6);
     }
+}
+
+// ---- x86 desktop（12.9f）：launcher 帧缓冲只借用 guifbd 所有的两幅 ServiceFb 帧租约 ----
+// 上方非 x86 路径（create→commit→map @ FRAME_VA）逐行原位不动：ARM64 berry-launcher
+// 须与基线逐字节一致（pump.rs 行号进 panic Location 元数据），故 x86 分支全部以
+// `cfg!` 在同行折叠，x86 专属件统一落在文件末尾。x86 上 launcher 没有 VMAR 创建权：
+// svcmgr 在 spawn 的 grants 向量转赠 guifbd 经现有 hpipe 交出的两枚合成帧租约名，
+// 内核校验后记入本任务的授权记录（不进 processargs extras——libc 会把 extras[1]/[2]
+// 读成 fs/app 客户端槽）；launcher 按 ServiceFb 子对象编号律（帧 VMAR + 序号，两幅
+// 恰为 `vmar+1`/`vmar+2`）从已持有的 self VMAR gift 推导两名，授权由内核按本任务的
+// frame_lease 授予与 backing 校验而非句柄数值；内核只在固定 VA、恰
+// `READ|WRITE` 且 RW/NX 服务页表槽位已由 guifbd 建好时放行 IPC_VMO_MAP（既有
+// `TAG|0x65`，零新 syscall/op/tag）。退出与 HANDLE_CLOSE 的撤名律见
+// arch/x86_64/src/bsh_lease.rs；通用 berry-sys/berry-libc 面不变。
+#[cfg(target_arch = "x86_64")]
+pub const FRAME_VA: usize = 0x7140_0000;
+#[cfg(target_arch = "x86_64")]
+pub const INK_FRAME_VA: usize = 0x7180_0000;
+
+#[cfg(all(not(test), target_arch = "x86_64"))]
+use berry_sys::{x86_ipc, IPC_VMO_MAP, X86IpcRequest};
+
+/// x86 桌面：取回赠的帧租约名并核对固定映射；任一环失败即 fail loud——没有回退的
+/// 创建路径，launcher 永远不触碰 VMO_CREATE/COMMIT。
+#[cfg(all(not(test), target_arch = "x86_64"))]
+fn frame_lease(ink: bool, vmar: Handle) -> Handle {
+    // 首幅 = `vmar+1` 落 `FRAME_VA`，墨面 = `vmar+2` 落 `INK_FRAME_VA`（内核
+    // `ServiceFb::map` 的固定 4MiB 槽位序，与 svcmgr 的 extras 排布互钉）。
+    if vmar == 0 {
+        fail("no frame vmar gift");
+    }
+    let (h, va) = if ink {
+        (vmar + 2, INK_FRAME_VA)
+    } else {
+        (vmar + 1, FRAME_VA)
+    };
+    let mut req = X86IpcRequest {
+        op: IPC_VMO_MAP,
+        n: u64::from(h),
+        buf: va as u64,
+        aux: u64::from(RIGHT_READ | RIGHT_WRITE),
+        ..X86IpcRequest::default()
+    };
+    if x86_ipc(&mut req) != 0 {
+        fail("frame lease map");
+    }
+    h
+}
+
+/// 非 x86 目标的占位：调用点被 `cfg!` 常量折叠，永不执行，产物零代码。
+#[cfg(not(target_arch = "x86_64"))]
+fn frame_lease(_ink: bool, _vmar: Handle) -> Handle {
+    0
 }

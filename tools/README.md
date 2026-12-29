@@ -89,13 +89,17 @@ python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
 ```
 
-`berry.x86-desktop.v3` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面五窗
+`berry.x86-desktop.v5` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面五窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
 窗口表订阅和 60 Hz 软面板。`supervisor_rollback=PASS` 还要求输入和帧失败证据、
 两路关闭、四件逆序回收含 WM DETACH、撤权、P1 `UNREADY`、bsh VMO/channel 与 PS/2
-随机回显。`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
+随机回显。12.9f 起 launcher 以内核登记的帧租约借用 guifbd 两幅帧（bootstrap 仍
+`gifts=5`；`frame_lease` 记 PANEL ok 后无 `vmo create`）：`client_frame=PASS` 要求
+guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bounded_teardown=PASS`
+记有界开机探针对活体四件的逆序拆除（closed=0），该腿不是失败回滚也不是稳态。
+`frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 
 ### x86 运行期原语（方向 12.9a）
