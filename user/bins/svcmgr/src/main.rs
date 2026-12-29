@@ -3501,7 +3501,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         && INPUT_A.load(Ordering::Relaxed) == 0;
     let mut snapshot = [0u8; 230];
     let ready = if serial { 0 } else {
-        product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), devmgr, ok, &mut snapshot)
+        product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), devmgr, ok, &mut snapshot, false)
     };
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
@@ -3623,7 +3623,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         );
         if serial {
             ok.serial = bsh.as_ref().is_ok_and(|ch| boot_ack(reply, ch.hp) == 1);
-            let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot);
+            let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot, false);
             if n != 0 && bsh.is_ok() { let _ = send_retry(reply, snapshot.as_ptr(), n); }
             close_frame(reply);
         }
@@ -5610,7 +5610,7 @@ fn probe_devices(console: Handle) -> bool {
 /// supplies the name that authenticates the separately assembled probe list.
 #[inline(never)]
 fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, devmgr: bool,
-                 ok: svcmgr::product_ready::Confirmed, env: &mut [u8]) -> usize {
+                 ok: svcmgr::product_ready::Confirmed, env: &mut [u8], forced: bool) -> usize {
     use svcmgr::product_ready::{snapshot, Observed};
     let mut form = [0; svcctl::FORM_CAP];
     let h = H_VER_EFF.load(Ordering::Relaxed);
@@ -5637,6 +5637,8 @@ fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, devmgr
         fs: live(fs), shell,
         net: NET_A.load(Ordering::Relaxed) != 0,
         devmgr, ok,
+        #[cfg(not(feature = "watch-semantic-consumer"))]
+        selfheal_unready: forced || DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) == 4,
     };
     let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
     let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
@@ -12419,8 +12421,39 @@ fn desktop_selfheal_receipt(
     let _ = send_retry(console, line.as_ptr(), n);
 }
 
+#[cfg(feature = "watch-semantic-consumer")]
+fn desktop_selfheal_degraded(_console: Handle) {}
+
+#[cfg(not(feature = "watch-semantic-consumer"))]
 fn desktop_selfheal_degraded(console: Handle) {
-    let _ = console;
+    // Reuse the retry counter's terminal value as the boot-local one-shot
+    // latch; no second BSS scalar or state channel is needed.
+    if DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) == 4 {
+        return;
+    }
+    DESKTOP_SELFHEAL_RETRIES.store(3, Ordering::Relaxed);
+    if DESKTOP_SELFHEAL_RETRIES
+        .compare_exchange(3, 4, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    { return; }
+    // Reuse the boot READY_DIAG renderer. The forced product verdict is
+    // sticky, while the wire remains the existing 14-field READY_DIAG line.
+    let mut snapshot = [0u8; 230];
+    let n = product_ready(
+        console,
+        true,
+        None,
+        false,
+        svcmgr::product_ready::Confirmed::default(),
+        &mut snapshot, true,
+    );
+    if n == 0 {
+        // The runtime transition must still leave one product verdict when a
+        // late boot contract snapshot is unavailable; unknown identity is a
+        // fail-closed fallback, never a fixed board/product assertion.
+        const FALLBACK: &[u8] = b"READY_DIAG state=UNREADY product=unknown board=unknown reason=DESKTOP_SELFHEAL target=desktop cap=display:primary policy=required detail=retry-exhausted form=desktop screen=absent gpu=none appd=absent launcher=absent net=absent\n";
+        let _ = send_retry(console, FALLBACK.as_ptr(), FALLBACK.len());
+    }
 }
 
 /// Direction 4.7 supervisor.  A complete four-child set is treated as one
