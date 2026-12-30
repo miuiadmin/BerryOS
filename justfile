@@ -2813,6 +2813,8 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    python3 -B tools/check-x86-desktop-doc-citations.py --self-test
+    python3 -B tools/check-x86-desktop-doc-citations.py --check
     # svcmgr 固定 pager 钉位预算：ELF .data+.bss 距 0x34000 至少 2KiB，
     # flat 镜像不得越过 212992B；构建产物检查按 acceptance 显式传入路径。
     python3 -B tools/check-svcmgr-budget.py --self-test
@@ -3765,6 +3767,12 @@ image-product product:
           ;;
         *) echo "image-product: X86_DESKTOP_LAYER 只收 none|signed" >&2; exit 1 ;;
       esac
+      bsh_verify_feature=""
+      kernel_verify_feature=""
+      if [ "$layer_mode" = signed ]; then
+        bsh_verify_feature="--features x86-guest-verify"
+        kernel_verify_feature="--features bsh-verify-child"
+      fi
       t=x86_64-unknown-linux-musl
       mkdir -p "$td"
       unset CARGO_ENCODED_RUSTFLAGS
@@ -3798,7 +3806,7 @@ image-product product:
           --features berry-libc/x86-guest-input --features berry-sys/x86-guest-spawn --features x86-guest-exec \
           --features x86-guest-clock --features x86-guest-archive --features x86-guest-pipe \
           --features x86-guest-ramfs --features x86-guest-env --features x86-guest-blk \
-          --features x86-guest-trace --features x86-guest-ipc
+          --features x86-guest-trace --features x86-guest-ipc $bsh_verify_feature
       bsh_elf="$td/$t/release/bsh"
       test -f "$bsh_elf" || { echo "image-product: x86 bsh 缺席 $bsh_elf"; exit 1; }
       "$audit/check-x86" "$bsh_elf" "$td/bsh.map" "$objdump" --guest-ramfs
@@ -3868,6 +3876,23 @@ image-product product:
              "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map" \
              "svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86:$td/gui-svcmgr/svcmgr.map" \
              "berryctl=$td/gui-berryctl/$t/release/berry-berryctl-x86:$td/gui-berryctl/berryctl.map"
+        if [ "$layer_mode" = signed ]; then
+         # Guest-side layer verifier: this is the existing berry-verify binary
+         # built for the x86 musl child ABI, not the ARM rootfs-VMO helper.
+         verify_map="$td/berry-verify.map"
+         venc=""
+          for f in -C linker=rust-lld -C relocation-model=static -C link-self-contained=no \
+                   -L "native=$lib" -C "link-arg=--image-base=0x3800000" \
+                   -C "link-arg=-Map=$verify_map"; do
+           venc="${venc:+$venc$us}$f"
+         done
+         touch user/bins/berry-verify/src/main.rs user/bins/berry-verify/src/x86_guest.rs
+         RUSTC_WRAPPER= CARGO_TARGET_DIR="$td" CARGO_ENCODED_RUSTFLAGS="$venc" \
+             cargo build --release --locked --manifest-path user/bins/berry-verify/Cargo.toml \
+             --target "$t" --bin berry-verify --features x86-guest
+          verify_elf="$td/$t/release/berry-verify"
+          test -f "$verify_elf" || { echo "image-product: x86 berry-verify 缺席 $verify_elf"; exit 1; }
+       fi
       else
         # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
@@ -3889,7 +3914,8 @@ image-product product:
             "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
             "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
             "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
-            "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
+            "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map" \
+            "berry-verify=$verify_elf:$verify_map"
       fi
       if [ "$layer_mode" = signed ]; then
         layer_pkg="$plan_dir/desktop-env.bap"
@@ -3907,7 +3933,7 @@ image-product product:
           --package "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc $kernel_verify_feature)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
@@ -3939,6 +3965,13 @@ image-product product:
               "etc/tree-query=$plan_dir/tree-query.flag"
         python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
             "$plan_dir/emit" "$plan_dir/base.cpio" "$plan_dir/rootfs.cpio"
+      elif [ "$layer_mode" = signed ]; then
+        python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
+              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
+              "bin/seq=$td/$t/release/seq" "bin/wc=$td/$t/release/wc" "bin/printenv=$td/$t/release/printenv" \
+              "bin/berry-verify=$verify_elf" \
+              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+              "etc/motd=$motd" "etc/profile.bsh=$profile"
       elif [ -n "$dev_loop_entry" ]; then
         python3 tools/mkcpio.py "$plan_dir/rootfs.cpio" "bin/bsh=$bsh_elf" \
              "bin/true=$td/$t/release/true" "bin/false=$td/$t/release/false" "bin/sysinfo=$td/$t/release/sysinfo" \
@@ -3952,6 +3985,10 @@ image-product product:
              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
              "etc/motd=$motd" "etc/profile.bsh=$profile"
       fi
+      rootfs_bytes=$(wc -c < "$plan_dir/rootfs.cpio" | tr -d ' ')
+      [ "$rootfs_bytes" -le 4194304 ] || {
+        echo "image-product: x86 ROOTFS.CPI ${rootfs_bytes}B 超过 4194304B 上限" >&2; exit 1;
+      }
       # x86 crash-driven rollback is a non-production fixture only.  The
       # marker is appended after product assembly so ordinary images remain
       # sentinel-free; the guest still requires the existing debug-gift and
@@ -4000,7 +4037,7 @@ image-product product:
           "$plan_dir/$product.manifest.txt"
       # 三面对账全过才发布：ROOTFS.CPI 源档留 out/ 供发布后复核（just verify-product-image）。
       mv "$img" "$plan_dir/$product.manifest.txt" "$plan_dir/resolved-plan.json" "$product_dir/"
-       mv "$plan_dir/rootfs.cpio" "out/rootfs-$product.cpio"
+      mv "$plan_dir/rootfs.cpio" "out/rootfs-$product.cpio"
       # 12.4：独立、确定性的 FAT16 数据盘工件；smoke 只复制到临时
       # QEMU 盘再做 blk/FAT 读写，避免改写产品盘或工作树工件。
       if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then

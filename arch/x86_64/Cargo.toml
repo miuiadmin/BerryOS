@@ -50,6 +50,9 @@ bsh-trace = ["dep:berry-rspproto", "dep:berry-trapface"]
 x86-rsp = []
 # x86 12.9a runtime primitives: single-pointer VMO/channel request block.
 bsh-ipc = ["bsh-exec", "dep:berry-tierface", "dep:berry-hofface"]
+# Signed x86 desktop layer only: reserve one additional dormant verifier child
+# window.  The default headless kernel remains the original six-window image.
+bsh-verify-child = ["bsh-exec"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

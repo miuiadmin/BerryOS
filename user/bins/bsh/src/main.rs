@@ -195,6 +195,9 @@ use bsh::editor;
 
 #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
 mod x86reload;
+#[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+#[path = "../../berry-verify/src/x86_guest.rs"]
+mod x86_guest;
 #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
 mod x86trace;
 #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
@@ -913,6 +916,22 @@ fn fat_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32
             }
         },
         _ => usage(out),
+    }
+}
+
+#[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+fn berry_verify_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    if args.len() != 1 {
+        writeln!(out, "berry-verify: usage: berry-verify <DESKTOP.BAP>").unwrap();
+        return (Vec::new(), 2);
+    }
+    match x86_guest::verify_layer(args[0]) {
+        Ok(line) => (line.into_bytes(), 0),
+        Err(reason) => {
+            writeln!(out, "berry-verify: desktop layer REJECTED reason={reason}").unwrap();
+            (Vec::new(), 1)
+        }
     }
 }
 
@@ -5190,6 +5209,8 @@ fn render_cmd_items(
         "fatread" => fat_output("fatread", rest, out),
         #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
         "fatwrite" => fat_output("fatwrite", rest, out),
+        #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+        "berry-verify" => berry_verify_output(rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。

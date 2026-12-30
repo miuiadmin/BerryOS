@@ -20,3 +20,13 @@ berry-crypto = { path = "../../berry-crypto" }
 berry-manifest = { path = "../../berry-manifest" }
 # .bap 内层 cpio(newc) 步进单源（svcmgr bap_scan 同链——零第二套步进算术）。
 berry-loader = { path = "../../berry-loader" }
+
+[features]
+# x86-headless guest layer verification: std/musl CRT0 plus the existing
+# one-sector data-disk transport.  The desktop proof remains the shared
+# berry-pkgtx envelope; no new wire operation is introduced.
+x86-guest = ["berry-libc/x86-guest-stdio", "berry-sys/x86-guest-blk"]
+
+[target.'cfg(target_env = "musl")'.dependencies]
+berry-libc = { path = "../../berry-libc" }
+berry-fatfs = { path = "../../berry-fatfs" }

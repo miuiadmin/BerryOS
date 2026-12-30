@@ -20,7 +20,7 @@ import struct
 import sys
 from pathlib import Path
 
-CHILD_CAP = 6
+CHILD_CAP = 7
 # GUI service names are longer than the original shell preview's 11-byte
 # window.  Keep the manifest closed-set rule, but allow the production
 # launcher name (``berry-launcher``) and the four desktop children.

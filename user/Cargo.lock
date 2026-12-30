@@ -462,6 +462,8 @@ name = "berry-verify"
 version = "0.2.1-beta.20"
 dependencies = [
  "berry-crypto",
+ "berry-fatfs",
+ "berry-libc",
  "berry-loader",
  "berry-manifest",
  "berry-sys",

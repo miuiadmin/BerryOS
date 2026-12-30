@@ -516,6 +516,38 @@ JSON 回执 `berry.vendor-bringup-result.v1` 中 `static=PASS` 只表示离线�
 
 该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
+### ARM64 桌面 `berry run` 产品会话（方向 6.x-b）
+
+```sh
+export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
+df -h .
+just build
+just image-product qemu-virt-rich
+just verify-product-image qemu-virt-rich
+
+# 显式 UserDebug APP_RELOAD fixture；命令复用 desktop smoke 的
+# EFI/pflash/serial chardev 形并保持会话运行。
+"cargo-target/$(rustc --print host-tuple)/debug/berry" run \
+  --product qemu-virt-rich --reload-debug --keep
+
+# 另一个终端：生产者输出的 run 目录含 serial.sock、serial.log、
+# reload-fixture.bui 与 serial.sha256。
+"cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
+  --assert status=applied --run "$RUN_DIR"
+"cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
+  --assert generation=999 --run "$RUN_DIR"   # FAIL，rc=8，旧 ACK/代数保持
+```
+
+`berry run --product qemu-virt-rich --reload-debug` 先以本树 `just build` 产出
+内核，再按现有 `image-product` 配方确认签名产品基线，临时用
+`cpio_filter.py` 注入既有 `etc/dev-loop-debug`/`etc/dev-loop-profile` 门和
+`/etc/APPDEMO.BUI` fixture，最后用 Rust `mkimage --gpt` 生成本次 run 的派生
+EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串口中的
+`bsh> ` 与 `dev-loop: profile armed transport=rootfs-reemit`。`reload-assert`
+优先使用 run 目录保存的同一 BUI1 fixture，ACK oracle 只消费既有
+`APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
+`berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
+
 ### 声明式测试计划（5.5）
 
 `berry test plan <file> --console <run-dir>` 读取 [berry.test-plan.v1 YAML](../docs/AI工程面设计-v1.0.md) 并向 stdout 写一份 JSON。`run-dir` 是显式 Unix 会话目录：`serial.sock` / `serial.log` 为 QEMU duplex chardev，窗口步骤另需 `meta.json`（`display_mode`）、`qmp.sock` 和 `vnc.port` 或 `vnc.sock`。只在一次性测试靴运行；默认 bsh 不含测试探针。示例与验收：
@@ -670,3 +702,23 @@ cargo nextest run --locked --manifest-path tools/berry/Cargo.toml \
 ### Shell raw bundle CLI 闭环门
 
 `python3 -B tools/verify-image-bundle.py BUNDLE --variant shell ...` 在既有四文件 checksum、build-record、架构与变体检查之后，要求同一次启动日志按序出现：`bsh> `、`guifbd not found`、`bsh is /bin/bsh`、`cli-efi-ok`、严格形态的 `mem: total=…K reserved=…K alloc=…K free=…K committed=…K`，并在结果后再次出现 `bsh> `。缺少 Shell 本体身份、内存结果、返回提示符、错序或跨启动拼接均拒绝。`tools/test-verify-image-bundle.py` 以 18 个离线 fixture 覆盖正负面；仅证明 release bundle 的串口证据闭环，不证明 VMware/VirtualBox 前台冷启动或窗口键盘操作。
+
+### x86 客机内签名桌面层验签（方向 4.15）
+
+```sh
+export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
+X86_DESKTOP_LAYER=signed just image-product x86-headless
+just verify-product-image x86-headless
+python3 -B tools/smoke-x86-desktop-layer.py --self-test
+just smoke-x86-desktop-layer \
+  /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+  /opt/homebrew/share/qemu/edk2-i386-vars.fd
+```
+
+签名变体把桌面层包保留在 FAT16 数据盘；OVMF 冒烟在客机 bsh 中执行
+`berry-verify DESKTOP.BAP`，PASS 行的 `id/assets/sha256` 与宿主
+`berry-x86-desktop-layer.py verify` 同源。随后在独立数据盘副本放入翻一字节的
+`TAMPER.BAP`，执行 `berry-verify TAMPER.BAP` 必须得到 `REJECTED`，且副本盘摘要恒等。
+验签实现复用既有 berry-pkgtx proof、berry-crypto SHA-256、berry-loader CPIO 与
+DESKMAN.JSN `package_sha256`，没有新格式、密钥或 wire。真实数据盘读取在父 bsh 的既有
+BLK_RW endpoint 完成；`bin/berry-verify` 是 signed rootfs/manifest 的完整 guest verifier，默认 `layer=none` 不带该成员且不改变原 6-child/11-entry 产品。
