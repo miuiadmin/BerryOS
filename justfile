@@ -3916,12 +3916,25 @@ image-product product:
       # marker is appended after product assembly so ordinary images remain
       # sentinel-free; the guest still requires the existing debug-gift and
       # eng/userdebug fw_cfg gate before svcmgr receives its trigger env.
+      if [ "${X86_CRASH_ROLLBACK_DEBUG:-0}" = 1 ] && [ "${X86_DESKTOP_HOTPLUG_DEBUG:-0}" = 1 ]; then
+        echo "image-product: X86_CRASH_ROLLBACK_DEBUG 与 X86_DESKTOP_HOTPLUG_DEBUG 互斥（一盘一夹具）" >&2; exit 1
+      fi
       if [ "$product" = x86-desktop ] && [ "${X86_CRASH_ROLLBACK_DEBUG:-0}" = 1 ]; then
         crash_marker="$plan_dir/x86-crash-rollback-debug"
         printf 'BerryOS x86 crash rollback debug v1\n' > "$crash_marker"
         python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-debug.cpio" \
             --add "etc/x86-crash-rollback-debug=$crash_marker"
         mv "$plan_dir/rootfs-debug.cpio" "$plan_dir/rootfs.cpio"
+      fi
+      # 4.13 x86 desktop hot stop/start: same shape, own marker.  Only the
+      # UserDebug fw_cfg pair lets the kernel forward BERRY_X86_DESKTOP_HOTPLUG;
+      # without it the disk boots the ordinary probe (negative leg).
+      if [ "$product" = x86-desktop ] && [ "${X86_DESKTOP_HOTPLUG_DEBUG:-0}" = 1 ]; then
+        hotplug_marker="$plan_dir/x86-desktop-hotplug-debug"
+        printf 'BerryOS x86 desktop hotplug debug v1\n' > "$hotplug_marker"
+        python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-hotplug.cpio" \
+            --add "etc/x86-desktop-hotplug-debug=$hotplug_marker"
+        mv "$plan_dir/rootfs-hotplug.cpio" "$plan_dir/rootfs.cpio"
       fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \

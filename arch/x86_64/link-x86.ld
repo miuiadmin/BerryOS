@@ -66,6 +66,12 @@ SECTIONS {
     .data : ALIGN(16) {
         *(.data .data.*)
         *(.sdata .sdata.*)
+        /* The GOT is file-backed data and must precede .bss. As an orphan it
+         * landed after .bss inside the same RW PT_LOAD, so the file carried the
+         * whole .bss range as zero padding (2,097,920 B on main 76d0044f8, over
+         * the 2 MiB EFI scratch cap; slice 4.13 moves it back: the memory image
+         * is unchanged except these 32 B and the file drops the .bss span). */
+        *(.got .got.*)
     } :data
 
     .bss (NOLOAD) : ALIGN(16) {

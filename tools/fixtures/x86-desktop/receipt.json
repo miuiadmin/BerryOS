@@ -1,16 +1,24 @@
 {
-  "schema": "berry.x86-desktop.v4",
+  "schema": "berry.x86-desktop.v7",
   "status": "NOT_PROVEN",
   "runtime": "OVMF/q35/TCG",
+  "crash_debug": false,
+  "debug_selector": false,
+  "debug_gate_negative": "NOT_RUN",
+  "hotplug": false,
+  "hotplug_debug": false,
+  "hot_gate_negative": "NOT_RUN",
   "tier_wm": "PASS",
   "reasons": [
-    "launcher: vmo create: only guifbd owns the writable pair; no launcher frame VMAR, client FRAME_CALLBACK or LAUNCH ok",
-    "No presented SEMTREE sample; the production disk has no GUI8 test sentinel",
-    "Post-rollback QMP frame belongs to bsh, not launcher"
+    "No PS/2 DEV_KEYBOARD response to init INPUT_POLL",
+    "Post-rollback QMP frame belongs to bsh, not launcher",
+    "Bounded boot probe tore down the live cohort; steady state is not proven on this port"
   ],
   "frame_present": "PASS",
-  "input_bridge": "PASS",
-  "supervisor_rollback": "PASS",
+  "input_bridge": "NOT_PROVEN",
+  "supervisor_rollback": "NOT_PROVEN",
+  "bounded_teardown": "PASS",
+  "client_frame": "PASS",
   "evidence": {
     "frame_windows": [
       "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000",
@@ -18,19 +26,15 @@
     ],
     "frame_vmar": true,
     "boot_flips": [
-      "guifbd: GOP flip seq=1 slot=0 rgb=96b129b6",
-      "guifbd: GOP flip seq=2 slot=1 rgb=8a768fbe"
+      "guifbd: GOP flip seq=1 slot=0 rgb=96b129b6"
     ],
     "boot_feedback": [
-      "svcmgr: boot frame presented seq=1 ns=30000000",
-      "svcmgr: boot frame presented seq=2 ns=60000000"
+      "svcmgr: boot frame presented seq=1 ns=50000000"
     ],
     "boot_present": true,
-    "expected_rgb": "8a768fbe",
-    "input_poll": [
-      "svcmgr: INPUT_POLL DEV_KEYBOARD enter ns=180000000"
-    ],
-    "ps2_input_poll": true,
+    "expected_rgb": "96b129b6",
+    "input_poll": [],
+    "ps2_input_poll": false,
     "frame_source": true,
     "gop_vmo": "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1",
     "input_source": true,
@@ -54,13 +58,28 @@
     "table_subscribed": true,
     "panel_60": true,
     "negotiation": true,
-    "frame_vmo_gap": {
-      "diagnostic": "launcher: vmo create",
-      "required_bytes": 4096000,
-      "launcher_frame_vmar": false
-    },
-    "launcher_start": false,
-    "semtree": false,
+    "frame_vmo_gap": null,
+    "frame_lease": true,
+    "client_frame": true,
+    "launcher_start": true,
+    "crash_trigger": false,
+    "terminated": false,
+    "lease_revoked": false,
+    "lease_backing_retained": false,
+    "debug_lines": [],
+    "debug_baseline": false,
+    "semtree": true,
+    "tree_export": true,
+    "signature_refused": true,
+    "tree_receipts": [
+      "eco: tq seq=1 tree=1 frame=2 entries=18",
+      "eco: tq seq=2 small required=936 unchanged",
+      "eco: tq seq=3 tree=2 frame=4 entries=18",
+      "eco: tq seq=5 tree=3 frame=5 entries=18"
+    ],
+    "tree_client_spawn": "svcmgr: spawn berryctl tree-query hp=77829",
+    "tree_client_done": true,
+    "tree_client_reap_code": 0,
     "gui_children": {
       "guifbd": {
         "process": 77824,
@@ -83,12 +102,12 @@
       "berry-launcher": {
         "process": 77827,
         "gifts": 5,
-        "diagnostic": "launcher: vmo create",
+        "diagnostic": null,
         "reap_code": -9
       }
     },
     "four_bootstraps": true,
-    "closed_one": true,
+    "closed_one": false,
     "wm_detached": true,
     "shell_ipc": true,
     "rollback": true,
@@ -109,28 +128,43 @@
       "net": "absent"
     },
     "shell_restored": true,
-    "lines": 61,
-    "serial_sha256": "bd5e58e76c611c9e602f55d9841eee4079ae5cb907789a59827c378fdeaadfd0",
+    "lines": 90,
+    "hot_gate_negative": "NOT_RUN",
+    "serial_sha256": "f2810b5c4c1b37a9d156e92f301a2d36a3bec7a931fa06ebff412ee29f0ca2a2",
     "frame_nonblank": true,
-    "frame_sha256": "59ce293c09ef3c4b3d7fb38416263a60c7aa4f2c6e8dbe95d7f480e83437fce4",
-    "boot_sha256": "02829f1f324a48fc312aa200c54fbbfb9943cbd20fe1905d70a775ea44ba035e",
-    "boot_rgb": "8a768fbe",
+    "frame_sha256": "f5b63a6d07b4d27e27dc3923d2c433462be2c14a495f0340f9f7e8dc7389a2f2",
+    "boot_sha256": "3f6434cf5a6fc01e000b4e94128a76efa5673beb0e4e59f0c3fb4102a4540cee",
+    "boot_rgb": "96b129b6",
     "boot_pixels": true,
+    "launch_sha256": "45f63ebf7557b361f5022059801e88631b4be09fbbd629350d1889912edf9abd",
+    "launch_nonblank": true,
     "ps2_shell_roundtrip": true,
-    "image_sha256": "bde710726e4a359524824338862c6977f22f6cf5633b3b27928349ef6f543463",
-    "rootfs_sha256": "5b548ff094734f56450ede7bdb5ff92dc29e5bb12626b6ea6b227818cc11a2f1",
+    "image_sha256": "9a52dcbcde24e70e4a17a4458bb9b20bd7bc3c813e035516ea35beace93b3907",
+    "rootfs_sha256": "ecf3780171ffece285e3b126a82b02196a7aa2bda4e45df00069981fa1ca6ed4",
     "manifest_names": [
       "guifbd",
       "gui-inputd",
       "gui-wmd",
       "berry-launcher",
-      "svcmgr"
+      "svcmgr",
+      "berryctl"
     ],
-    "launcher_frame": false
+    "crash_debug": false,
+    "hotplug_debug": false,
+    "debug_selector": false,
+    "debug_gate_negative": "NOT_RUN",
+    "launcher_frame": false,
+    "bounded_teardown": true,
+    "client_present": true
   },
+  "semtree": "PASS",
+  "signature_refused": "PASS",
   "not_proven": [
-    "launcher_start",
-    "semtree",
-    "launcher_frame"
+    "ps2_input_poll",
+    "launcher_frame",
+    "crash_trigger",
+    "terminated",
+    "lease_revoked",
+    "lease_backing_retained"
   ]
 }

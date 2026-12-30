@@ -234,6 +234,26 @@ impl ServiceFb {
         }
         *self = Self::EMPTY;
     }
+
+    /// Retire the lease pair while the cohort lives on (slice 4.13 hot stop):
+    /// both borrowed tails are scrubbed, both lease names die and the two
+    /// frame apertures leave the service directory. The GOP scanout mapping
+    /// from `prepare` stays; a later guifbd generation may `create` again.
+    ///
+    /// SAFETY: same as `revoke` — no child window or service slot is live.
+    pub(crate) unsafe fn release(&mut self) {
+        for i in 0..self.backing.len() {
+            if self.backing[i] != 0 {
+                core::ptr::write_bytes(self.backing[i] as *mut u8, 0, self.bytes);
+            }
+            // Same directory slots `map` published for this object.
+            let pde = ((Self::VA >> 21) & 511) + ((i + 1) << 1);
+            self.pd[pde..pde + 2].fill(0);
+            self.frames[i].fill(0);
+        }
+        self.backing = [0; 2];
+        self.created = 0;
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +313,39 @@ mod tests {
         assert!(fb.pd.iter().all(|&x| x == 0));
         assert_eq!(fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3), Err(-9));
         assert_eq!(fb.frame_handle(h), None, "the lease name dies with the cohort");
+    }
+
+    #[test]
+    fn release_retires_the_pair_and_keeps_the_scanout() {
+        // Directory slots: the scanout owns (VA >> 21) & 511 + {0, 1}; each
+        // frame aperture (i + 1) * 4 MiB above VA owns the next two.
+        const SCANOUT: usize = ((ServiceFb::VA >> 21) & 511) + 0;
+        const FRAME0: usize = SCANOUT + 2;
+        let mut fb = ServiceFb::EMPTY;
+        let mut ram = Pages([u64::MAX; 1024]);
+        let base = ram.0.as_mut_ptr() as usize;
+        fb.bytes = 4096;
+        fb.pd[SCANOUT] = 7; // stand-ins for the directory entries prepare() published
+        fb.pd[SCANOUT + 1] = 9;
+        let h = fb.create(4096, [(base, &[0u64, 0][..])].into_iter()).unwrap();
+        fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3).unwrap();
+        assert_ne!(fb.pd[FRAME0], 0);
+        // SAFETY: the aligned storage is exclusively owned by this test.
+        unsafe { fb.release() };
+        assert!(ram.0[..512].iter().all(|&v| v == u64::MAX));
+        assert!(ram.0[512..].iter().all(|&v| v == 0), "the borrowed tail is scrubbed");
+        assert_eq!((fb.pd[SCANOUT], fb.pd[SCANOUT + 1]), (7, 9), "the scanout directory survives");
+        assert_eq!((fb.pd[FRAME0], fb.pd[FRAME0 + 1]), (0, 0));
+        assert!(fb.frames.iter().all(|p| p.iter().all(|&x| x == 0)));
+        assert_eq!(fb.frame_handle(h), None, "lease names die at hot stop");
+        assert_eq!(fb.map(ServiceFb::VMAR, h, 0x7140_0000, 3), Err(-9));
+        // A fresh guifbd generation borrows again: same names, new backing.
+        let mut ram2 = Pages([u64::MAX; 1024]);
+        let base2 = ram2.0.as_mut_ptr() as usize;
+        let h2 = fb.create(4096, [(base2, &[0u64, 0][..])].into_iter()).unwrap();
+        assert_eq!(h2, h);
+        fb.map(ServiceFb::VMAR, h2, 0x7140_0000, 3).unwrap();
+        assert_ne!(fb.pd[FRAME0], 0);
     }
 
     #[test]

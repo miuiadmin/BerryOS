@@ -1,7 +1,9 @@
 //! Fixed-window boot channel pairs. No heap, one inline message each way,
 //! at most one accompanying right (WM attach/ack, event subscription).
 //! Unlike the shell's loopback channel, an end can only send to its peer.
-//! No handle or window index is reused during a generation.
+//! No handle or window index is reused during a generation. A pair whose two
+//! ends are both closed is dead; a later generation of the desktop cohort
+//! (slice 4.13, non-production hotplug fixture only) may take its slot.
 
 const BASE: u32 = 0x1_4000;
 // ServiceFb::VMAR + 1/+2. These are supervisor-owned frame leases, not
@@ -56,11 +58,23 @@ impl Links {
     };
 
     pub(crate) fn pair(&mut self, owner: u8) -> Result<[u32; 2], i32> {
-        let i = self.ends;
-        if i == ENDS {
-            return Err(-12);
-        }
-        self.ends += 2;
+        // A fully closed pair is dead: its names may serve a later cohort
+        // generation (4.13). Within one generation every pair is allocated
+        // before any end closes, so names stay unique while they are live;
+        // close() has already emptied both inboxes.
+        let i = match (0..self.ends).step_by(2).find(|&i| {
+            self.owners[i] == CLOSED && self.owners[i + 1] == CLOSED
+        }) {
+            Some(i) => i,
+            None => {
+                let i = self.ends;
+                if i == ENDS {
+                    return Err(-12);
+                }
+                self.ends += 2;
+                i
+            }
+        };
         self.owners[i..i + 2].fill(owner);
         Ok([BASE + i as u32, BASE + i as u32 + 1])
     }
@@ -269,5 +283,44 @@ mod tests {
         assert_eq!(loopback_signals(true, 2, 1, 2, true), Err(-9)); // a child names the loopback
         assert_eq!(loopback_signals(true, 2, 1, 1, true), Err(-9)); // init names a child's slot
         assert_eq!(loopback_signals(false, 1, 1, 1, true), Err(-9)); // dead slot
+    }
+
+    #[test]
+    fn dead_pair_slot_is_reused_only_once_both_ends_closed() {
+        let mut l = Links::EMPTY;
+        let [a, b] = l.pair(1).unwrap();
+        let [c, d] = l.pair(1).unwrap();
+        assert_ne!((a, b), (c, d));
+        // One closed end keeps the slot: the live peer still owns its name.
+        l.close(1, a).unwrap();
+        assert_eq!(l.pair(1).unwrap(), [c + 2, d + 2]);
+        l.close(1, b).unwrap();
+        // Fully closed: the next generation takes the slot, fresh and empty.
+        assert_eq!(l.pair(1).unwrap(), [a, b]);
+        assert_eq!(l.signals(1, a), Ok(2));
+        assert_eq!(l.receive(1, b, |_, _| 0), -11);
+        // A child's end dies with the child (revoke); init's end with init.
+        l.transfer(1, 2, b).unwrap();
+        l.revoke(2);
+        assert_eq!(l.pair(1).unwrap(), [c + 4, d + 4]);
+        l.close(1, a).unwrap();
+        assert_eq!(l.pair(1).unwrap(), [a, b]);
+        // A pending message with a borrowed lease name dies with the closed end
+        // (the lease cannot transfer to CLOSED; the end is still retired).
+        l.send(1, a, b"submit", Some(FRAME_LEASE_BASE)).unwrap();
+        assert_eq!(l.close(1, b), Err(-9));
+        assert_eq!(l.signals(1, b), Err(-9));
+        l.close(1, a).unwrap();
+        assert_eq!(l.pair(1).unwrap(), [a, b]);
+        assert_eq!(l.receive(1, b, |_, _| 0), -11);
+    }
+
+    #[test]
+    fn pair_capacity_is_still_enforced_without_closed_slots() {
+        let mut l = Links::EMPTY;
+        for _ in 0..ENDS / 2 {
+            l.pair(1).unwrap();
+        }
+        assert_eq!(l.pair(1), Err(-12));
     }
 }

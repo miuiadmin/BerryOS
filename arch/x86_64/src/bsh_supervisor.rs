@@ -107,6 +107,10 @@ struct Task {
     /// init.  This bit enables the shared RW/NX service page-table slot but
     /// never enables VMO creation or arbitrary mapping.
     frame_lease: bool,
+    /// Restage generation (0 = first stage). Only the non-production hotplug
+    /// fixture restages a reaped window; the process handle carries it so a
+    /// handle of a previous generation never names the new task.
+    gen: u8,
     phase: Phase,
     code: i32,
 }
@@ -126,16 +130,27 @@ impl Task {
         redeliver: false,
         display: false,
         frame_lease: false,
+        gen: 0,
         phase: Phase::Free,
         code: 0,
     };
 
     unsafe fn stage(&mut self, index: usize, argv: &[u8], output: u64) -> Result<(), i32> {
         // No reuse within a boot: a stale index can never name a new task.
-        if self.phase != Phase::Free {
-            return Err(-16);
+        // The one exception is the non-production hotplug fixture (4.13): a
+        // window init already reaped may start a new generation, and its
+        // process handle then differs from every handle of the previous one.
+        match self.phase {
+            Phase::Free => {}
+            Phase::Reaped if hotplug_armed() => {}
+            _ => return Err(-16),
         }
         let (tp, sp) = stage_child(index, argv).ok_or(-6)?;
+        let gen = self.gen.wrapping_add(u8::from(self.phase == Phase::Reaped));
+        // A fresh authority record: no gift, wait or lease of the previous
+        // generation survives into the new one.
+        *self = Task::EMPTY;
+        self.gen = gen;
         self.tp = tp;
         self.regs[0] = specs()[index].entry as u64;
         self.regs[1] = sp as u64;
@@ -148,6 +163,12 @@ impl Task {
         self.output = output;
         self.phase = Phase::Running;
         Ok(())
+    }
+
+    /// Process handle of the current generation. Bits above the window index
+    /// carry the restage generation; the first stage keeps the historic value.
+    fn process_handle(&self, index: usize) -> u64 {
+        PROCESS_BASE + ((self.gen as u64) << 8) + index as u64
     }
 
     unsafe fn step(&mut self, spec: &ChildSpec) -> [u64; 8] {
@@ -207,7 +228,7 @@ impl Task {
         self.drop_frame_lease();
         #[cfg(feature = "bsh-trace")]
         if let Some((_a, _b)) = lease {
-            if crash_debug_armed() {
+            if crash_debug_armed() || hotplug_armed() {
                 // The launcher names are cleared above while SERVICE_FB still
                 // owns the backing pair. Report actual post-drop slots and the
                 // backing lookup; this is a diagnostic receipt, not a sentinel.
@@ -224,6 +245,14 @@ impl Task {
                 put_dec(self.gifts[lease::FRAME_B]);
                 serial_puts(if retained { b" backing=retained\n" } else { b" backing=missing\n" });
             }
+        }
+        // 4.13: a stopped guifbd must not keep its borrowed frame pair. The
+        // launcher (sole lease holder) is already gone in the reverse stop
+        // order and the service slot is withdrawn, so the tails may be
+        // scrubbed and the names retired while the cohort lives on.
+        if self.display && hotplug_armed() {
+            unsafe { (&mut *core::ptr::addr_of_mut!(SERVICE_FB)).release() };
+            serial_puts(b"X86 guifbd frames released created=0\n");
         }
         self.phase = Phase::Exited;
         self.code = code;
@@ -242,12 +271,28 @@ static mut SERVICE_FB: ServiceFb = ServiceFb::EMPTY;
 // match; ordinary product boots never publish this control path.
 #[cfg(feature = "bsh-trace")]
 static CRASH_DEBUG: AtomicBool = AtomicBool::new(false);
+/// Slice 4.13: hot stop/start of the desktop composition is a diagnostic
+/// fixture as well. Armed only by the same fw_cfg gate plus its own rootfs
+/// marker; it alone lets init restage a reaped window, releases the guifbd
+/// frame pair at stop and widens the boot turn budget for two generations.
+#[cfg(feature = "bsh-trace")]
+static HOTPLUG_DEBUG: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn crash_debug_armed() -> bool {
     #[cfg(feature = "bsh-trace")]
     {
         return CRASH_DEBUG.load(Ordering::Acquire);
+    }
+    #[cfg(not(feature = "bsh-trace"))]
+    false
+}
+
+#[inline]
+fn hotplug_armed() -> bool {
+    #[cfg(feature = "bsh-trace")]
+    {
+        return HOTPLUG_DEBUG.load(Ordering::Acquire);
     }
     #[cfg(not(feature = "bsh-trace"))]
     false
@@ -766,7 +811,7 @@ impl Cohort<'_> {
                 if specs()[index].name() == b"berry-launcher" {
                     task.session.grant_once_env();
                 }
-                req.out = PROCESS_BASE + index as u64;
+                req.out = task.process_handle(index);
             }
             wire::HANDLE_CLOSE if channel(req.n).is_some() => {
                 if self.tasks.iter().any(|t| t.output == req.n) {
@@ -779,19 +824,23 @@ impl Cohort<'_> {
             | wire::PROCESS_GET_EXIT_CODE
             | wire::PROCESS_TERMINATE
             | wire::HANDLE_CLOSE => {
-                let Some(i) = req.n.checked_sub(PROCESS_BASE).map(|i| i as usize) else {
+                // Low byte = window, higher bytes = restage generation: a
+                // handle of a previous generation names nothing (-EBADF).
+                let Some(rel) = req.n.checked_sub(PROCESS_BASE) else {
                     return -9;
                 };
+                let (gen, i) = (rel >> 8, (rel & 0xff) as usize);
                 let Some(task) = self.tasks.get_mut(i) else {
                     return -9;
                 };
-                if i == self.init || matches!(task.phase, Phase::Free | Phase::Reaped) {
+                if i == self.init || gen != u64::from(task.gen)
+                    || matches!(task.phase, Phase::Free | Phase::Reaped)
+                {
                     return -9;
                 }
                 match req.op {
                     wire::PROCESS_TERMINATE if task.phase != Phase::Exited => {
-                        task.stop(-9);
-                        self.links.revoke((i + 1) as u8);
+                        self.stop_child(i, -9);
                     }
                     _ if task.phase != Phase::Exited => return -11,
                     wire::PROCESS_GET_EXIT_CODE => req.out = task.code as i64 as u64,
@@ -806,6 +855,21 @@ impl Cohort<'_> {
         0
     }
 
+    /// Stop a child and retire what it owned: its frame-lease names, its Links
+    /// ends and — for the PS/2 bridge — the kernel's keyboard end, so a later
+    /// generation starts from a clean pair (4.13). The reverse cohort order
+    /// guarantees the launcher is gone before guifbd releases the frames.
+    unsafe fn stop_child(&mut self, index: usize, code: i32) {
+        let owner = (index + 1) as u8;
+        self.tasks[index].stop(code);
+        self.links.revoke(owner);
+        if self.keyboard.is_some() && specs()[index].name() == b"gui-inputd" {
+            if let Some(tx) = self.keyboard.take() {
+                let _ = self.links.close(KEYBOARD_OWNER, tx);
+            }
+        }
+    }
+
     unsafe fn dispatch(&mut self, index: usize, frame: [u64; 8]) -> i32 {
         let [a, b, c, d, nr, arg, rip, _flags] = frame;
         let args = [a as usize, b as usize, c as usize, d as usize];
@@ -816,8 +880,7 @@ impl Cohort<'_> {
         let owner = (index + 1) as u8;
         let task = &mut self.tasks[index];
         if nr == u64::from(wire::PROCESS_EXIT) && rip == spec.exit as u64 + 7 {
-            task.stop(arg as i32);
-            self.links.revoke(owner);
+            self.stop_child(index, arg as i32);
             return 0;
         }
         // Both stdio stubs take a u32 Handle in EDI. SysV leaves the high
@@ -883,8 +946,12 @@ impl Cohort<'_> {
             }
             #[cfg(feature = "bsh-env")]
             if task.session.raw() == bsh_channel::DELIVERED_WITH_ENV {
+                // The kernel forwards a fixture env only after the existing
+                // fw_cfg debug gate and the matching rootfs marker passed.
                 let env: &[u8] = if index == self.init && crash_debug_armed() {
                     b"BERRY_X86_CRASH_ROLLBACK=1\0"
+                } else if index == self.init && hotplug_armed() {
+                    b"BERRY_X86_DESKTOP_HOTPLUG=1\0"
                 } else {
                     b"BERRY_PROD_FORM=1\0"
                 };
@@ -1012,7 +1079,10 @@ impl Cohort<'_> {
         // keeps the cohort runnable at tens of thousands of turns per second
         // for the whole session. The boot probe itself is bounded by guest
         // time; this is the loud last resort (~17 s of full-speed spinning).
-        for _ in 0..524_288 {
+        // The hotplug fixture (4.13) runs two such generations: double cap,
+        // gated, so the production cohort keeps its historic budget.
+        let turns = if hotplug_armed() { 1_048_576 } else { 524_288 };
+        for _ in 0..turns {
             // Only accept IRQ0 between turns with all CPL3 windows withdrawn.
             // Halt only once the whole cohort is parked: a waiting init with
             // a launcher or guifbd still rendering must not pace the boot at
@@ -1170,8 +1240,15 @@ pub(super) unsafe fn boot() {
         && entry(b"etc/x86-crash-rollback-debug").is_some();
     #[cfg(feature = "bsh-trace")]
     CRASH_DEBUG.store(crash_debug, Ordering::Release);
+    // 4.13: the hot stop/start fixture has its own marker behind the same
+    // fw_cfg gate; it never arms together with the crash fixture's env.
+    #[cfg(feature = "bsh-trace")]
+    let hotplug_debug = crate::x86_trace::armed() && !crash_debug
+        && entry(b"etc/x86-desktop-hotplug-debug").is_some();
+    #[cfg(feature = "bsh-trace")]
+    HOTPLUG_DEBUG.store(hotplug_debug, Ordering::Release);
     #[cfg(feature = "bsh-env")]
-    if crash_debug_armed() {
+    if crash_debug_armed() || hotplug_armed() {
         tasks[init].session.grant_once_env();
     }
     let info = fbinfo(owner);

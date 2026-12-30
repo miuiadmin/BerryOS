@@ -114,6 +114,8 @@ struct Service {
     eof: bool,
     launch_seen: bool,
     terminated: bool,
+    /// guifbd's verbose client-frame trace reached init (4.13 live receipt).
+    client_frame_seen: bool,
 }
 
 impl Service {
@@ -157,6 +159,7 @@ impl Service {
             eof: false,
             launch_seen: false,
             terminated: false,
+            client_frame_seen: false,
         })
     }
 
@@ -195,12 +198,20 @@ impl Service {
                     0 => self.eof = true,
                     n @ 1..=256 => {
                         let n = n as usize;
+                        let line = &bytes[..n];
                         if self.child == Some(Child::Launcher)
-                            && bytes[..n].windows(b"LAUNCH ok".len()).any(|w| w == b"LAUNCH ok")
+                            && line.windows(b"LAUNCH ok".len()).any(|w| w == b"LAUNCH ok")
                         {
                             self.launch_seen = true;
                         }
-                        console_write(&bytes[..n])
+                        // guifbd's first system-face blit for the launcher
+                        // client (sid=ffff) is the presented client frame.
+                        if self.child == Some(Child::Guifbd)
+                            && line.windows(b"guifbd: F sid=ffff ".len()).any(|w| w == b"guifbd: F sid=ffff ")
+                        {
+                            self.client_frame_seen = true;
+                        }
+                        console_write(line)
                     }
                     err => return Err(err),
                 }
@@ -490,7 +501,325 @@ fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<
     Ok(())
 }
 
+/// Reverse undo shared by the bounded boot probe and the hotplug fixture:
+/// launcher first (DETACH while wmd lives), then wmd, inputd, guifbd.
+fn undo(tx: &mut StartTxn, services: &mut [Service], shell: &mut Option<u32>, ctl: Handle) -> Result<(), i32> {
+    while let Some(child) = tx.peek_undo() {
+        if child == Child::Wmd {
+            if let Some(server_id) = shell.take() {
+                match detach(ctl, server_id, services) {
+                    Ok(()) => println!("svcmgr: WM shell detached"),
+                    Err(rc) => println!("svcmgr: WM detach failed rc={rc}"),
+                }
+            }
+        }
+        match services[child.idx()].stop() {
+            Ok(code) => println!("svcmgr: reap {} code={code}", program(child)),
+            Err(rc) => {
+                println!("svcmgr: rollback failed {} rc={rc}", program(child));
+                return Err(rc); // init exit revokes every remaining per-generation grant
+            }
+        }
+        if tx.note_undone(child).is_err() {
+            return Err(-22);
+        }
+    }
+    Ok(())
+}
+
+/// Non-production 4.13 fixture switch. The kernel forwards this env only when
+/// the existing UserDebug fw_cfg gate and the rootfs marker
+/// `etc/x86-desktop-hotplug-debug` both match; ordinary disks never see it.
+fn hotplug_debug() -> bool {
+    std::env::var_os("BERRY_X86_DESKTOP_HOTPLUG").is_some()
+}
+
+/// Guest-time hold once a generation is live: a host screendump must land on
+/// the launcher frame before the hot stop begins.
+const HOLD_NS: u64 = 3_000_000_000;
+/// Channel and endpoint names one generation owns: 4 output channels + 7 control ends.
+const GEN_ENDS: usize = 11;
+/// Every handle name one generation owns: 4 process + GEN_ENDS channel/endpoint names.
+const GEN_HANDLES: usize = 4 + GEN_ENDS;
+
+/// Names one generation owns. Process handles are generation-tagged by the
+/// kernel (a stale one never names the new task); channel and endpoint names
+/// are retired at the stop and their slots may serve the next generation only
+/// after every one of them is proven dead.
+struct GenNames {
+    process: [u64; 4],
+    ends: [u64; GEN_ENDS],
+}
+
+/// One generation of the desktop composition under the same init. The
+/// windows are restaged by the kernel for generation 2; init keeps no state
+/// of the previous generation except the handle names it proves dead.
+struct Generation {
+    tx: StartTxn,
+    services: [Service; 4],
+    /// WM server id of the shell client (DETACH target) once attached.
+    shell: Option<u32>,
+    /// init's own control ends: handoff, console, present, hdi, input, push, ctl.
+    ends: [Handle; 7],
+    /// The two ServiceFb lease names handed to the launcher (authority record).
+    frame_lease: [Handle; 2],
+}
+
+impl Generation {
+    fn start(info: Handle, gen: u32) -> Result<Self, i32> {
+        let [handoff, stdin] = pair()?;
+        let [console, pipe] = pair()?;
+        let [present, present_srv] = pair()?;
+        let [hdi, hdi_srv] = pair()?;
+        let [input, input_srv] = pair()?;
+        let [push, push_srv] = pair()?;
+        let [ctl, wm_srv] = pair()?;
+        send(handoff, b"n", &[])?; // guifbd: GOP only, no virtio-mmio grant
+        let mut g = Self {
+            tx: StartTxn::begin(gen),
+            services: [Service::default(); 4],
+            shell: None,
+            ends: [handoff, console, present, hdi, input, push, ctl],
+            frame_lease: [0; 2],
+        };
+        println!("svcmgr: hotplug gen={gen} begin");
+        let mut failed: Option<(Child, i32)> = None;
+        for child in START_ORDER {
+            let started = match child {
+                Child::Guifbd => Service::start(child, &[stdin, info, pipe, present_srv, hdi_srv]),
+                Child::Inputd => Service::start(child, &[0, input_srv, push]),
+                Child::Wmd => Service::start(child, &[0, wm_srv, push_srv, present, hdi]),
+                Child::Launcher => {
+                    // Same staging as the bounded probe: the lease handoff and
+                    // the first boot frame share guifbd's console channel, and
+                    // the shell client attaches before the launcher spawn.
+                    let staged = recv_frame_lease(console, &mut g.services[Child::Guifbd.idx()])
+                        .and_then(|lease| {
+                            g.frame_lease = lease;
+                            boot_frame(console, &mut g.services[Child::Guifbd.idx()], 1)
+                        })
+                        .and_then(|()| shell_client(ctl, &mut g.services));
+                    match staged {
+                        Err(rc) => Err(rc),
+                        Ok((client, server_id)) => {
+                            g.shell = Some(server_id);
+                            // Grants: stdin (none: no TREE_QUERY session in this
+                            // fixture), wm client, then the two borrowed frame
+                            // names the kernel records at spawn.
+                            let result = Service::start(
+                                child,
+                                &[0, client, g.frame_lease[0], g.frame_lease[1]],
+                            );
+                            if result.is_err() {
+                                let _ = berry_handle_close(client);
+                            }
+                            result
+                        }
+                    }
+                }
+            };
+            match started {
+                Ok(service) => {
+                    g.services[child.idx()] = service;
+                    if g.tx.note_started(child).is_err() {
+                        failed = Some((child, -22));
+                        break;
+                    }
+                    println!("svcmgr: spawn {} hp={}", program(child), g.services[child.idx()].process);
+                }
+                Err(rc) => {
+                    println!("svcmgr: spawn failed {} rc={rc}", program(child));
+                    if g.tx.note_spawn_failed(child, GiftState::Fresh).is_err() {
+                        failed = Some((child, -22));
+                    } else {
+                        failed = Some((child, rc));
+                    }
+                    break;
+                }
+            }
+        }
+        match failed {
+            None => Ok(g),
+            Some((_, rc)) => {
+                let _ = undo(&mut g.tx, &mut g.services, &mut g.shell, ctl);
+                g.close_ends();
+                println!("svcmgr: hotplug gen={gen} start failed rc={rc}");
+                Err(rc)
+            }
+        }
+    }
+
+    /// Bounded probe until the launcher acknowledged and guifbd presented its
+    /// first client frame, then a short hold. Any child EOF before that is a
+    /// failure of the generation.
+    fn wait_live(&mut self) -> Result<(), i32> {
+        let mut now = 0;
+        if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+            return Err(-6);
+        }
+        let deadline = now + PROBE_CAP_NS;
+        let mut hold_until = None;
+        loop {
+            for service in &mut self.services {
+                service.drain()?;
+            }
+            if self.services.iter().any(|s| s.eof) {
+                return Err(-6);
+            }
+            let live = self.services[Child::Launcher.idx()].launch_seen
+                && self.services[Child::Guifbd.idx()].client_frame_seen;
+            if live && hold_until.is_none() {
+                println!(
+                    "svcmgr: hotplug gen={} live mask=0x{:02x}",
+                    self.tx.generation(),
+                    self.tx.live_mask()
+                );
+                hold_until = Some(now + HOLD_NS);
+            }
+            let until = hold_until.unwrap_or(deadline);
+            if now >= until {
+                return if live { Ok(()) } else { Err(-110) };
+            }
+            let mut ends = [0u32; 4];
+            let masks = [SIGNAL_READABLE as u64; 4];
+            for (slot, service) in ends.iter_mut().zip(self.services.iter()) {
+                *slot = service.output as u32;
+            }
+            let (mut idx, mut observed) = (0usize, 0u64);
+            match berry_object_wait_many(ends.as_ptr(), masks.as_ptr(), 4, until, &mut idx, &mut observed) {
+                0 | -11 => {}
+                -110 => {}
+                rc => return Err(rc),
+            }
+            if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
+                return Err(-6);
+            }
+        }
+    }
+
+    /// Every handle name this generation owns, for the stale probe.
+    fn names(&self) -> GenNames {
+        let mut names = GenNames { process: [0; 4], ends: [0; GEN_ENDS] };
+        for (slot, service) in names.process.iter_mut().zip(&self.services) {
+            *slot = service.process;
+        }
+        for (slot, service) in names.ends[..4].iter_mut().zip(&self.services) {
+            *slot = service.output;
+        }
+        for (slot, end) in names.ends[4..].iter_mut().zip(self.ends) {
+            *slot = u64::from(end);
+        }
+        names
+    }
+
+    /// Hot stop with receipts: the ledger's reverse undo (WM DETACH on the
+    /// live wmd, four reaps), then init's own control ends. Zero residue in
+    /// init's tables is asserted before the kernel is asked to reject every
+    /// name of the generation.
+    fn hot_stop(&mut self) -> Result<GenNames, i32> {
+        let names = self.names();
+        if self.tx.note_live_failed(Child::Launcher).is_err() {
+            return Err(-22);
+        }
+        let ctl = self.ends[6];
+        undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
+        self.close_ends();
+        for service in &mut self.services {
+            service.process = 0;
+            service.output = 0;
+        }
+        self.frame_lease = [0; 2];
+        let residue = self.residue();
+        let stale = dead(&names.process, false) + dead(&names.ends, true);
+        println!(
+            "svcmgr: hotplug gen={} stop residue={residue} stale={stale}/{GEN_HANDLES}",
+            self.tx.generation()
+        );
+        if residue != 0 || stale != GEN_HANDLES {
+            return Err(-9);
+        }
+        Ok(names)
+    }
+
+    /// Final rollback of the last generation: the bounded probe's own path.
+    fn teardown(&mut self) -> Result<(), i32> {
+        if self.tx.failed().is_none() && self.tx.note_live_failed(Child::Launcher).is_err() {
+            return Err(-22);
+        }
+        let ctl = self.ends[6];
+        undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
+        self.close_ends();
+        if self.tx.undo_finished() {
+            println!("svcmgr: preload rolled back");
+        }
+        Ok(())
+    }
+
+    fn close_ends(&mut self) {
+        for end in self.ends {
+            if end != 0 {
+                let _ = call(IPC_CLOSE, u64::from(end));
+            }
+        }
+        self.ends = [0; 7];
+    }
+
+    /// Live names still recorded in init's own tables.
+    fn residue(&self) -> usize {
+        self.services.iter().filter(|s| s.process != 0 || s.output != 0).count()
+            + self.ends.iter().filter(|&&e| e != 0).count()
+            + usize::from(self.frame_lease != [0; 2])
+            + usize::from(self.shell.is_some())
+    }
+}
+
+/// Dead-name proof. A process name goes through init's request block, which
+/// checks the restage generation and the reap state; a channel or Links end
+/// goes through the real wait stub, which answers -EBADF only for a name
+/// that is nobody's now (a live end answers with its signals or -EAGAIN).
+fn dead(names: &[u64], wait_stub: bool) -> usize {
+    let mut observed = 0u64;
+    names.iter().filter(|&&h| if wait_stub {
+        h != 0 && berry_object_wait_one(h as Handle, SIGNAL_READABLE, 0, &mut observed) == -9
+    } else {
+        h != 0 && call(IPC_WAIT_ONE, h) == Err(-9)
+    }).count()
+}
+
+/// Non-production 4.13 fixture: hot stop and hot start of the desktop
+/// composition under one init. Generation 1 starts through the ordinary
+/// staging, reaches its first client frame and is hot-stopped with receipts;
+/// generation 2 restages the same four windows through a fresh StartTxn while
+/// every process name of generation 1 must stay dead, then leaves through the
+/// bounded probe's own rollback. Nothing here runs without the kernel env.
+fn supervise_hotplug(info: Handle) -> Result<(), i32> {
+    let mut generation = Generation::start(info, 1)?;
+    let mut first = GenNames { process: [0; 4], ends: [0; GEN_ENDS] };
+    let stopped = generation.wait_live().and_then(|()| {
+        first = generation.names();
+        generation.hot_stop()
+    });
+    if let Err(rc) = stopped {
+        let _ = generation.teardown();
+        return Err(rc);
+    }
+    let mut generation = Generation::start(info, 2)?;
+    let live = generation.wait_live().and_then(|()| {
+        // Generation 2 is live: every process name of generation 1 still
+        // names nothing. The eleven channel/endpoint names were proven dead
+        // at the stop; their slots now belong to generation 2.
+        let stale = dead(&first.process, false);
+        println!("svcmgr: hotplug gen=1 process-names-dead rejected={stale}/4");
+        if stale == 4 { Ok(()) } else { Err(-9) }
+    });
+    let torn = generation.teardown();
+    live.and(torn)
+}
+
 fn supervise(info: Handle) -> Result<(), i32> {
+    if hotplug_debug() {
+        return supervise_hotplug(info);
+    }
     // No fsmgr, appd or launcher frame VMAR on this port. The boot fallback
     // consumes the input endpoint instead of granting it to an unready shell.
     let [handoff, stdin] = pair()?;
@@ -665,26 +994,7 @@ fn supervise(info: Handle) -> Result<(), i32> {
             Err(rc) => println!("svcmgr: rollback failed berryctl rc={rc}"),
         }
     }
-    while let Some(child) = tx.peek_undo() {
-        if child == Child::Wmd {
-            if let Some(server_id) = shell.take() {
-                match detach(ctl, server_id, &mut services) {
-                    Ok(()) => println!("svcmgr: WM shell detached"),
-                    Err(rc) => println!("svcmgr: WM detach failed rc={rc}"),
-                }
-            }
-        }
-        match services[child.idx()].stop() {
-            Ok(code) => println!("svcmgr: reap {} code={code}", program(child)),
-            Err(rc) => {
-                println!("svcmgr: rollback failed {} rc={rc}", program(child));
-                return Err(rc); // init exit revokes every remaining per-generation grant
-            }
-        }
-        if tx.note_undone(child).is_err() {
-            return Err(-22);
-        }
-    }
+    undo(&mut tx, &mut services, &mut shell, ctl)?;
     if tx.undo_finished() {
         println!("svcmgr: preload rolled back");
     }

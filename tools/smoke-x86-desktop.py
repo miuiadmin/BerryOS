@@ -10,11 +10,23 @@ grant recorded by the kernel, not processargs extras; bootstrap stays
 ``gifts=5``) instead of creating a VMO; the rollback leg is only reachable
 when the launcher really dies, which a sentinel-free disk does not provoke.
 
+Slice 4.13 adds the non-production hot stop/start fixture (``--hotplug-debug``):
+a disk with ``etc/x86-desktop-hotplug-debug`` plus the UserDebug fw_cfg pair
+makes svcmgr run two generations of the composition under one init. The
+receipt checks, per generation, the live desktop (tier/WM/frame/client frame),
+then the hot-stop receipts (WM DETACH, reverse reaps, kernel lease revocation
+and frame release, init's zero residue and the kernel rejecting every stale
+handle name), and that generation 2 is live again while generation 1's
+handles stay dead. ``--hotplug-negative`` boots the same disk without the
+fw_cfg pair: the fixture must stay inert and the ordinary probe must pass.
+
 Usage::
 
     tools/smoke-x86-desktop.py --self-test
     tools/smoke-x86-desktop.py --output out/logs/x86-desktop
     tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+    tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
+    tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
 
 Firmware/image can be overridden with ``--ovmf-code``, ``--ovmf-vars`` and
 ``--image`` (or ``OVMF_CODE``, ``OVMF_VARS``, ``X86_DESKTOP_IMAGE``).
@@ -43,7 +55,7 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v6"
+SCHEMA = "berry.x86-desktop.v7"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 # 12.9h: the signed TREE_QUERY exporter is the sixth window. init reaps it
 # first (it is stopped before the GUI undo), so every cohort-wide ordering
@@ -60,6 +72,16 @@ LAUNCHER_GIFT_COUNTS = [2, 8, 6, 8, 5]
 CRASH_MARKER = "etc/x86-crash-rollback-debug"
 CRASH_MARKER_BYTES = b"BerryOS x86 crash rollback debug v1\n"
 NEGATIVE_ROLLBACK = "NOT_RUN(reason=production-form negative: trigger inert by design)"
+# 4.13 hot stop/start fixture: its own marker behind the same fw_cfg gate.
+HOTPLUG_MARKER = "etc/x86-desktop-hotplug-debug"
+HOTPLUG_MARKER_BYTES = b"BerryOS x86 desktop hotplug debug v1\n"
+HOT_BEGIN = re.compile(r"svcmgr: hotplug gen=(\d+) begin")
+HOT_LIVE = re.compile(r"svcmgr: hotplug gen=(\d+) live mask=0x0f")
+HOT_STOP = re.compile(r"svcmgr: hotplug gen=(\d+) stop residue=0 stale=15/15")
+HOT_STALE = "svcmgr: hotplug gen=1 process-names-dead rejected=4/4"
+LEASES_REVOKED = "X86 launcher leases revoked gifts[5]=0 gifts[6]=0 backing=retained"
+FRAMES_RELEASED = "X86 guifbd frames released created=0"
+HOT_GENERATIONS = 2
 
 
 def _debug_baseline(lines: list[str]) -> bool:
@@ -106,7 +128,7 @@ def _manifest_names(text: str) -> list[str]:
     return rows
 
 
-def _artifact(image: Path, allow_crash_debug: bool = False) -> dict:
+def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool = False) -> dict:
     """Bind the receipt to the actual boot disk, including --image overrides."""
     rootfs = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
     entries = parse_entries_typed(rootfs)
@@ -121,6 +143,14 @@ def _artifact(image: Path, allow_crash_debug: bool = False) -> dict:
             raise SmokeError("malformed x86 crash debug marker")
         if not allow_crash_debug:
             raise SmokeError("x86 crash debug marker requires --crash-debug")
+    hotplug_debug = HOTPLUG_MARKER in files
+    if hotplug_debug:
+        if files[HOTPLUG_MARKER] != HOTPLUG_MARKER_BYTES:
+            raise SmokeError("malformed x86 desktop hotplug debug marker")
+        if crash_debug:
+            raise SmokeError("crash and hotplug debug markers never share one disk")
+        if not allow_hotplug:
+            raise SmokeError("x86 desktop hotplug debug marker requires --hotplug-debug/--hotplug-negative")
     text = files.get("etc/x86-exec.manifest", b"").decode("ascii")
     names = _manifest_names(text)
     if names != [*GUI_CHILDREN, "svcmgr", "berryctl"]:
@@ -136,7 +166,7 @@ def _artifact(image: Path, allow_crash_debug: bool = False) -> dict:
         raise SmokeError("boot disk P1 / product mismatch")
     return dict(image_sha256=hashlib.sha256(_read(image)).hexdigest(),
                 rootfs_sha256=hashlib.sha256(rootfs).hexdigest(), manifest_names=names,
-                crash_debug=crash_debug)
+                crash_debug=crash_debug, hotplug_debug=hotplug_debug)
 
 
 def _semtree(lines: list[str]) -> bool:
@@ -360,6 +390,231 @@ def _frame_nonblank(path: Path) -> bool:
     return len(body) == 3 * pixels and body != body[:3] * pixels
 
 
+# ---- 4.13 hot stop/start fixture (per-generation receipts) -----------------
+
+RE_SPAWN = re.compile(r"svcmgr: spawn (\S+) hp=([1-9]\d*)")
+RE_GIFTS = re.compile(r"X86 bootstrap (\S+) gifts=([1-8])")
+RE_MAPS = re.compile(r"X86 guifbd frame mapped rw-nx bytes=(\d+) va=0x([0-9a-f]+)")
+RE_FLIP1 = re.compile(r"guifbd: GOP flip seq=1 slot=0 rgb=([0-9a-f]{8})")
+RE_PRESENT1 = re.compile(r"svcmgr: boot frame presented seq=1 ns=(\d+)")
+RE_FACE = re.compile(r"guifbd: F sid=ffff .* px=([1-9]\d*)")
+RE_ATTACH = re.compile(r"svcmgr: WM shell attached sid=([1-9]\d*)")
+RE_LAUNCH = re.compile(r"LAUNCH v=1 wmax=[1-9]\d* ([1-9]\d*)x([1-9]\d*) input=(\d+)")
+RE_WINDOW = re.compile(r"gui-wmd: win \+ id=([1-9]\d*) layer=[01] [1-9]\d*x[1-9]\d*\+\d+\+\d+")
+RE_POLICY = re.compile(r"eco: tier policy applied cpu=\d+ mem=\d+ gpu=1 effects=2 refresh=60 fps=60 "
+                       r"freeze=0 deep_idle=0")
+RE_REAP = re.compile(r"svcmgr: reap (\S+) code=(-?\d+)")
+GFX_BACKEND = "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150"
+GFX_CONSUMER = "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150"
+PANEL = "PANEL ok hz=60 ns=16666667"
+SUBSCRIBED = "launcher: table subscribed"
+DETACHED = "svcmgr: WM shell detached"
+ROLLED_BACK = "svcmgr: preload rolled back"
+GRANTS_REVOKED = "X86 init grants revoked"
+GEN_GIFTS = [8, 6, 8, 5]
+CHILD_SPEAKERS = ("guifbd", "gui-wmd", "gui-inputd", "launcher", "berryctl")
+
+
+def _frame_size(fb: str | None) -> int:
+    geometry = re.fullmatch(r"svcmgr: GOP fbinfo (\d+)x(\d+) stride=(\d+) fmt=[01]", fb or "")
+    if not geometry:
+        return 0
+    w, h, stride = map(int, geometry.groups())
+    return (stride * h + 4095) & ~4095 if stride >= 4 * w and stride % 4 == 0 else 0
+
+
+def _live_receipt(seg: list[str], fb: str | None) -> dict[str, object]:
+    """One generation's live desktop, judged only inside its own segment.
+
+    Same evidence as the production probe: distinct spawns, bootstrap gift
+    counts, three equal tier receipts, both gfx consumers, the PS/2 keyboard
+    service, WM_ROLE_SHELL attach, GETINFO, three windows, the table
+    subscription, the 60 Hz panel, both ServiceFb frame mappings, the splash
+    flip/present pair and guifbd's client-frame trace before ``LAUNCH ok``.
+    """
+    spawns = [m.groups() for line in seg if (m := RE_SPAWN.fullmatch(line))]
+    gifts = [(m[1], int(m[2])) for line in seg if (m := RE_GIFTS.fullmatch(line))]
+    policies = [line for line in seg if line.startswith("eco: tier policy applied ")]
+    maps = [(int(m[1]), m[2]) for line in seg if (m := RE_MAPS.fullmatch(line))]
+    flips = [m[1] for line in seg if (m := RE_FLIP1.fullmatch(line))]
+    presented = [int(m[1]) for line in seg if (m := RE_PRESENT1.fullmatch(line))]
+    faces = [i for i, line in enumerate(seg) if RE_FACE.search(line)]
+    attach = [line for line in seg if RE_ATTACH.fullmatch(line)]
+    launch = [m.groups() for line in seg if (m := RE_LAUNCH.fullmatch(line))]
+    windows = [m[1] for m in (RE_WINDOW.fullmatch(line) for line in seg) if m]
+    tier = (len(policies) == 3 and len(set(policies)) == 1 and RE_POLICY.fullmatch(policies[0]) is not None
+            and not any("tier receipt unavailable" in line for line in seg)
+            and GFX_BACKEND in seg and GFX_CONSUMER in seg and KEYBOARD in seg)
+    size = _frame_size(fb)
+    mapped = (0 < size <= 4 << 20 and ("guifbd", 8) in gifts
+              and maps == [(size, "71400000"), (size, "71800000")]
+              and gifts.index(("guifbd", 8)) < next(i for i, l in enumerate(seg) if RE_MAPS.fullmatch(l)))
+    wm = ([n for n, _ in spawns] == list(GUI_CHILDREN) and len({hp for _, hp in spawns}) == 4
+          and fb is not None and len(attach) == len(launch) == 1 and "gui-wmd: up" in seg
+          and launch[0][0] == fb.split()[3].split("x")[0] and launch[0][1] == fb.split()[3].split("x")[1]
+          and LAUNCHER_GIFTS in seg
+          and seg.index("gui-wmd: up") < seg.index(attach[0])
+          < seg.index(LAUNCHER_GIFTS) < seg.index(next(l for l in seg if RE_LAUNCH.fullmatch(l))))
+    negotiation = (wm and tier and gifts == list(zip(GUI_CHILDREN, GEN_GIFTS))
+                   and len(windows) == 3 and len(set(windows)) == 3 and SUBSCRIBED in seg and PANEL in seg
+                   and seg.index(next(l for l in seg if RE_LAUNCH.fullmatch(l))) < seg.index(next(l for l in seg if RE_WINDOW.fullmatch(l)))
+                   < seg.index(SUBSCRIBED) < seg.index(PANEL))
+    flip_line = next((l for l in seg if RE_FLIP1.fullmatch(l)), None)
+    present_line = next((l for l in seg if RE_PRESENT1.fullmatch(l)), None)
+    boot_present = (mapped and flip_line is not None and present_line is not None and len(flips) == 1
+                    and len(presented) == 1
+                    and seg.index(next(l for l in seg if RE_MAPS.fullmatch(l) and l.endswith("va=0x71800000")))
+                    < seg.index(flip_line) < seg.index(present_line))
+    client_frame = ("LAUNCH ok" in seg and bool(faces) and faces[0] < seg.index("LAUNCH ok")
+                    and VMO_FAILURE not in seg)
+    return dict(negotiation=negotiation, tier_receipt=tier, wm_client_accepted=wm,
+                frame_vmar=mapped, boot_present=boot_present, expected_rgb=flips[0] if flips else None,
+                client_frame=client_frame, launcher_start="LAUNCH ok" in seg,
+                spawns=[f"{n} hp={hp}" for n, hp in spawns],
+                gifts=[[name, count] for name, count in gifts], windows=windows,
+                policies=policies, boot_flips=[l for l in seg if RE_FLIP1.fullmatch(l)],
+                boot_feedback=[l for l in seg if RE_PRESENT1.fullmatch(l)])
+
+
+def _stop_receipt(seg: list[str]) -> dict[str, object]:
+    """Hot-stop receipts between a live marker and the generation's terminator.
+
+    The kernel revokes the launcher's lease names during its reap; the WM
+    DETACH is confirmed before wmd is reaped and the kernel releases guifbd's
+    frame pair during the last reap; the four reaps come in reverse start
+    order, each exactly once.
+    """
+    reaps = [(m[1], int(m[2])) for line in seg if (m := RE_REAP.fullmatch(line))]
+    detached = DETACHED in seg
+    leases = seg.count(LEASES_REVOKED)
+    released = seg.count(FRAMES_RELEASED)
+
+    def at(needle: str) -> int:
+        return seg.index(needle) if needle in seg else -1
+
+    i_detach, i_lease, i_release = at(DETACHED), at(LEASES_REVOKED), at(FRAMES_RELEASED)
+    i_launcher, i_wmd = at("svcmgr: reap berry-launcher code=-9"), at("svcmgr: reap gui-wmd code=-9")
+    i_guifbd = at("svcmgr: reap guifbd code=-9")
+    ordered = (detached and reaps == [(n, -9) for n in reversed(GUI_CHILDREN)]
+               and leases == released == 1
+               and 0 <= i_lease < i_launcher < i_detach < i_wmd
+               and i_launcher < i_release < i_guifbd)
+    return dict(detached=detached, reaps=[f"{n} code={c}" for n, c in reaps], ordered=ordered,
+                lease_revocations=leases, frame_releases=released)
+
+
+def _hotplug_state(serial: str) -> dict[str, object]:
+    lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
+    boot = lines[:lines.index("X86 bsh pages ready")] if "X86 bsh pages ready" in lines else lines
+    fb = next((line for line in boot if re.fullmatch(
+        r"svcmgr: GOP fbinfo [1-9]\d*x[1-9]\d* stride=[1-9]\d* fmt=[01]", line)), None)
+    begins = [(i, int(m[1])) for i, line in enumerate(boot) if (m := HOT_BEGIN.fullmatch(line))]
+    lives = [(i, int(m[1])) for i, line in enumerate(boot) if (m := HOT_LIVE.fullmatch(line))]
+    stops = [(i, int(m[1])) for i, line in enumerate(boot) if (m := HOT_STOP.fullmatch(line))]
+    rolled = boot.index(ROLLED_BACK) if ROLLED_BACK in boot else -1
+    structure = ([g for _, g in begins] == [1, 2] and [g for _, g in lives] == [1, 2]
+                 and [g for _, g in stops] == [1] and rolled >= 0
+                 and begins[0][0] < lives[0][0] < stops[0][0] < begins[1][0] < lives[1][0] < rolled)
+    state: dict[str, object] = dict(structure=structure, gop_vmo=fb, generations=len(begins))
+    if not structure:
+        return state
+    seg1_live, seg1_stop = boot[begins[0][0]:lives[0][0] + 1], boot[lives[0][0] + 1:stops[0][0] + 1]
+    seg2_live, seg2_stop = boot[begins[1][0]:lives[1][0] + 1], boot[lives[1][0] + 1:rolled + 1]
+    live1, live2 = _live_receipt(seg1_live, fb), _live_receipt(seg2_live, fb)
+    stop1, stop2 = _stop_receipt(seg1_stop), _stop_receipt(seg2_stop)
+    # Between the two generations no desktop child speaks: nothing is left running.
+    quiet = not any(line.split(":")[0] in CHILD_SPEAKERS for line in boot[stops[0][0] + 1:begins[1][0]])
+    # Generation 2 is live when init proves every generation-1 process name
+    # dead; that proof precedes generation 2's own reverse stop.
+    stale_line = (DETACHED in seg2_stop and HOT_STALE in seg2_stop
+                  and seg2_stop.index(HOT_STALE) < seg2_stop.index(DETACHED))
+    diag = [line for line in boot if line.startswith("READY_DIAG ")]
+    ready = dict(word.split("=", 1) for word in diag[0].split()[1:] if "=" in word) if len(diag) == 1 else {}
+    debug_lines = [line for line in boot if line.startswith("DEBUG ")]
+    state.update(
+        structure=structure, generations=len(begins), gop_vmo=fb,
+        gen1=live1, gen2=live2, stop1=stop1, stop2=stop2,
+        hot_stop=bool(live1["negotiation"] and live1["client_frame"] and stop1["ordered"] and quiet),
+        hot_stale=bool(stale_line and stop2["ordered"]),
+        hot_restart=bool(live2["negotiation"] and live2["client_frame"]),
+        quiet_window=quiet,
+        debug_lines=debug_lines, debug_baseline=_debug_baseline(debug_lines),
+        crash_trigger="svcmgr: crash trigger armed" in boot,
+        rolled_back=ROLLED_BACK in boot,
+        grants_revoked=GRANTS_REVOKED in boot and boot.index(GRANTS_REVOKED) > rolled,
+        ready_diag=ready, shell_restored="X86 bsh pages ready" in lines and "bsh> " in serial,
+        shell_ipc=(lines.count("VMO ok create/map/read/write") == 2
+                   and lines.count("IPC ok create/send/recv/wait") == 1),
+        lines=len(lines),
+    )
+    return state
+
+
+def _hotplug_receipt(out: Path, artifact: dict) -> dict:
+    serial = _read(out / "serial.log")
+    state = _hotplug_state(serial.decode("utf-8", "replace").replace("\r\n", "\n"))
+    state["serial_sha256"] = hashlib.sha256(serial).hexdigest()
+    faces = {}
+    for tag, stem in (("", "boot"), ("2", "boot2")):
+        face, launch = out / f"{stem}.ppm", out / f"launch{tag}.ppm"
+        rgb = _boot_rgb(face, state.get("gop_vmo"))
+        gen = state.get(f"gen{tag or '1'}", {})
+        faces[tag] = dict(boot_rgb=rgb, boot_pixels=bool(gen.get("boot_present") and rgb == gen.get("expected_rgb")),
+                          launch_nonblank=_frame_nonblank(launch),
+                          launch_sha256=hashlib.sha256(_read(launch)).hexdigest() if launch.is_file() else None,
+                          boot_sha256=hashlib.sha256(_read(face)).hexdigest() if face.is_file() else None)
+    frame = out / "frame.ppm"
+    state["frame_nonblank"] = _frame_nonblank(frame)
+    state["frame_sha256"] = hashlib.sha256(_read(frame)).hexdigest() if frame.is_file() else None
+    state["boot_pixels"] = faces[""]["boot_pixels"]
+    state["boot_pixels2"] = faces["2"]["boot_pixels"]
+    state["launch_nonblank"] = faces[""]["launch_nonblank"]
+    state["launch_nonblank2"] = faces["2"]["launch_nonblank"]
+    for key in ("boot_sha256", "boot_rgb"):
+        state[key] = faces[""][key]
+        state[key + "2"] = faces["2"][key]
+    state["launch_sha256"] = faces[""]["launch_sha256"]
+    state["launch_sha2562"] = faces["2"]["launch_sha256"]
+    state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", serial.decode("utf-8", "replace").replace("\r\n", "\n")))
+    state.update(artifact)
+    g1, g2, s2 = state["gen1"], state["gen2"], state["stop2"]
+    diag = state["ready_diag"]
+    tier_wm = bool(g1["negotiation"] and g2["negotiation"])
+    frame_present = bool(state["boot_pixels"] and state["boot_pixels2"])
+    client_frame = bool(g1["client_frame"] and g2["client_frame"]
+                        and state["launch_nonblank"] and state["launch_nonblank2"])
+    hot_stop = bool(state["hot_stop"])
+    hot_restart = bool(state["hot_restart"] and state["hot_stale"] and state["quiet_window"])
+    teardown = (bool(s2["ordered"]) and state["rolled_back"] and state["grants_revoked"]
+                and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
+                and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
+                and diag.get("policy") == "required" and diag.get("form") == "desktop")
+    reasons = []
+    if not hot_stop:
+        reasons.append("Generation 1 hot stop receipts incomplete (DETACH, reverse reaps, lease/frame release, stale names)")
+    if not hot_restart:
+        reasons.append("Generation 2 did not come back live (tier/WM/frame/client frame) or stale generation-1 names were not all rejected")
+    if not teardown:
+        reasons.append("Final rollback did not restore bsh (reverse reaps, grants revoked, READY_DIAG, PS/2 echo)")
+    reasons.append("SEMTREE, input bridge and the crash rollback are not part of the hotplug fixture")
+    verdicts = dict(tier_wm=tier_wm, frame_present=frame_present, client_frame=client_frame,
+                    hot_stop=hot_stop, hot_restart=hot_restart, bounded_teardown=teardown)
+    return dict(schema=SCHEMA, status="NOT_PROVEN", runtime="OVMF/q35/TCG",
+                crash_debug=bool(state.get("crash_debug")), debug_selector=bool(state.get("debug_selector")),
+                debug_gate_negative="NOT_RUN",
+                hotplug=True, hotplug_debug=True, hot_gate_negative="NOT_RUN", generations=state["generations"],
+                hot_stop="PASS" if hot_stop else "NOT_PROVEN",
+                hot_restart="PASS" if hot_restart else "NOT_PROVEN",
+                tier_wm="PASS" if tier_wm else "NOT_PROVEN", reasons=reasons,
+                frame_present="PASS" if frame_present else "NOT_PROVEN",
+                input_bridge="NOT_PROVEN",
+                supervisor_rollback="NOT_RUN(reason=hotplug fixture: crash path not exercised)",
+                bounded_teardown="PASS" if teardown else "NOT_PROVEN",
+                client_frame="PASS" if client_frame else "NOT_PROVEN", evidence=state,
+                semtree="NOT_PROVEN", signature_refused="NOT_PROVEN",
+                not_proven=[key for key, ok in verdicts.items() if not ok] + ["semtree", "input_bridge"])
+
+
 def _boot_rgb(path: Path, fb: str | None) -> str | None:
     if not fb or not _frame_nonblank(path):
         return None
@@ -528,14 +783,156 @@ def _self_test() -> int:
         assert not _boot_rgb(frame, "svcmgr: GOP fbinfo 3x2 stride=12 fmt=1")
         frame.write_bytes(_read(frame)[:-1])
         assert not _frame_nonblank(frame)
+    # 4.13 hot stop/start fixture: two generations under one init, each judged
+    # inside its own segment; the kernel receipts and the stale-name proof
+    # are ordered receipts, not a status copy.
+    def hot_segment(n, rgb):
+        seg = [f"svcmgr: hotplug gen={n} begin", policy.strip(), policy.strip(), policy.strip(),
+               GFX_BACKEND, GFX_CONSUMER, "gui-wmd: up", KEYBOARD]
+        for i, (name, g) in enumerate(zip(GUI_CHILDREN, (8, 6, 8, 5))):
+            if i == 3:
+                seg += ["X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000",
+                        "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000",
+                        f"guifbd: GOP flip seq=1 slot=0 rgb={rgb}",
+                        "svcmgr: boot frame presented seq=1 ns=100",
+                        "svcmgr: WM shell attached sid=1"]
+            seg += [f"X86 bootstrap {name} gifts={g}", f"svcmgr: spawn {name} hp={40 + 10 * n + i}"]
+        seg += ["LAUNCH v=1 wmax=15 1280x800 input=0"]
+        seg += [f"gui-wmd: win + id={i} layer=1 1280x54+0+0" for i in range(1, 4)]
+        seg += ["launcher: table subscribed", PANEL,
+                "guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0", "LAUNCH ok",
+                f"svcmgr: hotplug gen={n} live mask=0x0f"]
+        return seg
+
+    def hot_stop(terminator):
+        return [LEASES_REVOKED, "svcmgr: reap berry-launcher code=-9", DETACHED,
+                "svcmgr: reap gui-wmd code=-9", "svcmgr: reap gui-inputd code=-9",
+                FRAMES_RELEASED, "svcmgr: reap guifbd code=-9", terminator]
+
+    stop1 = "svcmgr: hotplug gen=1 stop residue=0 stale=15/15"
+    challenge = secrets.token_hex(6)
+    fb_line = "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1"
+
+    def hot_text_with(rgb1, rgb2):
+        return "\n".join(
+            ["X86 bootstrap svcmgr gifts=2", fb_line]
+            + hot_segment(1, rgb1) + hot_stop(stop1)
+            + hot_segment(2, rgb2) + [HOT_STALE] + hot_stop(ROLLED_BACK)
+            + [GRANTS_REVOKED,
+               "READY_DIAG state=UNREADY product=berryos-x86-desktop board=x86-uefi-virt "
+               "reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop",
+               "X86 bsh pages ready", "VMO ok create/map/read/write", "VMO ok create/map/read/write",
+               "IPC ok create/send/recv/wait", f"bsh> echo {challenge}", challenge, "bsh> "]) + "\n"
+
+    with tempfile.TemporaryDirectory(prefix="berry-x86-desktop-hotplug-") as td:
+        out = Path(td)
+
+        def ppm(name, seed):
+            # 1280x800 with a seed-dependent first pixel: nonblank and distinct per seed.
+            body = bytearray(bytes((seed + i * 7) & 0xff for i in range(3 * 1280 * 800)))
+            (out / name).write_bytes(b"P6\n1280 800\n255\n" + bytes(body))
+            return _boot_rgb(out / name, fb_line)
+
+        rgb1, rgb2 = ppm("boot.ppm", 1), ppm("boot2.ppm", 2)
+        assert rgb1 != rgb2
+        for name in ("launch.ppm", "launch2.ppm", "frame.ppm"):
+            (out / name).write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        hot_text = hot_text_with(rgb1, rgb2)
+        (out / "serial.log").write_text(hot_text, encoding="utf-8")
+        artifact = dict(hotplug_debug=True, debug_selector=True, crash_debug=False)
+        receipt = _hotplug_receipt(out, artifact)
+        assert receipt["hot_stop"] == "PASS" and receipt["hot_restart"] == "PASS"
+        assert receipt["tier_wm"] == "PASS" and receipt["client_frame"] == "PASS"
+        assert receipt["frame_present"] == "PASS", "both boot faces match their flip fingerprint"
+        assert receipt["bounded_teardown"] == "PASS" and receipt["status"] == "NOT_PROVEN"
+        assert receipt["supervisor_rollback"].startswith("NOT_RUN") and receipt["semtree"] == "NOT_PROVEN"
+        assert receipt["not_proven"] == ["semtree", "input_bridge"]
+        assert _receipt(out, artifact) == receipt
+        # A second boot face that is not the gen-2 splash (or a blank launch capture) is not a frame proof.
+        (out / "serial.log").write_text(hot_text_with(rgb2, rgb1), encoding="utf-8")
+        assert _hotplug_receipt(out, artifact)["frame_present"] == "NOT_PROVEN"
+        (out / "serial.log").write_text(hot_text, encoding="utf-8")
+        (out / "launch2.ppm").write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03" * 4)
+        assert _hotplug_receipt(out, artifact)["client_frame"] == "NOT_PROVEN"
+        (out / "launch2.ppm").write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        assert _hotplug_receipt(out, artifact) == receipt
+        # The same disk without the fw_cfg pair: fixture inert, ordinary probe.
+        (out / "serial.log").write_text(negotiated.replace(VMO_FAILURE + "\n", "") + "\n".join(
+            face.splitlines()[:4]) + "\n" + "guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0\n"
+            "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1\nLAUNCH ok\n" + undo.replace(
+                "svcmgr: preload rolled back\n", "svcmgr: preload rolled back\nX86 bsh pages ready\nbsh> "), encoding="utf-8")
+        negative = _receipt(out, dict(hotplug_debug=True, debug_selector=False, crash_debug=False))
+        assert negative["hot_gate_negative"] == "PASS" and negative["tier_wm"] == "PASS"
+        assert negative["hotplug"] and negative["bounded_teardown"]
+        (out / "serial.log").write_text(hot_text, encoding="utf-8")
+        assert _receipt(out, dict(hotplug_debug=True, debug_selector=False, crash_debug=False))["hot_gate_negative"] == "FAIL"
+        assert _receipt(out, dict(hotplug_debug=False, debug_selector=False, crash_debug=False))["hot_gate_negative"] == "NOT_RUN"
+    hot_text = hot_text_with("11111111", "22222222")
+    hot_state = _hotplug_state(hot_text)
+    assert hot_state["structure"] and hot_state["generations"] == 2
+    assert hot_state["gen1"]["negotiation"] and hot_state["gen2"]["negotiation"]
+    assert hot_state["gen1"]["boot_present"] and hot_state["gen2"]["boot_present"]
+    assert hot_state["gen1"]["expected_rgb"] == "11111111" and hot_state["gen2"]["expected_rgb"] == "22222222"
+    assert hot_state["gen1"]["client_frame"] and hot_state["gen2"]["client_frame"]
+    assert hot_state["stop1"]["ordered"] and hot_state["stop2"]["ordered"]
+    assert hot_state["hot_stop"] and hot_state["hot_restart"] and hot_state["quiet_window"]
+    assert hot_state["rolled_back"] and hot_state["grants_revoked"] and hot_state["shell_ipc"]
+    assert hot_state["ready_diag"]["state"] == "UNREADY" and hot_state["ready_diag"]["target"] == "vblk"
+    assert not hot_state["crash_trigger"]
+
+    def broken(old, new):
+        return _hotplug_state(hot_text.replace(old, new, 1))
+
+    assert not broken("svcmgr: hotplug gen=2 begin", "svcmgr: hotplug gen=3 begin")["structure"]
+    assert not broken("stale=15/15", "stale=14/15")["structure"]
+    assert not broken("svcmgr: hotplug gen=2 live mask=0x0f", "")["structure"]
+    assert not broken(ROLLED_BACK, "svcmgr: rollback incomplete")["structure"]
+    assert not broken("svcmgr: reap gui-wmd code=-9\nsvcmgr: reap gui-inputd code=-9",
+                      "svcmgr: reap gui-inputd code=-9\nsvcmgr: reap gui-wmd code=-9")["stop1"]["ordered"]
+    assert not broken(FRAMES_RELEASED, "")["stop1"]["ordered"]
+    assert not broken(FRAMES_RELEASED + "\nsvcmgr: reap guifbd code=-9\n" + ROLLED_BACK,
+                      "svcmgr: reap guifbd code=-9\n" + ROLLED_BACK)["stop2"]["ordered"]
+    assert not broken(LEASES_REVOKED, LEASES_REVOKED.replace("gifts[5]=0", "gifts[5]=90113"))["stop1"]["ordered"]
+    assert not broken(HOT_STALE + "\n", "")["hot_stale"]
+    assert not broken(stop1, stop1 + "\nguifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1 rp=0")["quiet_window"]
+    assert not broken("LAUNCH ok\nsvcmgr: hotplug gen=2 live", "svcmgr: hotplug gen=2 live")["hot_restart"]
+    # Generation 2 with a duplicated window id is not a negotiated desktop.
+    assert not broken("hp=63\nLAUNCH v=1 wmax=15 1280x800 input=0\ngui-wmd: win + id=1 layer=1 1280x54+0+0\n"
+                      "gui-wmd: win + id=2 layer=1 1280x54+0+0\n",
+                      "hp=63\nLAUNCH v=1 wmax=15 1280x800 input=0\ngui-wmd: win + id=1 layer=1 1280x54+0+0\n"
+                      "gui-wmd: win + id=1 layer=1 1280x54+0+0\n")["gen2"]["negotiation"]
+    assert not broken("X86 bootstrap berry-launcher gifts=5\nsvcmgr: spawn berry-launcher hp=63",
+                      "X86 bootstrap berry-launcher gifts=4\nsvcmgr: spawn berry-launcher hp=63")["gen2"]["negotiation"]
+    assert not broken("guifbd: GOP flip seq=1 slot=0 rgb=22222222", "")["gen2"]["boot_present"]
+    assert not broken(HOT_STALE, HOT_STALE.replace("rejected=4/4", "rejected=3/4"))["hot_stale"]
+    assert not broken(DETACHED, "svcmgr: WM detach failed rc=-110")["stop1"]["ordered"], "DETACH is mandatory"
+    # DETACH must be confirmed on the live wmd, before wmd is reaped.
+    assert not broken("svcmgr: reap berry-launcher code=-9\n" + DETACHED + "\nsvcmgr: reap gui-wmd code=-9\n"
+                       "svcmgr: reap gui-inputd code=-9\n" + FRAMES_RELEASED + "\nsvcmgr: reap guifbd code=-9\n" + stop1,
+                       "svcmgr: reap berry-launcher code=-9\nsvcmgr: reap gui-wmd code=-9\n" + DETACHED
+                       + "\nsvcmgr: reap gui-inputd code=-9\n" + FRAMES_RELEASED
+                       + "\nsvcmgr: reap guifbd code=-9\n" + stop1)["stop1"]["ordered"]
     print("smoke-x86-desktop: self-test ok")
     return 0
 
 
 def _receipt(out: Path, artifact: dict) -> dict:
+    if artifact.get("hotplug_debug") and artifact.get("debug_selector"):
+        return _hotplug_receipt(out, artifact)
     serial = _read(out / "serial.log")
     text = serial.decode("utf-8", "replace").replace("\r\n", "\n")
     state = _marker_state(text)
+    # 4.13 negative: the marker alone (no fw_cfg pair) must leave the fixture
+    # inert — no hotplug line, no kernel release receipt, ordinary probe.
+    hot_lines = [line for line in text.splitlines() if line.startswith("svcmgr: hotplug ")]
+    crash_markers = (state["crash_trigger"] or state["terminated"] or state["lease_revoked"])
+    hot_gate_negative = (
+        "PASS" if artifact.get("hotplug_debug") and not artifact.get("debug_selector")
+        and not hot_lines and LEASES_REVOKED not in text and FRAMES_RELEASED not in text
+        and state["negotiation"] and not crash_markers and not artifact.get("crash_debug")
+        else "NOT_RUN" if not artifact.get("hotplug_debug") or artifact.get("debug_selector") else "FAIL"
+    )
+    state["hot_gate_negative"] = hot_gate_negative
     state["serial_sha256"] = hashlib.sha256(serial).hexdigest()
     frame = out / "frame.ppm"
     state["frame_nonblank"] = _frame_nonblank(frame)
@@ -616,6 +1013,8 @@ def _receipt(out: Path, artifact: dict) -> dict:
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
                 crash_debug=bool(state["crash_debug"]), debug_selector=bool(state["debug_selector"]),
                 debug_gate_negative=state["debug_gate_negative"],
+                hotplug=bool(state.get("hotplug_debug")), hotplug_debug=bool(state.get("hotplug_debug")),
+                hot_gate_negative=hot_gate_negative,
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
                 input_bridge="PASS" if state["ps2_input_poll"] and state["input_source"] else "NOT_PROVEN",
@@ -637,13 +1036,17 @@ def _receipt(out: Path, artifact: dict) -> dict:
 
 def _verify(out: Path, image: Path) -> int:
     data = json.loads(_read(out / "receipt.json"))
-    artifact = _artifact(image, bool(data.get("crash_debug")))
+    artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")))
     artifact["debug_selector"] = bool(data.get("debug_selector"))
     if data != _receipt(out, artifact):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
+    hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
+           and data.get("debug_selector") else "")
+    if data.get("hot_gate_negative", "NOT_RUN") != "NOT_RUN":
+        hot += f" hot_gate_negative={data['hot_gate_negative']}"
     print(f"smoke-x86-desktop: {data['status']} tier_wm={data['tier_wm']} supervisor_rollback={data['supervisor_rollback']} "
           f"frame_present={data['frame_present']} input_bridge={data['input_bridge']} "
-          f"client_frame={data['client_frame']} bounded_teardown={data['bounded_teardown']}")
+          f"client_frame={data['client_frame']} bounded_teardown={data['bounded_teardown']}{hot}")
     return 0
 
 
@@ -653,8 +1056,10 @@ def _run(args: argparse.Namespace) -> int:
     image = args.image
     if not image.is_file():
         raise SmokeError(f"镜像不存在: {image}（先 just image-product x86-desktop）")
-    artifact = _artifact(image, args.crash_debug)
-    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug)
+    hotplug = bool(args.hotplug_debug or args.hotplug_negative)
+    artifact = _artifact(image, args.crash_debug, hotplug)
+    # The negative leg boots the marker disk without the UserDebug pair.
+    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug)
     code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), FIRMWARE_CODE_NAMES)
     vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), FIRMWARE_VARS_NAMES)
     if code is None or vars_src is None:
@@ -665,8 +1070,11 @@ def _run(args: argparse.Namespace) -> int:
     frame_path = out / "frame.ppm"
     boot_path = out / "boot.ppm"
     launch_path = out / "launch.ppm"
+    boot2_path = out / "boot2.ppm"
+    launch2_path = out / "launch2.ppm"
     qmp_path = out / "qmp.sock"
-    for path in (serial_path, frame_path, boot_path, launch_path, out / "receipt.json"):
+    for path in (serial_path, frame_path, boot_path, launch_path, boot2_path, launch2_path,
+                 out / "receipt.json"):
         path.unlink(missing_ok=True)
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
     if shutil.which(qemu) is None:
@@ -678,7 +1086,7 @@ def _run(args: argparse.Namespace) -> int:
            "-display", "none", "-device", "VGA,vgamem_mb=16",
            "-serial", f"file:{serial_path}",
            "-qmp", f"unix:{qmp_path},server=on,wait=off"]
-    if args.crash_debug or args.negative_debug:
+    if artifact["debug_selector"]:
         cmd += ["-fw_cfg", "name=opt/berry/debug-gift,string=1",
                 "-fw_cfg", "name=opt/berry/build-type,string=userdebug"]
     started = time.monotonic()
@@ -698,10 +1106,18 @@ def _run(args: argparse.Namespace) -> int:
             # the frame while it is the only writer (no sentinel involved).
             # The splash reply is echoed before the launcher spawn; capture the
             # boot face then so frame_present is observable with a live launcher.
-            if b"svcmgr: boot frame presented seq=1" in serial and not boot_path.exists():
+            # 4.13: the hotplug fixture presents both faces twice (one per
+            # generation); the second boot face / LAUNCH ok go to *2.ppm.
+            boots = serial.count(b"svcmgr: boot frame presented seq=1")
+            launches = serial.count(b"LAUNCH ok")
+            if boots == 1 and not boot_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
-            if b"LAUNCH ok" in serial and not launch_path.exists():
+            if boots >= 2 and not boot2_path.exists():
+                GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot2_path)}))
+            if launches == 1 and not launch_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(launch_path)}))
+            if launches >= 2 and not launch2_path.exists():
+                GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(launch2_path)}))
             if b"bsh> " in serial:
                 challenge = secrets.token_hex(6).encode()
                 GOP["send_keyboard"](qmp_path, b"echo " + challenge)
@@ -745,15 +1161,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ovmf-vars")
     # 12.9h: the signed exporter needs five presented frames under TCG and the
     # boot probe is guest-time bounded (12 s); the shell must still come back.
-    parser.add_argument("--timeout", type=float, default=45.0)
+    # 4.13: the hotplug fixture runs two generations (two probes + two holds).
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="host seconds before the boot is abandoned (default 45; hotplug 150)")
     parser.add_argument("--no-enter", action="store_true", help="negative control: let the fallback time out")
     parser.add_argument("--crash-debug", action="store_true",
                         help="non-production fixture: trigger launcher termination after LAUNCH ok")
     parser.add_argument("--negative-debug", action="store_true",
                         help="negative control: pass UserDebug fw_cfg to a production image without marker")
+    parser.add_argument("--hotplug-debug", action="store_true",
+                        help="non-production fixture (4.13): hot stop and hot start under the UserDebug pair")
+    parser.add_argument("--hotplug-negative", action="store_true",
+                        help="negative control (4.13): boot the hotplug marker disk without the fw_cfg pair")
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()
+    legs = sum(bool(v) for v in (args.crash_debug, args.negative_debug, args.hotplug_debug, args.hotplug_negative))
+    if legs > 1:
+        raise SmokeError("--crash-debug/--negative-debug/--hotplug-debug/--hotplug-negative are mutually exclusive")
+    if args.timeout is None:
+        args.timeout = 150.0 if args.hotplug_debug else 45.0
     args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     if args.verify:
         return _verify(Path(args.verify), args.image)
