@@ -45,6 +45,9 @@ bsh-blk = ["bsh-exec"]
 # 5.3 syscall sink: the existing 0x83 trace operations use an x86 request
 # block because this preview ABI has one rdi argument at the syscall boundary.
 bsh-trace = ["dep:berry-rspproto", "dep:berry-trapface"]
+# Optional x86 software-breakpoint/RSP target.  Product desktop rollback uses
+# bsh-trace receipts but does not need the standalone RSP target server.
+x86-rsp = []
 # x86 12.9a runtime primitives: single-pointer VMO/channel request block.
 bsh-ipc = ["bsh-exec", "dep:berry-tierface", "dep:berry-hofface"]
 

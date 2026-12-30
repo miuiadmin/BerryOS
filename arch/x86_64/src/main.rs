@@ -61,9 +61,11 @@ mod mini_data;
 mod mini_disk;
 #[cfg(feature = "bsh-trace")]
 mod x86_trace;
-#[cfg(all(feature = "bsh-start", feature = "bsh-trace"))]
+#[cfg(all(feature = "bsh-start", feature = "bsh-trace", feature = "x86-rsp"))]
 mod debug_target;
+#[cfg(not(feature = "bsh-start"))]
 mod efi_user_stack;
+#[cfg(not(feature = "bsh-start"))]
 mod efi_user_tls;
 mod efi_window;
 
@@ -308,42 +310,45 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
             unsafe { bsh_start::run(user_base, rootfs, rootfs_len) };
             park();
         }
-        if let Some(window) = window {
-            window.start(format);
-            serial_puts(b"X86 EFI GOP window drawn\n");
-            if !efi_keyboard::start() {
-                serial_puts(b"X86 EFI keyboard init failed\n");
-                park();
-            }
-            EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
-            serial_puts(b"X86 EFI input=ps2 ready\n");
-        }
-        if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
+        #[cfg(not(feature = "bsh-start"))]
         {
-            let Some((entry, rx, boot)) = efi_rootfs_payload(rootfs, rootfs_len) else {
-                serial_puts(b"X86 EFI rootfs probe failed\n");
-                park();
-            };
-            serial_puts(b"X86 EFI rootfs user ELF entry=0x");
-            put_hex32(entry as u32);
-            serial_puts(b"\n");
-            #[cfg(feature = "mini-shell")]
-            mini_data::init();
-            EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
-            let roundtrip = sys_roundtrip_payload(entry, rx, boot);
-            EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
-            if !roundtrip {
-                serial_puts(b"X86 EFI CPL3 selftest failed\n");
-                park();
+            if let Some(window) = window {
+                window.start(format);
+                serial_puts(b"X86 EFI GOP window drawn\n");
+                if !efi_keyboard::start() {
+                    serial_puts(b"X86 EFI keyboard init failed\n");
+                    park();
+                }
+                EFI_KEYBOARD_PROBE.store(true, Ordering::Relaxed);
+                serial_puts(b"X86 EFI input=ps2 ready\n");
             }
-            let rflags: u64;
-            unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(att_syntax)); }
-            if rflags & (1 << 9) == 0 {
-                serial_puts(b"X86 EFI CPL3 ok n=128 irq=off\n");
-                park();
+            if user_base == USER_CODE_VA && user_len == USER_STACK_TOP - USER_CODE_VA
+            {
+                let Some((entry, rx, boot)) = efi_rootfs_payload(rootfs, rootfs_len) else {
+                    serial_puts(b"X86 EFI rootfs probe failed\n");
+                    park();
+                };
+                serial_puts(b"X86 EFI rootfs user ELF entry=0x");
+                put_hex32(entry as u32);
+                serial_puts(b"\n");
+                #[cfg(feature = "mini-shell")]
+                mini_data::init();
+                EFI_CONSOLE_PROBE.store(true, Ordering::Relaxed);
+                let roundtrip = sys_roundtrip_payload(entry, rx, boot);
+                EFI_CONSOLE_PROBE.store(false, Ordering::Relaxed);
+                if !roundtrip {
+                    serial_puts(b"X86 EFI CPL3 selftest failed\n");
+                    park();
+                }
+                let rflags: u64;
+                unsafe { asm!("pushfq", "pop {}", out(reg) rflags, options(att_syntax)); }
+                if rflags & (1 << 9) == 0 {
+                    serial_puts(b"X86 EFI CPL3 ok n=128 irq=off\n");
+                    park();
+                }
             }
+            serial_puts(b"X86 EFI CPL3 selftest failed\n");
         }
-        serial_puts(b"X86 EFI CPL3 selftest failed\n");
     } else {
         serial_puts(b"BERRY x86 EFI kernel bad image\n");
     }
@@ -357,18 +362,24 @@ extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usi
 /// needed pdpt/pd levels are wired into the live tree on first use, the page
 /// entry is written supervisor + NX, and CR3 is reloaded so no paging-structure
 /// cache keeps the earlier "not present" state.
+#[cfg(feature = "bsh-blk")]
 #[repr(C, align(4096))]
 struct MmioTable([u64; 512]);
+#[cfg(feature = "bsh-blk")]
 static mut MMIO_PDPT: [MmioTable; 2] = [MmioTable([0; 512]), MmioTable([0; 512])];
+#[cfg(feature = "bsh-blk")]
 static mut MMIO_PD: [MmioTable; 4] =
     [MmioTable([0; 512]), MmioTable([0; 512]), MmioTable([0; 512]), MmioTable([0; 512])];
+#[cfg(feature = "bsh-blk")]
 static MMIO_PDPT_CLAIMED: [core::sync::atomic::AtomicU8; 2] =
     [core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0)];
+#[cfg(feature = "bsh-blk")]
 static MMIO_PD_CLAIMED: [core::sync::atomic::AtomicU8; 4] = [
     core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
     core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
 ];
 
+#[cfg(feature = "bsh-blk")]
 pub(crate) unsafe fn map_mmio_2m(phys: u64) -> bool {
     use core::sync::atomic::Ordering::{AcqRel, Acquire};
     const NX: u64 = 1 << 63;
@@ -1051,7 +1062,7 @@ fn exc_dump(f: &ExcFrame) {
 /// 「别处 #UD 被误恢复」的可达路径（release 代码零 ud2/unreachable 指令）。
 #[no_mangle]
 extern "C" fn x86_exception(frame: &mut ExcFrame) {
-    #[cfg(all(feature = "bsh-start", feature = "bsh-trace"))]
+    #[cfg(all(feature = "bsh-start", feature = "bsh-trace", feature = "x86-rsp"))]
     if matches!(frame.vec, 1 | 3) && frame.cs & 3 == 3 && debug_target::trap(frame) {
         return;
     }
@@ -1313,7 +1324,6 @@ unsafe extern "C" {
     static sys_kstack_top: u8;   // syscall 主体栈顶（RSP0/IST0 共用基）
     static ist_stack_top: u8;    // IST1 专用栈顶（#DF/#SS）
     static syscall_entry: u8;    // LSTAR 目标
-    static mut sysret_main_rsp: u64; // enter_user 调用者的续行栈
     static user_prog_start: u8;  // 用户自证程序 [start, end)
     static user_prog_end: u8;
     /// # Safety
@@ -1747,6 +1757,7 @@ fn sysret_init(legacy_pvh: bool) {
     }
 }
 
+#[cfg(not(feature = "bsh-start"))]
 #[no_mangle]
 pub extern "C" fn x86_main() -> ! {
     serial_init();
@@ -1851,8 +1862,15 @@ pub extern "C" fn x86_main() -> ! {
     park();
 }
 
+#[cfg(feature = "bsh-start")]
+#[no_mangle]
+pub extern "C" fn x86_main() -> ! {
+    park()
+}
+
 /// PVH executes a copy of these bytes; EFI requires the complete RX payload
 /// from the archive to match them, then copies from the archive itself.
+#[cfg(not(feature = "bsh-start"))]
 fn embedded_user_probe() -> &'static [u8] {
     let start = core::ptr::addr_of!(user_prog_start);
     let end = core::ptr::addr_of!(user_prog_end);
@@ -1860,6 +1878,7 @@ fn embedded_user_probe() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
+#[cfg(not(feature = "bsh-start"))]
 enum UserBoot {
     Pvh,
     #[cfg(feature = "mini-shell")]
@@ -1868,6 +1887,7 @@ enum UserBoot {
     StaticTls(berry_loader::x86_tls::TlsPlan<'static>),
 }
 
+#[cfg(not(feature = "bsh-start"))]
 fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], UserBoot)> {
     extern "C" { static __kernel_end: u8; }
     if pa & 0xfff != 0 || len == 0 || len > 64 * 1024 { return None; }
@@ -1915,10 +1935,12 @@ fn efi_rootfs_payload(pa: usize, len: usize) -> Option<(usize, &'static [u8], Us
     payload
 }
 
+#[cfg(not(feature = "bsh-start"))]
 fn sys_roundtrip() -> bool {
     sys_roundtrip_payload(USER_CODE_VA, embedded_user_probe(), UserBoot::Pvh)
 }
 
+#[cfg(not(feature = "bsh-start"))]
 fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
     let legacy_pvh = matches!(boot, UserBoot::Pvh);
     if legacy_pvh {
@@ -1986,6 +2008,7 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
 
 /// Replace the previously supervisor-only temporary identity leaf, *after*
 /// copying the vetted flat probe bytes. Only code, stack and (for the TLS probe) TLS survive.
+#[cfg(not(feature = "bsh-start"))]
 unsafe fn efi_install_user_pages() -> bool {
     const NX: u64 = 1 << 63;
     const NXE: u64 = 1 << 11;

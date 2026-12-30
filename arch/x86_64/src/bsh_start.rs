@@ -2591,7 +2591,11 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
     // Boot-only, before any shell/child mapping: use the validated, reserved
     // window as scratch, then revoke and scrub it before launching the shell.
     #[cfg(feature = "bsh-trace")]
-    debug_target::boot(x86_trace::install(), BASE);
+    let debug_gate = x86_trace::install();
+    #[cfg(all(feature = "bsh-trace", feature = "x86-rsp"))]
+    debug_target::boot(debug_gate, BASE);
+    #[cfg(all(feature = "bsh-trace", not(feature = "x86-rsp")))]
+    x86_trace::boot_receipt(debug_gate, BASE);
     #[cfg(feature = "bsh-session")]
     loop {
         // EFI reserved the entire range; the supervisor alone can address it
