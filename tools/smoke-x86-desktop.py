@@ -1241,6 +1241,12 @@ def _run(args: argparse.Namespace) -> int:
             if launches >= 2 and not launch2_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(launch2_path)}))
             if b"bsh> " in serial:
+                # 12.9j/i8042: a stray typed byte can survive the desktop window in the
+                # controller and flush into bsh only now; press Enter first so the shell
+                # roundtrip measures a clean line instead of "becho <token>".
+                GOP["send_keyboard"](qmp_path, b"")
+                while time.monotonic() < deadline and not serial_path.read_bytes().endswith(b"\nbsh> "):
+                    time.sleep(0.05)
                 challenge = secrets.token_hex(6).encode()
                 GOP["send_keyboard"](qmp_path, b"echo " + challenge)
                 while time.monotonic() < deadline and not serial_path.read_bytes().endswith(b"\nbsh> "):

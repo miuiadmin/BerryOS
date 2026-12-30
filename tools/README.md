@@ -703,22 +703,40 @@ cargo nextest run --locked --manifest-path tools/berry/Cargo.toml \
 
 `python3 -B tools/verify-image-bundle.py BUNDLE --variant shell ...` 在既有四文件 checksum、build-record、架构与变体检查之后，要求同一次启动日志按序出现：`bsh> `、`guifbd not found`、`bsh is /bin/bsh`、`cli-efi-ok`、严格形态的 `mem: total=…K reserved=…K alloc=…K free=…K committed=…K`，并在结果后再次出现 `bsh> `。缺少 Shell 本体身份、内存结果、返回提示符、错序或跨启动拼接均拒绝。`tools/test-verify-image-bundle.py` 以 18 个离线 fixture 覆盖正负面；仅证明 release bundle 的串口证据闭环，不证明 VMware/VirtualBox 前台冷启动或窗口键盘操作。
 
-### x86 客机内签名桌面层验签（方向 4.15）
+### x86 客机内签名桌面层验签与装卸（方向 4.15–4.16）
 
 ```sh
 export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
 X86_DESKTOP_LAYER=signed just image-product x86-headless
 just verify-product-image x86-headless
+python3 -B tools/berry-x86-desktop-layer.py --self-test
 python3 -B tools/smoke-x86-desktop-layer.py --self-test
 just smoke-x86-desktop-layer \
   /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
   /opt/homebrew/share/qemu/edk2-i386-vars.fd
+e=out/products/x86-headless/evidence-layer
+python3 -B tools/berry-x86-desktop-layer.py inspect --state guest --disk "$e/guest-installed.img"
+python3 -B tools/mkfat.py --check-data-disk "$e/guest.img"
 ```
 
-签名变体把桌面层包保留在 FAT16 数据盘；OVMF 冒烟在客机 bsh 中执行
-`berry-verify DESKTOP.BAP`，PASS 行的 `id/assets/sha256` 与宿主
-`berry-x86-desktop-layer.py verify` 同源。随后在独立数据盘副本放入翻一字节的
-`TAMPER.BAP`，执行 `berry-verify TAMPER.BAP` 必须得到 `REJECTED`，且副本盘摘要恒等。
-验签实现复用既有 berry-pkgtx proof、berry-crypto SHA-256、berry-loader CPIO 与
-DESKMAN.JSN `package_sha256`，没有新格式、密钥或 wire。真实数据盘读取在父 bsh 的既有
-BLK_RW endpoint 完成；`bin/berry-verify` 是 signed rootfs/manifest 的完整 guest verifier，默认 `layer=none` 不带该成员且不改变原 6-child/11-entry 产品。
+`stage` 只向干净 FAT16 盘投放 `BUNDLE.BAP`、`BUNDLE.SIG`、`BMAN.JSN`；
+`desktop-layer-stage.json` 不是安装回执。`inspect --state inbox` 复核投放态。
+仅 signed + `opt/berry/debug-gift=1` 和 `opt/berry/build-type=userdebug|eng` 可提交；
+手工运行时挂载**数据盘副本**，在父 bsh 中依次执行：
+
+```text
+berry-verify BUNDLE.BAP
+desktop-install BUNDLE.BAP
+fatread INSTALL.JSN
+berry-verify DESKTOP.BAP
+desktop-uninstall
+fatls
+```
+
+两条写命令均独立复验；读验签仍复用 `berry-pkgtx` proof、`berry-crypto` SHA-256、
+`berry-loader` CPIO 与逐件摘要。未启动桌面，`files=3` 不含 `INSTALL.JSN`。冒烟用原
+`BLK_RW` 在同一盘副本提交，冷靴读回收据、卸载后再次冷靴，宿主逐字节核对两态。
+篡改包、缺清单、错 proof、坏收据及无 UserDebug 门须拒绝且盘字节恒等。
+`receipt.json` 的 `guest_transaction` 与旧 4.14 宿主对照和 4.15 `TAMPER.BAP` 对照分账。
+默认 `layer=none` 保持 6-child/11-entry，不含完整验签器及装卸命令。
+见[现行设计 §6](../docs/x86桌面运行链与可插拔桌面-v1.0.md)。

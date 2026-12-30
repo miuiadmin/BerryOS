@@ -21,7 +21,7 @@
 
 use crate::mmio;
 use crate::{GICD_BASE, GICC_BASE, GICR_BASE, GICR_STRIDE, KERNEL_VA_BASE};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// GICv2 分发器寄存器位域（组数/末位 INTID/优先级位宽/掩码）——单源在
 /// berry-wakeface（host 钉板在那边，位宽探测的牙只在那边；本模块消费同一函数）。
@@ -162,19 +162,64 @@ pub fn is_v3() -> bool {
     GIC_VERSION.load(Ordering::Relaxed) == 3
 }
 
-/// 探测 GIC 版本：读 `GICD_TYPER`，GICv3 QEMU 机型 bits[25:24] 恒置 1
-/// （A3V + No1N），GICv2 该两位恒 0（只有 bits[7:5] 的 CPU 数）。
+/// 未识别分发器的 `GICD_TYPER` / `GICD_PIDR2`（0xFE8）原值——[`detect_version`]
+/// 返回 0 时写入，[`gic_unsupported_fatal`] 打印；其余路径恒 0。
+static UNKNOWN_TYPER: AtomicU32 = AtomicU32::new(0);
+static UNKNOWN_PIDR2: AtomicU32 = AtomicU32::new(0);
+
+/// GICv2 `GICD_PIDR2` 偏移（bits[7:4] = 架构修订号，GICv2 = 0b0010；GICv3 的
+/// 同名寄存器在 0xFFE8——两者都与 `mmu::kva_alias_probe` 的设备身份读数同源）。
+const GICD_PIDR2_V2: usize = 0x0FE8;
+
+/// `GICD_TYPER.IDbits`（bits[23:19]）：GICv3 必备字段（支持的物理中断 ID 位数减一，
+/// 架构保证非零）；GICv2 该域 RES0——跨两代唯一安全的版本判据。
+const GICD_TYPER_IDBITS_SHIFT: u32 = 19;
+const GICD_TYPER_IDBITS_MASK: u32 = 0x1f;
+
+/// 探测 GIC 版本（[`init`] 单写点）。返回 2 / 3，或 **0 = 未识别**（调用方拒绝继续）：
+/// - 非 QEMU 板（ACPI/MADT 已声明 v3）→ 3；
+/// - GICv3 判据 = `GICD_TYPER.IDbits != 0`（见 [`GICD_TYPER_IDBITS_SHIFT`]）。旧判据
+///   只认 bits[25:24]（A3V + No1N）双置——那是 QEMU 用户态 `arm_gicv3_dist.c` 模型的
+///   实现常量，架构上两位只是**可选能力位**：QEMU 11.2 HVF 缺省 kernel-irqchip=on 的
+///   平台 vGIC（`hvf-arm-gicv3`，`GICD_TYPER=0x0478_001f`：IDbits=0xF、A3V/No1N 皆 0、
+///   `GICD_PIDR2`@0xFFE8 = 0x30 修订号 3）是真 GICv3 却无此两位，被误判成 v2 去驱动，
+///   随后 KVA 别名自校验按 v2 偏移 0xFE8 读到 0，以「TTBR1 high-half not translating」
+///   误导性 panic（TCG 缺省 GICv2 不受影响——HVF 专属形态）；
+/// - 否则**正向**验 GICv2 身份：`GICD_PIDR2`（0xFE8）bits[7:4] == 0b0010 → 2；
+/// - 两者皆非 → 0，原值存入 [`UNKNOWN_TYPER`] / [`UNKNOWN_PIDR2`]：未识别的分发器
+///   一律 fail-closed，不再按 v2 猜驱动。
 unsafe fn detect_version() -> u8 {
     // 非 QEMU 板已由 MADT 确认 v3；其 A3V/No1N 组合不必与 QEMU 相同。
     if crate::alt_board() {
         return 3;
     }
     let typer = mmio::read(dist_base() + GICD_TYPER);
-    if typer & (0b11 << 24) == (0b11 << 24) {
-        3
-    } else {
-        2
+    if (typer >> GICD_TYPER_IDBITS_SHIFT) & GICD_TYPER_IDBITS_MASK != 0 {
+        return 3;
     }
+    let pidr2 = mmio::read(dist_base() + GICD_PIDR2_V2);
+    if (pidr2 >> 4) & 0xf == 0b0010 {
+        return 2;
+    }
+    UNKNOWN_TYPER.store(typer, Ordering::Relaxed);
+    UNKNOWN_PIDR2.store(pidr2, Ordering::Relaxed);
+    0
+}
+
+/// 未识别 GIC 的致命停机（fail-closed）：串口响亮报 [`UNKNOWN_TYPER`] / [`UNKNOWN_PIDR2`]
+/// 原值后 [`crate::halt`]。行形如
+/// `GIC: TYPER=0x0478001f PIDR2@0xfe8=0x00000000 -> unsupported, halt`：既非 GICv2
+/// （`GICD_PIDR2` 修订号 2），也非 GICv3（`GICD_TYPER.IDbits` 非零）——按 v2 猜驱动只会
+/// 在 KVA 别名自校验处以「TTBR1 high-half not translating」误导性炸出。
+/// 此刻 boot 的 DAIF 仍全屏蔽，[`crate::halt`] 是真停。
+fn gic_unsupported_fatal() -> ! {
+    crate::uart_puts(b"GIC: TYPER=0x");
+    crate::uart_put_hex64(UNKNOWN_TYPER.load(Ordering::Relaxed) as u64);
+    crate::uart_puts(b" PIDR2@0xfe8=0x");
+    crate::uart_put_hex64(UNKNOWN_PIDR2.load(Ordering::Relaxed) as u64);
+    crate::uart_puts(b" -> unsupported, halt\n");
+    crate::uart_puts(b"GIC: neither GICv2 (PIDR2 rev 2) nor GICv3 (TYPER.IDbits) identified\n");
+    crate::halt()
 }
 
 /// 当前核的 GICv3 redistributor 基址；另一板型走 EFI 单核入口。
@@ -205,6 +250,9 @@ fn redist_base(cpu: usize) -> usize {
 /// MMIO 写（Device 映射区）；EL1、启动早期、单核。
 pub unsafe fn init() {
     let v = detect_version();
+    if v == 0 {
+        gic_unsupported_fatal();
+    }
     GIC_VERSION.store(v, Ordering::Relaxed);
     if v == 3 {
         init_v3();

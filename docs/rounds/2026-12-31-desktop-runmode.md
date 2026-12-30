@@ -32,3 +32,7 @@ sentinel；真实 EFI 正负闭环与门禁收据以本次运行记录为准。
   PASS。因此该结果归因于 HVF 下的 AArch64 TTBR1/high-half 翻译边界，不能归因
   于陈旧内核。生产 READY、真实 SEMTREE/P0 记录、第三方应用、真机与 GPU/输入
   硬件支持均 `NOT_PROVEN`。
+- 修正（方向 6.10，2026-12-31）：上述归因不成立——根因是 QEMU 11.2 HVF 缺省平台
+  vGIC（真 GICv3，TYPER 无 A3V/No1N）被 `gic::detect_version` 误判为 GICv2，
+  TTBR1/高半翻译全程正常；修探测后 HVF 缺省机型 `KVA ok` 到 `bsh> `，HVF/TCG
+  回执同形，见 `2026-12-31-arm64-hvf-kva-alias.md`。

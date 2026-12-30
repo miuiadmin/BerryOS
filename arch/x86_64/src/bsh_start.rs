@@ -743,6 +743,14 @@ pub(super) unsafe fn channel(nr: u64, handle: u64, rip: u64, tail: [usize; 4]) -
         if handle == 3 {
             return Some(session.input(handle, tail, STACK, stack, bsh_uart::read));
         }
+        // Signed headless only. Project the boot-time UserDebug decision via
+        // processargs v1.1; no production marker, trace gift, or new endpoint.
+        #[cfg(all(feature = "bsh-verify-child", feature = "bsh-trace", feature = "bsh-env"))]
+        if x86_trace::armed() {
+            if let Some(rc) = session.parent_env(handle, tail, b"BERRY_X86_LAYER_TX=1\0", STACK, stack) {
+                return Some(rc);
+            }
+        }
         return Some(session.receive(handle, tail, STACK, stack));
     }
     let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
