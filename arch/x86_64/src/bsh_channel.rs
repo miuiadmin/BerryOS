@@ -246,6 +246,47 @@ impl Session {
         0
     }
 
+    /// Copy a received message into any validated page of the current user
+    /// window. Bootstrap handoff still uses [`copy_message`] with the fixed
+    /// stack slice, but ordinary channel receives may target a static `.bss`
+    /// buffer (or another user page) far below that stack. The old caller
+    /// passed `spec.stack` as the base for every receive, so an in-window
+    /// address such as `0x3006350` was rejected before the copy callback could
+    /// run. Validate every destination page against the active child page
+    /// table first, then use the same overlap/capacity/atomic copy contract.
+    pub(crate) fn copy_message_window(
+        args: [usize; 4],
+        payload: &[u8],
+        handles: &[u32],
+        base: usize,
+        end: usize,
+        leaf: impl Fn(usize) -> u64 + Copy,
+        window: &mut [u8],
+    ) -> i32 {
+        if end < base || window.len() != end - base {
+            return FAULT;
+        }
+        if payload.len() > 256 || handles.len() > 8 {
+            return INVALID;
+        }
+        let fields = [
+            (args[0], payload.len()),
+            (args[1], 8),
+            (if handles.is_empty() { base } else { args[2] }, handles.len() * 4),
+            (args[3], 8),
+        ];
+        // The copy below is intentionally unchanged from `copy_message`; this
+        // pass only adds the page-table permission check that a full-window
+        // slice cannot express on its own. Zero-length handle output is a
+        // null-compatible field and needs no page check.
+        for (ptr, len) in fields {
+            if len != 0 && !writable(ptr, len, base, end, leaf) {
+                return FAULT;
+            }
+        }
+        Self::copy_message(args, payload, handles, base, window)
+    }
+
     /// Bootstrap second receive (`bsh-env`): the preloaded environment as one
     /// NUL-separated `K=V` message with no handles, exactly once after the
     /// bootstrap; anything else is AGAIN (libc then keeps an empty environ).
@@ -444,6 +485,15 @@ pub fn readable_sector(
     leaf: impl Fn(usize) -> u64,
 ) -> bool {
     access(ptr, len, 512, false, base, end, leaf)
+}
+
+/// The private x86 IPC request layout keeps `buf` for the requested signal
+/// mask and `out` for `OBJECT_WAIT_ONE`'s observed pointer.  Keep that mapping
+/// as a tiny pure contract so the host fixture can pin it independently of the
+/// no-std supervisor harness.
+#[inline]
+pub(crate) const fn wait_observed_ptr(_signals: u64, observed: u64) -> u64 {
+    observed
 }
 
 fn access(
@@ -665,5 +715,177 @@ mod tests {
         for bad in [0, BASE - 1, 12287, usize::MAX] {
             assert!(!readable(bad, 2, BASE, 12288, ok));
         }
+    }
+
+    #[test]
+    fn window_receive_accepts_static_buffer_below_child_stack() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const MESSAGE: usize = WINDOW + 0x6350;
+        const NBYTES: usize = WINDOW + 0x6400;
+        const NHANDLES: usize = WINDOW + 0x6410;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[NBYTES - WINDOW..NBYTES - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        memory[NHANDLES - WINDOW..NHANDLES - WINDOW + 8].copy_from_slice(&8u64.to_le_bytes());
+        let payload = b"reply";
+        let leaf = |i: usize| ((WINDOW + i * 4096) as u64) | 7;
+        let rc = Session::copy_message_window(
+            [MESSAGE, NBYTES, WINDOW + 0x6420, NHANDLES],
+            payload,
+            &[],
+            WINDOW,
+            END,
+            leaf,
+            &mut memory,
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(&memory[MESSAGE - WINDOW..MESSAGE - WINDOW + payload.len()], payload);
+        assert_eq!(
+            &memory[NBYTES - WINDOW..NBYTES - WINDOW + 8],
+            &(payload.len() as u64).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn window_receive_rejects_unmapped_destination_before_copy() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const MESSAGE: usize = WINDOW + 0x2350;
+        const NBYTES: usize = WINDOW + 0x2400;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[NBYTES - WINDOW..NBYTES - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        let before = memory;
+        let payload = b"reply";
+        let leaf = |i: usize| if i == (MESSAGE - WINDOW) / 4096 {
+            0
+        } else {
+            ((WINDOW + i * 4096) as u64) | 7
+        };
+        let rc = Session::copy_message_window(
+            [MESSAGE, NBYTES, 0, WINDOW + 0x2410],
+            payload,
+            &[],
+            WINDOW,
+            END,
+            leaf,
+            &mut memory,
+        );
+        assert_eq!(rc, FAULT);
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn window_receive_rejects_cross_window_end_without_partial_copy() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const MESSAGE: usize = END - 2;
+        const NBYTES: usize = WINDOW + 0x2400;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[NBYTES - WINDOW..NBYTES - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        let before = memory;
+        let payload = [0x5au8; 5];
+        let leaf = |i: usize| ((WINDOW + i * 4096) as u64) | 7;
+        assert_eq!(
+            Session::copy_message_window(
+                [MESSAGE, NBYTES, 0, WINDOW + 0x2410],
+                &payload,
+                &[],
+                WINDOW,
+                END,
+                leaf,
+                &mut memory,
+            ),
+            FAULT
+        );
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn window_receive_rejects_middle_unmapped_page_without_partial_copy() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const MESSAGE: usize = WINDOW + 0x1ff0;
+        const NBYTES: usize = WINDOW + 0x2400;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[NBYTES - WINDOW..NBYTES - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        let before = memory;
+        let payload = [0x5au8; 256];
+        let hole = (MESSAGE - WINDOW) / 4096 + 1;
+        let leaf = |i: usize| {
+            if i == hole { 0 } else { ((WINDOW + i * 4096) as u64) | 7 }
+        };
+        assert_eq!(
+            Session::copy_message_window(
+                [MESSAGE, NBYTES, 0, WINDOW + 0x2410],
+                &payload,
+                &[],
+                WINDOW,
+                END,
+                leaf,
+                &mut memory,
+            ),
+            FAULT
+        );
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn window_receive_rejects_read_only_destination_without_partial_copy() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const MESSAGE: usize = WINDOW + 0x2350;
+        const NBYTES: usize = WINDOW + 0x2400;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[NBYTES - WINDOW..NBYTES - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        let before = memory;
+        let page = (MESSAGE - WINDOW) / 4096;
+        let payload = b"reply";
+        let leaf = |i: usize| {
+            if i == page { ((WINDOW + i * 4096) as u64) | 5 }
+            else { ((WINDOW + i * 4096) as u64) | 7 }
+        };
+        assert_eq!(
+            Session::copy_message_window(
+                [MESSAGE, NBYTES, 0, WINDOW + 0x2410],
+                payload,
+                &[],
+                WINDOW,
+                END,
+                leaf,
+                &mut memory,
+            ),
+            FAULT
+        );
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn window_receive_preserves_output_overlap_rejection_on_stack() {
+        const WINDOW: usize = 0x0300_0000;
+        const END: usize = WINDOW + 0x7000;
+        const STACK: usize = WINDOW + 0x5000;
+        let mut memory = [0xa5u8; END - WINDOW];
+        memory[STACK - WINDOW..STACK - WINDOW + 8].copy_from_slice(&256u64.to_le_bytes());
+        let before = memory;
+        let leaf = |i: usize| ((WINDOW + i * 4096) as u64) | 7;
+        assert_eq!(
+            Session::copy_message_window(
+                [STACK, STACK, 0, STACK + 0x20],
+                b"reply",
+                &[],
+                WINDOW,
+                END,
+                leaf,
+                &mut memory,
+            ),
+            INVALID
+        );
+        assert_eq!(memory, before);
+    }
+
+    #[test]
+    fn wait_observed_pointer_uses_out_not_signal_mask() {
+        assert_eq!(wait_observed_ptr(1, 0x0300_6400), 0x0300_6400);
+        assert_ne!(wait_observed_ptr(1, 0x0300_6400), 1);
     }
 }

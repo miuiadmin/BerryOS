@@ -3821,13 +3821,14 @@ image-product product:
       if [ "$product" = x86-desktop ]; then
         # Common GUI programs, each with a pinned IPC stub. Only CPL3 init
         # consumes the signed-layer P1 and has spawn/reap authority.
-        gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr"
+        gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr berryctl"
         i=0
         for name in $gui_names; do
           bin="$name"
           case "$name" in
             gui-inputd) manifest_path=drivers/bins/gui-inputd/Cargo.toml ;;
             svcmgr) manifest_path=user/bins/svcmgr/x86/Cargo.toml; bin=berry-svcmgr-x86 ;;
+            berryctl) manifest_path=user/bins/berryctl/x86/Cargo.toml; bin=berry-berryctl-x86 ;;
             *) manifest_path="user/bins/$name/Cargo.toml" ;;
           esac
           gui_td="$td/gui-$name"
@@ -3851,9 +3852,10 @@ image-product product:
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
             "guifbd=$td/gui-guifbd/$t/release/guifbd:$td/gui-guifbd/guifbd.map" \
             "gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd:$td/gui-gui-inputd/gui-inputd.map" \
-            "gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd:$td/gui-gui-wmd/gui-wmd.map" \
-            "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map" \
-            "svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86:$td/gui-svcmgr/svcmgr.map"
+             "gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd:$td/gui-gui-wmd/gui-wmd.map" \
+             "berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher:$td/gui-berry-launcher/berry-launcher.map" \
+             "svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86:$td/gui-svcmgr/svcmgr.map" \
+             "berryctl=$td/gui-berryctl/$t/release/berry-berryctl-x86:$td/gui-berryctl/berryctl.map"
       else
         # 窗序 = 清单序 = 镜像基址序（8+8i MiB）：true、false、sysinfo、seq、wc、printenv。
         python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
@@ -3884,14 +3886,17 @@ image-product product:
       # additive rather than replacing the rootfs assembled above.
       # Existing x86-headless recipe anchor: "etc/motd=products/x86-headless/motd" "etc/profile.bsh=$profile"
       if [ "$product" = x86-desktop ]; then
-        python3 tools/mkcpio.py "$plan_dir/base.cpio" "bin/bsh=$bsh_elf" \
-             "bin/svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86" \
-             "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
-             "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
-             "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
-             "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
-             "etc/x86-exec.manifest=$td/x86-exec.manifest" \
-             "etc/motd=$motd" "etc/profile.bsh=$profile"
+         printf '1' > "$plan_dir/tree-query.flag"
+         python3 tools/mkcpio.py "$plan_dir/base.cpio" "bin/bsh=$bsh_elf" \
+              "bin/svcmgr=$td/gui-svcmgr/$t/release/berry-svcmgr-x86" \
+              "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
+              "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
+              "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
+              "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
+              "bin/berryctl=$td/gui-berryctl/$t/release/berry-berryctl-x86" \
+              "etc/x86-exec.manifest=$td/x86-exec.manifest" \
+              "etc/motd=$motd" "etc/profile.bsh=$profile" \
+              "etc/tree-query=$plan_dir/tree-query.flag"
         python3 tools/berry_assemble.py --inject-product "$plan_dir/resolved-plan.json" \
             "$plan_dir/emit" "$plan_dir/base.cpio" "$plan_dir/rootfs.cpio"
       elif [ -n "$dev_loop_entry" ]; then

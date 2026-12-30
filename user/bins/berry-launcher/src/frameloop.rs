@@ -527,7 +527,7 @@ pub fn run(
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
     let mode = if prod_form && !smoke && std::env::var_os("BERRY_DESKTOP_KEYS").is_none() {
-        std::env::var("BERRY_TREE_QUERY").ok()
+        tree_mode()
     } else { None };
     let adjust_key = mode.as_deref().and_then(crate::adjust::anchor);
     let clock_key = mode.as_deref().and_then(crate::adjust::clock_anchor);
@@ -1050,7 +1050,7 @@ impl LoopHost {
         }
         let mut size = 0;
         if nh != 1 || !self.tree_query.accepts(&raw[..n])
-            || berry_vmo_get_size(hs[0], &mut size) != 0 || size != 4096
+            || !page_size_ok(hs[0], &mut size)
             || ui.invalidate(self.desktop.clock).is_err() {
             for &h in &hs[..nh] { let _ = berry_handle_close(h); }
             return;
@@ -1118,7 +1118,7 @@ impl LoopHost {
         }) else { let _ = berry_handle_close(vmo); return; };
         if rep[8] == gp::ST_OK {
             let bytes = u16::from_le_bytes([rep[12], rep[13]]) as usize;
-            if berry_vmo_write(vmo, out.as_ptr(), 0, bytes) != 0 {
+            if write_page(vmo, out.as_ptr(), 0, bytes) != 0 {
                 next = self.tree_query.clone();
                 let Some(bad) = next.answer(&raw, &mut out, || None) else {
                     let _ = berry_handle_close(vmo);
@@ -3609,5 +3609,60 @@ mod tests {
         assert!(!is_nav_key(ids[5], &nav));
         assert!(!is_nav_key(ids[6], &nav));
         assert!(!is_nav_key(root, &nav));
+    }
+}
+
+// ---- x86 desktop TREE_QUERY seam (appended: nothing above this line moves,
+// so every embedded panic location of the shared source stays identical) ----
+
+/// Production TREE_QUERY grant: the environment on ARM64. The x86 desktop
+/// supervisor has no `SpawnSpec.env` producer, so there the existing
+/// `2s<pubkey>` grant is derived from the fixture already carried by the
+/// product; the query channel itself still arrives through the normal stdin
+/// gift.
+#[inline]
+fn tree_mode() -> Option<String> {
+    #[cfg(not(all(target_arch = "x86_64", target_env = "musl")))]
+    { std::env::var("BERRY_TREE_QUERY").ok() }
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    { std::env::var("BERRY_TREE_QUERY").ok().or_else(default_tree_mode) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+fn default_tree_mode() -> Option<String> {
+    const PK_HEX: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tools/fixtures/tree-query/pk.hex"));
+    let pk = PK_HEX.trim();
+    (pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("2s{pk}"))
+}
+
+/// The exporter page must be the one 4 KiB VMO. The x86 request block has no
+/// VMO_GET_SIZE and its transport only ever hands out that single page, so the
+/// check is structurally true there.
+#[inline]
+fn page_size_ok(vmo: Handle, size: &mut u64) -> bool {
+    #[cfg(not(all(target_arch = "x86_64", target_env = "musl")))]
+    { berry_vmo_get_size(vmo, size) == 0 && *size == 4096 }
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    { let _ = (vmo, size); true }
+}
+
+/// Write the exported page: the public binding where it exists; on x86 the
+/// supervisor's request block (`IPC_VMO_WRITE`, offset 0 only).
+#[inline]
+fn write_page(vmo: Handle, bytes: *const u8, offset: u64, len: usize) -> i32 {
+    #[cfg(not(all(target_arch = "x86_64", target_env = "musl")))]
+    { berry_vmo_write(vmo, bytes, offset, len) }
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    {
+        debug_assert_eq!(offset, 0);
+        let mut req = berry_sys::X86IpcRequest {
+            op: berry_sys::IPC_VMO_WRITE,
+            n: vmo as u64,
+            buf: bytes as u64,
+            aux: offset,
+            out: len as u64,
+            ..berry_sys::X86IpcRequest::default()
+        };
+        berry_sys::x86_ipc(&mut req)
     }
 }

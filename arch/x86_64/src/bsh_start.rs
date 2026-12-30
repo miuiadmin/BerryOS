@@ -108,6 +108,14 @@ const IPC_VMO_BASE: u32 = 0x0001_1000;
 const IPC_CHANNEL_BASE: u32 = 0x0001_2000;
 #[cfg(feature = "bsh-ipc")]
 const IPC_MSG_MAX: usize = 256;
+#[cfg(feature = "bsh-ipc")]
+const IPC_VMO_RIGHT_READ: u8 = 1;
+#[cfg(feature = "bsh-ipc")]
+const IPC_VMO_RIGHT_WRITE: u8 = 2;
+#[cfg(feature = "bsh-ipc")]
+const IPC_VMO_RIGHT_TRANSFER: u8 = 1 << 5;
+#[cfg(feature = "bsh-ipc")]
+const IPC_OWNER_IN_FLIGHT: u8 = u8::MAX;
 
 #[cfg(feature = "bsh-ipc")]
 #[repr(C, align(4096))]
@@ -121,11 +129,14 @@ struct IpcVmoSlot {
     owner: u8, // 0 = parent, child index + 1 otherwise
     size: u16,
     mapped: usize,
+    backing: u8,
+    rights: u8,
+    _pad: u16,
 }
 
 #[cfg(feature = "bsh-ipc")]
 impl IpcVmoSlot {
-    const EMPTY: Self = Self { live: 0, owner: 0, size: 0, mapped: 0 };
+    const EMPTY: Self = Self { live: 0, owner: 0, size: 0, mapped: 0, backing: 0, rights: 0, _pad: 0 };
 }
 
 #[cfg(feature = "bsh-ipc")]
@@ -233,7 +244,15 @@ unsafe fn ipc_checked(ptr: usize, rip: u64) -> Option<i32> {
             } else {
                 let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
                 let Some(index) = slots.iter().position(|slot| slot.live == 0) else { return Some(-12) };
-                slots[index] = IpcVmoSlot { live: 1, owner, size: req.n as u16, mapped: 0 };
+                slots[index] = IpcVmoSlot {
+                    live: 1,
+                    owner,
+                    size: req.n as u16,
+                    mapped: 0,
+                    backing: index as u8,
+                    rights: IPC_VMO_RIGHT_READ | IPC_VMO_RIGHT_WRITE | IPC_VMO_RIGHT_TRANSFER,
+                    _pad: 0,
+                };
                 core::ptr::write_unaligned(
                     core::ptr::addr_of_mut!((*((ptr) as *mut x86_wire::X86IpcRequest)).out),
                     u64::from(IPC_VMO_BASE) + index as u64,
@@ -286,21 +305,23 @@ unsafe fn ipc_checked(ptr: usize, rip: u64) -> Option<i32> {
                 || off.checked_add(len).is_none_or(|top| top > slot.size as usize)
             {
                 -22
-            } else if x == x86_wire::IPC_VMO_READ {
+            } else if x == x86_wire::IPC_VMO_READ && slot.rights & IPC_VMO_RIGHT_READ != 0 {
                 if !ipc_access(req.buf as usize, len, true, base, end, leaf) { -14 }
                 else {
                     core::ptr::copy_nonoverlapping(
-                        core::ptr::addr_of!(IPC_VMO_BYTES[index].0).cast::<u8>().add(off),
+                        core::ptr::addr_of!(IPC_VMO_BYTES[slot.backing as usize].0).cast::<u8>().add(off),
                         req.buf as *mut u8,
                         len,
                     );
                     0
                 }
+            } else if x == x86_wire::IPC_VMO_WRITE && slot.rights & IPC_VMO_RIGHT_WRITE == 0 {
+                -13
             } else if !ipc_access(req.buf as usize, len, false, base, end, leaf) { -14 }
             else {
                 core::ptr::copy_nonoverlapping(
                     req.buf as *const u8,
-                    core::ptr::addr_of_mut!(IPC_VMO_BYTES[index].0).cast::<u8>().add(off),
+                    core::ptr::addr_of_mut!(IPC_VMO_BYTES[slot.backing as usize].0).cast::<u8>().add(off),
                     len,
                 );
                 0
@@ -347,8 +368,14 @@ unsafe fn ipc_checked(ptr: usize, rip: u64) -> Option<i32> {
                     len as i32
                 }
             } else if ch.pending != 0 {
-                if req.buf != 0 && bsh_channel::writable(req.buf as usize, 8, base, end, leaf) {
-                    (req.buf as *mut u64).write_unaligned(1);
+                // x86_gui_sys maps OBJECT_WAIT_ONE as
+                // {n=handle, buf=signals, aux=deadline, out=observed}.
+                // The old code treated `buf` as the output pointer and
+                // silently skipped the write for the low signal mask (1), so
+                // a successful wait never returned the observed state.
+                let observed = bsh_channel::wait_observed_ptr(req.buf, req.out);
+                if observed != 0 && bsh_channel::writable(observed as usize, 8, base, end, leaf) {
+                    (observed as *mut u64).write_unaligned(1);
                 }
                 0
             } else { -11 }
@@ -1924,6 +1951,12 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             {
                 continue;
             }
+            // Production TREE_QUERY is enabled by the same one-byte fixture
+            // carried by the ARM64 product; it is metadata, not an executable
+            // archive member.
+            if item.name == "etc/tree-query" && item.data == b"1" {
+                continue;
+            }
             #[cfg(all(feature = "bsh-ipc", feature = "bsh-archive"))]
             if matches!(item.name, "etc/product-form" | "etc/product-contract" | "etc/desktop-layer-install") {
                 if item.data.len() > 128 || entries[..entry_count - 1].iter().any(|e| e.name() == item.name.as_bytes()) {
@@ -2114,7 +2147,7 @@ impl ManifestRow {
 
 #[cfg(feature = "bsh-exec")]
 fn cohort_program(name: &[u8]) -> bool {
-    matches!(name, b"svcmgr" | b"guifbd" | b"gui-inputd" | b"gui-wmd" | b"berry-launcher")
+    matches!(name, b"svcmgr" | b"guifbd" | b"gui-inputd" | b"gui-wmd" | b"berry-launcher" | b"berryctl")
 }
 
 /// No allocator: the rows come back in a window-table-sized array with a count.

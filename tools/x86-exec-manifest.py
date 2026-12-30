@@ -50,7 +50,7 @@ def row(pair: str) -> str:
     if symbol(rows, "_start") != entry:
         raise ValueError(f"{spec}: 映射 _start ≠ ELF 头 e_entry")
     addrs = [symbol(rows, n) for n, _ in STUBS]
-    if spec in ("svcmgr", "guifbd", "gui-inputd", "gui-wmd", "berry-launcher"):
+    if spec in ("svcmgr", "guifbd", "gui-inputd", "gui-wmd", "berry-launcher", "berryctl"):
         addrs.append(symbol(rows, "__berry_x86_ipc"))
     if not all(entry <= a < entry + len(data) for a in addrs):
         raise ValueError(f"{spec}: 桩地址越出映像跨度")

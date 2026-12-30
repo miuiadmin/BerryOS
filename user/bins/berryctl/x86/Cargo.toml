@@ -1,0 +1,21 @@
+[package]
+name = "berry-berryctl-x86"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Isolate the no_std x86 TREE_QUERY exporter from the ARM64 berryctl CLI crate
+# so the shared manifest, sources and flat bytes stay untouched.
+[workspace]
+
+[dependencies]
+berry-libc = { path = "../../../berry-libc" }
+berry-sys = { path = "../../../berry-sys", features = ["x86-guest-gui"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

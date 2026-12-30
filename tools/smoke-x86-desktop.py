@@ -45,6 +45,13 @@ PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
 SCHEMA = "berry.x86-desktop.v6"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
+# 12.9h: the signed TREE_QUERY exporter is the sixth window. init reaps it
+# first (it is stopped before the GUI undo), so every cohort-wide ordering
+# that used to list five bootstraps/reaps now carries it at the head or tail.
+TREE_CLIENT = "berryctl"
+TREE_CLIENT_GIFTS = 6
+BOOTSTRAPS = ["svcmgr", *GUI_CHILDREN, TREE_CLIENT]
+REAP_ORDER = [TREE_CLIENT, *reversed(GUI_CHILDREN)]
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
@@ -116,7 +123,7 @@ def _artifact(image: Path, allow_crash_debug: bool = False) -> dict:
             raise SmokeError("x86 crash debug marker requires --crash-debug")
     text = files.get("etc/x86-exec.manifest", b"").decode("ascii")
     names = _manifest_names(text)
-    if names != [*GUI_CHILDREN, "svcmgr"]:
+    if names != [*GUI_CHILDREN, "svcmgr", "berryctl"]:
         raise SmokeError(f"wrong desktop windows: {names}")
     for name, line in zip(names, text.splitlines()):
         elf = files.get(f"bin/{name}", b"")
@@ -142,6 +149,57 @@ def _semtree(lines: list[str]) -> bool:
         elif m := re.fullmatch(r"launcher: SEMTREE end n=(\d+) p=([1-9]\d*)", line):
             return count > 0 and int(m[1]) == count
     return False
+
+
+RE_TQ_TREE = re.compile(r"eco: tq seq=(\d+) tree=(\d+) frame=(\d+) entries=(\d+)")
+RE_TQ_SMALL = re.compile(r"eco: tq seq=2 small required=(\d+) unchanged")
+RE_TTE_NODE = re.compile(r"launcher: tte mode=2 node=(\d+) SignatureRequired")
+RE_TTE_REPLY = re.compile(r"eco: tte node=(\d+) status=signature-required")
+RE_TTE_READBACK = re.compile(r"eco: tte input=(\d+) p0=unchanged bytes=(\d+)->(\d+)")
+TREE_DONE = "berryctl: tree-query done rounds=5 probe=103 sig=refused"
+
+
+def _tree_query(lines: list[str]) -> dict[str, object]:
+    """Ordered signed-route receipts from the production x86 disk.
+
+    The exporter proves three read round trips (seq 1/2/3 with the seq=2
+    capacity probe left untouched) and then one TextEdit request whose
+    companion signature is all zero. The launcher must refuse it before any
+    P0 byte changes; a fresh seq=5 read publishes the next tree while the
+    focused search slot keeps its label. Only a zero exit code closes it.
+    """
+    boot = lines[:lines.index("svcmgr: reap berryctl")] if "svcmgr: reap berryctl" in lines else lines
+    trees = [(i, *map(int, m.groups())) for i, line in enumerate(boot)
+             if (m := RE_TQ_TREE.fullmatch(line))]
+    small = [(i, int(m[1])) for i, line in enumerate(boot) if (m := RE_TQ_SMALL.fullmatch(line))]
+    done = [i for i, line in enumerate(boot) if line.endswith(TREE_DONE)]
+    reap = [m for line in lines if (m := re.fullmatch(r"svcmgr: reap berryctl code=(-?\d+)", line))]
+    export = False
+    if len(trees) >= 2 and len(small) == 1 and len(done) == 1 and len(reap) == 1:
+        (i1, s1, t1, f1, e1), (i3, s3, t3, f3, e3) = trees[:2]
+        (i2, required), = small
+        export = ((s1, t1) == (1, 1) and (s3, t3) == (3, 2) and 0 < f1 < f3 and e1 == e3 > 0
+                  and required == e1 * 52 and i1 < i2 < i3 < done[0] and reap[0][1] == "0")
+    refused = [m for line in boot if (m := RE_TTE_NODE.fullmatch(line))]
+    reply = [m for line in boot if (m := RE_TTE_REPLY.fullmatch(line))]
+    readback = [m for line in boot if (m := RE_TTE_READBACK.fullmatch(line))]
+    signature = False
+    if export and len(trees) == 3 and len(refused) == len(reply) == len(readback) == 1:
+        i5, s5, t5, f5, e5 = trees[2]
+        node = refused[0][1]
+        ri = next(i for i, line in enumerate(boot) if RE_TTE_NODE.fullmatch(line))
+        pi = next(i for i, line in enumerate(boot) if RE_TTE_REPLY.fullmatch(line))
+        bi = next(i for i, line in enumerate(boot) if RE_TTE_READBACK.fullmatch(line))
+        signature = (s5 == 5 and t5 == 3 and f5 > trees[1][3] and e5 == trees[0][4]
+                     and reply[0][1] == readback[0][1] == node
+                     and readback[0][2] == readback[0][3]
+                     and trees[1][0] < ri < pi < i5 < bi < done[0])
+    return dict(tree_export=export, signature_refused=signature,
+                tree_receipts=[line for line in boot if line.startswith("eco: tq seq=")],
+                tree_client_spawn=next((line for line in boot
+                                        if re.fullmatch(r"svcmgr: spawn berryctl tree-query hp=[1-9]\d*", line)), None),
+                tree_client_done=len(done) == 1,
+                tree_client_reap_code=int(reap[0][1]) if len(reap) == 1 else None)
 
 
 def _boot_face(boot: list[str], fb: str | None) -> dict:
@@ -207,8 +265,8 @@ def _marker_state(serial: str) -> dict[str, object]:
                               diagnostic=reason,
                               reap_code=int(dict(reaps)[name]) if name in dict(reaps) else None)
     launched = [n for n, _ in spawns] == list(GUI_CHILDREN) and len({hp for _, hp in spawns}) == 4
-    started = launched and [n for n, _ in gifts] == ["svcmgr", *GUI_CHILDREN]
-    rollback = ([n for n, _ in reaps] == list(reversed(GUI_CHILDREN))
+    started = launched and [n for n, _ in gifts] == BOOTSTRAPS
+    rollback = ([n for n, _ in reaps] == REAP_ORDER
                 and "svcmgr: preload rolled back" in boot and "X86 init grants revoked" in boot
                 and boot.index("svcmgr: preload rolled back") < boot.index("X86 init grants revoked"))
     fb = next((line for line in boot if re.fullmatch(
@@ -232,7 +290,8 @@ def _marker_state(serial: str) -> dict[str, object]:
         r"gui-wmd: win \+ id=[1-9]\d* layer=[01] [1-9]\d*x[1-9]\d*\+\d+\+\d+", line)]
     subscribed = "launcher: table subscribed" in boot
     panel = "PANEL ok hz=60 ns=16666667" in boot
-    negotiation = (wm and tier and [int(g) for _, g in gifts] == LAUNCHER_GIFT_COUNTS
+    tree = _tree_query(boot)
+    negotiation = (wm and tier and [int(g) for _, g in gifts] == [*LAUNCHER_GIFT_COUNTS, TREE_CLIENT_GIFTS]
                    and len(windows) == 3 and len({w.split()[3] for w in windows}) == 3
                    and subscribed and panel and boot.index(launch[0][0]) < boot.index(windows[0])
                    and boot.index(windows[-1]) < boot.index("launcher: table subscribed")
@@ -269,7 +328,11 @@ def _marker_state(serial: str) -> dict[str, object]:
         "lease_backing_retained": lease_line is not None and lease_line.endswith("backing=retained"),
         "debug_lines": debug_lines,
         "debug_baseline": _debug_baseline(debug_lines),
-        "semtree": _semtree(boot),
+        # The production x86 disk has no GUI8 sentinel: the semantic tree is
+        # proven by the signed TREE_QUERY export *and* the refused tampered
+        # TextEdit with an unchanged readback, never by one of them alone.
+        "semtree": _semtree(boot) or (tree["tree_export"] and tree["signature_refused"]),
+        **tree,
         "gui_children": children, "four_bootstraps": started,
         "closed_one": "svcmgr: preload unready closed=1" in boot,
         "wm_detached": ("svcmgr: WM shell detached" in boot
@@ -342,9 +405,11 @@ def _self_test() -> int:
     assert not any(state[k] for k in ("four_bootstraps", "launcher_start", "semtree", "frame_source"))
     cohort = "X86 bootstrap svcmgr gifts=2\n" + "".join(
         f"X86 bootstrap {name} gifts=1\nsvcmgr: spawn {name} hp={i}\n" for i, name in enumerate(GUI_CHILDREN, 1))
+    cohort += f"X86 bootstrap {TREE_CLIENT} gifts={TREE_CLIENT_GIFTS}\n"
     assert _marker_state(cohort)["four_bootstraps"]
     assert not _marker_state(cohort.replace("hp=1", "hp=2"))["four_bootstraps"]
     assert not _marker_state(cohort.replace("X86 bootstrap guifbd", "guifbd"))["four_bootstraps"]
+    assert not _marker_state("\n".join(cohort.splitlines()[:-1]))["four_bootstraps"], "sixth bootstrap is required"
     assert not _marker_state(cohort)["negotiation"]
     policy = "eco: tier policy applied cpu=0 mem=0 gpu=1 effects=2 refresh=60 fps=60 freeze=0 deep_idle=0\n"
     negotiated = "X86 bootstrap svcmgr gifts=2\nsvcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n"
@@ -354,7 +419,9 @@ def _self_test() -> int:
         "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\n"
         "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\ngui-wmd: up\n"
         "svcmgr: WM shell attached sid=1\nX86 bootstrap berry-launcher gifts=5\n"
-        "svcmgr: spawn berry-launcher hp=4\nLAUNCH v=1 wmax=15 1280x800 input=0\n")
+        "svcmgr: spawn berry-launcher hp=4\nLAUNCH v=1 wmax=15 1280x800 input=0\n"
+        f"X86 bootstrap {TREE_CLIENT} gifts={TREE_CLIENT_GIFTS}\n"
+        "svcmgr: spawn berryctl tree-query hp=5\n")
     negotiated += "".join(f"gui-wmd: win + id={i} layer=1 1280x54+0+0\n" for i in range(1, 4))
     negotiated += "launcher: table subscribed\nPANEL ok hz=60 ns=16666667\n" + VMO_FAILURE + "\n"
     state = _marker_state(negotiated)
@@ -363,6 +430,7 @@ def _self_test() -> int:
     leased = _marker_state(negotiated.replace(VMO_FAILURE + "\n", ""))
     assert leased["negotiation"] and leased["frame_lease"] and leased["frame_vmo_gap"] is None
     assert not _marker_state(negotiated.replace(LAUNCHER_GIFTS, LAUNCHER_GIFTS.replace("5", "4")))["negotiation"]
+    assert not _marker_state(negotiated.replace(f"gifts={TREE_CLIENT_GIFTS}", "gifts=5"))["negotiation"]
     assert not any(state[k] for k in ("ps2_input_poll", "boot_present", "frame_vmar", "launcher_start", "semtree"))
     face = ("X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000\n"
             "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000\n"
@@ -395,6 +463,8 @@ def _self_test() -> int:
                   "svcmgr: reap gui-inputd code=-9\n"
                   "svcmgr: reap guifbd code=-9\n"
                   "svcmgr: preload rolled back\nX86 init grants revoked\n")
+    # The exporter is reaped first (any exit code once the launcher died).
+    crash_undo = f"svcmgr: reap {TREE_CLIENT} code=16\n" + crash_undo
     crash_state = _marker_state(live + crash_undo)
     assert crash_state["crash_trigger"] and crash_state["terminated"]
     assert crash_state["lease_revoked"] and crash_state["lease_backing_retained"]
@@ -415,9 +485,37 @@ def _self_test() -> int:
     assert _marker_state(tree)["semtree"] and _marker_state(tree)["launcher_start"]
     assert not _marker_state(tree.replace("n=1", "n=2"))["semtree"]
     assert not _marker_state("X86 bsh pages ready\n" + tree)["launcher_start"]
-    undo = "".join(f"svcmgr: reap {name} code=-9\n" for name in reversed(GUI_CHILDREN))
+    # 12.9h signed route: three read receipts, the refused tampered TextEdit,
+    # the untouched readback and a zero reap are one ordered chain.
+    reads = ("LAUNCH ok\neco: tq seq=1 tree=1 frame=2 entries=18\n"
+             "eco: tq seq=2 small required=936 unchanged\n"
+             "eco: tq seq=3 tree=2 frame=4 entries=18\n")
+    refused = ("launcher: tte mode=2 node=214 SignatureRequired\n"
+               "eco: tte node=214 status=signature-required\n"
+               "eco: tq seq=5 tree=3 frame=6 entries=18\n"
+               "eco: tte input=214 p0=unchanged bytes=0->0\n")
+    tail = TREE_DONE + "\nsvcmgr: reap berryctl code=0\n"
+    full = _marker_state(reads + refused + tail)
+    assert full["tree_export"] and full["signature_refused"] and full["semtree"]
+    assert full["tree_client_reap_code"] == 0 and full["tree_client_done"]
+    export_only = _marker_state(reads + TREE_DONE + "\nsvcmgr: reap berryctl code=0\n")
+    assert export_only["tree_export"] and not export_only["signature_refused"] and not export_only["semtree"]
+    for old, new in (("required=936", "required=935"), ("seq=3 tree=2", "seq=3 tree=1"),
+                     ("entries=18\nlauncher: tte", "entries=17\nlauncher: tte"),
+                     ("seq=5 tree=3 frame=6 entries=18", "seq=5 tree=3 frame=6 entries=17"),
+                     ("SignatureRequired", "Ok"), ("bytes=0->0", "bytes=0->1"),
+                     ("code=0\n", "code=1\n"), ("rounds=5", "rounds=3"),
+                     ("seq=2 small required=936 unchanged\n", "")):
+        broken = _marker_state((reads + refused + tail).replace(old, new))
+        assert not broken["semtree"], (old, new)
+    reordered = (reads.split("eco: tq seq=3")[0] + TREE_DONE + "\neco: tq seq=3"
+                 + (reads + refused + tail).split("eco: tq seq=3", 1)[1])
+    assert not _marker_state(reordered)["tree_export"], "done before the last read"
+    undo = f"svcmgr: reap {TREE_CLIENT} code=0\n" + "".join(
+        f"svcmgr: reap {name} code=-9\n" for name in reversed(GUI_CHILDREN))
     undo += "svcmgr: preload rolled back\nX86 init grants revoked\n"
     assert _marker_state(undo)["rollback"]
+    assert not _marker_state("\n".join(undo.splitlines()[1:]))["rollback"], "exporter reap leads the undo"
     assert not _marker_state(undo.replace("gui-inputd", "gui-wmd"))["rollback"]
     assert not _marker_state(undo.replace("grants revoked", ""))["rollback"]
     with tempfile.TemporaryDirectory(prefix="berry-x86-desktop-smoke-") as td:
@@ -508,7 +606,9 @@ def _receipt(out: Path, artifact: dict) -> dict:
     if not state["client_present"]:
         reasons.append("No guifbd-presented launcher frame before LAUNCH ok, or blank launch screendump")
     if not state["semtree"]:
-        reasons.append("No presented SEMTREE sample; the production disk has no GUI8 test sentinel")
+        reasons.append("Signed TREE_QUERY export not proven (seq 1/2/3 receipts, done marker, zero reap)")
+    if not state["signature_refused"]:
+        reasons.append("Tampered TextEdit refusal with unchanged P0 readback not proven")
     if state["shell_restored"]:
         reasons.append("Post-rollback QMP frame belongs to bsh, not launcher")
     if state["bounded_teardown"]:
@@ -523,13 +623,16 @@ def _receipt(out: Path, artifact: dict) -> dict:
                                      else "PASS" if failed_preload or crash_recovery else "NOT_PROVEN"),
                 bounded_teardown="PASS" if teardown_live else "NOT_PROVEN",
                 client_frame="PASS" if state["client_present"] else "NOT_PROVEN", evidence=state,
+                semtree="PASS" if state["semtree"] else "NOT_PROVEN",
+                signature_refused="PASS" if state["signature_refused"] else "NOT_PROVEN",
                 not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
                                             "frame_vmar", "boot_present", "boot_pixels", "ps2_input_poll",
                                             "negotiation", "input_service", "frame_lease", "client_frame",
                                             "launcher_start", "bounded_teardown", "client_present",
-                                             "semtree", "frame_nonblank", "launcher_frame", "crash_trigger",
+                                             "semtree", "tree_export", "signature_refused",
+                                             "frame_nonblank", "launcher_frame", "crash_trigger",
                                              "terminated", "lease_revoked", "lease_backing_retained")
-                            if not state[key]])
+                             if not state[key]])
 
 
 def _verify(out: Path, image: Path) -> int:
@@ -640,7 +743,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image")
     parser.add_argument("--ovmf-code")
     parser.add_argument("--ovmf-vars")
-    parser.add_argument("--timeout", type=float, default=20.0)
+    # 12.9h: the signed exporter needs five presented frames under TCG and the
+    # boot probe is guest-time bounded (12 s); the shell must still come back.
+    parser.add_argument("--timeout", type=float, default=45.0)
     parser.add_argument("--no-enter", action="store_true", help="negative control: let the fallback time out")
     parser.add_argument("--crash-debug", action="store_true",
                         help="non-production fixture: trigger launcher termination after LAUNCH ok")
