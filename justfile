@@ -2323,6 +2323,10 @@ test-host: check-contributor-links
     # 或基座表的 GUI 条目名必跑；selftest_guard 零豁免契约（带 --selftest 的
     # 工具必须在 justfile 有接线行）。
     python3 tools/rootfs_variant.py --selftest
+    # 4.14 x86 首片：复用 berry-pkgtx proof、六件 ARM64 layer contract，
+    # FAT16 data-disk install/uninstall receipts，tamper fail-closed/no partial。
+    python3 -B tools/berry-x86-desktop-layer.py --self-test
+    python3 -B tools/smoke-x86-desktop-layer.py --self-test
     # 方向 5.4：同一计划在两份 manifest layer 上投影；宿主矩阵不触 QEMU，
     # 客机两靴由 smoke-form-projection.py 复用同一 kernel+user build。
     python3 -B tools/smoke-form-projection.py --self-test
@@ -3753,6 +3757,14 @@ image-product product:
           ;;
         *) echo "image-product: x86 产品未注册 $product" >&2; exit 1 ;;
       esac
+      layer_mode="${X86_DESKTOP_LAYER:-none}"
+      case "$layer_mode" in
+        none|'') layer_mode=none ;;
+        signed)
+          [ "$product" = x86-headless ] || { echo "image-product: X86_DESKTOP_LAYER=signed 只允许 x86-headless" >&2; exit 1; }
+          ;;
+        *) echo "image-product: X86_DESKTOP_LAYER 只收 none|signed" >&2; exit 1 ;;
+      esac
       t=x86_64-unknown-linux-musl
       mkdir -p "$td"
       unset CARGO_ENCODED_RUSTFLAGS
@@ -3818,7 +3830,7 @@ image-product product:
             --target "$t" --features berry-libc/x86-guest-stdio
         i=$((i + 1))
       done
-      if [ "$product" = x86-desktop ]; then
+      if [ "$product" = x86-desktop ] || [ "$layer_mode" = signed ]; then
         # Common GUI programs, each with a pinned IPC stub. Only CPL3 init
         # consumes the signed-layer P1 and has spawn/reap authority.
         gui_names="guifbd gui-inputd gui-wmd berry-launcher svcmgr berryctl"
@@ -3865,6 +3877,34 @@ image-product product:
             "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
             "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
             "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
+      fi
+      # The signed layer builds GUI children only for the detached package.  Its
+      # headless ROOTFS.CPI must retain the six xcoreutils rows, not the GUI
+      # layer's temporary manifest, so regenerate the base manifest after the
+      # package-only GUI build and before rootfs assembly.
+      if [ "$layer_mode" = signed ]; then
+        python3 tools/x86-exec-manifest.py "$td/x86-exec.manifest" \
+            "true=$td/$t/release/true:$td/$t/release/true.map" \
+            "false=$td/$t/release/false:$td/$t/release/false.map" \
+            "sysinfo=$td/$t/release/sysinfo:$td/$t/release/sysinfo.map" \
+            "seq=$td/$t/release/seq:$td/$t/release/seq.map" \
+            "wc=$td/$t/release/wc:$td/$t/release/wc.map" \
+            "printenv=$td/$t/release/printenv:$td/$t/release/printenv.map"
+      fi
+      if [ "$layer_mode" = signed ]; then
+        layer_pkg="$plan_dir/desktop-env.bap"
+        layer_sig="$plan_dir/desktop-env.sig"
+        layer_manifest="$plan_dir/desktop-env.manifest.json"
+        python3 -B tools/berry-x86-desktop-layer.py build \
+          --out "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest" \
+          --asset "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
+          --asset "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
+          --asset "bin/gui-inputd=$td/gui-gui-inputd/$t/release/gui-inputd" \
+          --asset "bin/berry-launcher=$td/gui-berry-launcher/$t/release/berry-launcher" \
+          --asset "font/BerrySansSC-Regular.otf=user/berry-gfx/fonts/BerrySansSC-Regular.otf" \
+          --asset "symbols/BerrySymbols-Regular.bin=user/berry-ui/symbols/BerrySymbols-Regular.bin"
+        python3 -B tools/berry-x86-desktop-layer.py verify \
+          --package "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
           cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc)
@@ -3963,8 +4003,23 @@ image-product product:
        mv "$plan_dir/rootfs.cpio" "out/rootfs-$product.cpio"
       # 12.4：独立、确定性的 FAT16 数据盘工件；smoke 只复制到临时
       # QEMU 盘再做 blk/FAT 读写，避免改写产品盘或工作树工件。
-       if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
+      if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
         python3 tools/mkfat.py --data-disk "out/$product-data.img"
+        if [ "$layer_mode" = signed ]; then
+          cp "$layer_pkg" "$product_dir/desktop-env.bap"
+          cp "$layer_sig" "$product_dir/desktop-env.sig"
+          cp "$layer_manifest" "$product_dir/desktop-env.manifest.json"
+          python3 -B tools/berry-x86-desktop-layer.py install \
+            --disk "out/$product-data.img" \
+            --package "$product_dir/desktop-env.bap" \
+            --proof "$product_dir/desktop-env.sig" \
+            --manifest "$product_dir/desktop-env.manifest.json" \
+            --receipt "$product_dir/desktop-layer-install.json"
+        else
+          rm -f "$product_dir/desktop-env.bap" "$product_dir/desktop-env.sig" \
+            "$product_dir/desktop-env.manifest.json" "$product_dir/desktop-layer-install.json" \
+            "$product_dir/desktop-layer-uninstall.json"
+        fi
       fi
       echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；FAT16 data disk alongside）"
     }
@@ -4049,7 +4104,12 @@ verify-product-image product:
             --kernel "$td/x86_64-unknown-none/release/berry-x86" \
             --rootfs "out/rootfs-$product.cpio"
         if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
-          python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
+          if [ -f "out/products/$product/desktop-layer-install.json" ]; then
+            python3 -B tools/berry-x86-desktop-layer.py inspect \
+              --disk "out/$product-data.img"
+          else
+            python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
+          fi
         fi ;;
       *)
         python3 tools/verify-product-image.py rederive --product-dir "out/products/$product" \
@@ -4112,6 +4172,22 @@ smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.
         "$td/x86_64-unknown-linux-musl/release/wc.map" \
          "$td/x86_64-unknown-linux-musl/release/printenv.map" \
          --data-disk {{quote(data_disk)}}
+
+smoke-x86-desktop-layer ovmf_code ovmf_vars output="out/products/x86-headless/evidence-layer":
+    #!/bin/sh
+    # 4.14 首片 OVMF 腿：签名层只住数据盘，产品盘不动——每条腿在证据目录内的副本上跑
+    # （installed 副本靴无头产品 + fatls 三文件 + bsh 挑战 + 零 GUI 标记；clean 副本上的
+    # tamper install 必 REJECTED 且字节不变；installed 副本 uninstall residue_zero）。
+    set -e
+    test -f out/products/x86-headless/desktop-layer-install.json || { echo "smoke-x86-desktop-layer: 先 X86_DESKTOP_LAYER=signed just image-product x86-headless"; exit 1; }
+    python3 -B tools/smoke-x86-desktop-layer.py \
+        --code {{quote(ovmf_code)}} --vars {{quote(ovmf_vars)}} \
+        --image out/products/x86-headless/berryos-x86-headless.img \
+        --data-disk out/x86-headless-data.img \
+        --package out/products/x86-headless/desktop-env.bap \
+        --proof out/products/x86-headless/desktop-env.sig \
+        --manifest out/products/x86-headless/desktop-env.manifest.json \
+        --output {{quote(output)}}
 
 smoke-trace-sink ovmf_code ovmf_vars data_disk="out/x86-headless-data.img":
     # Real OVMF trace sink leg: smoke-trace-sink.py reuses smoke-bsh-input's
