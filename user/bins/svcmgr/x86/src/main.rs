@@ -18,6 +18,9 @@ use svcmgr::{
     product_ready::{desktop_required, snapshot, Observed},
 };
 
+mod input_relay;
+use input_relay::{InputRelay, Owner, RelayError, ReplyAction};
+
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
@@ -57,6 +60,66 @@ const DETACH_CAP_NS: u64 = 3_000_000_000;
 /// Reap grace after a child's EOF: its exit syscall is one or two turns
 /// behind the stdout close under the one-syscall-per-turn supervisor.
 const EXIT_GRACE_NS: u64 = 200_000_000;
+
+fn relay_error(err: RelayError) -> i32 {
+    match err {
+        RelayError::Closed => -9,
+        RelayError::Pending => -16,
+        RelayError::LauncherGone => -6,
+        RelayError::NoPending => -11,
+    }
+}
+
+fn recv_input_slot(src: Handle, bytes: &mut [u8]) -> Result<Option<usize>, i32> {
+    let (mut nb, mut nh) = (bytes.len(), 0usize);
+    let rc = berry_channel_recv(src, bytes.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh);
+    if rc == -11 {
+        return Ok(None);
+    }
+    if rc < 0 || nh != 0 {
+        return Err(if rc < 0 { rc } else { -22 });
+    }
+    let len = if rc > 0 { rc as usize } else { nb };
+    if len == 0 || len > bytes.len() {
+        return Err(-22);
+    }
+    Ok(Some(len))
+}
+
+/// Relay one side of the dedicated launcher pair through inputd.  The state
+/// machine is the authority for the single pending owner; the channel ends are
+/// deliberately never aliased or concurrently drained.
+fn relay_input(launcher_input_srv: Handle, input: Handle, relay: &mut InputRelay) -> Result<(), i32> {
+    let mut bytes = [0u8; gp::INPUT_REP_MAX];
+    if !relay.waiting() {
+        let Some(len) = recv_input_slot(launcher_input_srv, &mut bytes)? else {
+            return Ok(());
+        };
+        if gp::parse_input_poll_req(&bytes[..len]).is_none() {
+            return Err(-22);
+        }
+        if berry_channel_send(input, bytes.as_ptr(), len, core::ptr::null(), 0) != 0 {
+            return Err(-16);
+        }
+        relay.begin(Owner::Launcher).map_err(relay_error)?;
+        return Ok(());
+    }
+    let Some(len) = recv_input_slot(input, &mut bytes)? else {
+        return Ok(());
+    };
+    match relay.reply().map_err(relay_error)? {
+        ReplyAction::Deliver(Owner::Launcher) => {
+            if berry_channel_send(launcher_input_srv, bytes.as_ptr(), len, core::ptr::null(), 0) != 0 {
+                return Err(-16);
+            }
+        }
+        // Fallback requests are handled synchronously by `fallback`; seeing
+        // one here would mean a routing invariant was broken.
+        ReplyAction::Deliver(Owner::Fallback) => return Err(-22),
+        ReplyAction::DropOrphanedLauncher => {}
+    }
+    Ok(())
+}
 
 fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let bytes = text.trim().as_bytes();
@@ -447,6 +510,8 @@ fn recv_frame_lease(console: Handle, display: &mut Service) -> Result<[Handle; 2
 // No controller -> no event; timeout still runs the same reverse rollback.
 fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<(), i32> {
     let display = &mut services[Child::Guifbd.idx()];
+    let mut relay = InputRelay::new();
+    relay.launcher_exit();
     // seq=1 (splash) was consumed before the launcher spawn; this is seq=2.
     send(
         console,
@@ -459,6 +524,7 @@ fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<
     }
     let mut req = [0; 4];
     let n = gp::encode_input_poll_req(&mut req, 1);
+    relay.begin(Owner::Fallback).map_err(relay_error)?;
     send(input, &req[..n], &[])?;
     println!("svcmgr: awaiting INPUT_POLL");
     let (mut now, mut observed) = (0, 0);
@@ -482,6 +548,9 @@ fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<
     {
         return Err(-22);
     }
+    if relay.reply().map_err(relay_error)? != ReplyAction::Deliver(Owner::Fallback) {
+        return Err(-22);
+    }
     let events = gp::parse_input_events_rep(&rep[..nb])
         .and_then(Result::ok)
         .ok_or(-22)?;
@@ -494,6 +563,7 @@ fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<
     {
         return Err(-22);
     }
+    relay.teardown();
     println!(
         "svcmgr: INPUT_POLL DEV_KEYBOARD enter ns={}",
         ev.timestamp_ns
@@ -538,7 +608,7 @@ fn hotplug_debug() -> bool {
 /// the launcher frame before the hot stop begins.
 const HOLD_NS: u64 = 3_000_000_000;
 /// Channel and endpoint names one generation owns: 4 output channels + 7 control ends.
-const GEN_ENDS: usize = 11;
+const GEN_ENDS: usize = 13;
 /// Every handle name one generation owns: 4 process + GEN_ENDS channel/endpoint names.
 const GEN_HANDLES: usize = 4 + GEN_ENDS;
 
@@ -561,6 +631,9 @@ struct Generation {
     shell: Option<u32>,
     /// init's own control ends: handoff, console, present, hdi, input, push, ctl.
     ends: [Handle; 7],
+    /// Dedicated launcher input pair: launcher owns the first end, init keeps
+    /// the server end and relays to the existing inputd `input` end.
+    launcher_input: [Handle; 2],
     /// The two ServiceFb lease names handed to the launcher (authority record).
     frame_lease: [Handle; 2],
 }
@@ -574,12 +647,14 @@ impl Generation {
         let [input, input_srv] = pair()?;
         let [push, push_srv] = pair()?;
         let [ctl, wm_srv] = pair()?;
+        let [launcher_input, launcher_input_srv] = pair()?;
         send(handoff, b"n", &[])?; // guifbd: GOP only, no virtio-mmio grant
         let mut g = Self {
             tx: StartTxn::begin(gen),
             services: [Service::default(); 4],
             shell: None,
             ends: [handoff, console, present, hdi, input, push, ctl],
+            launcher_input: [launcher_input, launcher_input_srv],
             frame_lease: [0; 2],
         };
         println!("svcmgr: hotplug gen={gen} begin");
@@ -608,7 +683,7 @@ impl Generation {
                             // names the kernel records at spawn.
                             let result = Service::start(
                                 child,
-                                &[0, client, g.frame_lease[0], g.frame_lease[1]],
+                                &[0, client, g.frame_lease[0], g.frame_lease[1], launcher_input],
                             );
                             if result.is_err() {
                                 let _ = berry_handle_close(client);
@@ -643,6 +718,11 @@ impl Generation {
             Some((_, rc)) => {
                 let _ = undo(&mut g.tx, &mut g.services, &mut g.shell, ctl);
                 g.close_ends();
+                for end in g.launcher_input {
+                    if end != 0 {
+                        let _ = call(IPC_CLOSE, u64::from(end));
+                    }
+                }
                 println!("svcmgr: hotplug gen={gen} start failed rc={rc}");
                 Err(rc)
             }
@@ -659,10 +739,15 @@ impl Generation {
         }
         let deadline = now + PROBE_CAP_NS;
         let mut hold_until = None;
+        let mut input_relay = InputRelay::new();
         loop {
             for service in &mut self.services {
                 service.drain()?;
             }
+            if self.services[Child::Launcher.idx()].eof {
+                input_relay.launcher_exit();
+            }
+            relay_input(self.launcher_input[1], self.ends[4], &mut input_relay)?;
             if self.services.iter().any(|s| s.eof) {
                 return Err(-6);
             }
@@ -680,13 +765,15 @@ impl Generation {
             if now >= until {
                 return if live { Ok(()) } else { Err(-110) };
             }
-            let mut ends = [0u32; 4];
-            let masks = [SIGNAL_READABLE as u64; 4];
-            for (slot, service) in ends.iter_mut().zip(self.services.iter()) {
+            let mut ends = [0u32; 6];
+            let masks = [SIGNAL_READABLE as u64; 6];
+            for (slot, service) in ends[..4].iter_mut().zip(self.services.iter()) {
                 *slot = service.output as u32;
             }
+            ends[4] = self.launcher_input[1] as u32;
+            ends[5] = self.ends[4] as u32;
             let (mut idx, mut observed) = (0usize, 0u64);
-            match berry_object_wait_many(ends.as_ptr(), masks.as_ptr(), 4, until, &mut idx, &mut observed) {
+            match berry_object_wait_many(ends.as_ptr(), masks.as_ptr(), 6, until, &mut idx, &mut observed) {
                 0 | -11 => {}
                 -110 => {}
                 rc => return Err(rc),
@@ -709,6 +796,8 @@ impl Generation {
         for (slot, end) in names.ends[4..].iter_mut().zip(self.ends) {
             *slot = u64::from(end);
         }
+        names.ends[11] = u64::from(self.launcher_input[0]);
+        names.ends[12] = u64::from(self.launcher_input[1]);
         names
     }
 
@@ -724,6 +813,12 @@ impl Generation {
         let ctl = self.ends[6];
         undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
         self.close_ends();
+        for end in self.launcher_input {
+            if end != 0 {
+                let _ = call(IPC_CLOSE, u64::from(end));
+            }
+        }
+        self.launcher_input = [0; 2];
         for service in &mut self.services {
             service.process = 0;
             service.output = 0;
@@ -749,6 +844,12 @@ impl Generation {
         let ctl = self.ends[6];
         undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
         self.close_ends();
+        for end in self.launcher_input {
+            if end != 0 {
+                let _ = call(IPC_CLOSE, u64::from(end));
+            }
+        }
+        self.launcher_input = [0; 2];
         if self.tx.undo_finished() {
             println!("svcmgr: preload rolled back");
         }
@@ -829,6 +930,7 @@ fn supervise(info: Handle) -> Result<(), i32> {
     let [input, input_srv] = pair()?;
     let [push, push_srv] = pair()?;
     let [ctl, wm_srv] = pair()?;
+    let [launcher_input, launcher_input_srv] = pair()?;
     // Dedicated signed TREE_QUERY session: launcher receives the server as
     // its existing stdin gift, while berryctl later receives the client plus
     // the companion signature VMO. No GUI8 sentinel or new endpoint is used.
@@ -856,7 +958,10 @@ fn supervise(info: Handle) -> Result<(), i32> {
                     // Grants: stdin, wm client, then the two borrowed frame
                     // names. The kernel validates and records the lease; it is
                     // not a processargs extra on the child side.
-                    let result = Service::start(child, &[tree_server, client, frame_lease[0], frame_lease[1]]);
+                    let result = Service::start(
+                        child,
+                        &[tree_server, client, frame_lease[0], frame_lease[1], launcher_input],
+                    );
                     if result.is_err() {
                         let _ = berry_handle_close(client);
                     }
@@ -903,6 +1008,7 @@ fn supervise(info: Handle) -> Result<(), i32> {
             }
         }
     } else { None };
+    let mut input_relay = InputRelay::new();
     if tx.complete() {
         // The kernel only forwards this environment when the existing x86
         // UserDebug fw_cfg gate and the non-production rootfs marker both pass.
@@ -937,6 +1043,13 @@ fn supervise(info: Handle) -> Result<(), i32> {
                     break 'probe;
                 }
             }
+            if services[Child::Launcher.idx()].eof {
+                input_relay.launcher_exit();
+            }
+            if let Err(err) = relay_input(launcher_input_srv, input, &mut input_relay) {
+                println!("svcmgr: input relay failed rc={err}");
+                break 'probe;
+            }
             if services[Child::Launcher.idx()].eof
                 || tree_client_service.as_ref().is_some_and(|service| service.eof)
             {
@@ -952,8 +1065,8 @@ fn supervise(info: Handle) -> Result<(), i32> {
             }
             // Park until any output end is readable or the cap expires; the
             // deadline is absolute so a slow frame cannot extend the probe.
-            let mut ends = [0u32; 5];
-            let masks = [SIGNAL_READABLE as u64; 5];
+            let mut ends = [0u32; 7];
+            let masks = [SIGNAL_READABLE as u64; 7];
             let mut n = 0;
             for service in services.iter().filter(|s| s.process != 0 && !s.eof) {
                 ends[n] = service.output as u32;
@@ -963,6 +1076,10 @@ fn supervise(info: Handle) -> Result<(), i32> {
                 ends[n] = service.output as u32;
                 n += 1;
             }
+            ends[n] = launcher_input_srv as u32;
+            n += 1;
+            ends[n] = input as u32;
+            n += 1;
             if n == 0 {
                 break;
             }
@@ -995,6 +1112,10 @@ fn supervise(info: Handle) -> Result<(), i32> {
         }
     }
     undo(&mut tx, &mut services, &mut shell, ctl)?;
+    input_relay.teardown();
+    for end in [launcher_input, launcher_input_srv] {
+        let _ = berry_handle_close(end);
+    }
     if tx.undo_finished() {
         println!("svcmgr: preload rolled back");
     }
