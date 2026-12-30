@@ -17,6 +17,7 @@ pub mod profile;
 pub mod qemu;
 pub mod qmp;
 pub mod qr;
+pub mod reload_assert;
 pub mod run_dir;
 pub mod rsp;
 pub mod rsp_client;
