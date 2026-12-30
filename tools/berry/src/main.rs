@@ -422,6 +422,15 @@ enum AppAction {
 
 #[derive(Parser, Debug)]
 struct RunCmd {
+    /// ARM64 product id for a persistent serial-socket product session.
+    #[arg(long)]
+    product: Option<String>,
+    /// Build the explicit non-production APP_RELOAD UserDebug fixture image.
+    #[arg(long)]
+    reload_debug: bool,
+    /// Run the host-only desktop producer self-test without QEMU.
+    #[arg(long)]
+    self_test: bool,
     #[arg(long)]
     kernel: Option<PathBuf>,
     #[arg(long, default_value = "BerryOS boot")]
@@ -1051,16 +1060,38 @@ fn main() {
 fn dispatch(cli: Cli) -> Result<()> {
     match cli.cmd {
         Some(Cmd::Doctor) => berry::doctor::cmd(cli.json),
-        Some(Cmd::Run(c)) => commands::run(RunArgs {
-            kernel: c.kernel,
-            marker: c.marker,
-            timeout: Duration::from_secs(c.timeout),
-            accel: c.accel,
-            memory: c.memory,
-            follow: c.follow,
-            keep: c.keep,
-            json: cli.json,
-        }),
+        Some(Cmd::Run(c)) => {
+            if c.self_test {
+                return berry::run_desktop::self_test(cli.json);
+            }
+            if let Some(product) = c.product {
+                return berry::run_desktop::command(
+                    product,
+                    c.reload_debug,
+                    c.keep,
+                    &c.accel,
+                    c.memory,
+                    Duration::from_secs(c.timeout),
+                    cli.json,
+                );
+            }
+            if c.reload_debug {
+                return Err(BerryError::new(
+                    2,
+                    "run --reload-debug requires --product qemu-virt-rich",
+                ));
+            }
+            commands::run(RunArgs {
+                kernel: c.kernel,
+                marker: c.marker,
+                timeout: Duration::from_secs(c.timeout),
+                accel: c.accel,
+                memory: c.memory,
+                follow: c.follow,
+                keep: c.keep,
+                json: cli.json,
+            })
+        }
         Some(Cmd::Shot(c)) => commands::shot(ShotArgs {
             image: c.image,
             marker: if c.wait_marker.is_empty() {

@@ -19,6 +19,7 @@ pub mod qmp;
 pub mod qr;
 pub mod reload_assert;
 pub mod run_dir;
+pub mod run_desktop;
 pub mod rsp;
 pub mod rsp_client;
 pub mod semantic_action;

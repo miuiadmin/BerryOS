@@ -712,8 +712,32 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         .map(|p| parse_predicate(p))
         .collect::<Result<Vec<_>>>()?;
 
-    let (candidate_bytes, build_transport) = if let Some(source) = &args.source {
+    let run_path = args
+        .run
+        .as_deref()
+        .map(|id| commands::find_run(Some(id)))
+        .transpose()?;
+    // A reload-debug run keeps the exact BUI1 fixture next to serial.sock;
+    // selecting it by default keeps the live loop one host command while an
+    // explicit --source still overrides it.
+    let run_has_ack = run_path.as_ref().is_some_and(|run| {
+        std::fs::read(run.join("serial.log"))
+            .ok()
+            .and_then(|bytes| parse_latest_ack(&bytes))
+            .is_some()
+    });
+    let run_fixture = (!run_has_ack)
+        .then(|| run_path.as_ref().map(|run| run.join("reload-fixture.bui")))
+        .flatten()
+        .filter(|path| path.is_file());
+    let candidate_source = args.source.as_ref().or(run_fixture.as_ref());
+    let (candidate_bytes, build_transport) = if let Some(source) = candidate_source {
         let (bytes, method) = build_candidate(source)?;
+        let method = if args.source.is_none() {
+            "run-fixture".to_string()
+        } else {
+            method
+        };
         (Some(bytes), method)
     } else {
         (None, "NOT_RUN (no --source)".to_string())
@@ -727,11 +751,6 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         "reason": if candidate_bytes.is_some() { "no live run" } else { "no candidate source" },
     });
     let mut steady = json!({"status":"NOT_RUN"});
-    let run_path = args
-        .run
-        .as_deref()
-        .map(|id| commands::find_run(Some(id)))
-        .transpose()?;
     if let Some(run) = &run_path {
         let offset = std::fs::metadata(run.join("serial.log"))
             .map(|m| m.len())
@@ -746,16 +765,33 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
             guest_commands.push(format!("berryctl reload --app {app} --from {guest_path}"));
             reload["guest_path"] = json!(guest_path);
         }
-        // TREE_QUERY is the only oracle command. It is sent through the
-        // existing shell/serial transport; no new control operation is added.
-        guest_commands.push("berryctl tree-query 3 103".to_string());
-        send_guest_commands(run, &guest_commands)?;
-        steady = wait_live(
-            run,
-            offset,
-            Duration::from_millis(args.timeout_ms),
-            reload_requested,
-        )?;
+        if reload_requested {
+            // TREE_QUERY is the only oracle command. It is sent through the
+            // existing shell/serial transport; no new control operation is added.
+            guest_commands.push("berryctl tree-query 3 103".to_string());
+            send_guest_commands(run, &guest_commands)?;
+            steady = wait_live(
+                run,
+                offset,
+                Duration::from_millis(args.timeout_ms),
+                true,
+            )?;
+        } else {
+            // A negative predicate after an applied ACK is deliberately
+            // observation-only: do not send TREE_QUERY (the production form
+            // may not expose it) and do not issue a second reload.  The latest
+            // ACK is the existing real oracle and guest state remains intact.
+            let bytes = std::fs::read(run.join("serial.log")).unwrap_or_default();
+            if parse_latest_ack(&bytes).is_none() {
+                return Err(BerryError::timeout(
+                    "reload-assert: no existing APP_RELOAD ACK for observation-only assertion",
+                ));
+            }
+            steady = json!({
+                "reload_ack": "existing",
+                "semantic_stable": "existing-ack",
+            });
+        }
         reload["status"] = if reload_requested {
             json!("applied-ack-observed")
         } else {
@@ -764,6 +800,15 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         reload["reason"] = Value::Null;
     }
 
+    let serial_bytes = run_path
+        .as_ref()
+        .and_then(|run| std::fs::read(run.join("serial.log")).ok());
+    if let (Some(run), Some(bytes)) = (&run_path, &serial_bytes) {
+        let _ = std::fs::write(
+            run.join("serial.sha256"),
+            format!("{}  serial.log\n", mkapp::cpio::sha256_hex(bytes)),
+        );
+    }
     let oracle = if let Some(frame) = &args.frame {
         let (frame_id, records) = read_frame(frame)?;
         let eval = evaluate_records(&records, &predicates)?;

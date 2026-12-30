@@ -516,6 +516,38 @@ JSON 回执 `berry.vendor-bringup-result.v1` 中 `static=PASS` 只表示离线�
 
 该回执是 host 缓冲/门控事务证据，`app_reload_wire=NOT_IMPLEMENTED`、`guest_confirmed=false`、`spawn_or_window=NOT_PROVEN`；不宣称已接入 svcmgr、真实 guest 进程重载或新呈现帧。
 
+### ARM64 桌面 `berry run` 产品会话（方向 6.x-b）
+
+```sh
+export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
+df -h .
+just build
+just image-product qemu-virt-rich
+just verify-product-image qemu-virt-rich
+
+# 显式 UserDebug APP_RELOAD fixture；命令复用 desktop smoke 的
+# EFI/pflash/serial chardev 形并保持会话运行。
+"cargo-target/$(rustc --print host-tuple)/debug/berry" run \
+  --product qemu-virt-rich --reload-debug --keep
+
+# 另一个终端：生产者输出的 run 目录含 serial.sock、serial.log、
+# reload-fixture.bui 与 serial.sha256。
+"cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
+  --assert status=applied --run "$RUN_DIR"
+"cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
+  --assert generation=999 --run "$RUN_DIR"   # FAIL，rc=8，旧 ACK/代数保持
+```
+
+`berry run --product qemu-virt-rich --reload-debug` 先以本树 `just build` 产出
+内核，再按现有 `image-product` 配方确认签名产品基线，临时用
+`cpio_filter.py` 注入既有 `etc/dev-loop-debug`/`etc/dev-loop-profile` 门和
+`/etc/APPDEMO.BUI` fixture，最后用 Rust `mkimage --gpt` 生成本次 run 的派生
+EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串口中的
+`bsh> ` 与 `dev-loop: profile armed transport=rootfs-reemit`。`reload-assert`
+优先使用 run 目录保存的同一 BUI1 fixture，ACK oracle 只消费既有
+`APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
+`berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
+
 ### 声明式测试计划（5.5）
 
 `berry test plan <file> --console <run-dir>` 读取 [berry.test-plan.v1 YAML](../docs/AI工程面设计-v1.0.md) 并向 stdout 写一份 JSON。`run-dir` 是显式 Unix 会话目录：`serial.sock` / `serial.log` 为 QEMU duplex chardev，窗口步骤另需 `meta.json`（`display_mode`）、`qmp.sock` 和 `vnc.port` 或 `vnc.sock`。只在一次性测试靴运行；默认 bsh 不含测试探针。示例与验收：
