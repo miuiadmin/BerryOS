@@ -22,6 +22,9 @@ const ASSETS: [&str; 6] = [
 ];
 const PROOF_NAME: &str = "DESKTOP.SIG";
 const MANIFEST_NAME: &str = "DESKMAN.JSN";
+// The inbox and published files have identical contents and verification
+// rules. No fallback from a missing inbox sidecar to an installed one.
+pub const INBOX: [&str; 3] = ["BMAN.JSN", "BUNDLE.BAP", "BUNDLE.SIG"];
 const SCAN_SECTORS: u64 = 64;
 const MAX_MANIFEST: usize = 8192;
 
@@ -226,31 +229,25 @@ fn hex32_at(data: &[u8], start: usize) -> Option<[u8; 32]> {
 }
 
 fn manifest_spec(manifest: &[u8]) -> Option<ManifestSpec> {
-    for required in [
-        b"\"schema\":\"berry.x86-desktop-layer.manifest.v1\"".as_slice(),
-        b"\"package_id\":\"desktop-env\"".as_slice(),
-        b"\"asset_count\":6".as_slice(),
-    ] {
-        if !manifest.windows(required.len()).any(|w| w == required) {
-            return None;
-        }
-    }
-    let package_key = b"\"package_sha256\":\"";
-    let package_at = manifest.windows(package_key.len()).position(|w| w == package_key)? + package_key.len();
-    let package_sha256 = hex32_at(manifest, package_at)?;
+    // Consume the exact 4.14 render_manifest output in order, not substrings
+    // of JSON that could contain duplicate keys, extra assets or junk.
+    let mut rest = manifest.strip_prefix(b"{\"asset_count\":6,\"assets\":[")?;
     let mut asset_sha256 = [[0u8; 32]; ASSETS.len()];
     let mut asset_size = [0u64; ASSETS.len()];
     for (index, name) in ASSETS.iter().enumerate() {
-        let key = format!("\"path\":\"{name}\",\"sha256\":\"");
-        let at = manifest.windows(key.len()).position(|w| w == key.as_bytes())? + key.len();
-        asset_sha256[index] = hex32_at(manifest, at)?;
-        let size_key = b"\",\"size\":";
-        let size_at = at.checked_add(64)?;
-        let size_at = manifest[size_at..].windows(size_key.len()).position(|w| w == size_key)?
-            .checked_add(size_at + size_key.len())?;
-        let end = manifest[size_at..].iter().position(|&b| b == b'}')?.checked_add(size_at)?;
-        asset_size[index] = core::str::from_utf8(manifest.get(size_at..end)?).ok()?.parse().ok()?;
+        if index != 0 { rest = rest.strip_prefix(b",")?; }
+        let key = format!("{{\"path\":\"{name}\",\"sha256\":\"");
+        rest = rest.strip_prefix(key.as_bytes())?;
+        asset_sha256[index] = hex32_at(rest, 0)?;
+        rest = rest.get(64..)?.strip_prefix(b"\",\"size\":")?;
+        let end = rest.iter().position(|&b| b == b'}')?;
+        if rest.starts_with(b"0") || !rest[..end].iter().all(u8::is_ascii_digit) { return None; }
+        asset_size[index] = core::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+        rest = &rest[end + 1..];
     }
+    rest = rest.strip_prefix(b"],\"package_id\":\"desktop-env\",\"package_sha256\":\"")?;
+    let package_sha256 = hex32_at(rest, 0)?;
+    if rest.get(64..)? != b"\",\"schema\":\"berry.x86-desktop-layer.manifest.v1\"}\n" { return None; }
     Some(ManifestSpec { package_sha256, asset_sha256, asset_size })
 }
 
@@ -332,7 +329,7 @@ fn hex32(digest: [u8; 32]) -> String {
     out
 }
 
-pub fn verify_layer(package_name: &str) -> Result<String, &'static str> {
+pub fn verified_digest(package_name: &str) -> Result<String, &'static str> {
     if package_name.is_empty() {
         return Err("usage: berry-verify <DESKTOP.BAP>");
     }
@@ -340,14 +337,20 @@ pub fn verify_layer(package_name: &str) -> Result<String, &'static str> {
     let result = (|| {
         let volume = Volume::open()?;
         let package = volume.file(&package_name)?;
-        let proof = volume.file(PROOF_NAME)?;
-        let manifest = volume.file(MANIFEST_NAME)?;
+        let staged = package_name == INBOX[1];
+        let proof = volume.file(if staged { INBOX[2] } else { PROOF_NAME })?;
+        let manifest = volume.file(if staged { INBOX[0] } else { MANIFEST_NAME })?;
+        if package.size as u64 > volume.bpb.cluster_count as u64 * volume.bpb.spc as u64 * SECTOR as u64 {
+            return Err(VerifyError::Corrupt);
+        }
         verify_package(&volume, package, proof, manifest)
     })();
-    match result {
-        Ok(digest) => Ok(format!("berry-verify: desktop layer PASS id=desktop-env assets=6 sha256={}\n", hex32(digest))),
-        Err(err) => Err(err.text()),
-    }
+    result.map(hex32).map_err(VerifyError::text)
+}
+
+pub fn verify_layer(package_name: &str) -> Result<String, &'static str> {
+    let digest = verified_digest(package_name)?;
+    Ok(format!("berry-verify: desktop layer PASS id=desktop-env assets=6 sha256={digest}\n"))
 }
 
 pub fn main() -> ! {

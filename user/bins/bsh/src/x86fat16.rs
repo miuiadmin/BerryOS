@@ -18,6 +18,10 @@ use berry_fatfs::{
     DirSlot, FatBits, FatEntry, FAT16_EOC, SECTOR,
 };
 
+#[cfg(any(test, all(feature = "x86-guest-verify", feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl")))]
+#[path = "x86layer.rs"]
+pub mod layer;
+
 /// Maximum file payload accepted by the small shell writer.  The serial line
 /// cap keeps real command payloads far below this; the bound only stops a
 /// single write from walking an unbounded cluster chain.

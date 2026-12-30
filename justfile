@@ -4046,16 +4046,19 @@ image-product product:
           cp "$layer_pkg" "$product_dir/desktop-env.bap"
           cp "$layer_sig" "$product_dir/desktop-env.sig"
           cp "$layer_manifest" "$product_dir/desktop-env.manifest.json"
-          python3 -B tools/berry-x86-desktop-layer.py install \
+          # 4.16: Host delivers only an inbox; the signed UserDebug bsh
+          # owns the actual three-name FAT16 commit and on-disk receipt.
+          rm -f "$product_dir/desktop-layer-install.json" "$product_dir/desktop-layer-uninstall.json"
+          python3 -B tools/berry-x86-desktop-layer.py stage \
             --disk "out/$product-data.img" \
             --package "$product_dir/desktop-env.bap" \
             --proof "$product_dir/desktop-env.sig" \
             --manifest "$product_dir/desktop-env.manifest.json" \
-            --receipt "$product_dir/desktop-layer-install.json"
+            --receipt "$product_dir/desktop-layer-stage.json"
         else
           rm -f "$product_dir/desktop-env.bap" "$product_dir/desktop-env.sig" \
             "$product_dir/desktop-env.manifest.json" "$product_dir/desktop-layer-install.json" \
-            "$product_dir/desktop-layer-uninstall.json"
+            "$product_dir/desktop-layer-uninstall.json" "$product_dir/desktop-layer-stage.json"
         fi
       fi
       echo "image-product: out/products/$product/berryos-$product.img（${got}B = ${SIZE}MiB + 16MiB keymeta + 1MiB GPT 尾；FAT16 data disk alongside）"
@@ -4141,7 +4144,10 @@ verify-product-image product:
             --kernel "$td/x86_64-unknown-none/release/berry-x86" \
             --rootfs "out/rootfs-$product.cpio"
         if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
-          if [ -f "out/products/$product/desktop-layer-install.json" ]; then
+          if [ -f "out/products/$product/desktop-layer-stage.json" ]; then
+            python3 -B tools/berry-x86-desktop-layer.py inspect --state inbox \
+              --disk "out/$product-data.img"
+          elif [ -f "out/products/$product/desktop-layer-install.json" ]; then
             python3 -B tools/berry-x86-desktop-layer.py inspect \
               --disk "out/$product-data.img"
           else
@@ -4212,11 +4218,9 @@ smoke-x86-headless-product ovmf_code ovmf_vars data_disk="out/x86-headless-data.
 
 smoke-x86-desktop-layer ovmf_code ovmf_vars output="out/products/x86-headless/evidence-layer":
     #!/bin/sh
-    # 4.14 首片 OVMF 腿：签名层只住数据盘，产品盘不动——每条腿在证据目录内的副本上跑
-    # （installed 副本靴无头产品 + fatls 三文件 + bsh 挑战 + 零 GUI 标记；clean 副本上的
-    # tamper install 必 REJECTED 且字节不变；installed 副本 uninstall residue_zero）。
+    # 4.16: 客机提交收件箱、冷靴复核再卸载。4.14 宿主对照只在独立副本上跑。
     set -e
-    test -f out/products/x86-headless/desktop-layer-install.json || { echo "smoke-x86-desktop-layer: 先 X86_DESKTOP_LAYER=signed just image-product x86-headless"; exit 1; }
+    test -f out/products/x86-headless/desktop-layer-stage.json || { echo "smoke-x86-desktop-layer: 先 X86_DESKTOP_LAYER=signed just image-product x86-headless"; exit 1; }
     python3 -B tools/smoke-x86-desktop-layer.py \
         --code {{quote(ovmf_code)}} --vars {{quote(ovmf_vars)}} \
         --image out/products/x86-headless/berryos-x86-headless.img \

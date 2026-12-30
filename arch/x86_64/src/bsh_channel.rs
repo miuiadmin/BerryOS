@@ -345,6 +345,20 @@ impl Session {
         Ok(n)
     }
 
+    /// Optional second processargs message for the input-owning parent only.
+    /// Never consult the child ENV_LOAD buffer or grant an extra handle.
+    #[cfg(any(test, all(feature = "bsh-verify-child", feature = "bsh-trace", feature = "bsh-env")))]
+    pub fn parent_env(&self, h: u64, args: [usize; 4], payload: &[u8], base: usize, stack: &mut [u8]) -> Option<i32> {
+        if h != BOOT || self.raw() != DELIVERED | INPUT {
+            return None;
+        }
+        let rc = Self::copy_message(args, payload, &[], base, stack);
+        if rc == 0 {
+            self.0.store(EMPTY | INPUT, Relaxed);
+        }
+        Some(rc)
+    }
+
     /// Only fixed bsh bootstrap destinations on its own user stack are accepted.
     /// Validate every range and both capacities before touching any output.
     pub fn receive(&self, h: u64, args: [usize; 4], base: usize, stack: &mut [u8]) -> i32 {
@@ -653,6 +667,26 @@ mod tests {
         assert!(s.finish(true));
         denied_input(&s, IN, BAD_HANDLE);
         assert!(!s.grant_input());
+    }
+
+    #[test]
+    fn parent_env_only_follows_input_bootstrap_once_without_handles() {
+        let s = Session::new();
+        let mut m = memory();
+        let env = b"BERRY_X86_LAYER_TX=1\0";
+        assert!(s.grant_input());
+        assert_eq!(s.parent_env(BOOT, ARGS_IN, env, BASE, &mut m), None);
+        assert_eq!(s.receive(BOOT, ARGS_IN, BASE, &mut m), 0);
+        assert_eq!(s.parent_env(IN, ARGS_IN, env, BASE, &mut m), None);
+        let old = m;
+        assert_eq!(s.parent_env(BOOT, ARGS_IN, env, BASE, &mut m), Some(INVALID));
+        assert_eq!(m, old);
+        m = memory();
+        assert_eq!(s.parent_env(BOOT, ARGS_IN, env, BASE, &mut m), Some(0));
+        assert_eq!(&m[32..32 + env.len()], env);
+        assert_eq!(capacity(&m, 8), 0);
+        assert_eq!(s.parent_env(BOOT, ARGS_IN, env, BASE, &mut m), None);
+        assert_eq!(s.check_input(IN), Ok(()));
     }
 
     #[test]

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Build, verify, install, and remove the x86 signed desktop layer.
 
-The package proof and six exact members are the existing ARM64
-``berry-pkgtx`` contract.  The data disk transaction is deliberately host-side
-for this first x86 slice: it writes three ordinary FAT16 root files and never
-starts a GUI child.  A clean uninstall rebuilds the deterministic base disk and
-proves zero archive entries, files, handles, and processes remain.
+The package proof and six exact members are the existing ARM64 ``berry-pkgtx``
+contract. ``stage`` only delivers an inbox. ``inspect`` independently rebuilds
+the expected FAT16 bytes for that inbox or a guest commit. The original 4.14
+host-only install/uninstall pair is retained as a separate regression oracle.
 """
 from __future__ import annotations
 
@@ -39,6 +38,8 @@ ASSETS = (
     "font/BerrySansSC-Regular.otf", "symbols/BerrySymbols-Regular.bin",
 )
 LAYER_FILES = frozenset((PACKAGE_NAME, PROOF_NAME, MANIFEST_NAME))
+INBOX = {MANIFEST_NAME: b"BMAN.JSN", PACKAGE_NAME: b"BUNDLE.BAP", PROOF_NAME: b"BUNDLE.SIG"}
+LEDGER = b"INSTALL.JSN"
 
 
 class LayerError(RuntimeError):
@@ -230,18 +231,45 @@ def fat_files(disk: bytes) -> dict[bytes, bytes]:
     return out
 
 
-def layer_disk(files: dict[bytes, bytes]) -> bytes:
-    puts = [(b"/HOSTPAT.TXT", mkfat.DATA_HOST_PATTERN)]
-    for name in (PACKAGE_NAME, PROOF_NAME, MANIFEST_NAME):
-        if name not in files:
-            raise LayerError(f"desktop layer data file missing: {name!r}")
-        puts.append((b"/" + name, files[name]))
+def data_disk(files: dict[bytes, bytes]) -> bytes:
+    puts = mkfat.DATA_DISK_PUTS + [(b"/" + name, data) for name, data in files.items()]
     vol, _ = mkfat.build_volume_puts(puts, mkfat.DATA_DISK_VOL_SECTORS,
                                      fat16=True, hidden=mkfat.DATA_DISK_HIDDEN)
     disk = bytearray(mkfat.DATA_DISK_SECTORS * mkfat.SECTOR)
     disk[:len(mkfat.DATA_HOST_PATTERN)] = mkfat.DATA_HOST_PATTERN
     disk[mkfat.DATA_DISK_HIDDEN * mkfat.SECTOR:] = vol
     return bytes(disk)
+
+
+def layer_disk(files: dict[bytes, bytes]) -> bytes:
+    if set(files) != LAYER_FILES:
+        raise LayerError("expected exactly the three desktop layer files")
+    return data_disk(files)
+
+
+def guest_ledger(digest: str) -> bytes:
+    doc = {"schema": SCHEMA, "op": "install", "status": "PASS", "product": "x86-headless",
+           "package_id": PACKAGE_ID, "package_sha256": digest, "desktop_started": False,
+           "archive_entries": sorted(n.decode() for n in LAYER_FILES), "files": 3,
+           "runtime_chain": "NOT_STARTED", "handles": 0, "processes": 0, "zero_residue": False}
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def stage(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt: Path) -> dict:
+    before = disk.read_bytes()
+    if before != bytes(mkfat.build_data_disk()[0]):
+        raise LayerError("inbox requires a clean x86-headless data disk")
+    blob, sig, doc = package.read_bytes(), proof.read_bytes(), manifest.read_bytes()
+    info = verify_bytes(blob, sig, doc)
+    after = data_disk({INBOX[PACKAGE_NAME]: blob, INBOX[PROOF_NAME]: sig, INBOX[MANIFEST_NAME]: doc})
+    atomic_write(disk, after)
+    data = {"schema": SCHEMA, "op": "stage", "status": "PASS", "package_id": PACKAGE_ID,
+            "package_sha256": info["package_sha256"], "disk_before_sha256": sha(before),
+            "disk_after_sha256": sha(after), "archive_entries": sorted(n.decode() for n in INBOX.values()),
+            "installed": False, "desktop_started": False}
+    receipt(out_receipt, data)
+    print(f"x86-desktop-layer: inbox staged receipt={out_receipt} installed=false")
+    return data
 
 
 def receipt(path: Path, data: dict) -> None:
@@ -304,12 +332,19 @@ def uninstall(disk: Path, out_receipt: Path) -> dict:
     return data
 
 
-def inspect(disk: Path) -> dict:
-    files = fat_files(disk.read_bytes())
-    if not LAYER_FILES <= files.keys():
-        raise LayerError("desktop layer files absent")
-    info = verify_bytes(files[PACKAGE_NAME], files[PROOF_NAME], files[MANIFEST_NAME])
-    print(f"x86-desktop-layer: installed PASS assets={info['asset_count']} sha256={info['package_sha256']}")
+def inspect(disk: Path, state: str = "installed") -> dict:
+    raw = disk.read_bytes()
+    files = fat_files(raw)
+    names = INBOX if state == "inbox" else {name: name for name in LAYER_FILES}
+    if not set(names.values()) <= files.keys():
+        raise LayerError(f"{state}: desktop layer files absent")
+    info = verify_bytes(files[names[PACKAGE_NAME]], files[names[PROOF_NAME]], files[names[MANIFEST_NAME]])
+    expected = {name: files[name] for name in names.values()}
+    if state == "guest":
+        expected[LEDGER] = guest_ledger(info["package_sha256"])
+    if raw != data_disk(expected):
+        raise LayerError(f"{state}: disk bytes or ledger differ from canonical FAT16 image")
+    print(f"x86-desktop-layer: {state} PASS assets={info['asset_count']} sha256={info['package_sha256']}")
     return info
 
 
@@ -322,6 +357,23 @@ def self_test() -> int:
         package, proof, manifest = root / "DESKTOP.BAP", root / "DESKTOP.SIG", root / "DESKMAN.JSN"
         build_layer(package, proof, manifest, specs)
         disk = root / "data.img"; disk.write_bytes(bytes(mkfat.build_data_disk()[0]))
+        stage(disk, package, proof, manifest, root / "stage.json")
+        info = inspect(disk, "inbox")
+        files = fat_files(disk.read_bytes())
+        assert set(files) == set(INBOX.values()) | {b"HOSTPAT.TXT"}
+        guest = {name: files[staged] for name, staged in INBOX.items()}
+        guest[LEDGER] = guest_ledger(info["package_sha256"])
+        disk.write_bytes(data_disk(guest))
+        inspect(disk, "guest")
+        for key in (LEDGER, PROOF_NAME, PACKAGE_NAME):
+            disk.write_bytes(data_disk({**guest, key: guest[key][:-1] + b"!"}))
+            try:
+                inspect(disk, "guest")
+            except LayerError:
+                pass
+            else:
+                raise AssertionError(f"guest disk mutation accepted: {key}")
+        disk.write_bytes(bytes(mkfat.build_data_disk()[0]))
         install(disk, package, proof, manifest, root / "install.json"); installed = disk.read_bytes()
         tampered = root / "tampered.bap"; blob = bytearray(package.read_bytes()); blob[-1] ^= 1; tampered.write_bytes(blob)
         try:
@@ -352,15 +404,20 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build"); b.add_argument("--out", type=Path, required=True); b.add_argument("--proof", type=Path, required=True); b.add_argument("--manifest", type=Path, required=True); b.add_argument("--asset", action="append", default=[])
     v = sub.add_parser("verify"); v.add_argument("--package", type=Path, required=True); v.add_argument("--proof", type=Path, required=True); v.add_argument("--manifest", type=Path, required=True)
-    i = sub.add_parser("install"); i.add_argument("--disk", type=Path, required=True); i.add_argument("--package", type=Path, required=True); i.add_argument("--proof", type=Path, required=True); i.add_argument("--manifest", type=Path, required=True); i.add_argument("--receipt", type=Path, required=True)
+    for op in ("stage", "install"):
+        i = sub.add_parser(op)
+        for name in ("disk", "package", "proof", "manifest", "receipt"):
+            i.add_argument("--" + name, type=Path, required=True)
     u = sub.add_parser("uninstall"); u.add_argument("--disk", type=Path, required=True); u.add_argument("--receipt", type=Path, required=True)
     s = sub.add_parser("inspect"); s.add_argument("--disk", type=Path, required=True)
+    s.add_argument("--state", choices=("installed", "inbox", "guest"), default="installed")
     args = parser.parse_args(argv)
     if args.command == "build": build_layer(args.out, args.proof, args.manifest, args.asset)
     elif args.command == "verify": verify_layer(args.package, args.proof, args.manifest)
+    elif args.command == "stage": stage(args.disk, args.package, args.proof, args.manifest, args.receipt)
     elif args.command == "install": install(args.disk, args.package, args.proof, args.manifest, args.receipt)
     elif args.command == "uninstall": uninstall(args.disk, args.receipt)
-    else: inspect(args.disk)
+    else: inspect(args.disk, args.state)
     return 0
 
 

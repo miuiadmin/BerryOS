@@ -671,6 +671,8 @@ fn rc_load(vars: &mut Vec<(String, String)>) {
 /// env → environ 空 → 零行）。
 fn env_seed(vars: &mut Vec<(String, String)>) {
     for (k, v) in std::env::vars_os() {
+        #[cfg(all(feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+        if k == "BERRY_X86_LAYER_TX" { continue; }
         // F219：后台作业环境里的 EOF 静默标记不进变量表（后台子壳的 `env`
         // 不列显、子件不继承——交互壳与前台子壳的环境里没有它，零漂移）。
         // 只跳过、不得改成 unsetenv：后台子壳自己退出时的静默靠 libc 的
@@ -930,6 +932,22 @@ fn berry_verify_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) 
         Ok(line) => (line.into_bytes(), 0),
         Err(reason) => {
             writeln!(out, "berry-verify: desktop layer REJECTED reason={reason}").unwrap();
+            (Vec::new(), 1)
+        }
+    }
+}
+
+#[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+fn desktop_tx_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    let install = cmd == "desktop-install";
+    if !rest.trim().is_empty() && !(install && rest.trim() == x86_guest::INBOX[1]) {
+        writeln!(out, "usage: desktop-install [BUNDLE.BAP] | desktop-uninstall").unwrap();
+        return (Vec::new(), 2);
+    }
+    match bsh::x86fat16::layer::run(install, x86_guest::INBOX, x86_guest::verified_digest) {
+        Ok(line) => (line.into_bytes(), 0),
+        Err(reason) => {
+            writeln!(out, "{cmd}: status=REJECTED reason={reason}").unwrap();
             (Vec::new(), 1)
         }
     }
@@ -5211,6 +5229,8 @@ fn render_cmd_items(
         "fatwrite" => fat_output("fatwrite", rest, out),
         #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
         "berry-verify" => berry_verify_output(rest, out),
+        #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
+        cmd @ ("desktop-install" | "desktop-uninstall") => desktop_tx_output(cmd, rest, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。
