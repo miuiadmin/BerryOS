@@ -702,3 +702,23 @@ cargo nextest run --locked --manifest-path tools/berry/Cargo.toml \
 ### Shell raw bundle CLI 闭环门
 
 `python3 -B tools/verify-image-bundle.py BUNDLE --variant shell ...` 在既有四文件 checksum、build-record、架构与变体检查之后，要求同一次启动日志按序出现：`bsh> `、`guifbd not found`、`bsh is /bin/bsh`、`cli-efi-ok`、严格形态的 `mem: total=…K reserved=…K alloc=…K free=…K committed=…K`，并在结果后再次出现 `bsh> `。缺少 Shell 本体身份、内存结果、返回提示符、错序或跨启动拼接均拒绝。`tools/test-verify-image-bundle.py` 以 18 个离线 fixture 覆盖正负面；仅证明 release bundle 的串口证据闭环，不证明 VMware/VirtualBox 前台冷启动或窗口键盘操作。
+
+### x86 客机内签名桌面层验签（方向 4.15）
+
+```sh
+export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
+X86_DESKTOP_LAYER=signed just image-product x86-headless
+just verify-product-image x86-headless
+python3 -B tools/smoke-x86-desktop-layer.py --self-test
+just smoke-x86-desktop-layer \
+  /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+  /opt/homebrew/share/qemu/edk2-i386-vars.fd
+```
+
+签名变体把桌面层包保留在 FAT16 数据盘；OVMF 冒烟在客机 bsh 中执行
+`berry-verify DESKTOP.BAP`，PASS 行的 `id/assets/sha256` 与宿主
+`berry-x86-desktop-layer.py verify` 同源。随后在独立数据盘副本放入翻一字节的
+`TAMPER.BAP`，执行 `berry-verify TAMPER.BAP` 必须得到 `REJECTED`，且副本盘摘要恒等。
+验签实现复用既有 berry-pkgtx proof、berry-crypto SHA-256、berry-loader CPIO 与
+DESKMAN.JSN `package_sha256`，没有新格式、密钥或 wire。真实数据盘读取在父 bsh 的既有
+BLK_RW endpoint 完成；`bin/berry-verify` 是 signed rootfs/manifest 的完整 guest verifier，默认 `layer=none` 不带该成员且不改变原 6-child/11-entry 产品。

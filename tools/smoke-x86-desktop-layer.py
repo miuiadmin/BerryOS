@@ -52,7 +52,8 @@ def self_test() -> int:
 
 
 def boot_headless(code: Path, vars_path: Path, image: Path, data_disk: Path,
-                  output: Path, timeout: float) -> tuple[bool, bytes]:
+                  output: Path, timeout: float, commands: tuple[bytes, ...],
+                  require_layer_files: bool = True) -> tuple[bool, bytes]:
     with tempfile.TemporaryDirectory(prefix="berry-x86-layer-vars-") as td:
         guest_vars = Path(td) / "vars.fd"
         shutil.copyfile(vars_path, guest_vars)
@@ -79,15 +80,12 @@ def boot_headless(code: Path, vars_path: Path, image: Path, data_disk: Path,
                 if not chunk:
                     break
                 data.extend(chunk)
-                if not sent and b"bsh> " in data:
-                    # fatls proves the guest sees the three layer files.
-                    proc.stdin.write(b"fatls\necho " + CHALLENGE + b"\n")
+                if b"bsh> " in data and not sent:
+                    proc.stdin.write(b"".join(commands))
                     proc.stdin.flush(); sent = True
-                if sent and data.count(CHALLENGE) >= 2:
-                    # echo of the command + its output; wait for the next prompt.
-                    if data.rstrip().endswith(b"bsh>"):
-                        done = True
-                        break
+                if sent and data.count(b"bsh> ") >= len(commands) + 1:
+                    done = True
+                    break
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -97,7 +95,9 @@ def boot_headless(code: Path, vars_path: Path, image: Path, data_disk: Path,
                     proc.kill(); proc.wait()
         (output / "console.log").write_bytes(bytes(data))
     blob = bytes(data)
-    files_ok = all(name.encode() in blob for name in ("DESKTOP.BAP", "DESKTOP.SIG", "DESKMAN.JSN"))
+    files_ok = not require_layer_files or all(
+        name.encode() in blob for name in ("DESKTOP.BAP", "DESKTOP.SIG", "DESKMAN.JSN")
+    )
     ok = done and files_ok and not any(marker in blob for marker in GUI_MARKERS)
     return ok, blob
 
@@ -115,8 +115,14 @@ def run(args: argparse.Namespace) -> int:
     layer["inspect"](args.data_disk)
     installed = args.output / "data-installed.img"
     shutil.copyfile(args.data_disk, installed)
-    boot_ok, serial = boot_headless(args.code, args.vars, args.image, installed, args.output, args.timeout)
+    boot_ok, serial = boot_headless(
+        args.code, args.vars, args.image, installed, args.output, args.timeout,
+        (b"fatls\n", b"berry-verify DESKTOP.BAP\n", b"echo " + CHALLENGE + b"\n"),
+    )
     (args.output / "console.log").write_bytes(serial)
+    guest_pass = b"berry-verify: desktop layer PASS id=desktop-env assets=6 sha256=" in serial
+    if not guest_pass:
+        raise SystemExit("guest berry-verify did not emit the desktop-layer PASS line")
     # Tamper negative on a clean base copy: one flipped byte, no partial install.
     base = bytes(mkfat.build_data_disk()[0])
     clean = args.output / "data-clean.img"
@@ -136,6 +142,31 @@ def run(args: argparse.Namespace) -> int:
     if (tamper.get("status") != "REJECTED" or tamper.get("partial_install") is not False
             or clean_after != base):
         raise SystemExit(f"tamper leg drift: {tamper}")
+    # Guest tamper leg: place the flipped package beside the clean layer files
+    # under a distinct 8.3 name.  The shared DESKMAN.JSN still names the
+    # original package digest, so the guest verifier must reject it fail-closed.
+    tamper_disk = args.output / "data-tampered.img"
+    tamper_puts = [
+        (b"/HOSTPAT.TXT", mkfat.DATA_HOST_PATTERN),
+        (b"/DESKTOP.SIG", args.proof.read_bytes()),
+        (b"/DESKMAN.JSN", args.manifest.read_bytes()),
+        (b"/TAMPER.BAP", bytes(blob)),
+    ]
+    volume, _ = mkfat.build_volume_puts(tamper_puts, mkfat.DATA_DISK_VOL_SECTORS,
+                                        fat16=True, hidden=mkfat.DATA_DISK_HIDDEN)
+    tamper_disk_bytes = bytearray(mkfat.DATA_DISK_SECTORS * mkfat.SECTOR)
+    tamper_disk_bytes[:len(mkfat.DATA_HOST_PATTERN)] = mkfat.DATA_HOST_PATTERN
+    tamper_disk_bytes[mkfat.DATA_DISK_HIDDEN * mkfat.SECTOR:] = volume
+    tamper_disk.write_bytes(tamper_disk_bytes)
+    tamper_before = tamper_disk.read_bytes()
+    tamper_ok, tamper_serial = boot_headless(
+        args.code, args.vars, args.image, tamper_disk, args.output, args.timeout,
+        (b"berry-verify TAMPER.BAP\n", b"echo X86TAMPER\n"), require_layer_files=False,
+    )
+    (args.output / "console-tamper.log").write_bytes(tamper_serial)
+    guest_tamper = b"berry-verify: desktop layer REJECTED" in tamper_serial
+    if not tamper_ok or not guest_tamper or tamper_disk.read_bytes() != tamper_before:
+        raise SystemExit("guest tamper verifier did not reject without disk mutation")
     # Uninstall from the booted copy; the product disk itself stays installed.
     uninstall_receipt = args.output / "uninstall-receipt.json"
     layer["uninstall"](installed, uninstall_receipt)
@@ -160,6 +191,10 @@ def run(args: argparse.Namespace) -> int:
         "uninstall": {"status": "PASS", "residue_zero": True, "residue": uninstall.get("residue"),
                       "disk_after_sha256": uninstall.get("disk_after_sha256")},
         "serial_sha256": sha(serial),
+        "guest_verify": {
+            "signed": "PASS", "tampered": "REJECTED", "tampered_partial": False,
+            "signed_serial_sha256": sha(serial), "tampered_serial_sha256": sha(tamper_serial),
+        },
     }
     (args.output / "receipt.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
     print(json.dumps(receipt, sort_keys=True))

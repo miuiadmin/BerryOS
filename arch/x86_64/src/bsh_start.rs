@@ -466,7 +466,7 @@ pub(super) const CHILD_NAME_MAX: usize = 16;
 /// guard = four l2 slots per window, from l2 entry 4): the archive manifest may
 /// list at most this many programs.
 #[cfg(feature = "bsh-exec")]
-pub(super) const CHILD_CAP: usize = 6;
+pub(super) const CHILD_CAP: usize = if cfg!(feature = "bsh-verify-child") { 7 } else { 6 };
 #[cfg(feature = "bsh-exec")]
 const MANIFEST: &str = "etc/x86-exec.manifest";
 #[cfg(feature = "bsh-exec")]
@@ -475,24 +475,35 @@ const MANIFEST_MAX: usize = 1024;
 static mut CHILD_SPECS: [ChildSpec; CHILD_CAP] = [ChildSpec::EMPTY; CHILD_CAP];
 #[cfg(feature = "bsh-exec")]
 static CHILD_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "bsh-exec")]
+#[cfg(all(feature = "bsh-exec", feature = "bsh-verify-child"))]
 static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
 ];
-#[cfg(feature = "bsh-exec")]
+#[cfg(all(feature = "bsh-exec", not(feature = "bsh-verify-child")))]
+static CHILD_FILES: [core::sync::atomic::AtomicPtr<u8>; CHILD_CAP] = [
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+];
+#[cfg(all(feature = "bsh-exec", feature = "bsh-verify-child"))]
 static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
-    AtomicUsize::new(0),
+];
+#[cfg(all(feature = "bsh-exec", not(feature = "bsh-verify-child")))]
+static CHILD_LENS: [AtomicUsize; CHILD_CAP] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
 ];
 #[cfg(feature = "bsh-exec")]
 /// Written once by `pinned()` before the first user instruction (IRQs masked,
@@ -541,17 +552,33 @@ fn resolve_spawn(blob: &[u8]) -> Option<usize> {
 }
 
 #[cfg(feature = "bsh-exec")]
+#[cfg(feature = "bsh-verify-child")]
+global_asm!(
+    ".pushsection .bss",
+    ".balign 4096",
+    ".globl child_pt",
+    "child_pt:",
+    ".zero 86016",
+    // Dedicated kernel stack for the second-window run: every child syscall
+    // re-enters the dispatch chain from sys_kstack_top, so the whole run
+    // (including the enter_user resume frame and its iret block) must stay
+    // far below that region. 32 KiB leaves ample headroom; the run starts at
+    // the high end and grows down.
+    ".balign 4096",
+    ".globl child_kstack_top",
+    "child_kstack_top:",
+    ".zero 32768",
+    ".globl child_kstack_bottom",
+    "child_kstack_bottom:",
+    ".popsection"
+);
+#[cfg(all(feature = "bsh-exec", not(feature = "bsh-verify-child")))]
 global_asm!(
     ".pushsection .bss",
     ".balign 4096",
     ".globl child_pt",
     "child_pt:",
     ".zero 73728",
-    // Dedicated kernel stack for the second-window run: every child syscall
-    // re-enters the dispatch chain from sys_kstack_top, so the whole run
-    // (including the enter_user resume frame and its iret block) must stay
-    // far below that region. 32 KiB leaves ample headroom; the run starts at
-    // the high end and grows down.
     ".balign 4096",
     ".globl child_kstack_top",
     "child_kstack_top:",
@@ -575,6 +602,9 @@ extern "C" {
     static mut bsh_pt: [u64; 1536];
     static __kernel_end: u8;
     #[cfg(feature = "bsh-exec")]
+    #[cfg(feature = "bsh-verify-child")]
+    static mut child_pt: [u64; 10752];
+    #[cfg(all(feature = "bsh-exec", not(feature = "bsh-verify-child")))]
     static mut child_pt: [u64; 9216];
     #[cfg(feature = "bsh-exec")]
     static sys_kstack_top: u8;

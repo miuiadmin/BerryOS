@@ -38,6 +38,9 @@ x86-guest-blk = ["berry-sys/x86-guest-blk"]
 x86-guest-trace = ["berry-sys/x86-guest-trace"]
 # x86 12.9a VMO/channel self-test request block.
 x86-guest-ipc = ["berry-sys/x86-guest-ipc"]
+# Signed x86 desktop layer only: parent-side FAT verifier builtin.  The
+# default headless shell deliberately leaves this feature off for byte identity.
+x86-guest-verify = []
 # `date` 内建随 x86-guest-clock（CLOCK_DATE 桩：CMOS RTC 的 UTC 民用时）。
 # x86 环境消息（processargs v1.1 消息二）：启用 berry-sys/x86-guest-env 的 ENV_LOAD 桩；
 # 产品内核须同时开 bsh-env。
@@ -94,6 +97,8 @@ berry-telface = { path = "../../../telface" }
 # 加扩容瞬时要 1.5 MiB 上下，1 MiB 的缺省堆装不下；堆是静态数组、按需调页，没碰到的页不占物理内存。
 [target.'cfg(target_env = "musl")'.dependencies]
 berry-libc = { path = "../../berry-libc" }
+berry-crypto = { path = "../../berry-crypto" }
+berry-loader = { path = "../../berry-loader" }
 # Watch-only semantic consumer: the retained tree is stack-resident and used
 # solely to project the bounded caller-owned snapshot.
 berry-ui = { path = "../../berry-ui" }

@@ -11,6 +11,13 @@ name = "berry-complete"
 version = "0.2.1-beta.20"
 
 [[package]]
+name = "berry-crypto"
+version = "0.2.1-beta.20"
+dependencies = [
+ "berry-manifest",
+]
+
+[[package]]
 name = "berry-exec"
 version = "0.2.1-beta.20"
 dependencies = [
@@ -179,6 +186,7 @@ version = "0.2.0"
 dependencies = [
  "berry-argv",
  "berry-complete",
+ "berry-crypto",
  "berry-exec",
  "berry-fatfs",
  "berry-fsproto",
@@ -187,6 +195,7 @@ dependencies = [
  "berry-jobs",
  "berry-lex",
  "berry-libc",
+ "berry-loader",
  "berry-netdproto",
  "berry-poll",
  "berry-svcctl",

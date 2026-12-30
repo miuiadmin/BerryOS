@@ -49,6 +49,9 @@
 // 由 test harness 供 main（ berry-crypto main.rs 同款手法）。
 #![cfg_attr(target_os = "none", allow(linker_messages))]
 
+#[cfg(all(target_arch = "x86_64", target_env = "musl", feature = "x86-guest"))]
+mod x86_guest;
+
 use berry_crypto::admit::verify_signed;
 use berry_crypto::envelope::{ENVELOPE_MAX, PK_LEN};
 use berry_crypto::ledger::{Anchor, AnchorType};
@@ -472,8 +475,19 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+// x86 客机桌面层验签面：通过既有 x86 FAT16 BLK_RW 读 DESKTOP.BAP、
+// DESKTOP.SIG、DESKMAN.JSN；实现体在 x86_guest 模块，复用 berry-loader
+// CPIO、berry-crypto SHA-256 与 berry-pkgtx proof 常量合同。
+#[cfg(all(target_arch = "x86_64", target_env = "musl", feature = "x86-guest"))]
+fn main() -> ! {
+    x86_guest::main()
+}
+
 // 宿主误跑面（真宿主出口 = 单测 harness，不走此 main）。
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(
+    target_os = "none",
+    all(target_arch = "x86_64", target_env = "musl", feature = "x86-guest")
+)))]
 fn main() -> std::process::ExitCode {
     eprintln!(
         "berry-verify: 设备侧验签助手（rootfs ELF）——宿主面仅单测：cargo test -p berry-verify --target <host>"
