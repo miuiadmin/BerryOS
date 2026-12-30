@@ -1,5 +1,7 @@
 ### 方向 12.9g x86 崩溃驱动 rollback 与租约撤销实证（2026-12-27）
 
+> 现行口径：以[统一标准](../x86桌面运行链与可插拔桌面-v1.0.md)为准；本轮仅保留历史证据，旧计划/缺口不再作为现状引用。
+
 承接 12.9f 的 `berry.x86-desktop.v5`：本片把 x86 launcher 的真实死亡路径接回现有 `process_terminate`，并以三道门限定为非生产诊断夹具。内核只复用 6.8 已有 `opt/berry/debug-gift=1` + `opt/berry/build-type=userdebug|eng` 双门；第三道是 rootfs 恰有 `etc/x86-crash-rollback-debug`，内核才向 `svcmgr` 递送既有环境消息 `BERRY_X86_CRASH_ROLLBACK=1`。marker、fw_cfg selector、env 三者缺一即不点火；普通产品盘仍无 marker。
 
 #### 实现与真实回执

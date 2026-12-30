@@ -2813,6 +2813,8 @@ test-host: check-contributor-links
     # 另由 host-tests.yml 镜像来源记录步直跑（纯只读 <1s）。
     python3 tools/docs-audit.py --self-test
     python3 tools/docs-audit.py --check
+    python3 -B tools/check-x86-desktop-doc-citations.py --self-test
+    python3 -B tools/check-x86-desktop-doc-citations.py --check
     # svcmgr 固定 pager 钉位预算：ELF .data+.bss 距 0x34000 至少 2KiB，
     # flat 镜像不得越过 212992B；构建产物检查按 acceptance 显式传入路径。
     python3 -B tools/check-svcmgr-budget.py --self-test

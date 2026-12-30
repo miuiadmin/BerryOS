@@ -1,5 +1,7 @@
 ### 方向 12.9i x86 IPC receive/wait EFAULT 修复与 signed SEMTREE 真靴闭环（2026-12-30）
 
+> 现行口径：以[统一标准](../x86桌面运行链与可插拔桌面-v1.0.md)为准；本轮仅保留历史证据，旧计划/缺口不再作为现状引用。
+
 基线 `92c1ab94a`（12.9g 诊断片），收尾 rebase 到 `a7033bc82`（beta.19）。本片接回 12.9g park 分支 `park/x86-semtree-wiring` 的六刀实现（`a092496dc c2676ecaf b33268487 07a914a45 29ff80e4d 78c4780cc` 逐件 cherry-pick，`bsh_supervisor.rs`/`frameloop.rs`/svcmgr x86 `main.rs` 三处冲突手工合入，12.9g 崩溃/回滚代码保留），修掉阻断 EFAULT 的内核根因，让 x86 生产形桌面在 OVMF/q35/TCG 真靴上走完 signed TREE_QUERY 三轮读出、错签名 TextEdit 拒绝与 P0 回读。没有新 syscall、wire op 或 tag（`gen_abi --check`、`wire_ledger --check` 零改动）；`berry-sys`、`berry-libc` 零改动。
 
 #### 根因链与内核修复（host 实证）

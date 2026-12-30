@@ -1,5 +1,7 @@
 ### 方向 12.9f x86 launcher 帧租约与真实呈现闭环（2026-12-27）
 
+> 现行口径：以[统一标准](../x86桌面运行链与可插拔桌面-v1.0.md)为准；本轮仅保留历史证据，旧计划/缺口不再作为现状引用。
+
 基线 `01baae685`（12.9e）。承接 12.9e 的 `launcher: vmo create`：x86 桌面上 launcher 不再自建帧 VMO，而是借用 guifbd 所有的两幅 ServiceFb 帧，首次在 OVMF/q35/TCG 上走通客户端 `SUBMIT → FRAME_CALLBACK → RELEASE` 与 `LAUNCH ok`。以下更新 12.9e round、虚拟机矩阵 x86 行、全栈总纲方向 12 与工具说明的时点结论：**闭合的是 launcher 帧的呈现链路，不是稳态桌面**（本端口 svcmgr 预拉仍是有界开机探针，探针结束即逆序拆除）。
 
 #### 租约链路与权限

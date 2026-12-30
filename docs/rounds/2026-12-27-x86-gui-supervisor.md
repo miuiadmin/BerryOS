@@ -1,5 +1,7 @@
 ### 方向 12.9b/c x86 CPL3 桌面预拉、监督与失败回收（2026-12-27）
 
+> 现行口径：以[统一标准](../x86桌面运行链与可插拔桌面-v1.0.md)为准；本轮仅保留历史证据，旧计划/缺口不再作为现状引用。
+
 `just image-product x86-desktop` 用公共 `product_files` / `--inject-product` 把 P1、形态及 signed 策略写进实盘。第五个固定窗 `bin/svcmgr` 是独立 musl 工作区 `user/bins/svcmgr/x86`，不是 ARM64 平像的副本。P1 摘要和 required 位、`gui_preload_allowed`、`StartTxn`、`snapshot` 共用原 svcmgr 实现。冷启动的 ARM64 预拉臂先接 wmd 再接 inputd；本片用已有桌面事务序 guifbd → inputd → wmd → launcher，未改四个 GUI 程序源码或产品 TOML。
 
 仅首进程清单行多一个 IPC 桩地址。复用 12.9a 的 `TAG|0x65` 请求块与已有编号：`PROCESS_SPAWN` 用 `buf/n` 传 argv、`aux` 借输出通道，`out` 返回进程柄；`IPC_WAIT_ONE` 轮询通道或进程，`PROCESS_TERMINATE`、`PROCESS_GET_EXIT_CODE`、`HANDLE_CLOSE` 收尾。此映射仅 x86 init 实验传输，未增加公共 syscall 或 L1 op。子窗按 syscall 协作切换，保存 FS/SSE 与非易失寄存器，CPL3 一次只见一窗；一次性 stdout 向父通道发送，EOF 不冒充进程退出。父进程失败按账本逆序 terminate/wait/reap/close，init 结束再兜底撤销剩余所有权。仅启动期有界轮询，不是抢占、持续监督或热重启。
