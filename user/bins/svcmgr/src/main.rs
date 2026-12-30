@@ -1723,7 +1723,16 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // 不 spawn」根除；重复条目 = 可见降级，较旧双 spawn 是小收紧）。
     let mut bsh_geom: Option<(u64, u64)> = None;
     let configured = prod_form() && cpio_find(H_ROOTFS, b"etc/product-contract").is_some();
+    // 4.12: the light shell (`bin/berry-watch-shell`) is a Watch-only rootfs
+    // member — only the `watch` variant in tools/rootfs_variant.py adds it, and
+    // test-product-contract pins its absence from every other product.  Desktop,
+    // phone and tablet therefore never enter this branch; compile it only in the
+    // Watch feature build so the shared desktop svcmgr stops carrying it.  The
+    // Watch build sees the identical binding and stays byte-for-byte unchanged.
+    #[cfg(feature = "watch-semantic-consumer")]
     let light_shell = configured.then(|| cpio_find(H_ROOTFS, b"bin/berry-watch-shell")).flatten();
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    let light_shell: Option<(u64, u64)> = None;
     // 2.10: reuse the existing TREE_QUERY v1 channel framing on the idle
     // extras[2] slot.  The watch shell receives one endpoint; bsh receives a
     // duplicate of the peer and only forwards it to berryctl.  No new syscall
