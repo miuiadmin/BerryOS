@@ -138,6 +138,10 @@ def boot(args, tmp, log):
     cmd = gui['qemu_command'](args, disk, nvram, tmp / 'qmp', log)
     if args.accel == 'hvf':
         cmd[cmd.index('cortex-a72')] = 'host'
+        # 平台自识键（FP-FPSR 判例 2026-11-13，berry qemu.rs fwcfg_plan 同源）：
+        # QEMU HVF 后端不保存/恢复 guest FPSR，ktest 的 FPSR 对拍在该后端恒红；
+        # 键告知 guest 只豁免该断言，其余 ktest 照跑。TCG 不注（完整仿真）。
+        cmd.extend(['-fw_cfg', 'name=opt/berry/accel,string=hvf'])
     cmd.extend(['-accel', args.accel])
     log.write_bytes(b'')
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
