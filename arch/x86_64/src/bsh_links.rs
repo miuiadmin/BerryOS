@@ -11,10 +11,24 @@ const BASE: u32 = 0x1_4000;
 // backing with the cohort.
 const FRAME_LEASE_BASE: u32 = 0x1_6001;
 const FRAME_LEASE_LIMIT: u32 = 0x1_6003;
+const VMO_BASE: u32 = 0x1_1000;
+const VMO_LIMIT: u32 = 0x1_1010;
+const RIGHT_TRANSFER: u8 = 1 << 5;
 const ENDS: usize = 32;
 const ALIASES: usize = 8;
 const CLOSED: u8 = 0;
 const IN_FLIGHT: u8 = u8::MAX;
+
+/// Wait mask for init's private loopback output channels, which the existing
+/// OBJECT_WAIT ops may name beside Links ends: readable while a message is
+/// pending, writable while the slot is free. Only init may wait on them, and
+/// only on a live slot it owns; anything else is -EBADF before any write.
+pub(crate) fn loopback_signals(live: bool, slot_owner: u8, init: u8, owner: u8, pending: bool) -> Result<u64, i32> {
+    if !live || owner != init || slot_owner != owner {
+        return Err(-9);
+    }
+    Ok(pending as u64 | ((!pending as u64) << 1))
+}
 
 #[derive(Clone, Copy)]
 struct Message {
@@ -134,7 +148,9 @@ impl Links {
             if a == h || a == BASE + peer as u32 {
                 return Err(-22);
             }
-            if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a) {
+            if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a)
+                && !(VMO_BASE..VMO_LIMIT).contains(&a)
+            {
                 self.transfer(owner, IN_FLIGHT, a)?;
             }
         }
@@ -162,7 +178,9 @@ impl Links {
         let rc = copy(&m.bytes[..m.len], m.attached.as_slice());
         if rc == 0 {
             if let Some(a) = m.attached {
-                if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a) {
+                if !(FRAME_LEASE_BASE..FRAME_LEASE_LIMIT).contains(&a)
+                    && !(VMO_BASE..VMO_LIMIT).contains(&a)
+                {
                     self.owners[(a - BASE) as usize] = owner;
                 }
             }
@@ -170,6 +188,11 @@ impl Links {
         }
         rc
     }
+}
+
+#[cfg(test)]
+fn attached_transfer_ok(owned: bool, rights: u8) -> bool {
+    owned && rights & RIGHT_TRANSFER != 0
 }
 
 #[cfg(test)]
@@ -213,5 +236,38 @@ mod tests {
         assert_eq!(l.signals(2, srv), Ok(3));
         l.revoke(3);
         assert_eq!(l.send(2, srv, b"reply", None), Err(-37));
+    }
+
+    #[test]
+    fn vmo_without_transfer_right_is_rejected_before_delivery() {
+        assert!(!attached_transfer_ok(true, 1 | 2));
+        assert!(attached_transfer_ok(true, 1 | 2 | RIGHT_TRANSFER));
+    }
+
+    #[test]
+    fn invalid_attached_handle_leaves_queue_empty() {
+        let mut l = Links::EMPTY;
+        let [a, b] = l.pair(1).unwrap();
+        assert_eq!(l.send(1, a, b"payload", Some(BASE + 31)), Err(-9));
+        assert_eq!(l.signals(1, b), Ok(2));
+    }
+
+    #[test]
+    fn cross_cohort_endpoint_is_rejected_without_partial_message() {
+        let mut l = Links::EMPTY;
+        let [a, _b] = l.pair(1).unwrap();
+        let [_c, d] = l.pair(1).unwrap();
+        assert_eq!(l.transfer(1, 2, d), Ok(()));
+        assert_eq!(l.send(1, a, b"payload", Some(d)), Err(-9));
+        assert_eq!(l.signals(2, d), Ok(2));
+    }
+
+    #[test]
+    fn loopback_wait_is_init_only_and_pending_driven() {
+        assert_eq!(loopback_signals(true, 1, 1, 1, true), Ok(1));
+        assert_eq!(loopback_signals(true, 1, 1, 1, false), Ok(2));
+        assert_eq!(loopback_signals(true, 2, 1, 2, true), Err(-9)); // a child names the loopback
+        assert_eq!(loopback_signals(true, 2, 1, 1, true), Err(-9)); // init names a child's slot
+        assert_eq!(loopback_signals(false, 1, 1, 1, true), Err(-9)); // dead slot
     }
 }

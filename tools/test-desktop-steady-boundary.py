@@ -57,6 +57,11 @@ def check(main_text=None, boundary_text=None):
     consume_end = text.index('\nfn ', consume_start + 10)
     consume = text[consume_start:consume_end]
     assert 'if q != 0' in consume, 'steady serve must short-circuit without sentinel'
+    # Runtime self-heal is a separate production transition: only its injection
+    # is sentinel-gated, while the READY_DIAG verdict remains sticky and shared.
+    assert 'desktop_selfheal_degraded(console)' in text, 'self-heal verdict hook missing'
+    assert 'compare_exchange(3, 4' in text, 'self-heal verdict must announce once'
+    assert 'selfheal_unready' in text, 'self-heal must reuse READY_DIAG rendering'
     # 丢帧修复（#233 双 recv 丢首帧——本片修正）：探测 recv 弹帧即消费，
     # 必须直喂分派面 desktop_serve_req（再走 serve_frame 收帧循环 = 丢帧回归）。
     assert 'desktop_serve_req(svcctl::parse_req(' in consume, 'frame must feed req dispatcher directly'

@@ -58,6 +58,9 @@ pub struct Observed {
     pub shell: bool,
     pub devmgr: bool,
     pub ok: Confirmed,
+    /// Desktop-only sticky runtime verdict. Watch keeps the original shape.
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    pub selfheal_unready: bool,
 }
 
 impl Observed {
@@ -124,6 +127,14 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
     let parsed = contract(form, bytes);
     let (required, optional, board, name) = parsed.unwrap_or((1 << 15, 0, b"unknown", b"unknown"));
     let verified = obs.verified();
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    let selfheal_flag = u32::from(obs.selfheal_unready);
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    let unready = {
+        let mask = selfheal_flag << PROBE_COUNT;
+        (required & !verified) & !(0u32.wrapping_sub(selfheal_flag)) | mask
+    };
+    #[cfg(feature = "watch-semantic-consumer")]
     let unready = required & !verified;
     let degraded = optional & !verified;
     let missing = unready & !obs.presence();
@@ -136,11 +147,27 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
         (State::Ready, 1 << 14)
     };
     let index = bits.trailing_zeros() as usize;
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    let (target, cap) = if index == PROBE_COUNT { (b"desktop".as_slice(), b"display:primary".as_slice()) }
+        else { probe(index)? };
+    #[cfg(feature = "watch-semantic-consumer")]
     let (target, cap) = probe(index)?;
     let diag = ReadyDiag::new(state, degraded, 0, if state == State::Ready { b"" } else { target })?;
     let (label, reason, policy, detail): (&[u8], &[u8], &[u8], &[u8]) = match diag.state {
         State::Unready if missing == 0 => (b"UNREADY", b"PROBE_FAILED", b"required",
             if parsed.is_none() { b"bad_contract" } else { b"pending" }),
+        #[cfg(not(feature = "watch-semantic-consumer"))]
+        State::Unready => {
+            let (why, detail): (&[u8], &[u8]) = match index {
+                PROBE_COUNT => (b"DESKTOP_SELFHEAL", b"retry-exhausted"),
+                0 | 3 | 4 | 17..=20 => (b"MISSING_REQUIRED_DEV", b"absent"),
+                1 => (b"MISSING_MGMT_NET", b"absent"),
+                2 => (b"MISSING_MGMT_SERIAL", b"absent"),
+                _ => (b"MISSING_REQUIRED_SVC", b"absent"),
+            };
+            (b"UNREADY", why, b"required", detail)
+        },
+        #[cfg(feature = "watch-semantic-consumer")]
         State::Unready => (b"UNREADY", match index {
             0 | 3 | 4 | 17..=20 => b"MISSING_REQUIRED_DEV",
             1 => b"MISSING_MGMT_NET",
@@ -236,12 +263,38 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "watch-semantic-consumer"))]
+    #[test]
+    fn runtime_selfheal_forces_one_stable_unready_reason() {
+        let mut body = b"P1".to_vec();
+        body.extend(0xfbf1_u16.to_le_bytes());
+        body.extend(0_u16.to_le_bytes());
+        body.extend(b"\x09qemu-virtberryos-qemu-rich");
+        let mut hash = berry_crypto::sha256::Sha256::new();
+        hash.update(b"desktop\n");
+        hash.update(&body);
+        let contract = [hash.finalize().as_slice(), &body].concat();
+        let mut env = [0; 230];
+        let mut line = [0; 256];
+        let (_, end) = snapshot(
+            b"desktop", &contract,
+            Observed { selfheal_unready: true, ..Observed::default() },
+            &mut env, &mut line,
+        ).unwrap();
+        let rendered = core::str::from_utf8(&line[..end]).unwrap();
+        assert!(rendered.contains("state=UNREADY"));
+        assert!(rendered.contains("reason=DESKTOP_SELFHEAL"), "{rendered}");
+        assert!(rendered.contains("detail=retry-exhausted"));
+    }
+
     #[test]
     fn packed_product_masks_keep_a_live_desktop_unproven() {
         // Golden P1 vectors shared with smoke-product-ready.py, not runtime defaults.
         let obs = Observed { screen: true, display: true, wm: true, input: true, launcher: true,
             appd: true, block: true, fs: true, shell: true, devmgr: true, net: true,
-            ok: Confirmed { power: true, ..Confirmed::default() } };
+            ok: Confirmed { power: true, ..Confirmed::default() },
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            selfheal_unready: false };
         let r = run(b"desktop", 0xfbf1, 0x8000, obs);
         assert!(r.contains("state=UNREADY ") && r.contains("reason=PROBE_FAILED "));
         assert!(r.contains("screen=present gpu=pending appd=present launcher=present"));
@@ -255,7 +308,9 @@ mod tests {
         let ok = Confirmed { fs: true, net: true, power: true, thermal: true, inputs: 1,
                              launcher: true, ..Confirmed::default() };
         let obs = Observed { screen: true, display: true, wm: true, input: true, launcher: true,
-            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true, ok };
+            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true, ok,
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            selfheal_unready: false };
         for form in [b"phone".as_slice(), b"tablet"] {
             let mut body = b"P2".to_vec();
             body.extend(0x37bf9_u32.to_le_bytes());

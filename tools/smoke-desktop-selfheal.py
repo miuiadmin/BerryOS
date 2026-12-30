@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / "user/bins/svcmgr/src/main.rs"
 TX = ROOT / "user/bins/svcmgr/src/desktop_tx.rs"
+READY = ROOT / "user/bins/svcmgr/src/product_ready.rs"
 SCHEMA = "berry.desktop-selfheal.v1"
 CHILDREN = {
     "guifbd": "kill-guifbd",
@@ -53,6 +54,13 @@ def check_source(main_text: str | None = None, tx_text: str | None = None) -> di
     require("desktop_rt_stop(console, desktop_fault_diag())" in main,
             "crash must reuse the 4.3 ledger stop")
     require("desktop_undo_all(console, &mut tx" in main, "siblings must use the 4.3 reverse undo")
+    require("DESKTOP_SELFHEAL_RETRIES" in main and "compare_exchange(3, 4" in main,
+            "runtime verdict must have a one-shot sticky latch")
+    ready = READY.read_text(encoding="utf-8")
+    require("selfheal_unready" in main and "DESKTOP_SELFHEAL" in ready,
+            "runtime verdict must reuse the READY_DIAG product renderer")
+    require("retry-exhausted" in ready,
+            "runtime verdict reason must be stable")
     supervise = main.split("fn desktop_selfheal_supervise(", 1)[1].split("\n}", 1)[0]
     require(f"DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) < {RETRY_CAP}" in supervise,
             "runtime retry cap drifted")
@@ -98,12 +106,24 @@ def teardown(gen: int) -> list[bytes]:
 
 def sample(child: str, restarted: bool = True) -> bytes:
     """Host-only log to mutate. Never accepted as an alternative wire format."""
-    lines = [b"WMSUB ok", b"LAUNCH v=1", STEADY["ARMED"]]
+    lines = [
+        b"READY_DIAG state=READY product=berryos-qemu-rich board=qemu-virt reason=OK "
+        b"target=svcmgr cap=svc:base policy=required detail=ok form=desktop "
+        b"screen=present gpu=ok appd=present launcher=present net=ok",
+        b"WMSUB ok", b"LAUNCH v=1", STEADY["ARMED"]
+    ]
     for i, success in enumerate([True] if restarted else [True, True, True, False]):
         lines.extend(teardown(2 * i + 1))
         if success:
             lines.extend([b"WMSUB ok", b"LAUNCH v=1", f"eco: steady: tx gen={2*i+2} ok mask=0x0f".encode()])
         lines.append(runtime_receipt(child, success))
+    if not restarted:
+        lines.append(
+            b"READY_DIAG state=UNREADY product=berryos-qemu-rich board=qemu-virt "
+            b"reason=DESKTOP_SELFHEAL target=desktop cap=display:primary "
+            b"policy=required detail=retry-exhausted form=desktop screen=absent "
+            b"gpu=none appd=absent launcher=absent net=absent"
+        )
     return b"\n".join(lines + [STEADY["FLOW_DONE"], b""])
 
 
@@ -119,9 +139,25 @@ def verify(data: bytes, child: str, expect_restart: bool = True) -> dict:
     # A bare restarted=0 also covers a failed start. Only three distinct,
     # committed restarts followed by a fourth teardown prove retry exhaustion.
     expected = [True] if expect_restart else [True] * RETRY_CAP + [False]
-    receipts = [line for line in lines if SCHEMA.encode() in line]
+    # UART output from other tasks can prefix a complete receipt line with
+    # single-character debug output; the schema tag is the line anchor.
+    receipts = [line[line.index(SCHEMA.encode()):] for line in lines if SCHEMA.encode() in line]
     require(receipts == [runtime_receipt(child, ok) for ok in expected],
             f"{child}: unexpected runtime receipts {receipts!r}")
+    ready = [line[line.index(b"READY_DIAG state=READY "):] for line in lines
+             if b"READY_DIAG state=READY " in line]
+    unready = [line[line.index(b"READY_DIAG state=UNREADY "):] for line in lines
+               if b"READY_DIAG state=UNREADY " in line]
+    # The steady sentinel boot is a wire-receipt smoke shape; boot READY_DIAG
+    # is optional there. Exhaustion alone must add exactly one UNREADY verdict.
+    require((not expect_restart and len(unready) == 1 or expect_restart and not unready),
+            f"{child}: READY/UNREADY verdict count drifted")
+    if not expect_restart:
+        require(b"reason=DESKTOP_SELFHEAL" in unready[0]
+                and b"cap=display:primary" in unready[0]
+                and b"policy=required" in unready[0]
+                and b"detail=retry-exhausted" in unready[0],
+                f"{child}: missing stable exhaustion READY_DIAG reason")
     require(SCHEMA.encode() not in lines[-1], f"{child}: truncated runtime receipt")
     tx = []
     stops = []
@@ -195,6 +231,10 @@ def self_test() -> None:
         else:
             mutations["short-budget"] = good.replace(runtime_receipt(child), b"", 1)
             mutations["post-cap-start"] = good + b"eco: steady: tx gen=8 ok mask=0x0f\n"
+            mutations["unready-missing"] = good.replace(
+                b"READY_DIAG state=UNREADY", b"READY_DIAG state=READY", 1)
+            mutations["unready-duplicate"] = good + good[good.index(b"READY_DIAG state=UNREADY"):good.index(b"READY_DIAG state=UNREADY") + 180]
+            mutations["unready-reason"] = good.replace(b"reason=DESKTOP_SELFHEAL", b"reason=PROBE_FAILED", 1)
         for name, mutated in mutations.items():
             try:
                 verify(mutated, child, restart)

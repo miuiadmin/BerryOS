@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAIN = ROOT / 'user/bins/svcmgr/src/main.rs'
 LIB = ROOT / 'user/bins/svcmgr/src/lib.rs'
 TX = ROOT / 'user/bins/svcmgr/src/desktop_tx.rs'
+READY = ROOT / 'user/bins/svcmgr/src/product_ready.rs'
 BERRYCTL = ROOT / 'user/bins/berryctl/src/main.rs'
 SMOKE = ROOT / 'tools/smoke-desktop-steady.py'
 
@@ -60,6 +61,7 @@ def check_source(main_text: str | None = None, lib_text: str | None = None,
     main = MAIN.read_text(encoding='utf-8') if main_text is None else main_text
     lib = LIB.read_text(encoding='utf-8') if lib_text is None else lib_text
     tx = TX.read_text(encoding='utf-8') if tx_text is None else tx_text
+    ready = READY.read_text(encoding='utf-8')
     ctl = BERRYCTL.read_text(encoding='utf-8') if berryctl_text is None else berryctl_text
 
     # ---- 账本模块：lib 导出 + 启动序/逆序/借用源/Fresh-Migrated 四面 ----
@@ -78,6 +80,11 @@ def check_source(main_text: str | None = None, lib_text: str | None = None,
     assert 'pub fn parse(body: &[u8])' in tx and 'AFTER_INPUTD' in tx and 'BEFORE_LAUNCHER' in tx, \
         'fault selector must parse exactly two fault points'
     assert 'UndoMismatch' in tx and 'OutOfOrder' in tx, 'ledger must reject out-of-order and off-plan steps'
+    assert 'DESKTOP_SELFHEAL_RETRIES' in main and 'compare_exchange(3, 4' in main, \
+        'self-heal verdict must be a one-shot sticky latch'
+    assert 'selfheal_unready' in main and 'DESKTOP_SELFHEAL' in ready, \
+        'self-heal verdict must use the existing READY_DIAG renderer'
+    assert 'retry-exhausted' in ready, 'self-heal READY_DIAG reason must stay stable'
 
     # ---- start 事务：账本驱动、四段按序、两种失败形、逆序撤销 ----
     start = fn_body(main, 'fn desktop_rt_start(console: Handle, steady: bool) -> bool {')
@@ -465,6 +472,9 @@ def self_test() -> None:
             '        let _ = (*core::ptr::addr_of_mut!(DESKTOP_OV)).uninstall(); }'), lib, tx, ctl),
         ('death-cap-burned', M(start, swap(start, '    eco_line(console, b"rt launcher");',
             '    GUIFBD_RESTARTED.store(1, Ordering::Relaxed);\n    eco_line(console, b"rt launcher");')), lib, tx, ctl),
+        ('runtime-verdict-latch-removed', M(
+            'DESKTOP_SELFHEAL_RETRIES\n        .compare_exchange(3, 4, Ordering::Relaxed, Ordering::Relaxed)',
+            'DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed)'), lib, tx, ctl),
         ('orphan-guifbd-regressed', M(start, swap(start,
             'if tx.note_started(Child::Guifbd).is_err() || fx == 0 {', 'if false {')), lib, tx, ctl),
         ('fault-selector-repeatable', M(take, swap(take,

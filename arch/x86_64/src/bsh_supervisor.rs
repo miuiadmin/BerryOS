@@ -10,7 +10,7 @@ use efi_window::ServiceFb;
 use x86_wire::{self as wire, X86IpcRequest as Request};
 #[path = "bsh_links.rs"]
 mod links;
-use links::Links;
+use links::{loopback_signals, Links};
 #[path = "bsh_lease.rs"]
 mod lease;
 
@@ -76,7 +76,11 @@ global_asm!(
 enum Phase {
     Free,
     Running,
+    /// stdout EOF sent: the exit protocol's next syscall must be PROCESS_EXIT.
     OutputClosed,
+    /// Closed stdout and then asked for anything else (libc::park's clock
+    /// loop on this port): frozen until init reaps it as TERMINATED.
+    Parked,
     Exited,
     Reaped,
 }
@@ -95,6 +99,9 @@ struct Task {
     gifts: [u32; 8],
     count: usize,
     wait: Option<[u64; 8]>,
+    /// The frame being dispatched is a parked wait re-entering: an expired
+    /// deadline returns TIMEDOUT now instead of parking another turn.
+    redeliver: bool,
     display: bool,
     /// Launcher may borrow only the two ServiceFb frame leases granted by
     /// init.  This bit enables the shared RW/NX service page-table slot but
@@ -116,6 +123,7 @@ impl Task {
         gifts: [2, 3, 0, 0, 0, 0, 0, 0],
         count: 2,
         wait: None,
+        redeliver: false,
         display: false,
         frame_lease: false,
         phase: Phase::Free,
@@ -318,7 +326,80 @@ impl User<'_> {
     }
 }
 
+#[inline]
+fn vmo_index(h: u32) -> Option<usize> {
+    h.checked_sub(IPC_VMO_BASE)
+        .map(|i| i as usize)
+        .filter(|&i| i < IPC_VMO_CAP)
+}
+
+unsafe fn vmo_alias(owner: u8, h: u32, rights: u8) -> Result<u32, i32> {
+    let src = vmo_index(h).ok_or(-9)?;
+    let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
+    let slot = slots[src];
+    if slot.live == 0 || slot.owner != owner { return Err(-9); }
+    if rights == 0 || rights & !((RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER) as u8) != 0
+        || u64::from(rights & slot.rights) != u64::from(rights)
+    {
+        return Err(-13);
+    }
+    let Some(index) = slots.iter().enumerate().position(|(index, s)|
+        s.live == 0 && !slots.iter().any(|other| other.live != 0 && other.backing == index as u8)
+    ) else { return Err(-12) };
+    slots[index] = IpcVmoSlot {
+        live: 1,
+        owner,
+        size: slot.size,
+        mapped: 0,
+        backing: slot.backing,
+        rights,
+        _pad: 0,
+    };
+    Ok(IPC_VMO_BASE + index as u32)
+}
+
+unsafe fn vmo_create(owner: u8, size: u64) -> Result<u32, i32> {
+    if size == 0 || size > IPC_PAGE as u64 { return Err(-22); }
+    let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
+    let Some(index) = slots.iter().enumerate().position(|(index, s)|
+        s.live == 0 && !slots.iter().any(|other| other.live != 0 && other.backing == index as u8)
+    ) else { return Err(-12) };
+    slots[index] = IpcVmoSlot {
+        live: 1,
+        owner,
+        size: size as u16,
+        mapped: 0,
+        backing: index as u8,
+        rights: (RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER) as u8,
+        _pad: 0,
+    };
+    core::ptr::write_bytes(core::ptr::addr_of_mut!(IPC_VMO_BYTES[index].0), 0, 1);
+    Ok(IPC_VMO_BASE + index as u32)
+}
+
+unsafe fn vmo_close(owner: u8, h: u32) -> Result<(), i32> {
+    let index = vmo_index(h).ok_or(-9)?;
+    let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
+    if slots[index].live == 0 || slots[index].owner != owner { return Err(-9); }
+    slots[index] = IpcVmoSlot::EMPTY;
+    Ok(())
+}
+
 impl Cohort<'_> {
+    /// Wait signals for every end the caller may legally name: init's private
+    /// loopback output channels and the cohort's Links ends. Any other owner
+    /// or name is -EBADF before the observed slot is touched.
+    unsafe fn wait_signals(&self, owner: u8, h: u32) -> Result<u64, i32> {
+        let init = self.init as u8 + 1;
+        match channel_index(u64::from(h)) {
+            Some(i) => {
+                let ch = (&*core::ptr::addr_of!(IPC_CHANNELS))[i];
+                loopback_signals(ch.live != 0, ch.owner, init, owner, ch.pending != 0)
+            }
+            None => self.links.signals(owner, h),
+        }
+    }
+
     // Only calls from pinned IPC stubs enter here. A blocked wait retains a
     // frame, never a kernel stack or a visible window across a context switch.
     unsafe fn ipc(&mut self, index: usize, frame: [u64; 8]) -> Result<i32, i32> {
@@ -345,10 +426,31 @@ impl Cohort<'_> {
                 }
                 u.put(req.aux, self.receipt)?;
             }
-            wire::IPC_VMO_READ => {
-                if self.info == Some(h) {
+            wire::IPC_VMO_READ | wire::IPC_VMO_WRITE => {
+                let write = req.op == wire::IPC_VMO_WRITE;
+                if self.info == Some(h) && !write {
                     return Ok(ipc_checked(ptr as usize, frame[6]).unwrap_or(-13));
                 }
+                if let Some(slot_index) = vmo_index(h) {
+                    let slot = (&*core::ptr::addr_of!(IPC_VMOS))[slot_index];
+                    let right = if write { IPC_VMO_RIGHT_WRITE } else { IPC_VMO_RIGHT_READ };
+                    if slot.live == 0 || slot.owner != owner || slot.rights & right == 0 {
+                        return Err(-13);
+                    }
+                    let len = usize::try_from(req.out).map_err(|_| -22)?;
+                    let u = User(&specs()[index]);
+                    if !u.access(req.buf, len, !write) || req.aux.checked_add(len as u64).is_none_or(|end| end > u64::from(slot.size)) {
+                        return Err(-14);
+                    }
+                    let page = core::ptr::addr_of_mut!(IPC_VMO_BYTES[slot.backing as usize].0).cast::<u8>();
+                    if write {
+                        core::ptr::copy_nonoverlapping(req.buf as *const u8, page.add(req.aux as usize), len);
+                    } else {
+                        core::ptr::copy_nonoverlapping(page.add(req.aux as usize), req.buf as *mut u8, len);
+                    }
+                    return Ok(0);
+                }
+                if write { return Err(-13); }
                 let fb = &*core::ptr::addr_of!(SERVICE_FB);
                 // guifbd reads the leased planes back through its own blit path
                 // (it owns the backing); the launcher may only observe them.
@@ -370,7 +472,9 @@ impl Cohort<'_> {
                     // Only guifbd owns frame creation. A launcher can receive
                     // and map a lease but can never mint another pixel VMO.
                     if !self.tasks[index].display {
-                        return Err(-13);
+                        let handle = vmo_create(owner, req.n)?;
+                        u.put(req.out, u64::from(handle))?;
+                        return Ok(0);
                     }
                     if req.buf != 0 || req.aux != 0 {
                         return Err(-22);
@@ -419,6 +523,14 @@ impl Cohort<'_> {
                 u.put(req.buf, a)?;
                 u.put(req.aux, b)?;
             }
+            wire::HANDLE_DUPLICATE if vmo_index(h).is_some() => {
+                let rights = u8::try_from(req.buf).map_err(|_| -22)?;
+                let alias = vmo_alias(owner, h, rights)?;
+                u.put(req.aux, u64::from(alias))?;
+            }
+            wire::HANDLE_CLOSE if vmo_index(h).is_some() => {
+                vmo_close(owner, h)?;
+            }
             wire::HANDLE_DUPLICATE if req.buf == wire::TRANSFER => {
                 if !u.access(req.aux, 4, true) {
                     return Err(-14);
@@ -451,9 +563,10 @@ impl Cohort<'_> {
                 )?;
             }
             wire::OBJECT_WAIT_ONE | wire::OBJECT_WAIT_MANY => {
+                let redeliver = core::mem::take(&mut self.tasks[index].redeliver);
                 let mut hit = None;
                 let (deadline, idx, observed) = if req.op == wire::OBJECT_WAIT_ONE {
-                    let signals = self.links.signals(owner, h)?;
+                    let signals = self.wait_signals(owner, h)?;
                     if signals & req.buf != 0 {
                         hit = Some((0usize, signals));
                     }
@@ -474,7 +587,7 @@ impl Cohort<'_> {
                     for i in 0..n as usize {
                         let h = (hs as *const u32).add(i).read_unaligned();
                         let mask = (ss as *const u64).add(i).read_unaligned();
-                        let signals = self.links.signals(owner, h)?;
+                        let signals = self.wait_signals(owner, h)?;
                         if hit.is_none() && signals & mask != 0 {
                             hit = Some((i, signals));
                         }
@@ -492,7 +605,13 @@ impl Cohort<'_> {
                 } else if deadline == 0 {
                     return Err(-11);
                 } else if deadline <= TIMER_TICKS.load(Ordering::Relaxed) as u64 * 10_000_000 {
-                    return Err(-110);
+                    // An expired deadline yields one turn rather than
+                    // busy-looping (the launcher's overdue vsync wait under
+                    // TCG); the redelivered frame reports TIMEDOUT.
+                    if redeliver {
+                        return Err(-110);
+                    }
+                    self.tasks[index].wait = Some(frame);
                 } else {
                     self.tasks[index].wait = Some(frame);
                 }
@@ -583,6 +702,15 @@ impl Cohort<'_> {
                     if frame_lease && pos >= 2 {
                         continue;
                     }
+                    if let Some(vmo) = vmo_index(h) {
+                        let slot = (&*core::ptr::addr_of!(IPC_VMOS))[vmo];
+                        if slot.live == 0 || slot.owner != owner
+                            || slot.rights & IPC_VMO_RIGHT_TRANSFER == 0
+                        {
+                            return -9;
+                        }
+                        continue;
+                    }
                     if self.links.endpoint(owner, h).is_err() {
                         return -9;
                     }
@@ -627,6 +755,8 @@ impl Cohort<'_> {
                         // Synthetic ServiceFb leases stay globally named and
                         // are revoked with the cohort; no channel ownership
                         // transfer is performed here.
+                    } else if let Some(vmo) = vmo_index(h) {
+                        IPC_VMOS[vmo].owner = child;
                     } else if h != 0 {
                         // Already checked above, with no intervening execution.
                         let _ = self.links.transfer(owner, child, h);
@@ -713,9 +843,43 @@ impl Cohort<'_> {
                 return rc;
             }
             if arg != 1 {
-                return self.links.receive(owner, arg as u32, |bytes, hs| {
-                    bsh_channel::Session::copy_message(args, bytes, hs, spec.stack, stack)
+                // A normal child receive is not constrained to the fixed
+                // bootstrap stack. berryctl keeps its 256B reply buffer in
+                // `.bss` (0x3006350 in the observed run), still inside the
+                // child window. Validate the whole destination range against
+                // that child's PTEs before copying; the bootstrap path above
+                // intentionally remains stack-only.
+                let pt = core::ptr::addr_of!(child_pt).cast::<u64>().add(spec.pt_off);
+                let leaf = |i: usize| pt.add(i).read_volatile();
+                let window = core::slice::from_raw_parts_mut(
+                    spec.base as *mut u8,
+                    spec.end - spec.base,
+                );
+                // Links::receive transfers ownership for channel/alias names
+                // only; a VMO alias (0x11000..) stays in the IN_FLIGHT state the
+                // send path stamped on it. Move it to the receiving task after
+                // the copy succeeded, so the launcher can write the reply page.
+                let mut received_vmo = 0;
+                let rc = self.links.receive(owner, arg as u32, |bytes, hs| {
+                    if let [handle] = hs {
+                        if vmo_index(*handle).is_some() { received_vmo = *handle; }
+                    }
+                    bsh_channel::Session::copy_message_window(
+                        args,
+                        bytes,
+                        hs,
+                        spec.base,
+                        spec.end,
+                        leaf,
+                        window,
+                    )
                 });
+                if rc == 0 && received_vmo != 0 {
+                    if let Some(slot) = vmo_index(received_vmo) {
+                        (&mut *core::ptr::addr_of_mut!(IPC_VMOS))[slot].owner = owner;
+                    }
+                }
+                return rc;
             }
             #[cfg(feature = "bsh-env")]
             if task.session.raw() == bsh_channel::DELIVERED_WITH_ENV {
@@ -772,11 +936,26 @@ impl Cohort<'_> {
                 Some((c as *const u32).read_unaligned())
             };
             let bytes = core::slice::from_raw_parts(a as *const u8, b as usize);
-            return self
-                .links
-                .send(owner, h, bytes, attached)
-                .err()
-                .unwrap_or(0);
+            let mut vmo_alias_h = None;
+            let attached = if let Some(handle) = attached {
+                if let Some(slot) = vmo_index(handle) {
+                    let rights = (&*core::ptr::addr_of!(IPC_VMOS))[slot].rights;
+                    let alias = match vmo_alias(owner, handle, rights) {
+                        Ok(alias) => alias,
+                        Err(e) => return e,
+                    };
+                    (&mut *core::ptr::addr_of_mut!(IPC_VMOS))[vmo_index(alias).unwrap()].owner = IPC_OWNER_IN_FLIGHT;
+                    vmo_alias_h = Some(alias);
+                    Some(alias)
+                } else { Some(handle) }
+            } else { None };
+            let rc = self.links.send(owner, h, bytes, attached).err().unwrap_or(0);
+            if rc != 0 {
+                if let Some(alias) = vmo_alias_h {
+                    (&mut *core::ptr::addr_of_mut!(IPC_VMOS))[vmo_index(alias).unwrap()] = IpcVmoSlot::EMPTY;
+                }
+            }
+            return rc;
         }
         if index == self.init {
             return task.session.send(arg, args, |p, n| {
@@ -828,11 +1007,24 @@ impl Cohort<'_> {
         let l4 = core::ptr::addr_of!(pml4);
         // One syscall per runnable task per turn. A full output queue sleeps
         // its writer until init drains it; a stopped window never re-enters.
-        for _ in 0..4096 {
+        // 524288 turns (was 4096): the signed TREE_QUERY exporter needs five
+        // presented frames, and under TCG the launcher's overdue vsync wait
+        // keeps the cohort runnable at tens of thousands of turns per second
+        // for the whole session. The boot probe itself is bounded by guest
+        // time; this is the loud last resort (~17 s of full-speed spinning).
+        for _ in 0..524_288 {
             // Only accept IRQ0 between turns with all CPL3 windows withdrawn.
-            // A waiting init gives PS/2 time to arrive without a busy loop.
+            // Halt only once the whole cohort is parked: a waiting init with
+            // a launcher or guifbd still rendering must not pace the boot at
+            // the PIT tick, while an all-blocked cohort lets PS/2 arrive
+            // without a busy loop.
             let waiting = self.tasks[self.init].wait.is_some();
-            if waiting {
+            let idle = waiting
+                && self
+                    .tasks
+                    .iter()
+                    .all(|t| !matches!(t.phase, Phase::Running | Phase::OutputClosed) || t.wait.is_some());
+            if idle {
                 asm!("sti", "hlt", "cli", options(nostack));
             } else {
                 asm!("sti", "nop", "cli", options(nostack));
@@ -849,7 +1041,7 @@ impl Cohort<'_> {
             }
             for (i, spec) in specs().iter().enumerate() {
                 let task = &mut self.tasks[i];
-                if task.phase != Phase::Running {
+                if !matches!(task.phase, Phase::Running | Phase::OutputClosed) {
                     continue;
                 }
                 if channel_index(task.output).is_some_and(|ch| IPC_CHANNELS[ch].pending != 0) {
@@ -866,13 +1058,24 @@ impl Cohort<'_> {
                     service_slot.write_volatile(self.display_entry.unwrap());
                 }
                 asm!("mov cr3, {}", in(reg) l4, options(nostack));
+                // libc's exit sends the stdout EOF and then calls
+                // PROCESS_EXIT one syscall later; the old supervisor froze
+                // the task at the EOF and lost its exit code. A task seen
+                // already closed gets exactly one more syscall: the exit
+                // completes it, anything else (park's unsupported clock
+                // loop) freezes it instead of spinning one syscall per turn.
+                let closing = matches!(task.phase, Phase::OutputClosed);
                 let frame = if let Some(f) = task.wait.take() {
                     EXIT_RIP.store(spec.exit + 7, Ordering::Relaxed);
+                    task.redeliver = true;
                     f
                 } else {
                     task.step(spec)
                 };
                 let status = self.dispatch(i, frame);
+                if closing && matches!(self.tasks[i].phase, Phase::OutputClosed) {
+                    self.tasks[i].phase = Phase::Parked;
+                }
                 self.tasks[i].regs[2] = status as i64 as u64;
                 EXIT_RIP.store(0, Ordering::Relaxed);
                 if display || lease {
@@ -922,6 +1125,9 @@ unsafe fn fbinfo(owner: u8) -> Option<u32> {
         owner,
         size: IPC_PAGE as u16,
         mapped: 0,
+        backing: i as u8,
+        rights: IPC_VMO_RIGHT_READ | IPC_VMO_RIGHT_TRANSFER,
+        _pad: 0,
     };
     Some(IPC_VMO_BASE + i as u32)
 }

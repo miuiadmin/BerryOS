@@ -1588,6 +1588,7 @@ const APP_SLOT_ZERO: AppSlot =
 
 /// app 槽表（APP_SLOTS 帽）：超帽条目 `eco: app too many` 可见降级——
 /// v1 单 boot 批 4 app 绰绰有余，扩容随 appd 正式化（v2）。
+#[cfg(not(feature = "watch-semantic-consumer"))]
 static mut APP_SLOTS_TBL: [AppSlot; APP_SLOTS] = [APP_SLOT_ZERO; APP_SLOTS];
 
 /// manifest 读窗（MANIFEST_MAX）：.bss 静态——1KiB 级缓冲不进栈
@@ -1677,12 +1678,19 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     };
     // SAFETY: app 槽表/manifest 窗同款——本进程独占、单线程顺序读写
     // （走查收集 + 启动两段共用；MANIFEST_MAX 同窗长）。
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let apps: &mut [AppSlot] = unsafe {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(APP_SLOTS_TBL) as *mut AppSlot,
             APP_SLOTS,
         )
     };
+    // Watch has an explicit empty app preset. Keep the scan/contract path
+    // intact, but do not reserve the desktop app-slot table in the Watch
+    // svcmgr image; any unexpected app entry is rejected by the zero-capacity
+    // collection slice without changing the product's selected rootfs.
+    #[cfg(feature = "watch-semantic-consumer")]
+    let apps: &mut [AppSlot] = &mut [];
     let mf: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(APP_MF_WIN) as *mut u8,
@@ -3493,7 +3501,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         && INPUT_A.load(Ordering::Relaxed) == 0;
     let mut snapshot = [0u8; 230];
     let ready = if serial { 0 } else {
-        product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), devmgr, ok, &mut snapshot)
+        product_ready(console, bsh_geom.is_some(), fs_child.as_ref(), devmgr, ok, &mut snapshot, false)
     };
     if let Some((off, len)) = bsh_geom {
         // DUPLICATE 位（P3-1 dup 执法）：本 rootfs_dup 流 bsh 成
@@ -3615,7 +3623,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         );
         if serial {
             ok.serial = bsh.as_ref().is_ok_and(|ch| boot_ack(reply, ch.hp) == 1);
-            let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot);
+            let n = product_ready(console, bsh.is_ok(), fs_child.as_ref(), devmgr, ok, &mut snapshot, false);
             if n != 0 && bsh.is_ok() { let _ = send_retry(reply, snapshot.as_ptr(), n); }
             close_frame(reply);
         }
@@ -5602,7 +5610,7 @@ fn probe_devices(console: Handle) -> bool {
 /// supplies the name that authenticates the separately assembled probe list.
 #[inline(never)]
 fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, devmgr: bool,
-                 ok: svcmgr::product_ready::Confirmed, env: &mut [u8]) -> usize {
+                 ok: svcmgr::product_ready::Confirmed, env: &mut [u8], forced: bool) -> usize {
     use svcmgr::product_ready::{snapshot, Observed};
     let mut form = [0; svcctl::FORM_CAP];
     let h = H_VER_EFF.load(Ordering::Relaxed);
@@ -5629,6 +5637,8 @@ fn product_ready(console: Handle, shell: bool, fs: Option<&ChildHandles>, devmgr
         fs: live(fs), shell,
         net: NET_A.load(Ordering::Relaxed) != 0,
         devmgr, ok,
+        #[cfg(not(feature = "watch-semantic-consumer"))]
+        selfheal_unready: forced || DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) == 4,
     };
     let mut line = [0; svcctl::SVCCTL_FRAME_MAX];
     let Some((n, end)) = snapshot(form, bytes, obs, env, &mut line)
@@ -11980,9 +11990,12 @@ fn app_serve_list(console: Handle, svc: Handle) {
         )
     };
     let account = unsafe { core::ptr::addr_of!(APP_ACCOUNT_N).read() };
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let tbl: &[AppSlot] = unsafe {
         core::slice::from_raw_parts(core::ptr::addr_of!(APP_SLOTS_TBL) as *const AppSlot, APP_SLOTS)
     };
+    #[cfg(feature = "watch-semantic-consumer")]
+    let tbl: &[AppSlot] = &[];
     let mut frame = [0u8; appp::FRAME_MAX];
     let mut sent = 0u32;
     for i in 0..account {
@@ -12174,9 +12187,12 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
     let mut frame = [0u8; appp::FRAME_MAX];
     let account = unsafe { core::ptr::addr_of!(APP_ACCOUNT_N).read() };
     // SAFETY: 同 app_serve_list（只读面）。
+    #[cfg(not(feature = "watch-semantic-consumer"))]
     let tbl: &[AppSlot] = unsafe {
         core::slice::from_raw_parts(core::ptr::addr_of!(APP_SLOTS_TBL) as *const AppSlot, APP_SLOTS)
     };
+    #[cfg(feature = "watch-semantic-consumer")]
+    let tbl: &[AppSlot] = &[];
     let mut hit: Option<(u64, u64)> = None;
     for i in 0..account {
         if tbl[i].content_ok && &tbl[i].id[..tbl[i].id_len] == id {
@@ -12405,8 +12421,39 @@ fn desktop_selfheal_receipt(
     let _ = send_retry(console, line.as_ptr(), n);
 }
 
+#[cfg(feature = "watch-semantic-consumer")]
+fn desktop_selfheal_degraded(_console: Handle) {}
+
+#[cfg(not(feature = "watch-semantic-consumer"))]
 fn desktop_selfheal_degraded(console: Handle) {
-    let _ = console;
+    // Reuse the retry counter's terminal value as the boot-local one-shot
+    // latch; no second BSS scalar or state channel is needed.
+    if DESKTOP_SELFHEAL_RETRIES.load(Ordering::Relaxed) == 4 {
+        return;
+    }
+    DESKTOP_SELFHEAL_RETRIES.store(3, Ordering::Relaxed);
+    if DESKTOP_SELFHEAL_RETRIES
+        .compare_exchange(3, 4, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    { return; }
+    // Reuse the boot READY_DIAG renderer. The forced product verdict is
+    // sticky, while the wire remains the existing 14-field READY_DIAG line.
+    let mut snapshot = [0u8; 230];
+    let n = product_ready(
+        console,
+        true,
+        None,
+        false,
+        svcmgr::product_ready::Confirmed::default(),
+        &mut snapshot, true,
+    );
+    if n == 0 {
+        // The runtime transition must still leave one product verdict when a
+        // late boot contract snapshot is unavailable; unknown identity is a
+        // fail-closed fallback, never a fixed board/product assertion.
+        const FALLBACK: &[u8] = b"READY_DIAG state=UNREADY product=unknown board=unknown reason=DESKTOP_SELFHEAL target=desktop cap=display:primary policy=required detail=retry-exhausted form=desktop screen=absent gpu=none appd=absent launcher=absent net=absent\n";
+        let _ = send_retry(console, FALLBACK.as_ptr(), FALLBACK.len());
+    }
 }
 
 /// Direction 4.7 supervisor.  A complete four-child set is treated as one
