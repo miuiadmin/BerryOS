@@ -79,7 +79,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b–d）
+### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b–d、4.13）
 
 ```sh
 just image-product x86-desktop
@@ -87,9 +87,15 @@ just verify-product-image x86-desktop
 python3 -B tools/smoke-x86-desktop.py --self-test
 python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+# 4.13 非生产热停/热起夹具（marker 盘 + UserDebug fw_cfg 对）与其负例
+X86_DESKTOP_HOTPLUG_DEBUG=1 just image-product x86-desktop
+python3 -B tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
+python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug
+python3 -B tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
+python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug-negative
 ```
 
-`berry.x86-desktop.v5` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面五窗
+`berry.x86-desktop.v7` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
@@ -101,6 +107,23 @@ guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bou
 记有界开机探针对活体四件的逆序拆除（closed=0），该腿不是失败回滚也不是稳态。
 `frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
+
+4.13 热停/热起夹具：盘上 `etc/x86-desktop-hotplug-debug` 与 12.9g 的 UserDebug
+fw_cfg 双门同时成立时，内核才向 `svcmgr` 递送 `BERRY_X86_DESKTOP_HOTPLUG=1`；同一
+init 下两代桌面组合各在自己的段内按生产形判据（spawn/gifts/tier/gfx/PS2/WM/三窗/
+表订阅/PANEL/两幅帧映射/flip/呈现/`guifbd: F sid=ffff`/`LAUNCH ok`）取证。
+`hot_stop=PASS` 要求 gen 1 的热停回执按序齐全——`X86 launcher leases revoked …
+backing=retained` → launcher reap → `WM shell detached` → wmd/inputd reap →
+`X86 guifbd frames released created=0` → guifbd reap → `svcmgr: hotplug gen=1 stop
+residue=0 stale=15/15`（init 表零活名，内核对 4 个进程名 + 11 个通道/端点名全部回
+`-EBADF`）——且两代之间零子进程输出；`hot_restart=PASS` 要求 gen 2 再次 live（第二套
+同形判据，QMP `boot2.ppm`/`launch2.ppm`）且 gen 1 的 4 个进程名在 gen 2 存活期间仍
+全部 `-EBADF`（`process-names-dead rejected=4/4`），随后 gen 2 逆序停并 `preload rolled
+back`。该腿 `supervisor_rollback=NOT_RUN`（崩溃路径不在夹具）、`semtree=NOT_PROVEN`
+（夹具不带 TREE_QUERY 导出器）、`status=NOT_PROVEN`。`--hotplug-negative` 以同一
+marker 盘不带 fw_cfg 对启动：`hot_gate_negative=PASS` 要求零 `svcmgr: hotplug ` 行、
+零 `frames released`/`leases revoked` 行且普通探针 `tier_wm=PASS`。生产盘无 marker；
+夹具与 12.9g 崩溃 marker 互斥（`just image-product` 拒双开）。
 
 ### x86 运行期原语（方向 12.9a）
 
@@ -122,10 +145,12 @@ VMO、页表空洞映射、读写往返和自连 channel；`products/x86-desktop
 12.9b/c：首窗 `svcmgr` 复用 IPC、P1、`gui_preload_allowed` 与 `StartTxn`，
 从 GOP 几何 VMO 读取字节 stride，异步启动四个原有 ELF，从各自输出通道收件。
 12.9d：`x86-guest-gui` 经同一 IPC 桩提供只读 `0x83` op=10，原 `0x52/0x53`
-承载逐窗授权的双向通道。`guifbd` 私有 GOP 映射不改变 bsh 只读别名。当前
-`launcher: vmo create`：1280×800 帧需 4,096,000 B，12.9a 单页仅 4,096 B，缺帧
-VMAR；`gui-inputd` 未获 virtio-mmio 窗，PS/2 仍归控制台。`LAUNCH ok`、flip、
-GUI 输入和 SEMTREE 均 `NOT_PROVEN`，生产盘不注入 GUI8 哨兵。
+承载逐窗授权的双向通道。`guifbd` 私有 GOP 映射不改变 bsh 只读别名。
+12.9e/f：guifbd 独占两幅 4 MiB RW/NX 帧（借用其它已 stage 窗口的尾部）并以
+`X86_FRAME_LEASE` 交给 init，launcher 以内核登记的两帧租约映射（无 `vmo create`）；
+PS/2 控制台输入桥只在 launcher 死亡后的回退面可见。12.9h：生产盘以
+`etc/tree-query=1` 走签名 TREE_QUERY 三轮读出与错签名 TextEdit 拒绝；GUI8
+SEMTREE 哨兵仍不注入。4.13：同一 init 下热停/热起两代（上节夹具）。
 
 ### SDK 组件版本单源一致性（方向 11）
 

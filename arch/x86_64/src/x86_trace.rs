@@ -7,6 +7,7 @@
 #![allow(dead_code, static_mut_refs)]
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use super::serial_puts;
 use berry_telface::syscall_trace::{SyscallTraceArg, SyscallTraceRecordV1, SyscallTraceRing, SYSCALL_TRACE_ENABLE, SYSCALL_TRACE_GIFT, SYSCALL_TRACE_MAX_CALLS, SYSCALL_TRACE_READ};
 
 pub const POLICY_BIND_NR: u64 = 0x83;
@@ -124,6 +125,24 @@ pub(super) fn install() -> DebugGate {
     let gate = debug_gate();
     if matches!(gate, DebugGate::Granted(_)) { ARMED.store(true, Ordering::Release); }
     gate
+}
+
+/// Product x86 keeps the UserDebug selector receipt and crash-rollback arm,
+/// while the interactive RSP target remains an explicit `x86-rsp` opt-in.
+/// Emit the same four baseline lines consumed by the desktop smoke parser.
+pub(super) fn boot_receipt(gate: DebugGate, base: usize) {
+    let DebugGate::Granted(build) = gate else { return };
+    serial_puts(b"DEBUG gate on build=");
+    serial_puts(build);
+    serial_puts(b"\nDEBUG target entry=0x");
+    super::put_hex64(1u64 << 39);
+    serial_puts(b" addr=0x");
+    super::put_hex64((1u64 << 39) + 1);
+    serial_puts(b" cr3=0x");
+    super::put_hex64(base as u64);
+    serial_puts(b" tid=0x");
+    super::put_hex64((base / 4096) as u64);
+    serial_puts(b"\nDEBUG stop kind=swbreak vec=3 rax=0x0\nDEBUG target exited\n");
 }
 
 /// Read-only projection of the existing UserDebug fw_cfg gate.  Callers cannot

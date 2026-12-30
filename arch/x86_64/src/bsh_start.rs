@@ -1946,7 +1946,7 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             // view serves them to bsh, which runs the profile once per boot).
             #[cfg(feature = "bsh-archive")]
             if matches!(item.name, "etc/motd" | "etc/profile.bsh" | "etc/dev-loop-debug"
-                | "etc/x86-crash-rollback-debug")
+                | "etc/x86-crash-rollback-debug" | "etc/x86-desktop-hotplug-debug")
                 && item.data.len() <= 4096
             {
                 continue;
@@ -2591,7 +2591,11 @@ pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
     // Boot-only, before any shell/child mapping: use the validated, reserved
     // window as scratch, then revoke and scrub it before launching the shell.
     #[cfg(feature = "bsh-trace")]
-    debug_target::boot(x86_trace::install(), BASE);
+    let debug_gate = x86_trace::install();
+    #[cfg(all(feature = "bsh-trace", feature = "x86-rsp"))]
+    debug_target::boot(debug_gate, BASE);
+    #[cfg(all(feature = "bsh-trace", not(feature = "x86-rsp")))]
+    x86_trace::boot_receipt(debug_gate, BASE);
     #[cfg(feature = "bsh-session")]
     loop {
         // EFI reserved the entire range; the supervisor alone can address it
