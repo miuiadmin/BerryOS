@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "berry-lifecycle"
-version = "0.2.1-beta.21"
+version = "0.2.1-beta.22"
 
 [[package]]
 name = "berry-pkgtx"
-version = "0.2.1-beta.21"
+version = "0.2.1-beta.22"
 dependencies = [
  "berry-lifecycle",
 ]
