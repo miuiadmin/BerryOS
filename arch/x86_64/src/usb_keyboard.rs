@@ -411,12 +411,13 @@ unsafe fn enumerate(base: u16) -> Option<(u8, hid::Endpoint)> {
 
 /// Start the controller and enumerate one root-port boot keyboard.
 pub(super) unsafe fn start() -> bool {
-    note(b"probe");
+    // Boot-transcript discipline: the no-controller path stays silent so that
+    // PS/2-only products (the bsh-input CI leg) keep their exact COM1 transcript;
+    // only a found controller or a real enumeration failure speaks.
     if ACTIVE.load(Ordering::Acquire) {
         return true;
     }
     let Some((pci, base, command)) = find_controller() else {
-        note(b"controller absent");
         return false;
     };
     note(b"controller found");
