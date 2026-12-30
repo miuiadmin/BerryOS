@@ -14,7 +14,7 @@ use berry::commands::{
     ScreenshotArgs, ShellArgs, ShotArgs,
 };
 use berry::error::{BerryError, Result};
-use berry::{dev_loop, semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
+use berry::{dev_loop, reload_assert, semantic_dispatch, semantic_forensics, semantic_loop2, semantic_snapshot, semantic_tap, semantic_tree};
 
 mod fixture;
 mod semantic_fixture;
@@ -68,6 +68,8 @@ enum Cmd {
     Events(EventsCmd),
     /// Run the deterministic host-side BUI development-loop transaction.
     DevLoop(DevLoopCmd),
+    /// Developer inner-loop commands.
+    Dev(reload_assert::DevCmd),
     /// Run or verify a declarative test (never selects a device implicitly).
     #[command(subcommand)]
     Test(TestCmd),
@@ -1033,7 +1035,11 @@ fn main() {
                 eprintln!("debug: {e:?}");
             }
             // A failed test already wrote its single machine-readable receipt.
-            e.print(json && !(plan && e.code == 8));
+            // reload-assert and test plan emit their own machine receipt for
+            // assertion failures (code 8); avoid appending a second JSON line.
+            if !(json && e.code == 8) {
+                e.print(json && !(plan && e.code == 8));
+            }
             e.code
         }
     };
@@ -1093,6 +1099,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             c.source.as_deref(),
             c.service.as_deref(),
         ),
+        Some(Cmd::Dev(c)) => reload_assert::command(c, cli.json),
         Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {
             berry::test_plan::command(file.as_deref(), console.as_deref(), verify.as_deref())
         }
