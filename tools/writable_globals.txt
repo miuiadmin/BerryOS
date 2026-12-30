@@ -97,6 +97,11 @@ arch/x86_64/src/main.rs::pdpt	boot
 arch/x86_64/src/main.rs::pml4	boot
 arch/x86_64/src/main.rs::sys_user_rsp	arch
 arch/x86_64/src/mini_data.rs::STORE	arch
+arch/x86_64/src/usb_keyboard.rs::DMA	arch
+arch/x86_64/src/usb_keyboard.rs::HID_KEYS	arch
+arch/x86_64/src/usb_keyboard.rs::KEY_HEAD	arch
+arch/x86_64/src/usb_keyboard.rs::KEY_QUEUE	arch
+arch/x86_64/src/usb_keyboard.rs::KEY_TAIL	arch
 arch/x86_64/src/x86_trace.rs::PENDING	telemetry
 arch/x86_64/src/x86_trace.rs::REMAINING	telemetry
 arch/x86_64/src/x86_trace.rs::RING	telemetry

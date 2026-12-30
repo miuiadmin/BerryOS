@@ -127,10 +127,11 @@ pub(super) unsafe fn start() -> bool {
 
 pub(super) unsafe fn stop() -> bool {
     if EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) {
+        let usb = efi_keyboard::usb_active();
         outb(PIC1_DATA, 0xff);
         return efi_keyboard::disable()
             && inb(PIC1_DATA) == 0xff
-            && WAKES.load(Ordering::Relaxed) != 0;
+            && (WAKES.load(Ordering::Relaxed) != 0 || usb);
     }
     outb(COM1 + 1, 0);
     outb(PIC1_DATA, 0xff);
