@@ -103,6 +103,73 @@ pub fn boot_input_dropped(launched: bool, ev_ts_ns: u64, t_first: Option<u64>) -
     }
 }
 
+/// Serialize physical edits with the signed search client's before/after
+/// snapshots. The outstanding INPUT_POLL reply stays in its single inbox;
+/// this gate owns neither a second reader nor a lossy staging queue.
+#[derive(Default)]
+pub struct SearchReadback {
+    open: bool,
+}
+
+impl SearchReadback {
+    pub fn snapshot(&mut self, seq: u32, published: bool) {
+        match seq {
+            3 => self.open = published,
+            5.. => self.open = false,
+            _ => {}
+        }
+    }
+
+    pub fn defer_input(&self) -> bool { self.open }
+}
+
+#[test]
+fn search_readback_preserves_inbox_and_key_order() {
+    use berry_ui::desc::{InputKind, InputProps, Props, TextBuf, ViewKind, ViewSpec};
+    use berry_ui::text_edit::KeyAct;
+    use berry_ui::UiMain;
+
+    let mut ui = UiMain::new(320, 200);
+    let root = ui.root();
+    let search = ui.add(root, ViewSpec {
+        kind: ViewKind::Input, key: 0,
+        props: Props::Input(InputProps {
+            placeholder: TextBuf::new(b"search").unwrap(), max_len: 32, input_kind: InputKind::Text,
+        }),
+    }).unwrap();
+    ui.set_focus(Some(search)).unwrap();
+    let mut pair = SearchReadback::default();
+    let mut source = b"berry".iter().copied();
+    let mut inbox = None;
+    let mut turn = |pair: &SearchReadback, ui: &mut UiMain| {
+        if inbox.is_none() { inbox = source.next(); }
+        if !pair.defer_input() {
+            assert_eq!(ui.key_input(inbox.take().unwrap(), 0), KeyAct::Changed);
+        }
+    };
+    turn(&pair, &mut ui); // before the pair
+    assert_eq!(ui.input_text(search), Some(b"b".as_slice()));
+    pair.snapshot(3, true);
+    for _ in 0..8 { turn(&pair, &mut ui); } // the unread e backpressures both r's
+    assert_eq!(ui.input_text(search), Some(b"b".as_slice()));
+    pair.snapshot(5, true);
+    turn(&pair, &mut ui); // first turn after readback, without another key
+    assert_eq!(ui.input_text(search), Some(b"be".as_slice()));
+    for _ in 0..3 { turn(&pair, &mut ui); }
+    assert_eq!(ui.input_text(search), Some(b"berry".as_slice()));
+}
+
+#[test]
+fn search_readback_failure_does_not_park_input() {
+    let mut pair = SearchReadback::default();
+    pair.snapshot(3, false);
+    assert!(!pair.defer_input());
+    pair.snapshot(3, true);
+    assert!(pair.defer_input());
+    pair.snapshot(5, false);
+    assert!(!pair.defer_input());
+}
+
 /// 键盘箭头序列重组（抽自 berry-launcher 的 keynav——同上，launcher 的单元测试宿主上跑不了）。
 pub mod keynav {
     //! 状态 = 单字节三态。inputd KeyPump 的箭头出向词汇是 ESC 序列三帧单字节连发
