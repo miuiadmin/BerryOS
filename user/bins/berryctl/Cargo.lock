@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "berry-argv"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-crypto"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-exec"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-argv",
  "berry-loader",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "berry-fsclient"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-fsproto",
  "berry-netdproto",
@@ -35,18 +35,18 @@ dependencies = [
 
 [[package]]
 name = "berry-fsproto"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-guiproto"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-manifest",
 ]
 
 [[package]]
 name = "berry-libc"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-fsclient",
  "berry-lifecycle",
@@ -60,53 +60,53 @@ dependencies = [
 
 [[package]]
 name = "berry-lifecycle"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-loader"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-manifest"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-mmap"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-netdproto"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-pkgtx"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-lifecycle",
 ]
 
 [[package]]
 name = "berry-psproto"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-signal"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-spawngeo"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-loader",
 ]
 
 [[package]]
 name = "berry-strmem"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-svcctl"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-guiproto",
  "berry-pkgtx",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "berry-sys"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-telface",
  "berry-tierface",
@@ -123,23 +123,23 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-tierface"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-tls"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-vdsoface"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 
 [[package]]
 name = "berry-winplan"
-version = "0.2.1-beta.19"
+version = "0.2.1-beta.20"
 dependencies = [
  "berry-loader",
 ]
