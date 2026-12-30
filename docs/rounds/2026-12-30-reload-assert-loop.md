@@ -50,6 +50,10 @@ ACK predicate」，记录谓词打在 ACK 上报「needs P0 records」，绝不�
     产品盘与 APP_RELOAD 调试门——live 腿的真实缺口是「桌面产品会话的 run 目录
     生产者」（`berry run` 产品模式或 smoke-desktop-rt 串口 chardev 适配），
     留待下片；离线 oracle 腿、`--self-test` 与 host 单测已在批树复核。
+  - 修正（方向 6.9，2026-12-31）：上述 `KVA alias check failed: TTBR1 high-half
+    not translating` 在同一构建/派生镜像下于 **HVF** 复现、**TCG** 正常，归因为本机
+    QEMU/HVF 既有问题而非陈旧内核；真实闭环（run 目录生产者 + 正负 EFI）见
+    `2026-12-31-desktop-runmode.md`。
 
 #### 边界
 
