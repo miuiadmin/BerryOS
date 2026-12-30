@@ -6,8 +6,9 @@ input path.  This tool keeps the evidence split explicit: host self-test and
 manifest checks are deterministic; a real OVMF run records GUI/SEMTREE and QMP
 screendump observations and marks any absent runtime proof as ``NOT_PROVEN``.
 Since 12.9f the launcher borrows guifbd's two ServiceFb frames (a spawn-time
-grant recorded by the kernel, not processargs extras; bootstrap stays
-``gifts=5``) instead of creating a VMO; the rollback leg is only reachable
+grant recorded by the kernel, not processargs extras; frame leases stay masked
+while the dedicated input end is exposed at gift[7], so bootstrap is
+``gifts=8``) instead of creating a VMO; the rollback leg is only reachable
 when the launcher really dies, which a sentinel-free disk does not provoke.
 
 Slice 4.13 adds the non-production hot stop/start fixture (``--hotplug-debug``):
@@ -65,10 +66,12 @@ TREE_CLIENT_GIFTS = 6
 BOOTSTRAPS = ["svcmgr", *GUI_CHILDREN, TREE_CLIENT]
 REAP_ORDER = [TREE_CLIENT, *reversed(GUI_CHILDREN)]
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
+KEY_SEQUENCE = b"berry"
+INPUT_VERIFIED = re.compile(r"launcher: input verified node=([1-9]\d*) bytes=([1-9]\d*) focused=1")
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
-LAUNCHER_GIFTS = "X86 bootstrap berry-launcher gifts=5"
-LAUNCHER_GIFT_COUNTS = [2, 8, 6, 8, 5]
+LAUNCHER_GIFTS = "X86 bootstrap berry-launcher gifts=8"
+LAUNCHER_GIFT_COUNTS = [2, 8, 6, 8, 8]
 CRASH_MARKER = "etc/x86-crash-rollback-debug"
 CRASH_MARKER_BYTES = b"BerryOS x86 crash rollback debug v1\n"
 NEGATIVE_ROLLBACK = "NOT_RUN(reason=production-form negative: trigger inert by design)"
@@ -77,7 +80,7 @@ HOTPLUG_MARKER = "etc/x86-desktop-hotplug-debug"
 HOTPLUG_MARKER_BYTES = b"BerryOS x86 desktop hotplug debug v1\n"
 HOT_BEGIN = re.compile(r"svcmgr: hotplug gen=(\d+) begin")
 HOT_LIVE = re.compile(r"svcmgr: hotplug gen=(\d+) live mask=0x0f")
-HOT_STOP = re.compile(r"svcmgr: hotplug gen=(\d+) stop residue=0 stale=15/15")
+HOT_STOP = re.compile(r"svcmgr: hotplug gen=(\d+) stop residue=0 stale=17/17")
 HOT_STALE = "svcmgr: hotplug gen=1 process-names-dead rejected=4/4"
 LEASES_REVOKED = "X86 launcher leases revoked gifts[5]=0 gifts[6]=0 backing=retained"
 FRAMES_RELEASED = "X86 guifbd frames released created=0"
@@ -98,6 +101,26 @@ def _debug_baseline(lines: list[str]) -> bool:
 FIRMWARE_CODE_NAMES = ("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd")
 FIRMWARE_VARS_NAMES = ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd")
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
+
+
+def _paced_keys(qmp: Path, sequence: bytes, serial_path: Path) -> None:
+    """Inject one qcode down/up pair at a time, waiting for the guest to
+    consume it before the next (QEMU's i8042 pulls one device byte per line
+    transition; a burst only surfaces the first byte).  Each key is given up
+    to 3 s of live window; teardown ends the pace early."""
+    for key in sequence:
+        for down in (True, False):
+            GOP["qmp_session"](qmp, lambda req, d=key, v=down: req("input-send-event", {"events": [
+                {"type": "key", "data": {"down": v, "key": {"type": "qcode", "data": chr(d)}}}
+            ]}))
+        waited = time.monotonic() + 3.0
+        while time.monotonic() < waited:
+            live = serial_path.read_bytes()
+            if b"svcmgr: reap berry-launcher" in live or b"X86 bsh pages ready" in live:
+                return
+            if re.search(rb"launcher: input verified node=\d+ bytes=[1-9]", live):
+                break
+            time.sleep(0.1)
 
 
 class SmokeError(RuntimeError):
@@ -179,6 +202,30 @@ def _semtree(lines: list[str]) -> bool:
         elif m := re.fullmatch(r"launcher: SEMTREE end n=(\d+) p=([1-9]\d*)", line):
             return count > 0 and int(m[1]) == count
     return False
+
+
+def _focused_semtree_text(lines: list[str]) -> str | None:
+    """Decode the focused 52B SEMTREE record's inline label.
+
+    tree_query_present rewrites the focused search record label from the same
+    signed snapshot that emits SEMTREE.  This checks the actual record bytes,
+    rather than treating ``input verified bytes=5`` as text proof by itself.
+    """
+    for line in lines:
+        m = re.fullmatch(r"launcher: SEMTREE \d+ ([0-9a-fA-F]{104})", line)
+        if not m:
+            continue
+        record = bytes.fromhex(m[1])
+        if record[18] & 0x02 == 0:
+            continue
+        length = record[19]
+        if length > 32 or any(record[20 + length:]):
+            continue
+        try:
+            return record[20:20 + length].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return None
 
 
 RE_TQ_TREE = re.compile(r"eco: tq seq=(\d+) tree=(\d+) frame=(\d+) entries=(\d+)")
@@ -321,6 +368,15 @@ def _marker_state(serial: str) -> dict[str, object]:
     subscribed = "launcher: table subscribed" in boot
     panel = "PANEL ok hz=60 ns=16666667" in boot
     tree = _tree_query(boot)
+    input_verified = [m for line in boot if (m := INPUT_VERIFIED.fullmatch(line))]
+    input_tree_observed = (len(input_verified) == 1
+                           and int(input_verified[0][2]) == len(KEY_SEQUENCE))
+    focused_search_text = _focused_semtree_text(boot)
+    # During the launcher-live interval the PS/2 byte stream belongs solely to
+    # gui-inputd.  A line such as the historical ``bsh> erry`` is direct proof
+    # that the kernel console consumed part of the QMP sequence and fails the
+    # bridge receipt even if SEMTREE later reports the complete text.
+    desktop_bsh_input_leak = any(re.fullmatch(r"bsh> \S.*", line) for line in boot)
     negotiation = (wm and tier and [int(g) for _, g in gifts] == [*LAUNCHER_GIFT_COUNTS, TREE_CLIENT_GIFTS]
                    and len(windows) == 3 and len({w.split()[3] for w in windows}) == 3
                    and subscribed and panel and boot.index(launch[0][0]) < boot.index(windows[0])
@@ -331,8 +387,8 @@ def _marker_state(serial: str) -> dict[str, object]:
         size = int(launch[0][1]) * int(launch[0][2]) * 4
         frame_gap = dict(diagnostic=VMO_FAILURE, required_bytes=(size + 4095) & ~4095,
                          launcher_frame_vmar=False, lease_regressed=True)
-    # 12.9f: the two ServiceFb leases are a kernel-recorded spawn grant (the
-    # bootstrap stays gifts=5); the raw VMO path must stay silent after PANEL ok.
+    # 12.9f: the two ServiceFb leases are a kernel-recorded spawn grant; frame
+    # leases stay masked from libc slots 5/6 and the raw VMO path stays silent.
     frame_lease = bool(negotiation) and VMO_FAILURE not in boot
     # 12.9f: guifbd's verbose frame trace for the launcher's system face with
     # blitted pixels, echoed before the launcher's first FRAME_CALLBACK.
@@ -363,6 +419,11 @@ def _marker_state(serial: str) -> dict[str, object]:
         # TextEdit with an unchanged readback, never by one of them alone.
         "semtree": _semtree(boot) or (tree["tree_export"] and tree["signature_refused"]),
         **tree,
+        "input_verified": [m.group(0) for m in input_verified],
+        "input_tree_observed": input_tree_observed,
+        "focused_search_text": focused_search_text,
+        "desktop_bsh_input_leak": desktop_bsh_input_leak,
+        "desktop_input_no_bsh": not desktop_bsh_input_leak,
         "gui_children": children, "four_bootstraps": started,
         "closed_one": "svcmgr: preload unready closed=1" in boot,
         "wm_detached": ("svcmgr: WM shell detached" in boot
@@ -411,7 +472,7 @@ SUBSCRIBED = "launcher: table subscribed"
 DETACHED = "svcmgr: WM shell detached"
 ROLLED_BACK = "svcmgr: preload rolled back"
 GRANTS_REVOKED = "X86 init grants revoked"
-GEN_GIFTS = [8, 6, 8, 5]
+GEN_GIFTS = [8, 6, 8, 8]
 CHILD_SPEAKERS = ("guifbd", "gui-wmd", "gui-inputd", "launcher", "berryctl")
 
 
@@ -673,7 +734,7 @@ def _self_test() -> int:
     negotiated += policy * 3 + KEYBOARD + "\n" + (
         "eco: gfx backend=ramfb consumer=guifbd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\n"
         "eco: gfx consumer=gui-wmd gen=0 gpu_kind=2D G=1 E=2 anim_ms=150\ngui-wmd: up\n"
-        "svcmgr: WM shell attached sid=1\nX86 bootstrap berry-launcher gifts=5\n"
+        f"svcmgr: WM shell attached sid=1\n{LAUNCHER_GIFTS}\n"
         "svcmgr: spawn berry-launcher hp=4\nLAUNCH v=1 wmax=15 1280x800 input=0\n"
         f"X86 bootstrap {TREE_CLIENT} gifts={TREE_CLIENT_GIFTS}\n"
         "svcmgr: spawn berryctl tree-query hp=5\n")
@@ -684,7 +745,7 @@ def _self_test() -> int:
     assert not state["frame_lease"], "the raw VMO path after PANEL ok is a lease regression"
     leased = _marker_state(negotiated.replace(VMO_FAILURE + "\n", ""))
     assert leased["negotiation"] and leased["frame_lease"] and leased["frame_vmo_gap"] is None
-    assert not _marker_state(negotiated.replace(LAUNCHER_GIFTS, LAUNCHER_GIFTS.replace("5", "4")))["negotiation"]
+    assert not _marker_state(negotiated.replace(LAUNCHER_GIFTS, LAUNCHER_GIFTS.replace("gifts=8", "gifts=5")))["negotiation"]
     assert not _marker_state(negotiated.replace(f"gifts={TREE_CLIENT_GIFTS}", "gifts=5"))["negotiation"]
     assert not any(state[k] for k in ("ps2_input_poll", "boot_present", "frame_vmar", "launcher_start", "semtree"))
     face = ("X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000\n"
@@ -706,6 +767,13 @@ def _self_test() -> int:
     assert live_state["boot_present"] and live_state["boot_flips"] == ["guifbd: GOP flip seq=1 slot=0 rgb=11111111"]
     assert live_state["expected_rgb"] == "11111111" and not live_state["ps2_input_poll"]
     assert live_state["frame_lease"] and live_state["launcher_start"] and live_state["client_frame"]
+    live_input = live + "launcher: input verified node=214 bytes=5 focused=1\n"
+    assert _marker_state(live_input)["input_tree_observed"]
+    assert _marker_state(live_input)["desktop_input_no_bsh"]
+    split = _marker_state(live_input + "bsh> erry\n")
+    assert split["desktop_bsh_input_leak"] and not split["desktop_input_no_bsh"]
+    assert not _marker_state(live_input.replace("bytes=5", "bytes=4"))["input_tree_observed"]
+    assert not _marker_state(live_input + "launcher: input verified node=214 bytes=5 focused=1\n")["input_tree_observed"]
     assert not _marker_state(live.replace("px=1024000", "px=0"))["client_frame"], "zero pixels is not a frame"
     assert not _marker_state(live.replace("LAUNCH ok\n", ""))["client_frame"], "no callback, no client frame"
     assert not _marker_state(live.replace("guifbd: F sid=ffff", "guifbd: F sid=1"))["client_frame"], "other surface"
@@ -732,7 +800,7 @@ def _self_test() -> int:
         assert not _marker_state(negotiated + face.replace(old, new))["ps2_input_poll"]
     for boundary in ("X86 bsh pages ready", "svcmgr: reap berry-launcher code=-9"):
         assert not _marker_state(negotiated + boundary + "\n" + face)["boot_present"]
-    for dropped in (policy, "effects=2", "WM shell attached", "LAUNCH v=1", "gifts=5", "id=2",
+    for dropped in (policy, "effects=2", "WM shell attached", "LAUNCH v=1", "gifts=8", "id=2",
                     "table subscribed", "PANEL ok", "1280x800", "consumer=guifbd", "consumer=gui-wmd"):
         assert not _marker_state(negotiated.replace(dropped, "", 1))["negotiation"], dropped
     assert not _marker_state("X86 bsh pages ready\n" + negotiated)["negotiation"]
@@ -740,6 +808,19 @@ def _self_test() -> int:
     assert _marker_state(tree)["semtree"] and _marker_state(tree)["launcher_start"]
     assert not _marker_state(tree.replace("n=1", "n=2"))["semtree"]
     assert not _marker_state("X86 bsh pages ready\n" + tree)["launcher_start"]
+    focused = bytearray(52)
+    focused[0:4] = (214).to_bytes(4, "little")
+    focused[4:8] = (1).to_bytes(4, "little")
+    focused[8:10] = (0).to_bytes(2, "little")
+    focused[10:12] = (0).to_bytes(2, "little")
+    focused[12:14] = (800).to_bytes(2, "little")
+    focused[14:16] = (80).to_bytes(2, "little")
+    focused[18] = 0x03  # visible + focused
+    focused[19] = len(KEY_SEQUENCE)
+    focused[20:25] = KEY_SEQUENCE
+    focused_tree = "launcher: SEMTREE 0 " + bytes(focused).hex() + "\nlauncher: SEMTREE end n=1 p=1\n"
+    assert _marker_state(focused_tree)["focused_search_text"] == "berry"
+    assert _marker_state(focused_tree.replace("6265727279", "626c756572"))["focused_search_text"] == "bluer"
     # 12.9h signed route: three read receipts, the refused tampered TextEdit,
     # the untouched readback and a zero reap are one ordered chain.
     reads = ("LAUNCH ok\neco: tq seq=1 tree=1 frame=2 entries=18\n"
@@ -789,7 +870,7 @@ def _self_test() -> int:
     def hot_segment(n, rgb):
         seg = [f"svcmgr: hotplug gen={n} begin", policy.strip(), policy.strip(), policy.strip(),
                GFX_BACKEND, GFX_CONSUMER, "gui-wmd: up", KEYBOARD]
-        for i, (name, g) in enumerate(zip(GUI_CHILDREN, (8, 6, 8, 5))):
+        for i, (name, g) in enumerate(zip(GUI_CHILDREN, (8, 6, 8, 8))):
             if i == 3:
                 seg += ["X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71400000",
                         "X86 guifbd frame mapped rw-nx bytes=4096000 va=0x71800000",
@@ -809,7 +890,7 @@ def _self_test() -> int:
                 "svcmgr: reap gui-wmd code=-9", "svcmgr: reap gui-inputd code=-9",
                 FRAMES_RELEASED, "svcmgr: reap guifbd code=-9", terminator]
 
-    stop1 = "svcmgr: hotplug gen=1 stop residue=0 stale=15/15"
+    stop1 = "svcmgr: hotplug gen=1 stop residue=0 stale=17/17"
     challenge = secrets.token_hex(6)
     fb_line = "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1"
 
@@ -884,7 +965,7 @@ def _self_test() -> int:
         return _hotplug_state(hot_text.replace(old, new, 1))
 
     assert not broken("svcmgr: hotplug gen=2 begin", "svcmgr: hotplug gen=3 begin")["structure"]
-    assert not broken("stale=15/15", "stale=14/15")["structure"]
+    assert not broken("stale=17/17", "stale=16/17")["structure"]
     assert not broken("svcmgr: hotplug gen=2 live mask=0x0f", "")["structure"]
     assert not broken(ROLLED_BACK, "svcmgr: rollback incomplete")["structure"]
     assert not broken("svcmgr: reap gui-wmd code=-9\nsvcmgr: reap gui-inputd code=-9",
@@ -901,7 +982,7 @@ def _self_test() -> int:
                       "gui-wmd: win + id=2 layer=1 1280x54+0+0\n",
                       "hp=63\nLAUNCH v=1 wmax=15 1280x800 input=0\ngui-wmd: win + id=1 layer=1 1280x54+0+0\n"
                       "gui-wmd: win + id=1 layer=1 1280x54+0+0\n")["gen2"]["negotiation"]
-    assert not broken("X86 bootstrap berry-launcher gifts=5\nsvcmgr: spawn berry-launcher hp=63",
+    assert not broken("X86 bootstrap berry-launcher gifts=8\nsvcmgr: spawn berry-launcher hp=63",
                       "X86 bootstrap berry-launcher gifts=4\nsvcmgr: spawn berry-launcher hp=63")["gen2"]["negotiation"]
     assert not broken("guifbd: GOP flip seq=1 slot=0 rgb=22222222", "")["gen2"]["boot_present"]
     assert not broken(HOT_STALE, HOT_STALE.replace("rejected=4/4", "rejected=3/4"))["hot_stale"]
@@ -916,9 +997,15 @@ def _self_test() -> int:
     return 0
 
 
-def _receipt(out: Path, artifact: dict) -> dict:
+def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> dict:
     if artifact.get("hotplug_debug") and artifact.get("debug_selector"):
         return _hotplug_receipt(out, artifact)
+    if input_injection is None:
+        input_injection = {
+            "sequence": KEY_SEQUENCE.decode("ascii"),
+            "transport": "QMP input-send-event",
+            "sent": False,
+        }
     serial = _read(out / "serial.log")
     text = serial.decode("utf-8", "replace").replace("\r\n", "\n")
     state = _marker_state(text)
@@ -947,6 +1034,11 @@ def _receipt(out: Path, artifact: dict) -> dict:
     state["launch_sha256"] = hashlib.sha256(_read(launch)).hexdigest() if launch.is_file() else None
     state["launch_nonblank"] = _frame_nonblank(launch)
     state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", text))
+    state["input_tree_match"] = bool(
+        input_injection.get("sent")
+        and input_injection.get("sequence") == KEY_SEQUENCE.decode("ascii")
+        and state["input_tree_observed"]
+    )
     state.update(artifact)
     crash_markers = (state["crash_trigger"] or state["terminated"] or state["lease_revoked"])
     state["debug_gate_negative"] = (
@@ -977,6 +1069,8 @@ def _receipt(out: Path, artifact: dict) -> dict:
     proven = (state["negotiation"] and state["frame_lease"] and state["launcher_start"] and state["semtree"]
               and state["launch_nonblank"] and not gap
               and state["frame_source"] and state["input_service"] and state["frame_nonblank"]
+              and state["input_tree_match"] and state["focused_search_text"] == KEY_SEQUENCE.decode("ascii")
+              and state["desktop_input_no_bsh"]
               and not state["rollback"] and not state["shell_restored"])
     state["launcher_frame"] = bool(proven)
     # 12.9f: with the lease the launcher lives through the bounded boot probe,
@@ -1004,12 +1098,22 @@ def _receipt(out: Path, artifact: dict) -> dict:
         reasons.append("No guifbd-presented launcher frame before LAUNCH ok, or blank launch screendump")
     if not state["semtree"]:
         reasons.append("Signed TREE_QUERY export not proven (seq 1/2/3 receipts, done marker, zero reap)")
+    if not state["input_tree_match"] and not (state["crash_debug"] and state["ps2_input_poll"]):
+        reasons.append("QMP key sequence was not observed in the focused semantic-tree export")
+    if state["focused_search_text"] != KEY_SEQUENCE.decode("ascii"):
+        reasons.append("signed SEMTREE focused search text is not berry")
+    if state["desktop_bsh_input_leak"]:
+        reasons.append("bsh consumed bytes during launcher-live QMP input (desktop input split)")
     if not state["signature_refused"]:
         reasons.append("Tampered TextEdit refusal with unchanged P0 readback not proven")
     if state["shell_restored"]:
         reasons.append("Post-rollback QMP frame belongs to bsh, not launcher")
     if state["bounded_teardown"]:
         reasons.append("Bounded boot probe tore down the live cohort; steady state is not proven on this port")
+    input_bridge = state["input_source"] and state["desktop_input_no_bsh"] and (
+        (state["input_tree_match"] and state["focused_search_text"] == KEY_SEQUENCE.decode("ascii"))
+        or (state["crash_debug"] and state["ps2_input_poll"])
+    )
     return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
                 crash_debug=bool(state["crash_debug"]), debug_selector=bool(state["debug_selector"]),
                 debug_gate_negative=state["debug_gate_negative"],
@@ -1017,28 +1121,30 @@ def _receipt(out: Path, artifact: dict) -> dict:
                 hot_gate_negative=hot_gate_negative,
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
-                input_bridge="PASS" if state["ps2_input_poll"] and state["input_source"] else "NOT_PROVEN",
+                input_bridge="PASS" if input_bridge else "NOT_PROVEN",
                 supervisor_rollback=(NEGATIVE_ROLLBACK if state["debug_gate_negative"] == "PASS"
                                      else "PASS" if failed_preload or crash_recovery else "NOT_PROVEN"),
                 bounded_teardown="PASS" if teardown_live else "NOT_PROVEN",
                 client_frame="PASS" if state["client_present"] else "NOT_PROVEN", evidence=state,
                 semtree="PASS" if state["semtree"] else "NOT_PROVEN",
                 signature_refused="PASS" if state["signature_refused"] else "NOT_PROVEN",
+                input_injection=input_injection,
                 not_proven=[key for key in ("four_bootstraps", "frame_source", "tier_receipt", "wm_client_accepted",
                                             "frame_vmar", "boot_present", "boot_pixels", "ps2_input_poll",
                                             "negotiation", "input_service", "frame_lease", "client_frame",
                                             "launcher_start", "bounded_teardown", "client_present",
-                                             "semtree", "tree_export", "signature_refused",
+                                             "semtree", "tree_export", "signature_refused", "input_tree_match",
+                                             "desktop_input_no_bsh", "focused_search_text",
                                              "frame_nonblank", "launcher_frame", "crash_trigger",
                                              "terminated", "lease_revoked", "lease_backing_retained")
-                             if not state[key]])
+                              if not state[key]])
 
 
 def _verify(out: Path, image: Path) -> int:
     data = json.loads(_read(out / "receipt.json"))
     artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")))
     artifact["debug_selector"] = bool(data.get("debug_selector"))
-    if data != _receipt(out, artifact):
+    if data != _receipt(out, artifact, data.get("input_injection")):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
     hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
            and data.get("debug_selector") else "")
@@ -1092,6 +1198,11 @@ def _run(args: argparse.Namespace) -> int:
     started = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     await_captured = False
+    input_injection = {
+        "sequence": KEY_SEQUENCE.decode("ascii"),
+        "transport": "QMP input-send-event",
+        "sent": False,
+    }
     try:
         deadline = started + args.timeout
         while time.monotonic() < deadline:
@@ -1110,6 +1221,17 @@ def _run(args: argparse.Namespace) -> int:
             # generation); the second boot face / LAUNCH ok go to *2.ppm.
             boots = serial.count(b"svcmgr: boot frame presented seq=1")
             launches = serial.count(b"LAUNCH ok")
+            # Inject immediately after LAUNCH is observed, before the launch
+            # screendump and signed TREE_QUERY rounds consume the guest probe
+            # window.  The search field is already focused by this point.
+            if (b"LAUNCH ok" in serial and not input_injection["sent"]
+                    and not args.no_enter and not args.crash_debug and not args.negative_debug
+                    and not args.hotplug_debug):
+                try:
+                    _paced_keys(qmp_path, KEY_SEQUENCE, serial_path)
+                    input_injection["sent"] = True
+                except (OSError, ValueError) as exc:
+                    input_injection["error"] = str(exc)
             if boots == 1 and not boot_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
             if boots >= 2 and not boot2_path.exists():
@@ -1142,7 +1264,7 @@ def _run(args: argparse.Namespace) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    receipt = _receipt(out, artifact)
+    receipt = _receipt(out, artifact, input_injection)
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
           f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "

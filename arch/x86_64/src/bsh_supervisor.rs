@@ -724,7 +724,7 @@ impl Cohort<'_> {
                 let launcher = specs()[index].name() == b"berry-launcher";
                 let fb = &*core::ptr::addr_of!(SERVICE_FB);
                 let frame_lease = launcher
-                    && count == 4
+                    && (count == 4 || count == 5)
                     && fb.frame_handle(grants[2]).is_some()
                     && fb.frame_handle(grants[3]).is_some()
                     && grants[2] != grants[3];
@@ -744,7 +744,7 @@ impl Cohort<'_> {
                     if display && pos == 1 {
                         continue;
                     }
-                    if frame_lease && pos >= 2 {
+                    if frame_lease && (pos == 2 || pos == 3) {
                         continue;
                     }
                     if let Some(vmo) = vmo_index(h) {
@@ -772,7 +772,25 @@ impl Cohort<'_> {
                 if display || frame_lease {
                     task.gifts[3] = ServiceFb::VMAR;
                 }
-                if input && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed) && efi_keyboard::start() {
+                let keyboard_started = input && EFI_KEYBOARD_PROBE.load(Ordering::Relaxed)
+                    && {
+                        // Reuse bsh's known-good i8042 initialization while the
+                        // supervisor owns the controller.
+                        #[cfg(feature = "bsh-input")]
+                        { efi_keyboard::start_irq() }
+                        #[cfg(not(feature = "bsh-input"))]
+                        { efi_keyboard::start() }
+                    };
+                if keyboard_started {
+                    #[cfg(feature = "bsh-input")]
+                    {
+                        // QEMU's i8042 raises the keyboard output-buffer edge
+                        // only while IRQ1 is unmasked.  The IRQ1 handler is the
+                        // existing EOI-only stub; this poll loop stays the sole
+                        // reader (one status read per turn) and bsh re-takes the
+                        // controller in its own IRQ mode after teardown.
+                        outb(PIC1_DATA, 0xfc); // keep IRQ0 and enable IRQ1
+                    }
                     // Only the keyboard backend can write this stdin. bsh
                     // reinitializes the controller in IRQ mode after teardown.
                     if let Ok([tx, rx]) = self.links.pair(KEYBOARD_OWNER) {
@@ -782,21 +800,27 @@ impl Cohort<'_> {
                         }
                     }
                 }
-                // Lease names are an authority record, not processargs extras:
-                // libc would read extras[1]/[2] as its fs/app client slots. The
-                // launcher names the pair as VMAR+1/+2 (ServiceFb order); the
-                // task record keeps both for close/duplicate bookkeeping.
-                let extras = if frame_lease { count - 2 } else { count };
-                task.count = extras + 3;
-                task.gifts[4..task.count].copy_from_slice(&grants[1..extras]);
                 if frame_lease {
+                    // ServiceFb leases stay in the supervisor authority record;
+                    // libc must never see them as fs/app slots.  The dedicated
+                    // launcher input end is the fifth grant and is exposed only
+                    // at gift[7] (processargs hs[7] -> input_h()).
+                    task.count = if count == 5 { 8 } else { 5 };
+                    task.gifts[4] = grants[1];
                     task.gifts[5] = grants[2];
                     task.gifts[6] = grants[3];
+                    if count == 5 {
+                        task.gifts[7] = grants[4];
+                    }
+                } else {
+                    let extras = count;
+                    task.count = extras + 3;
+                    task.gifts[4..task.count].copy_from_slice(&grants[1..extras]);
                 }
                 for (pos, &h) in grants[..count].iter().enumerate() {
                     if display && pos == 1 {
                         IPC_VMOS[(h - IPC_VMO_BASE) as usize].owner = child;
-                    } else if frame_lease && pos >= 2 {
+                    } else if frame_lease && (pos == 2 || pos == 3) {
                         // Synthetic ServiceFb leases stay globally named and
                         // are revoked with the cohort; no channel ownership
                         // transfer is performed here.
@@ -963,7 +987,15 @@ impl Cohort<'_> {
                     stack,
                 );
             }
-            let handles = &task.gifts[..task.count];
+            // Frame leases are a supervisor-only authority record.  Mask them
+            // from libc-visible processargs slots 5/6 while preserving their
+            // numeric names in `task.gifts` for close/revoke bookkeeping.
+            let mut visible = task.gifts;
+            if task.frame_lease && task.count == 8 {
+                visible[5] = 0;
+                visible[6] = 0;
+            }
+            let handles = &visible[..task.count];
             let rc = task.session.receive_named_with(
                 arg,
                 args,
@@ -1101,7 +1133,12 @@ impl Cohort<'_> {
             }
             if let Some(tx) = self
                 .keyboard
-                .filter(|&h| waiting && self.links.signals(KEYBOARD_OWNER, h) == Ok(2))
+                // The kernel keyboard backend is the sole PS/2 reader while
+                // the composition is live; bytes only ever flow to gui-inputd's
+                // stdin, and bsh re-initializes the controller in IRQ mode after
+                // teardown.  Delivery cannot depend on `waiting`: init may keep
+                // draining service output instead of parking in WAIT_MANY.
+                .filter(|&h| self.links.signals(KEYBOARD_OWNER, h) == Ok(2))
             {
                 if let Some(byte) = efi_keyboard::poll().filter(|&b| {
                     !matches!(b, efi_keyboard::PGUP_SENTINEL | efi_keyboard::PGDN_SENTINEL)
