@@ -214,6 +214,10 @@ def arm_boot(code: Path, vars_template: Path, image: Path, log: Path) -> None:
             "-drive", f"if=none,file={image},format=raw,id=bb,snapshot=on", "-device",
             "qemu-xhci", "-device", "usb-storage,drive=bb", "-global",
             "virtio-mmio.force-legacy=false", "-device", "ramfb",
+            # The independent demo tasks write single characters to the same
+            # UART, even in the middle of a receipt. Keep ktest and the strict
+            # parser; suppress only the unrelated demo fleet on this boot.
+            "-fw_cfg", "name=opt/berry/demo-face,string=off",
         ]
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL)
         try:
@@ -247,11 +251,14 @@ def verify(log: bytes, files: dict[str, bytes], arch: str) -> dict:
         raise RuntimeError("expected two distinct candidates and a supported guest")
     if any(marker in log for marker in (b"KERNEL PANIC", b"EXC panic", b"debug gift unavailable")):
         raise RuntimeError("guest panic or debug gift denial")
+    if arch == "aarch64" and log.splitlines().count(b"DEMO gate off") != 1:
+        raise RuntimeError("missing unique ARM64 demo-off witness")
     records = []
-    for line in log.split(b"\n"):
-        line = line.strip()
+    for line in log.splitlines(keepends=True):
         if line.startswith((b"APP_RELOAD ACK", b"dev-loop: active", b"dev-loop: semantic-", b"dev-loop: PASS")):
-            records.append(line)
+            if not line.endswith(b"\n"):
+                raise RuntimeError("partial transaction receipt")
+            records.append(line.removesuffix(b"\n").removesuffix(b"\r"))
     expected, snapshots = [], []
     for request, (status, gen) in enumerate((("applied", 1), ("applied", 2), ("rejected", 2), ("stale", 2)), 1):
         active = files[f"ITER{gen}.BUI"]

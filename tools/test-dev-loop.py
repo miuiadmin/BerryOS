@@ -110,16 +110,24 @@ def transcript_matrix(first: bytes, second: bytes) -> int:
         log.replace(trace[9], trace[9].replace(b, a)), log.replace(trace[4], trace[4] + "\r\n" + trace[4]),
         log.replace(trace[2], trace[5]), log.replace(trace[0], "echo " + trace[0]),
         log + trace[0] + "\n", log + "KERNEL PANIC\n", log.replace(a, b),
+        log.replace(trace[5], "uuuuuussssssssd" + trace[5]), log.rstrip(),
     ]
     for arch in ("x86_64", "aarch64"):
-        assert verify(log.encode(), files, arch)["active_snapshots"][-1]["sha256"] == b
+        preamble = b"DEMO gate off\r\n" if arch == "aarch64" else b""
+        assert verify(preamble + log.encode(), files, arch)["active_snapshots"][-1]["sha256"] == b
         for bad in mutations:
             try:
-                verify(bad.encode(), files, arch)
+                verify(preamble + bad.encode(), files, arch)
             except RuntimeError:
                 continue
             raise AssertionError(f"accepted corrupt {arch} transaction evidence")
-    return 2 * len(mutations)
+    for marker in (b"", b"DEMO gate off\n" * 2):
+        try:
+            verify(marker + log.encode(), files, "aarch64")
+        except RuntimeError:
+            continue
+        raise AssertionError("missing or repeated demo gate evidence accepted")
+    return 2 * len(mutations) + 2
 
 
 def selftest(arch: str = "x86_64") -> dict:
