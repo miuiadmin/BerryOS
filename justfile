@@ -2825,6 +2825,9 @@ test-host: check-contributor-links
     # checked by host mutation tests. Hardware/guest legs remain NOT_PROVEN.
     python3 -B tools/test-watch-semantic-budget.py --self-test
     python3 -B tools/test-watch-semantic-budget.py
+    # Only the parser and negative controls here. The two actual EFI legs
+    # require the verified Watch product and separate, disposable volumes.
+    python3 -B tools/smoke-watch-power.py --self-test
     # Watch receipt v2：CLI marker 唯一/顺序 + packaged/GUI/功耗状态分层；无镜像自检固定 packaged=NOT_RUN。
     python3 -B tools/smoke-forms.py --self-test
     # Watch CPIO 包体合同：实际 catalog 精确核 core regular anchors、禁 launcher/app/Noto；GUI/功耗独立分层。

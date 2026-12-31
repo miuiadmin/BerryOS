@@ -365,7 +365,12 @@ def verify(root, identity, bundle=None):
         if x86:
             require(re.fullmatch(r'[0-9]+(?:\.[0-9]+)+(?:r[0-9]+)?', receipt['version'])
                     and receipt['host_arch'].lower() in ('x86_64', 'amd64'), 'expected external x86 VM version and host')
-            require(not re.search(r'qemu|tcg|qmp|headless', receipt['controller'] + ' ' + receipt['firmware'], re.I),
+            # The platform is already fixed by prepare. Do not ask the user to
+            # repeat it; reject incompatible evidence in the actual fields.
+            topology = receipt['controller'] + ' ' + receipt['firmware']
+            other = r'virtual[\s_-]*box|vbox' if platform == 'vmware' else r'vm[\s_-]*ware'
+            require(not re.search(other, topology, re.I), f'{platform}: conflicting hypervisor in topology')
+            require(not re.search(r'qemu|tcg|qmp|headless', topology, re.I),
                     'simulator or headless evidence is not a foreground window')
         steps = receipt.pop('steps', None)
         wanted = expected.pop('steps')

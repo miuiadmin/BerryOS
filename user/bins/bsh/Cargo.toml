@@ -16,6 +16,8 @@ license = "Apache-2.0"
 [features]
 default = ["berry-libc/heap-4m"]
 watch-small = ["berry-libc/dynamic-heap-off"]
+# Derived EFI test volume only; never enabled by a product recipe.
+watch-cycle-probe = ["watch-small"]
 # Disposable test volume only; also requires non-production boot and etc/test-plan.
 test-plan = []
 # x86 换窗 spawn 派发：需同时启用 berry-sys/x86-guest-spawn（桩符号）。

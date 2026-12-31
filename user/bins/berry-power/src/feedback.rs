@@ -1,10 +1,11 @@
 //! Nonblocking frame feedback. Host tests substitute only I/O and the clock.
-use berry_pwproto::frame::{Receiver, MAX_DRAIN};
+use berry_pwproto::frame::{PanelLevel, Receiver, MAX_DRAIN};
 use berry_sys::{Handle, Status};
 
 #[derive(Default)]
 pub struct Feedback {
     receiver: Receiver,
+    panel: Option<PanelLevel>,
     accepted: u32,
     rejected: u32,
     applied: u32,
@@ -21,6 +22,18 @@ pub struct Feedback {
 }
 
 impl Feedback {
+    /// An endpoint alone does not prove the producer actually received its
+    /// writer. Boot requires a valid first level from the display service.
+    pub fn for_watch(initial: &[u8], now: u64) -> Option<Self> {
+        let mut panel = PanelLevel::default();
+        if !panel.accept(initial, now) || panel.off() { return None; }
+        Some(Self { receiver: panel.reset_frame(), panel: Some(panel), ..Self::default() })
+    }
+
+    pub fn screen_off(&self) -> bool {
+        self.panel.as_ref().is_some_and(PanelLevel::off)
+    }
+
     #[cfg(feature = "frame-probe")]
     pub fn last_stamp(&self) -> u64 {
         self.receiver.last_stamp()
@@ -71,6 +84,18 @@ impl Feedback {
             let sample_ns = now();
             for &h in handles.iter().take(nh) {
                 close(h);
+            }
+            if let Some(panel) = &mut self.panel {
+                if nh == 0 && bytes.get(..nb).is_some_and(|m| panel.accept(m, sample_ns)) {
+                    // No boost may survive across a display epoch. The existing
+                    // frame counters remain BFR1 counters, not power telemetry.
+                    self.receiver = panel.reset_frame();
+                    continue;
+                }
+                if panel.off() {
+                    self.rejected = self.rejected.saturating_add(1);
+                    continue;
+                }
             }
             #[cfg(not(feature = "frame-probe"))]
             let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, sample_ns));
@@ -160,6 +185,39 @@ mod tests {
             true
         });
         result
+    }
+
+    #[test]
+    fn panel_requires_private_watch_role_and_no_handles_and_drops_old_boost() {
+        use berry_pwproto::frame::panel_report;
+        assert!(Feedback::for_watch(&[], 1).is_none());
+        assert!(Feedback::for_watch(&panel_report(true, 1), 1).is_none());
+        assert!(Feedback::for_watch(&packet(100), 100).is_none());
+        let mut watch = Feedback::for_watch(&panel_report(false, 1), 1).unwrap();
+        let mut other = Feedback::default();
+        let mut closed = 0;
+        let mut deliver = |target: &mut Feedback, msg: [u8; LEN], gifts: usize| {
+            let mut one = Some(msg);
+            target.drain(7, |_, b, h| {
+                b[..LEN].copy_from_slice(&one.take()?);
+                h[0] = 71;
+                Some((LEN, gifts))
+            }, |h| { assert_eq!(h, 71); closed += 1; }, || 1000)
+        };
+        deliver(&mut other, panel_report(true, 101), 0);
+        assert!(!other.screen_off());
+        assert_eq!(deliver(&mut watch, packet(100), 0), 1);
+        assert_eq!(deliver(&mut watch, panel_report(true, 101), 0), 0);
+        assert!(watch.screen_off());
+        assert_eq!(deliver(&mut watch, packet(102), 0), 0);
+        deliver(&mut watch, panel_report(false, 100), 0);
+        deliver(&mut watch, panel_report(false, 103), 1);
+        assert!(watch.screen_off());
+        assert_eq!(deliver(&mut watch, panel_report(false, 103), 0), 0);
+        assert!(!watch.screen_off());
+        assert_eq!(deliver(&mut watch, packet(102), 0), 0);
+        assert_eq!(deliver(&mut watch, packet(104), 0), 1);
+        assert_eq!(closed, 1);
     }
 
     // The clock advances inside receive, including the final empty read.

@@ -270,9 +270,25 @@ fn main() {
     power(gp::POWER_NORMAL);
     let mut face = SemanticFace::new(w.into(), h.into(), screen_off);
     face.frame_seq = split(w.into(), h.into(), wid, 0);
+    if screen_off {
+        // The fixture must commit a real display OFF before acknowledging it.
+        power(gp::POWER_OFF);
+        println!("watch-shell: power off committed");
+    }
     assert_eq!(berry_channel_send(ack, &1, 1, std::ptr::null(), 0), 0);
     let _ = berry_handle_close(ack);
     let query = app_cli_h();
+    // Only a separately built diagnostic face supplies a one-shot external
+    // stimulus. The production face never arms a timer or wakes on a query.
+    #[cfg(feature = "watch-cycle-probe")]
+    if screen_off {
+        let until = now() + 62_000_000_000;
+        assert_eq!(berry_thread_sleep(until), 0);
+        assert!(now() >= until);
+        power(gp::POWER_NORMAL);
+        face.screen_off = false;
+        println!("watch-shell: cycle wake committed");
+    }
     loop {
         if face.screen_off {
             if query == 0 { break; }

@@ -209,6 +209,15 @@ def read_toml(path: Path) -> dict:
         return tomllib.load(file)
 
 
+def cargo_package_name(value: object) -> str:
+    """Reserve both Rust spellings for detection only, never for grants.
+
+    Cargo package identities need not be equal just because both names would
+    expose the same Rust crate identifier. Keep the allowlist check exact.
+    """
+    return value.replace("_", "-") if isinstance(value, str) else ""
+
+
 AUTHORIZED_SURFACE_ESCAPE: set[str] = set()
 
 
@@ -237,10 +246,11 @@ def dependency_rows(cargo: dict, *, runtime_only: bool = False):
 def retired_errors(app_id: str, cargo: dict) -> list[str]:
     errors = []
     for alias, actual, cfg in dependency_rows(cargo):
-        retired = sorted({alias, actual} & RETIRED_DEPENDENCIES)
+        package_names = {cargo_package_name(alias), cargo_package_name(actual)}
+        retired = sorted(package_names & RETIRED_DEPENDENCIES)
         if retired:
             errors.append(f"{app_id}: 出现已退役依赖 {retired}（键 {alias}）")
-        if "berry-ui" in (alias, actual) and "guest-font-vmo" in cfg.get("features", []):
+        if "berry-ui" in package_names and "guest-font-vmo" in cfg.get("features", []):
             errors.append(f"{app_id}: 禁止使用已退役特性 guest-font-vmo")
     return errors
 
@@ -257,11 +267,12 @@ def gui_manifest_surface(manifest: dict, cargo: dict | None = None) -> str | Non
         return "retired-wm"
     legacy = False
     for alias, actual, cfg in dependency_rows(cargo or {}, runtime_only=True):
-        if "berry-sdk" in (alias, actual):
+        package_names = {cargo_package_name(alias), cargo_package_name(actual)}
+        if "berry-sdk" in package_names:
             defaults = cfg.get("default-features", cfg.get("default_features", True))
             if defaults is not False or "ui" in cfg.get("features", []):
                 return "sdk"
-        if {alias, actual} & {"berry-ui", "berry-appwin"}:
+        if package_names & {"berry-ui", "berry-appwin"}:
             legacy = True
     if legacy:
         return "legacy-appwin"
@@ -886,9 +897,13 @@ def self_test() -> int:
         cargo = extra / "Cargo.toml"
         for table, dep, message in [
             ("dependencies", 'old = {package="berry-room",version="0.1"}', "已退役依赖"),
+            # Rust crate identifiers collapse the two spellings.
+            ("dependencies", 'old = {package="berry_room",version="0.1"}', "已退役依赖"),
+            ("dependencies", 'berry_room = "0.1"', "已退役依赖"),
             ("target.'cfg(unix)'.build-dependencies", 'berry-ui = {package="berry-room",version="0.1"}', "已退役依赖"),
             ("dev-dependencies", 'berry-gfx = {package="berry-nshfont",version="0.1"}', "已退役依赖"),
             ("target.'cfg(unix)'.dependencies", 'alias = {package="berry-ui",features=["guest-font-vmo"]}', "已退役特性"),
+            ("dependencies", 'berry_ui = {features=["guest-font-vmo"]}', "已退役特性"),
             ("dependencies", 'alias = {package="berry-sdk",version="0.2"}', "规范包名"),
             ("dependencies", 'berry-sdk = {package="berry-sys",version="0.2"}', "越界直接依赖"),
         ]:
@@ -900,6 +915,12 @@ def self_test() -> int:
         if errors:
             failures += 1
             print("无头 SDK 被误判为 GUI", errors)
+        if gui_manifest_surface(
+            {"app": {"type": "app"}, "capabilities": {}},
+            {"dependencies": {"berry_sdk": {}}},
+        ) != "sdk":
+            failures += 1
+            print("Cargo 下划线 SDK 包名未进入 sdk surface")
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-density.") as name:
         root = Path(name)

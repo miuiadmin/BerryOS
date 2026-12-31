@@ -728,6 +728,8 @@ struct Srv<'a> {
     #[cfg(feature = "frame-probe")]
     probe_remaining: u8,
     frame_tx: Handle,
+    watch_level_stamp: Option<u64>,
+    watch_timeouts: u32,
     frame_feedback: berry_pwproto::frame::Producer,
     feedback_visible: bool,
     /// 当前带集（`plan_bands` 产物——双调用点：boot 拍 fallback 底带起步
@@ -902,6 +904,8 @@ impl<'a> Srv<'a> {
             #[cfg(feature = "frame-probe")]
             probe_remaining: 3,
             frame_tx: 0,
+            watch_level_stamp: None,
+            watch_timeouts: 0,
             frame_feedback: Default::default(),
             feedback_visible: false,
             wm: WmFace {
@@ -961,7 +965,7 @@ impl<'a> Srv<'a> {
     /// ——vb_scheduled/vb_next_ns 仅周期形态有意义（误排不撤 = deadline
     /// 挂过去点自旋）。
     fn vsync_schedule(&mut self) {
-        if self.panel.per_frame() {
+        if self.panel.per_frame() || self.watch_asleep() {
             return;
         }
         if !self.vb_scheduled {
@@ -1270,6 +1274,31 @@ impl<'a> Srv<'a> {
         }
     }
 
+    fn watch_asleep(&self) -> bool {
+        self.watch_level_stamp.is_some() && self.arb.power_mode() == gp::POWER_OFF
+    }
+
+    fn publish_level(&mut self, off: bool, now: u64) -> bool {
+        if now <= self.watch_level_stamp.unwrap_or(0) { return false; }
+        let level = berry_pwproto::frame::panel_report(off, now);
+        // A supervised replacement may inherit queued frame reports. Only
+        // during handoff, yield a bounded number of times to the receiver.
+        let mut budget = if self.watch_level_stamp.is_none() { berry_pwproto::frame::MAX_DRAIN } else { 0 };
+        loop {
+            match berry_channel_send(self.frame_tx, level.as_ptr(), level.len(), core::ptr::null(), 0) {
+                0 => break,
+                BERRY_ERR_BUSY if budget > 0 => {
+                    budget -= 1;
+                    let _ = berry_sys::berry_thread_yield();
+                }
+                _ => return false,
+            }
+        }
+        self.watch_level_stamp = Some(now);
+        self.frame_feedback = Default::default();
+        true
+    }
+
     // Only successful, visible, budgeted periodic frames enter the aggregate.
     fn publish_frame(&mut self, target: u64, done: u64) {
         let tx = self.frame_tx;
@@ -1396,7 +1425,7 @@ impl<'a> Srv<'a> {
             st_rep(ch, gp::ST_BAD);
             return;
         }
-        if self.vb_parked {
+        if self.vb_parked || self.watch_asleep() {
             st_rep(ch, gp::ST_BUSY);
             return;
         }
@@ -1705,9 +1734,13 @@ impl<'a> Srv<'a> {
             trap(); // 非 -EAGAIN 错码 = 交接通道链断（boot 定值接线，真死亡面）
         }
         // Optional send-only feedback endpoint; never extend the WM deadline.
-        if nb == 1 && msg[0] == b'f' {
+        if nb == 1 && matches!(msg[0], b'f' | b'F') {
             if nh == 1 && self.frame_tx == 0 {
                 self.frame_tx = hout[0];
+                // Re-publish the current state on a supervised display restart.
+                if msg[0] == b'F' && !self.publish_level(self.arb.power_mode() == gp::POWER_OFF, now_ns()) {
+                    trap();
+                }
                 #[cfg(feature = "frame-probe")]
                 println!("BFR link ready");
             } else {
@@ -2662,10 +2695,38 @@ impl<'a> Srv<'a> {
                     st_rep(ch, gp::ST_BAD);
                     return;
                 }
-                // 刀3 A5：POWER_DIM 置位 = 偏好降一档（仲裁器 dim 位）。
+                // Reserve delivery of each OFF boundary on the ordered PM
+                // link before committing the infallible arbiter transition.
+                // A full queue must never silently strand a sleeping PM.
                 let now = now_ns();
+                let off = mode == gp::POWER_OFF;
+                let previous = self.watch_level_stamp;
+                let edge = self.watch_level_stamp.is_some() && off != self.watch_asleep();
+                if edge {
+                    // Never abandon a parked waiter or an unsquashable VMO.
+                    // Refuse the transition before notifying PM, not after.
+                    if (off && (self.pending.is_some() || self.vb_parked)) || !self.publish_level(off, now) {
+                        st_rep(ch, gp::ST_BUSY);
+                        return;
+                    }
+                }
                 let d = self.arb.on_power_mode(now, self.quiet_now(now), mode);
                 self.arb_exec(d);
+                if edge {
+                    self.vb_scheduled = false;
+                    self.p6_last_scan_ns = 0;
+                    if off {
+                        self.watch_timeouts = 0;
+                    } else if let Some(start) = previous {
+                        println!("BDS watch resumed start={start} end={now} timeouts={}", self.watch_timeouts);
+                    }
+                    // Preserve ownership of a registered event but disarm its
+                    // cadence until the display is explicitly enabled again.
+                    if !off && self.vb_armed {
+                        self.p6_last_scan_ns = now;
+                        self.vsync_schedule();
+                    }
+                }
                 st_rep(ch, gp::ST_OK);
             }
             Some(gp::PresentReq::InputPulse) => {
@@ -2720,6 +2781,11 @@ impl<'a> Srv<'a> {
         if hs.len() != 1 {
             close_all(hs);
             st_rep(ch, gp::ST_BAD);
+            return;
+        }
+        if self.watch_asleep() {
+            close_all(hs);
+            st_rep(ch, gp::ST_BUSY);
             return;
         }
         let hvmo = hs[0];
@@ -3520,6 +3586,11 @@ impl<'a> Srv<'a> {
                     if hs.len() != 1 {
                         close_all(hs);
                         st_rep(ch, gp::ST_BAD);
+                        return;
+                    }
+                    if self.watch_asleep() {
+                        close_all(hs);
+                        st_rep(ch, gp::ST_BUSY);
                         return;
                     }
                     if self.vb_ev != 0 {
@@ -4991,10 +5062,14 @@ pub(crate) fn main() {
     // 自愈，不做 WRITABLE 臂）、Disabled 态无槽（n=3 回落）。
     // 零唤醒不变量：无未决请求 = 无主动 send（IDLE 面结构先行）。
     loop {
-        srv.tick_vsync();
-        srv.tick_latch(); // P2 在途帧到点呈现（deadline 臂保证最迟本拍醒）
-        srv.tick_boot(); // 开机面节拍：splash 整形重画 / 桌面揭幕状态机 / verbose 跟随与心跳
-        srv.arb_on_time(); // 仲裁时钟醒（降档驻留 / boost 到期——无拍推进面）
+        if srv.watch_asleep() {
+            srv.unref_tick(now_ns()); // one-shot loader resource teardown only
+        } else {
+            srv.tick_vsync();
+            srv.tick_latch();
+            srv.tick_boot();
+            srv.arb_on_time();
+        }
         if srv.poll_wm() {
             continue;
         }
@@ -5055,6 +5130,12 @@ pub(crate) fn main() {
                 deadline = w;
             }
         }
+        // An OFF Watch has no pending frames or parked requests. Suppress
+        // the ordinary idle watchdog and all periodic panel deadlines, but
+        // retain bounded one-shot cleanup and the boot handoff deadline.
+        if srv.watch_asleep() {
+            deadline = srv.vgpu.as_ref().and_then(|v| v.unref_at_ns).unwrap_or(u64::MAX);
+        }
         // wm 'm' 交接帽臂（AwaitHandle 态——10s 帽到点自醒落 Disabled；
         // 他态无此臂）。
         if srv.wm.state == WmPrivState::AwaitHandle && srv.wm.await_deadline_ns < deadline {
@@ -5080,6 +5161,9 @@ pub(crate) fn main() {
             &mut idx,
             &mut obs,
         );
+        if s == BERRY_ERR_TIMEDOUT && srv.watch_asleep() {
+            srv.watch_timeouts = srv.watch_timeouts.saturating_add(1);
+        }
         if s != 0 && s != BERRY_ERR_TIMEDOUT {
             trap(); // 到点 = 空闲重臂/vsync fire（回环顶兜底）；余错 = 死亡面
         }

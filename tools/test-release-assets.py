@@ -108,6 +108,7 @@ class EditionTest(unittest.TestCase):
         self.assertEqual(names['berryos-x86-headless.img'], f'berryos-{self.version}-core-x86_64.img')
         self.assertEqual(sums, f'berryos-{self.version}-core-x86_64.sha256')
         self.assertEqual(ASSET_COUNT, 21)
+
     def test_main_push_build_record_is_valid_only_for_sealed_bundles(self):
         from release_assets import _validate_build_record
         record = dict(schema=1, commit='a' * 40, version=self.version,
@@ -120,6 +121,17 @@ class EditionTest(unittest.TestCase):
             _validate_build_record(dict(record, ref='refs/heads/feature'), allow_main=True)
         with self.assertRaisesRegex(ValueError, 'invalid build record ref/event'):
             _validate_build_record(dict(record, event='pull_request'), allow_main=True)
+
+    def test_record_ref_is_a_string_and_version_is_not_a_tag(self):
+        from release_assets import _validate_build_record
+        record = json.loads((self.root / 'bundle-image' / RECORD).read_bytes())
+        for internal in (True, False):
+            for bad in ([], {}, True, None, 1):
+                with self.subTest(internal=internal, ref=bad), self.assertRaisesRegex(ValueError, 'ref/event'):
+                    _validate_build_record(dict(record, ref=bad), allow_main=internal)
+            with self.assertRaisesRegex(ValueError, 'invalid build record version'):
+                _validate_build_record(dict(record, version=self.tag, ref='refs/tags/v' + self.tag),
+                                       allow_main=internal)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

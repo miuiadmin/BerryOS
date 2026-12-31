@@ -64,6 +64,22 @@ def _is_under(path: Path, parent: Path) -> bool:
     return True
 
 
+def _uses_symlink(root: Path, path: Path) -> bool:
+    """Reject a payload whose lexical path crosses any symlink component."""
+    if root.is_symlink():
+        return True
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def _safe_rel(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -79,7 +95,12 @@ def _walk_files(root: Path):
     if not root.is_dir():
         return
     for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in SKIP_DIRS
+            and not d.startswith(".")
+            and not (Path(current) / d).is_symlink()
+        )
         for name in sorted(files):
             path = Path(current) / name
             if path.is_symlink():
@@ -115,23 +136,56 @@ def _package_root(root: Path, fw: Path) -> Path:
     return fw.parent
 
 
+def _reject_symlink_dirs(root: Path, errors: list[str]) -> None:
+    """Report and prune symlink directories before file inventory follows them."""
+    if root.is_symlink():
+        errors.append(f"固件目录不得为符号链接：{root.relative_to(root.parent)}")
+        return
+    for current, dirs, _files in os.walk(root, followlinks=False):
+        kept = []
+        for name in sorted(dirs):
+            path = Path(current) / name
+            if path.is_symlink():
+                errors.append(f"固件目录不得为符号链接：{path}")
+            else:
+                kept.append(name)
+        dirs[:] = kept
+
+
 def _find_fw_dirs(root: Path, errors: list[str]) -> list[Path]:
     all_fw: list[Path] = []
     for base_rel in PACKAGE_BASES:
         base = root / base_rel
+        if _uses_symlink(root, base):
+            errors.append(f"固件命名空间不得穿过符号链接：{base_rel}")
+            continue
         if not base.is_dir():
             continue
-        for path in sorted(p for p in base.rglob("fw") if p.is_dir()):
+        for package in sorted(base.iterdir()):
+            if package.is_symlink():
+                errors.append(f"固件包入口不得为符号链接：{package.relative_to(root)}")
+        for path in sorted(p for p in base.rglob("fw") if p.is_symlink() or p.is_dir()):
             if not _valid_fw_dir(root, path):
                 # A firmware-looking directory under a supported namespace is an
                 # explicit layout error rather than an invisible empty inventory.
                 errors.append(f"fw 目录必须位于 SoC/Board/Vendor package：{path.relative_to(root)}")
+                continue
+            if _uses_symlink(root, path):
+                errors.append(f"fw 目录不得穿过符号链接：{path.relative_to(root)}")
                 continue
             all_fw.append(path)
     # Also detect ``misc/fw`` rather than silently ignoring a wrongly placed
     # payload.  Empty unrelated directories are harmless; files are not.
     for path in sorted(p for p in root.rglob("fw") if p.is_dir()):
         if path in all_fw or path.name.startswith(".") or _is_fixture_path(root, path):
+            continue
+        if _uses_symlink(root, path):
+            # A supported symlink was already reported in the first pass; do
+            # not follow it again.  An unsupported symlink still needs a
+            # direct placement error without reading outside the tree.
+            if _valid_fw_dir(root, path):
+                continue
+            errors.append(f"fw 目录不得穿过符号链接：{path.relative_to(root)}")
             continue
         if any(_walk_files(path)):
             errors.append(f"fw 目录在 SoC/Board/Vendor package 外：{path.relative_to(root)}")
@@ -143,11 +197,15 @@ def _inventory(root: Path, errors: list[str]) -> list[tuple[Path, Path, Path]]:
     fw_dirs = _find_fw_dirs(root, errors)
     entries: list[tuple[Path, Path, Path]] = []
     for fw in fw_dirs:
+        _reject_symlink_dirs(fw, errors)
         package = _package_root(root, fw)
         for path in _walk_files(fw):
             rel_fw = path.relative_to(fw)
             if path.is_symlink():
                 errors.append(f"固件不得为符号链接：{path.relative_to(root)}")
+                continue
+            if _uses_symlink(root, path):
+                errors.append(f"固件路径不得穿过符号链接：{path.relative_to(root)}")
                 continue
             # The subsystem is the first directory below fw/; direct payloads
             # would make package provenance ambiguous.
@@ -156,7 +214,8 @@ def _inventory(root: Path, errors: list[str]) -> list[tuple[Path, Path, Path]]:
                 continue
             entries.append((path, package, fw))
             try:
-                magic = path.read_bytes()[:4]
+                with path.open('rb') as stream:
+                    magic = stream.read(4)
             except OSError as exc:
                 errors.append(f"固件读取失败 {path.relative_to(root)}：{exc}")
                 continue
@@ -448,6 +507,26 @@ def _selftest() -> int:
         def elf_payload(case: Path) -> None:
             (case / "soc/fixture-soc/fw/adsp/adsp.mdt").write_bytes(b"\x7fELF" + b"PIL")
 
+        def symlinked_fw_directory(case: Path) -> None:
+            lock_path = case / "soc/fixture-soc/release.lock.toml"
+            lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+            lock["firmware"] = [row for row in lock["firmware"] if row["subsystem"] != "adsp"]
+            lock["supply_chain"]["canonical_sha256"] = release_lock.compute_canonical_sha256(lock)
+            lock_path.write_text(release_lock.render_lock(lock), encoding="utf-8")
+            source = case / "soc/fixture-soc/fw/adsp"
+            external = case.parent / "external-adsp-fw"
+            external.mkdir()
+            for path in source.iterdir():
+                shutil.copy2(path, external / path.name)
+            shutil.rmtree(source)
+            source.symlink_to(external, target_is_directory=True)
+
+        def linked_entry(case: Path, name: str) -> None:
+            original = case / name
+            saved = case.parent / ('external-' + original.name)
+            original.rename(saved)
+            original.symlink_to(saved, target_is_directory=True)
+
         def reserved_range(case: Path) -> None:
             source = case / "kernel/src/reserved.rs"
             source.parent.mkdir(parents=True)
@@ -462,6 +541,9 @@ def _selftest() -> int:
         mutation("orphan segment", orphan_segment, "孤儿 .bNN")
         mutation("firmware outside fw package directory", outside_fw, "必须位于 SoC/Board/Vendor package")
         mutation("ELF masquerading as firmware", elf_payload, "ELF 伪装")
+        mutation("symlinked fw directory escapes package", symlinked_fw_directory, "符号链接")
+        for name in ('soc/fixture-soc/fw', 'soc/fixture-soc', 'soc'):
+            mutation("symlink at " + name, lambda case: linked_entry(case, name), "符号链接")
         mutation("reserved-memory hard-coded kernel range", reserved_range, "硬编码 reserved-memory")
 
     if failures:
