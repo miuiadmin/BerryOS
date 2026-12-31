@@ -9,6 +9,7 @@ type Block = [u8; SECTOR];
 type Result<T> = std::result::Result<T, &'static str>;
 const ZERO: Block = [0; SECTOR];
 const HOST: &[u8] = b"HOSTPATTERN0001\n";
+const SEED: (&str, u32) = ("HOSTPAT.TXT", HOST.len() as u32);
 const TARGET: [&str; 3] = ["DESKMAN.JSN", "DESKTOP.BAP", "DESKTOP.SIG"];
 const DIRTY: &str = "unexpected data disk layout";
 
@@ -192,18 +193,27 @@ fn publish(io: &mut impl SectorIo, old: &Layout, new: &Layout, data: (u64, Block
     Ok(())
 }
 
-fn transact(
+/// A completed read-only preflight. The verifier streams the package; only
+/// names, lengths, FAT geometry and the small ledger are kept here.
+struct Checked<'a> {
+    layout: Layout,
+    files: Vec<(&'a str, u32)>,
+    digest: String,
+    receipt: String,
+}
+
+fn checked<'a>(
     io: &mut impl SectorIo,
-    sectors: u64,
-    install: bool,
-    inbox: [&str; 3],
+    names: [&'a str; 3],
+    installed: bool,
     verify: impl Fn(&str) -> Result<String>,
-) -> Result<String> {
-    prefix(io, sectors)?;
-    let names = if install { inbox } else { TARGET };
+) -> Result<Checked<'a>> {
     let digest = verify(names[1])?;
+    if digest.len() != 64 || !digest.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("invalid package digest");
+    }
     let receipt = ledger(&digest);
-    if digest.len() != 64 || receipt.len() > SECTOR {
+    if receipt.len() > SECTOR {
         return Err(DIRTY);
     }
     let root = read(io, ROOT)?;
@@ -214,19 +224,83 @@ fn transact(
         };
         files.push((name, file.size));
     }
-    let host = ("HOSTPAT.TXT", HOST.len() as u32);
-    files.push(host);
-    let entry = ("INSTALL.JSN", receipt.len() as u32);
-    if !install {
-        files.push(entry);
+    files.push(SEED);
+    if installed {
+        files.push(("INSTALL.JSN", receipt.len() as u32));
     }
-    let old = Layout::new(&files)?;
-    old.check(io, receipt.as_bytes())?;
+    let layout = Layout::new(&files)?;
+    layout.check(io, receipt.as_bytes())?;
+    Ok(Checked { layout, files, digest, receipt })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Media {
+    Clean,
+    Staged(String),
+    Installed(String),
+}
+
+fn inspect(
+    io: &mut impl SectorIo,
+    sectors: u64,
+    inbox: [&str; 3],
+    verify: impl Fn(&str) -> Result<String>,
+) -> Result<Media> {
+    prefix(io, sectors)?;
+    let root = read(io, ROOT)?;
+    let clean = Layout::new(&[SEED])?;
+    if root == clean.root {
+        // An interrupted scrub can already have a clean-looking directory.
+        clean.check(io, &[])?;
+        return Ok(Media::Clean);
+    }
+    let present = |name: &str| -> Result<bool> {
+        Ok(dir_find(&root, &name11(name).ok_or(DIRTY)?).is_some())
+    };
+    match (present(inbox[1])?, present(TARGET[1])?) {
+        (true, false) => Ok(Media::Staged(checked(io, inbox, false, verify)?.digest)),
+        (false, true) => Ok(Media::Installed(checked(io, TARGET, true, verify)?.digest)),
+        _ => Err(DIRTY),
+    }
+}
+
+/// Machine output contains only fixed tokens, booleans and a checked SHA-256.
+/// Unknown media is not a clean disk. No display process state is inferred.
+fn render_status(result: Result<Media>, gate: bool, json: bool) -> (String, i32) {
+    let (state, digest) = match &result {
+        Ok(Media::Clean) => ("clean", None),
+        Ok(Media::Staged(hash)) => ("staged", Some(hash)),
+        Ok(Media::Installed(hash)) => ("installed", Some(hash)),
+        Err(_) => ("unknown", None),
+    };
+    let text = if json {
+        let value = digest.map_or_else(|| "null".to_string(), |hash| format!("\"{hash}\""));
+        format!(concat!("{{\"schema\":\"berry.x86-desktop-status.v1\",\"state\":\"{}\",",
+            "\"package_sha256\":{},\"tx_gate\":{},\"runtime\":\"NOT_PROVEN\"}}\n"), state, value, gate)
+    } else if let Err(reason) = &result {
+        format!("desktop: status layer=unknown reason={reason}\n")
+    } else {
+        let hash = digest.map_or("-", String::as_str);
+        format!("desktop: status layer={state} sha256={hash} tx_gate={gate} runtime=NOT_PROVEN\n")
+    };
+    (text, i32::from(result.is_err()))
+}
+
+fn transact(
+    io: &mut impl SectorIo,
+    sectors: u64,
+    install: bool,
+    inbox: [&str; 3],
+    verify: impl Fn(&str) -> Result<String>,
+) -> Result<String> {
+    prefix(io, sectors)?;
+    let names = if install { inbox } else { TARGET };
+    let Checked { layout: old, mut files, digest, receipt } = checked(io, names, !install, verify)?;
     if install {
         for (file, name) in files.iter_mut().zip(TARGET) {
             file.0 = name;
         }
-        files.push(entry);
+        files.push(("INSTALL.JSN", receipt.len() as u32));
         let new = Layout::new(&files)?;
         publish(io, &old, &new, (old.end, padded(receipt.as_bytes())))?;
         Ok(format!(
@@ -236,7 +310,7 @@ fn transact(
         // The original HOSTPAT occupies cluster 2 on the plain data disk.
         // Unpublish before scrubbing now-free bytes; never claim a clean
         // uninstall on an I/O error, and do not replay a partially erased BAP.
-        let clean = Layout::new(&[host])?;
+        let clean = Layout::new(&[SEED])?;
         publish(io, &old, &clean, (DATA, padded(HOST)))?;
         for lba in DATA + 1..old.end {
             io.write_sector(lba, &ZERO)
@@ -248,22 +322,33 @@ fn transact(
     }
 }
 
-#[cfg(all(
-    feature = "x86-guest-verify",
-    feature = "x86-guest-blk",
-    target_arch = "x86_64",
-    target_env = "musl"
-))]
-pub fn run(install: bool, inbox: [&str; 3], verify: fn(&str) -> Result<String>) -> Result<String> {
+#[cfg(not(test))]
+fn tx_gate() -> bool {
     // This is the kernel's second bootstrap message, not bsh's export table.
-    if std::env::var("BERRY_X86_LAYER_TX").as_deref() != Ok("1") {
-        return Err("UserDebug gate closed");
-    }
+    std::env::var("BERRY_X86_LAYER_TX").as_deref() == Ok("1")
+}
+
+#[cfg(not(test))]
+fn disk_sectors() -> Result<u64> {
     let mut sectors = 0;
-    if berry_sys::x86_blk_info(&mut sectors) != 0 {
+    if berry_sys::x86_blk_info(&mut sectors) != 0 || sectors == 0 {
         return Err("no data disk");
     }
-    transact(&mut super::BlkIo, sectors, install, inbox, verify)
+    Ok(sectors)
+}
+
+#[cfg(not(test))]
+pub fn status(json: bool, inbox: [&str; 3], verify: fn(&str) -> Result<String>) -> (String, i32) {
+    let result = disk_sectors().and_then(|n| inspect(&mut super::BlkIo, n, inbox, verify));
+    render_status(result, tx_gate(), json)
+}
+
+#[cfg(not(test))]
+pub fn run(install: bool, inbox: [&str; 3], verify: fn(&str) -> Result<String>) -> Result<String> {
+    if !tx_gate() {
+        return Err("UserDebug gate closed");
+    }
+    transact(&mut super::BlkIo, disk_sectors()?, install, inbox, verify)
 }
 
 #[cfg(test)]
@@ -328,6 +413,59 @@ mod tests {
         })
     }
 
+    fn observe(d: &mut Disk, package: &str) -> Result<Media> {
+        let before = d.writes.len();
+        let result = inspect(d, SECTORS, INBOX, |name| {
+            assert_eq!(name, package);
+            Ok("a".repeat(64))
+        });
+        assert_eq!(d.writes.len(), before, "status must never write, even on failure");
+        result
+    }
+
+    #[test]
+    fn status_is_read_only_and_revalidates_the_published_namespace() {
+        let mut d = disk(true);
+        assert_eq!(observe(&mut d, INBOX[1]), Ok(Media::Staged("a".repeat(64))));
+        tx(&mut d, true).unwrap();
+        assert_eq!(observe(&mut d, TARGET[1]), Ok(Media::Installed("a".repeat(64))));
+        let writes = d.writes.len();
+        assert_eq!(inspect(&mut d, SECTORS, INBOX, |_| Err("proof")), Err("proof"));
+        assert!(inspect(&mut d, SECTORS, INBOX, |_| Ok("b".repeat(64))).is_err());
+        assert_eq!(d.writes.len(), writes);
+        for lba in [BOOT + 1, BOOT + 1 + FAT_LEN, DATA + 12 * SPC, SECTORS - 1] {
+            d.blocks[lba as usize][0] ^= 1;
+            assert!(observe(&mut d, TARGET[1]).is_err());
+            d.blocks[lba as usize][0] ^= 1;
+        }
+        tx(&mut d, false).unwrap();
+        assert_eq!(observe(&mut d, ""), Ok(Media::Clean));
+        d.blocks[SECTORS as usize - 1][0] = 1;
+        assert_eq!(observe(&mut d, ""), Err(DIRTY));
+    }
+
+    #[test]
+    fn status_rejects_mixed_media_and_untrusted_values() {
+        let mut d = disk(true);
+        assert_eq!(inspect(&mut d, SECTORS - 1, INBOX, |_| unreachable!()), Err(DIRTY));
+        for hash in ["a".repeat(63), "a".repeat(65), "A".repeat(64), "\"".repeat(64)] {
+            assert_eq!(inspect(&mut d, SECTORS, INBOX, |_| Ok(hash.clone())), Err("invalid package digest"));
+        }
+        // Add a second package namespace alongside a perfectly valid inbox.
+        let root = &mut d.blocks[ROOT as usize];
+        root.copy_within(64..96, 160);
+        root[160..171].copy_from_slice(&name11(TARGET[1]).unwrap());
+        assert_eq!(inspect(&mut d, SECTORS, INBOX, |_| unreachable!()), Err(DIRTY));
+        assert!(d.writes.is_empty());
+        let (bad, code) = render_status(Err(DIRTY), false, true);
+        assert_eq!(code, 1);
+        assert!(bad.contains("\"state\":\"unknown\",\"package_sha256\":null"));
+        assert!(!bad.contains("clean"));
+        let (ok, code) = render_status(Ok(Media::Clean), false, true);
+        assert_eq!(code, 0);
+        assert!(ok.contains("\"tx_gate\":false,\"runtime\":\"NOT_PROVEN\""));
+    }
+
     #[test]
     fn one_root_commit_and_exact_clean_restore() {
         let mut d = disk(true);
@@ -382,5 +520,6 @@ mod tests {
         tx(&mut d, true).unwrap();
         d.fail = d.writes.len() + 5;
         assert_eq!(tx(&mut d, false), Err("scrub failed; residue unknown"));
+        assert_eq!(observe(&mut d, ""), Err(DIRTY));
     }
 }

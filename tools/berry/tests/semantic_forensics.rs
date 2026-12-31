@@ -64,16 +64,8 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, tx: mpsc::Receive
                                "message":"control screenshot: no VNC frame"})
                     } else {
                         let out = args.get("out").and_then(Value::as_str).unwrap_or("s.png");
-                        // 像素面：前/后两帧字节差异由模式决定；点击前后的第
-                        // 一/第二张截图分别写不同/相同载荷。
-                        let payload: &[u8] = if shots == 1 {
-                            b"PNG-PRE-forensics"
-                        } else if mode == "pixel-unchanged" {
-                            b"PNG-PRE-forensics"
-                        } else {
-                            b"PNG-POST-forensics-with-new-window"
-                        };
-                        fs::write(out, payload).unwrap();
+                        let px = u8::from(shots > 1 && mode != "pixel-unchanged");
+                        berry::png::write_png(Path::new(out), 128, 96, &vec![px; 128 * 96 * 3]).unwrap();
                         json!({"v":1,"id":1,"ok":true,
                                "result":{"path": out, "width": 128, "height": 96, "source": "vnc"}})
                     }

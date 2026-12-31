@@ -33,6 +33,9 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 /// - `no-frame`：text 后追加 ok 行，但**第二次**截图（派发后）失败。
 /// - `same-pixels`：前后截图字节相同。
 /// - `no-marker`：追加 ok 行但不追加客机标记行（marker 面缺席）。
+/// - `wrong-node`：追加另一个 node_id 的 ok 行，不能确认当前请求。
+/// - `trailing`：回执带尾随字段，不能当作单一 verdict。
+/// - `duplicate`：同一新鲜回执出现两次，整次判红。
 fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receiver<()>) {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut shots = 0usize;
@@ -50,15 +53,22 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
             let reply = match op {
                 "text" => {
                     injected = true;
-                    if mode != "silent" {
-                        let verdict = match mode {
-                            "ok" | "no-frame" | "same-pixels" | "no-marker" => "ok",
-                            "unknown" => "weird",
-                            m => m.strip_prefix("reject:").unwrap_or("node-absent"),
+                    if !matches!(mode, "silent" | "pre-event") {
+                        let (node, verdict) = match mode {
+                            "ok" | "duplicate" | "late-reject" | "no-frame" | "same-pixels" | "no-marker"
+                            | "no-write" | "malformed-png" | "wrong-geometry" | "cut-line" => ("7", "ok"),
+                            "leading-zero" => ("07", "ok"),
+                            "wrong-node" => ("8", "ok"),
+                            "trailing" => ("7", "ok extra"),
+                            "unknown" => ("7", "weird"),
+                            m => ("7", m.strip_prefix("reject:").unwrap_or("node-absent")),
                         };
                         let mut f = fs::OpenOptions::new().append(true).create(true).open(&serial).unwrap();
-                        writeln!(f, "launcher: SEMDISPATCH 7 {verdict}").unwrap();
-                        if mode != "no-marker" {
+                        writeln!(f, "launcher: SEMDISPATCH {node} {verdict}").unwrap();
+                        if mode == "duplicate" {
+                            writeln!(f, "launcher: SEMDISPATCH {node} {verdict}").unwrap();
+                        }
+                        if mode != "no-marker" && mode != "duplicate" && mode != "trailing" {
                             writeln!(f, "CLICK node=7 window-open").unwrap();
                         }
                     }
@@ -71,14 +81,25 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
                                "message":"control screenshot: no VNC frame"})
                     } else {
                         let out = args.get("out").and_then(Value::as_str).unwrap_or("s.png");
-                        let payload: &[u8] = if shots == 1 {
-                            b"PNG-PRE-semdispatch"
-                        } else if mode == "same-pixels" {
-                            b"PNG-PRE-semdispatch"
+                        if mode == "late-reject" && shots > 1 {
+                            let mut log = fs::OpenOptions::new().append(true).open(&serial).unwrap();
+                            writeln!(log, "launcher: SEMDISPATCH 7 disabled").unwrap();
+                        }
+                        if mode == "pre-event" && shots == 1 {
+                            let mut log = fs::OpenOptions::new().append(true).open(&serial).unwrap();
+                            writeln!(log, "launcher: SEMDISPATCH 7 ok\nCLICK node=7 window-open").unwrap();
+                        }
+                        if shots > 1 && mode == "malformed-png" {
+                            fs::write(out, b"not pixels").unwrap();
+                        } else if shots > 1 && mode == "no-write" {
+                            // ACK without writing, with a real previous capture in the session.
+                            let old = serial.with_file_name("semdispatch-post.png");
+                            berry::png::write_png(&old, 128, 96, &vec![9; 128 * 96 * 3]).unwrap();
                         } else {
-                            b"PNG-POST-semdispatch-new-window"
-                        };
-                        fs::write(out, payload).unwrap();
+                            let width = if shots > 1 && mode == "wrong-geometry" { 127 } else { 128 };
+                            let px = u8::from(shots > 1 && mode != "same-pixels");
+                            berry::png::write_png(Path::new(out), width, 96, &vec![px; width as usize * 96 * 3]).unwrap();
+                        }
                         json!({"v":1,"id":1,"ok":true,
                                "result":{"path": out, "width": 128, "height": 96, "source": "vnc"}})
                     }
@@ -124,6 +145,8 @@ fn fixture(mode: &'static str, seed_receipt: bool) -> Fixture {
     if seed_receipt {
         // 重放腿：派发之前串口就已有该回执行（旧证据）。
         fs::write(&serial, "boot ok\nlauncher: SEMDISPATCH 7 ok\n").unwrap();
+    } else if mode == "cut-line" {
+        fs::write(&serial, "boot ok\npartial: ").unwrap();
     } else {
         fs::write(&serial, "boot ok\n").unwrap();
     }
@@ -225,4 +248,69 @@ fn dispatch_red_pixel_unchanged_when_frame_bytes_identical() {
 fn dispatch_red_when_marker_face_not_fresh() {
     // 客机 ok + 帧在 + 像素差，但宿主 marker 面无新行 → replay 红。
     case("no-marker", false, "CLICK node=7", 8, "replay");
+}
+
+#[test]
+fn dispatch_red_when_guest_receipt_targets_another_node() {
+    // 新鲜的 ok 不是充分条件：回执必须指向请求的节点。
+    case("wrong-node", false, "CLICK node=7", 8, "guest-node-mismatch");
+}
+
+#[test]
+fn dispatch_receipt_cannot_double_as_the_custom_marker_face() {
+    // 即便显式传入旧默认值也仍需独立事件。
+    case("no-marker", false, "SEMDISPATCH", 8, "replay");
+}
+
+#[test]
+fn dispatch_red_when_receipt_has_trailing_fields() {
+    case("trailing", false, "CLICK node=7", 8, "guest-unknown-verdict");
+}
+
+#[test]
+fn dispatch_red_when_receipt_is_duplicated() {
+    case("duplicate", false, "CLICK node=7", 8, "guest-duplicate-receipt");
+    case("late-reject", false, "CLICK node=7", 8, "guest-duplicate-receipt");
+}
+
+#[test]
+fn dispatch_events_refer_to_the_published_frames() {
+    let f = fixture("ok", false);
+    assert!(dispatch(&f, "CLICK node=7").status.success());
+    let run = run_dir(&f.root);
+    let events = fs::read_to_string(run.join("events.jsonl")).unwrap();
+    let frames: Vec<Value> = events.lines().map(|line| serde_json::from_str(line).unwrap())
+        .filter(|v: &Value| v["t"] == "screenshot").collect();
+    assert_eq!(frames.len(), 2);
+    for (frame, suffix) in frames.iter().zip(["pre", "post"]) {
+        let path = Path::new(frame["path"].as_str().unwrap());
+        assert_eq!(path, run.join(format!("semdispatch-{suffix}.png")));
+        assert!(path.is_file());
+        assert_eq!(frame["decoded_sha256"].as_str().unwrap().len(), 64);
+    }
+    assert_ne!(frames[0]["decoded_sha256"], frames[1]["decoded_sha256"]);
+}
+
+#[test]
+fn dispatch_requires_a_new_valid_frame_of_the_requested_geometry() {
+    for mode in ["no-write", "malformed-png", "wrong-geometry"] {
+        case(mode, false, "CLICK node=7", 8, "missing-frame");
+    }
+}
+
+#[test]
+fn dispatch_boundary_excludes_pre_capture_and_inflight_lines() {
+    case("pre-event", false, "CLICK node=7", 8, "replay");
+    case("cut-line", false, "CLICK node=7", 8, "sent-only");
+    case("leading-zero", false, "CLICK node=7", 8, "guest-unknown-verdict");
+}
+
+#[test]
+fn dispatch_without_independent_marker_fails_before_injection() {
+    let f = fixture("ok", false);
+    let out = Command::new(env!("CARGO_BIN_EXE_berry"))
+        .current_dir(&f.root).env("BERRY_HOME", &f.root)
+        .args(["semdispatch", "--run", "selected", "--node-id", "7"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fs::read(run_dir(&f.root).join("serial.log")).unwrap(), b"boot ok\n");
 }

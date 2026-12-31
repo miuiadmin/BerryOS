@@ -1,17 +1,16 @@
 //! x86-headless desktop-layer verifier.
 //!
-//! This is the guest adapter for the already shipped 4.14 layer format. It
-//! reads the FAT16 data disk through the existing one-sector BLK_RW shim,
-//! checks the shared `DESKTOP.SIG` berry-pkgtx proof, streams the CPIO package
-//! through berry-loader, and compares its SHA-256 with `DESKMAN.JSN`. No new
-//! syscall, key, envelope, or package format is introduced.
+//! The key is pinned at build time in both the shell and the verifier. The
+//! mutable FAT16 volume supplies only the package, manifest and signature,
+//! never its own authority. Verify before streaming the six CPIO members.
 
 use berry_crypto::sha256::Sha256;
 use berry_fatfs::{dir_find, fat16_entry, name_to_fat11, parse_bpb, DirKind, FatBits, FatEntry, Bpb, SECTOR};
 use berry_loader::{cpio_step, StepOutcome, CPIO_MODE_REG, CPIO_MODE_TYPE_MASK};
 use berry_sys::{x86_blk_info, x86_blk_rw};
 
-const PROOF: &[u8] = b"desktop-env:signed:verified:assets=6";
+const PREFIX: &[u8] = b"desktop-env:signed:verified:assets=6\n";
+const DOMAIN: &[u8] = b"BerryOS/x86-headless/desktop-env/manifest/v1\0";
 const ASSETS: [&str; 6] = [
     "bin/guifbd",
     "bin/gui-wmd",
@@ -36,6 +35,7 @@ enum VerifyError {
     NotFound,
     Corrupt,
     Proof,
+    Signature,
     Manifest,
     Package,
     Hash,
@@ -50,6 +50,7 @@ impl VerifyError {
             Self::NotFound => "layer file not found",
             Self::Corrupt => "FAT16 volume corrupt",
             Self::Proof => "desktop layer proof rejected",
+            Self::Signature => "desktop layer signature rejected",
             Self::Manifest => "desktop layer manifest rejected",
             Self::Package => "desktop layer CPIO rejected",
             Self::Hash => "desktop layer package SHA-256 differs from manifest",
@@ -204,7 +205,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
 }
@@ -217,8 +217,14 @@ struct ManifestSpec {
 }
 
 fn hex32_at(data: &[u8], start: usize) -> Option<[u8; 32]> {
-    let hex = data.get(start..start + 64)?;
     if data.get(start + 64) != Some(&b'"') {
+        return None;
+    }
+    decode32(data.get(start..start + 64)?)
+}
+
+fn decode32(hex: &[u8]) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
@@ -252,15 +258,22 @@ fn manifest_spec(manifest: &[u8]) -> Option<ManifestSpec> {
 }
 
 fn verify_package(volume: &Volume, package: FatFile, proof: FatFile, manifest: FatFile) -> Result<[u8; 32], VerifyError> {
-    let mut proof_bytes = [0u8; PROOF.len()];
-    if proof.size as usize != PROOF.len() {
+    let mut proof_bytes = [0u8; PREFIX.len() + 64];
+    if proof.size as usize != proof_bytes.len() {
         return Err(VerifyError::Proof);
     }
     volume.read_at(proof, 0, &mut proof_bytes)?;
-    if proof_bytes != PROOF {
-        return Err(VerifyError::Proof);
-    }
+    let sig: &[u8; 64] = proof_bytes.strip_prefix(PREFIX).ok_or(VerifyError::Proof)?
+        .try_into().map_err(|_| VerifyError::Proof)?;
+    let pk = option_env!("BERRY_X86_LAYER_VERIFY_PK")
+        .and_then(|hex| decode32(hex.as_bytes())).ok_or(VerifyError::Signature)?;
     let manifest_bytes = volume.read_small(manifest)?;
+    let mut message = Vec::with_capacity(DOMAIN.len() + manifest_bytes.len());
+    message.extend_from_slice(DOMAIN);
+    message.extend_from_slice(&manifest_bytes);
+    if !berry_crypto::ed25519::verify(&pk, sig, &message) {
+        return Err(VerifyError::Signature);
+    }
     let manifest = manifest_spec(&manifest_bytes).ok_or(VerifyError::Manifest)?;
     let mut sha = Sha256::new();
     let mut chunk = [0u8; 1024];

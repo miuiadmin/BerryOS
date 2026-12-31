@@ -64,11 +64,14 @@ fn assemble(ops: &mut impl Ops, grant: FsGrant, rootfs: Handle, fs: Handle, id: 
                 && vmo != 0;
             let closed = source != 0 && ops.close(source) == 0;
             if ready && closed {
-                if let Some((h, fork_txid)) = ops
-                    .fork(fs, id)
-                    .filter(|&(h, fork_txid)| h != 0 && fork_txid != 0)
-                {
-                    return Ok(Some(([vmo, h], fork_txid)));
+                if let Some((h, fork_txid)) = ops.fork(fs, id) {
+                    if h != 0 && fork_txid != 0 {
+                        return Ok(Some(([vmo, h], fork_txid)));
+                    }
+                    // A malformed fork result may still carry a live client
+                    // endpoint.  Keep it in the common cleanup set so a zero
+                    // generation cannot leak one handle per rejected launch.
+                    endpoint = h;
                 }
             }
             b"fs sb"

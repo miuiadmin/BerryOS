@@ -157,6 +157,51 @@ impl Crc32 {
     }
 }
 
+/// Consume the one non-interlaced RGB8 layout produced by `write_png` for VNC.
+/// Evidence compares decoded rows, not PNG compression, timestamps or headers.
+/// This is deliberately not a general image decoder.
+pub(crate) fn capture_digest(bytes: &[u8], (width, height): (u32, u32)) -> Option<[u8; 32]> {
+    fn chunk<'a>(buffer: &mut &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+        let size = u32::from_be_bytes(buffer.get(..4)?.try_into().ok()?) as usize;
+        let end = 8usize.checked_add(size)?;
+        let mut crc = Crc32::new();
+        if buffer.get(4..8)? != kind {
+            return None;
+        }
+        crc.update(buffer.get(4..end)?);
+        let data = buffer.get(8..end)?;
+        let rest = buffer.get(end..)?;
+        *buffer = rest.strip_prefix(&crc.finish().to_be_bytes())?;
+        Some(data)
+    }
+
+    let pixels = u64::from(width) * u64::from(height);
+    if !(1..=16 * 1024 * 1024).contains(&pixels) {
+        return None;
+    }
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let header = chunk(&mut rest, b"IHDR")?;
+    if header.get(..4)? != width.to_be_bytes()
+        || header.get(4..8)? != height.to_be_bytes()
+        || header.get(8..)? != [8, 2, 0, 0, 0]
+    {
+        return None;
+    }
+    let compressed = chunk(&mut rest, b"IDAT")?;
+    if !chunk(&mut rest, b"IEND")?.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    let stride = width as usize * 3 + 1;
+    let size = stride * height as usize;
+    let rows = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, size).ok()?;
+    if rows.len() != size || rows.chunks_exact(stride).any(|row| row[0] != 0) {
+        return None;
+    }
+    let mut sha = berry_crypto::sha256::Sha256::new();
+    sha.update(&rows);
+    Some(sha.finalize())
+}
+
 /// Read a binary P6 PPM (QEMU `screendump` output).
 pub fn read_ppm(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let data = fs::read(path)?;
@@ -272,6 +317,37 @@ mod tests {
             p += 12 + len;
         }
         out
+    }
+
+    #[test]
+    fn capture_checks_geometry_crc_rows_and_decoded_pixel_identity() {
+        let png = |rgb: &[u8], level| {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            write_chunk(&mut out, b"IHDR", &[0, 0, 0, 64, 0, 0, 0, 1, 8, 2, 0, 0, 0]).unwrap();
+            write_chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(rgb, level)).unwrap();
+            write_chunk(&mut out, b"IEND", &[]).unwrap();
+            out
+        };
+        let mut rows = [0u8; 193];
+        let a = png(&rows, 0);
+        let b = png(&rows, 6);
+        assert_ne!(a, b);
+        let digest = capture_digest(&a, (64, 1)).unwrap();
+        assert_eq!(capture_digest(&b, (64, 1)), Some(digest));
+        assert!(capture_digest(&a, (32, 2)).is_none());
+        assert!(capture_digest(&a, (u32::MAX, u32::MAX)).is_none());
+        assert!(capture_digest(&png(&[0; 194], 6), (64, 1)).is_none());
+        assert!(capture_digest(&png(&[0; 192], 6), (64, 1)).is_none());
+        rows[192] = 1;
+        assert_ne!(capture_digest(&png(&rows, 6), (64, 1)).unwrap(), digest);
+        rows[0] = 1;
+        assert!(capture_digest(&png(&rows, 6), (64, 1)).is_none());
+        for i in 0..a.len() {
+            assert!(capture_digest(&a[..i], (64, 1)).is_none());
+            let mut corrupt = a.clone();
+            corrupt[i] ^= 1;
+            assert!(capture_digest(&corrupt, (64, 1)).is_none());
+        }
     }
 
     #[test]

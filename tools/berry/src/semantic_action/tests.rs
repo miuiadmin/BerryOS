@@ -253,6 +253,49 @@ fn consumer_commits_text_only_after_the_complete_frame_and_preserves_old_text_on
 }
 
 #[test]
+fn consumer_rejects_text_that_has_no_post_state_change() {
+    let mut ui = Ui::<16>::new(320, 140);
+    let root = ui.root();
+    let editor = ui
+        .add(
+            root,
+            ViewSpec {
+                key: 0,
+                kind: ViewKind::Input,
+                props: Props::Input(InputProps {
+                    placeholder: TextBuf::new(b"Search").unwrap(),
+                    max_len: 32,
+                    input_kind: InputKind::Text,
+                }),
+            },
+        )
+        .unwrap();
+    ui.set_a11y(editor, A11Y_ROLE_TEXT, b"Search").unwrap();
+    ui.set_input_text(editor, b"old").unwrap();
+    ui.set_focus(Some(editor)).unwrap();
+    ui.layout();
+
+    let (request, context, frame) = fixture(
+        &ui,
+        editor,
+        Action::Input {
+            text: "old".into(),
+        },
+    );
+    let (request_bytes, context_bytes) = docs(&request, &context);
+    let mut pager = SwipePager::new(1);
+    assert!(consume_fixture(
+        &mut ui,
+        &mut pager,
+        &request_bytes,
+        &context_bytes,
+        &frame,
+    )
+    .is_err());
+    assert_eq!(ui.input_text(editor).unwrap(), b"old");
+}
+
+#[test]
 fn consumer_rejects_malformed_oversize_stale_capability_and_watch_without_mutation() {
     let mut ui = Ui::<16>::new(320, 140);
     let root = ui.root();

@@ -2,7 +2,7 @@
 //!
 //! 点击的「发送成功」只证明宿主把指针事件写进了 RFB——不是执行。本模块在
 //! 点击后收三面证据：客机状态（串口新鲜标记——字节偏移后的新行，旧行重放
-//! 不算）、新帧（控制端截图取帧——取不到帧即缺帧）、像素（点击前后截图字节
+//! 不算）、新帧（控制端截图取帧——取不到帧即缺帧）、像素（点击前后解码行
 //! 差异——无差异即旧帧重放或无视觉效果）。三面齐绿才判「已确认」；否则按
 //! 证据面分型判红：`sent-only`（仅发送成功）、`replay`（旧证据重放——标记在
 //! 偏移前已存在且无新行）、`missing-frame`（缺帧——控制端取不到新帧）、
@@ -31,6 +31,56 @@ pub(crate) enum FreshMarker {
     Missing,
 }
 
+/// Marker text is a line-local witness. Empty markers match every byte, and a
+/// marker containing a line break could stitch unrelated records together.
+pub(crate) fn validate_marker(marker: &str) -> Result<()> {
+    if marker.trim().is_empty() || marker.chars().any(char::is_control) {
+        return Err(BerryError::protocol(
+            "semantic evidence marker must be non-empty and single-line",
+        ));
+    }
+    Ok(())
+}
+
+fn line_contains_marker(line: &[u8], marker: &[u8]) -> bool {
+    !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker)
+}
+
+/// Search only complete, newline-terminated lines. A whole-tail `contains`
+/// would accept an in-flight line or a marker spanning two records.
+fn complete_line_has_marker<F>(bytes: &[u8], marker: &[u8], accept: &F) -> bool
+where
+    F: Fn(&[u8]) -> bool,
+{
+    bytes.split_inclusive(|&byte| byte == b'\n').any(|line| {
+        line.last() == Some(&b'\n')
+            && accept(&line[..line.len() - 1])
+            && line_contains_marker(&line[..line.len() - 1], marker)
+    })
+}
+
+pub(crate) fn fresh_lines(bytes: &[u8], offset: usize) -> &[u8] {
+    let end = offset.min(bytes.len());
+    // If the operation starts in the middle of an existing line, discard that
+    // line's remainder. Only a line fully written after the boundary is fresh.
+    let mut tail = &bytes[end..];
+    if end > 0 && bytes[end - 1] != b'\n' {
+        let Some(newline) = tail.iter().position(|&byte| byte == b'\n') else {
+            return &[];
+        };
+        tail = &tail[newline + 1..];
+    }
+    tail
+}
+
+fn marker_state<F>(bytes: &[u8], marker: &[u8], offset: usize, accept: &F) -> (bool, bool)
+where
+    F: Fn(&[u8]) -> bool,
+{
+    let stale = complete_line_has_marker(&bytes[..offset.min(bytes.len())], marker, accept);
+    (stale, complete_line_has_marker(fresh_lines(bytes, offset), marker, accept))
+}
+
 /// 轮询 `<run>/serial.log`：以进入时的字节偏移为界，等待含 `marker` 的新行。
 ///
 /// 轮询间隔 50 ms；返回三态（新鲜/重放/缺席）。重放与缺席的区分是「仅发送
@@ -41,22 +91,32 @@ pub(crate) fn wait_fresh_marker(
     timeout_ms: u64,
     offset: u64,
 ) -> FreshMarker {
+    wait_fresh_marker_filtered(serial, marker, timeout_ms, offset, |_| true)
+}
+
+/// Variant used when a caller has a second operation-specific receipt in the
+/// same serial stream. The predicate is applied to complete lines before the
+/// marker match, so one receipt cannot double as another evidence face.
+pub(crate) fn wait_fresh_marker_filtered<F>(
+    serial: &Path,
+    marker: &str,
+    timeout_ms: u64,
+    offset: u64,
+    accept_line: F,
+) -> FreshMarker
+where
+    F: Fn(&[u8]) -> bool,
+{
     let offset = offset as usize;
+    let marker = marker.as_bytes();
     let stale = std::fs::read(serial)
-        .map(|b| {
-            let end = offset.min(b.len());
-            String::from_utf8_lossy(&b[..end]).contains(marker)
-        })
+        .map(|bytes| marker_state(&bytes, marker, offset, &accept_line).0)
         .unwrap_or(false);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     loop {
-        if let Ok(mut f) = std::fs::File::open(serial) {
-            use std::io::{Read, Seek, SeekFrom};
-            if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
-                let mut tail = String::new();
-                if f.read_to_string(&mut tail).is_ok() && tail.contains(marker) {
-                    return FreshMarker::Fresh;
-                }
+        if let Ok(bytes) = std::fs::read(serial) {
+            if complete_line_has_marker(fresh_lines(&bytes, offset), marker, &accept_line) {
+                return FreshMarker::Fresh;
             }
         }
         if Instant::now() >= deadline {
@@ -64,6 +124,44 @@ pub(crate) fn wait_fresh_marker(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Never take evidence from an old `*-post.png` when control only ACKs the
+/// request. Reserve a new file and publish the conventional name on success.
+pub(crate) fn capture(
+    run: &Path,
+    name: &str,
+    screen: (u32, u32),
+    settle_ms: u64,
+) -> Result<[u8; 32]> {
+    let tmp = run.join(format!(".{name}.{}.png", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        let out = tmp.display().to_string();
+        let reply = control::request(run, "screenshot", json!({
+            "out": out, "settle_ms": settle_ms, "semantic_pending": true
+        }))?;
+        if reply["path"] != out || reply["source"] != "vnc"
+            || reply["width"] != screen.0 || reply["height"] != screen.1
+        {
+            return Err(BerryError::protocol("screenshot path, source or screen mismatch"));
+        }
+        let data = crate::bounded_file::read(&tmp, 64 * 1024 * 1024, "VNC frame")?;
+        let digest = crate::png::capture_digest(&data, screen)
+            .ok_or_else(|| BerryError::protocol("invalid or missing VNC frame"))?;
+        let published = run.join(format!("{name}.png"));
+        std::fs::rename(&tmp, &published)?;
+        let decoded_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        control::append_event(run, json!({
+            "v":1, "t":"screenshot", "path":published, "source":"vnc",
+            "width":screen.0, "height":screen.1, "decoded_sha256":decoded_sha256,
+        }));
+        Ok(digest)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// 三面证据 + 分型（`berry tap-forensics` 的执行体）。
@@ -78,6 +176,7 @@ pub fn run(
     settle_ms: u64,
     json_mode: bool,
 ) -> Result<()> {
+    validate_marker(marker)?;
     let run: PathBuf = find_run(id)?;
     let (records, _) = semantic_snapshot::load(input, Some(expect))?;
     let screen = configured_screen(&run)?;
@@ -86,15 +185,8 @@ pub fn run(
     // ① 前置证据：串口字节偏移（**点击前**取——取证面以动作为界，不是以
     // 断言时刻为界：点击后的新行才算客机确认，之前的历史一律旧证据）+ 点击前像素。
     let serial = run.join("serial.log");
-    let offset = std::fs::metadata(&serial).map(|m| m.len()).unwrap_or(0);
-    let pre_png = run.join("forensics-pre.png");
-    control::request(
-        &run,
-        "screenshot",
-        json!({"out": pre_png.display().to_string(), "settle_ms": settle_ms}),
-    )?;
-    let pre_bytes = std::fs::read(&pre_png)
-        .map_err(|e| BerryError::device(format!("tap-forensics: read pre png: {e}")))?;
+    let before = capture(&run, "forensics-pre", screen, settle_ms)?;
+    let offset = std::fs::metadata(&serial)?.len();
 
     // ② 发送面：control tap（成功仅证写出——不是执行）。
     control::request(&run, "tap", json!({"x": x, "y": y}))?;
@@ -103,15 +195,7 @@ pub fn run(
     let fresh = wait_fresh_marker(&serial, marker, timeout_ms, offset);
 
     // ④ 新帧面 + 像素面：点击后截图（控制端取帧），与前置像素比对。
-    let post_png = run.join("forensics-post.png");
-    let frame = control::request(
-        &run,
-        "screenshot",
-        json!({"out": post_png.display().to_string(), "settle_ms": settle_ms}),
-    )
-    .ok()
-    .and_then(|_| std::fs::read(&post_png).ok());
-    let pixel_changed = frame.as_ref().map(|b| b != &pre_bytes[..]);
+    let pixel_changed = capture(&run, "forensics-post", screen, settle_ms).ok().map(|after| after != before);
 
     let (verdict, classification, code) = match (fresh, pixel_changed) {
         (FreshMarker::Fresh, Some(true)) => ("confirmed", "confirmed", 0),
@@ -149,4 +233,64 @@ pub fn run(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn log(bytes: &[u8]) -> Temp {
+        let path = std::env::temp_dir().join(format!(
+            "berry-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, bytes).unwrap();
+        Temp(path)
+    }
+
+    #[test]
+    fn marker_requires_a_fresh_complete_line() {
+        let partial = log(b"boot\nCLICK node=2");
+        assert_eq!(
+            wait_fresh_marker(&partial.0, "CLICK node=2", 0, 5),
+            FreshMarker::Missing
+        );
+
+        let stale = log(b"boot\nCLICK node=2\n");
+        assert_eq!(
+            wait_fresh_marker(&stale.0, "CLICK node=2", 18, 18),
+            FreshMarker::Replay
+        );
+
+        let split = log(b"boot\nCLICK\nnode=2\n");
+        assert_eq!(
+            wait_fresh_marker(&split.0, "CLICK\nnode=2", 0, 5),
+            FreshMarker::Missing
+        );
+    }
+
+    #[test]
+    fn empty_marker_never_becomes_execution_evidence() {
+        let file = log(b"boot\nnew event\n");
+        assert_eq!(
+            wait_fresh_marker(&file.0, "", 0, 5),
+            FreshMarker::Missing
+        );
+        assert!(validate_marker("").is_err());
+        assert!(validate_marker("line\nnext").is_err());
+        assert!(validate_marker("CLICK node=2").is_ok());
+    }
 }

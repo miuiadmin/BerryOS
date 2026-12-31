@@ -16,64 +16,88 @@
 use crate::commands::find_run;
 use crate::control;
 use crate::error::{BerryError, Result};
-use crate::semantic_forensics::{wait_fresh_marker, FreshMarker};
+use crate::semantic_forensics::{capture, fresh_lines, wait_fresh_marker_filtered, FreshMarker};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// 等待新鲜 `SEMDISPATCH` 回执行并区分客机分型。
-///
-/// 返回 (ok, classification)：ok=true 表示 `ok` 行新鲜到达；false 时
-/// classification 给红分型（客机拒绝面透传 / sent-only / replay）。
+/// Parse one canonical, newline-terminated guest ACK.
+fn parse_dispatch_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(u32, &'a [u8])> {
+    if line.last() != Some(&b'\n') || !line.starts_with(prefix) {
+        return None;
+    }
+    let body = &line[prefix.len()..line.len() - 1];
+    let body = body.strip_suffix(&[b'\r']).unwrap_or(body);
+    let mut fields = body.split(|&b| b == b' ');
+    let node = fields.next()?;
+    let verdict = fields.next()?;
+    // Exactly `<decimal-node> <single-verdict>`; trailing fields, tabs and
+    // repeated spaces are malformed rather than a successful receipt.
+    if fields.next().is_some()
+        || node.is_empty() || node.starts_with(b"0")
+        || !node.iter().all(|byte| byte.is_ascii_digit())
+        || verdict.is_empty()
+        || verdict.iter().any(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some((std::str::from_utf8(node).ok()?.parse().ok()?, verdict))
+}
+
+const ACK: &[u8] = b"launcher: SEMDISPATCH ";
+
+// A first ACK only allows the observer to take a frame. An overlapping second
+// ACK for the same node (including a late rejection) invalidates the action.
+fn dispatch_evidence(data: &[u8], offset: usize, node: u32) -> &'static str {
+    let mut matched = None;
+    let mut wrong = false;
+    let mut malformed = false;
+    for line in fresh_lines(data, offset).split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(ACK) {
+            continue;
+        }
+        match parse_dispatch_line(line, ACK) {
+            Some((got, _)) if got != node => wrong = true,
+            Some((_, verdict)) => {
+                if matched.replace(verdict).is_some() {
+                    return "guest-duplicate-receipt";
+                }
+            }
+            None => malformed = true,
+        }
+    }
+    if malformed {
+        return "guest-unknown-verdict";
+    }
+    match matched {
+        Some(b"ok") => "confirmed",
+        Some(b"node-absent") => "guest-node-absent",
+        Some(b"not-activate") => "guest-not-activate",
+        Some(b"not-visible") => "guest-not-visible",
+        Some(b"disabled") => "guest-disabled",
+        Some(b"geometry-mismatch") => "guest-geometry-mismatch",
+        Some(_) => "guest-unknown-verdict",
+        None if wrong => "guest-node-mismatch",
+        None if data[..offset.min(data.len())].split_inclusive(|&b| b == b'\n')
+            .any(|line| parse_dispatch_line(line, ACK).is_some_and(|(id, _)| id == node)) => "replay",
+        None => "sent-only",
+    }
+}
+
 fn wait_dispatch_receipt(
     serial: &Path,
     timeout_ms: u64,
     offset: u64,
+    expected_node: u32,
 ) -> (bool, &'static str) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     let offset = offset as usize;
-    let mut stale_classification = None;
-    let prefix = b"launcher: SEMDISPATCH ";
     loop {
-        if let Ok(data) = std::fs::read(serial) {
-            let tail = &data[offset.min(data.len()) as usize..];
-            // 新行扫描：找偏移后的完整回执行。
-            if let Some(line) = tail
-                .split(|&b| b == b'\n')
-                .filter(|l| l.starts_with(prefix))
-                .last()
-            {
-                let body = &line[prefix.len()..];
-                let verdict = body
-                    .split(|&b| b == b' ')
-                    .nth(1)
-                    .unwrap_or_default();
-                match verdict {
-                    b"ok" => return (true, "confirmed"),
-                    b"node-absent" | b"not-activate" | b"not-visible" | b"disabled"
-                    | b"geometry-mismatch" => {
-                        let name = match verdict {
-                            b"node-absent" => "guest-node-absent",
-                            b"not-activate" => "guest-not-activate",
-                            b"not-visible" => "guest-not-visible",
-                            b"disabled" => "guest-disabled",
-                            _ => "guest-geometry-mismatch",
-                        };
-                        return (false, name);
-                    }
-                    _ => stale_classification = Some("guest-unknown-verdict"),
-                }
-            } else if tail.windows(prefix.len()).any(|w| w == prefix) {
-                // 半行在途：继续等换行。
-            } else if data[..offset.min(data.len())].windows(prefix.len()).any(|w| w == prefix) {
-                stale_classification = Some("replay");
-            }
-        }
-        if Instant::now() >= deadline {
-            return (
-                false,
-                stale_classification.unwrap_or("sent-only"),
-            );
+        let kind = std::fs::read(serial).map(|data| dispatch_evidence(&data, offset, expected_node))
+            .unwrap_or("sent-only");
+        if Instant::now() >= deadline || !matches!(kind,
+            "sent-only" | "replay" | "guest-node-mismatch" | "guest-unknown-verdict") {
+            return (kind == "confirmed", kind);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -89,39 +113,26 @@ pub fn run(
     settle_ms: u64,
     json_mode: bool,
 ) -> Result<()> {
+    crate::semantic_forensics::validate_marker(marker)?;
     let run: PathBuf = find_run(id)?;
 
     // ① 执行前置：串口偏移（派发前取——以动作为界）+ 前帧像素。
     let serial = run.join("serial.log");
-    let offset = std::fs::metadata(&serial).map(|m| m.len()).unwrap_or(0);
-    let pre_png = run.join("semdispatch-pre.png");
-    control::request(
-        &run,
-        "screenshot",
-        json!({"out": pre_png.display().to_string(), "settle_ms": settle_ms}),
-    )?;
-    let pre_bytes = std::fs::read(&pre_png)
-        .map_err(|e| BerryError::device(format!("semdispatch: read pre png: {e}")))?;
+    let screen = crate::semantic_tap::configured_screen(&run)?;
+    let before = capture(&run, "semdispatch-pre", screen, settle_ms)?;
 
     // ② 执行：经正常输入链注入哨兵（control text op = RFB 键事件路径）。
     let request = format!("SEMDISPATCH {node_id}\n");
+    let offset = std::fs::metadata(&serial)?.len();
     control::request(&run, "text", json!({"text": request}))?;
 
     // ③ 客机回执行（新鲜 = 偏移后新行；客机拒绝行即红且分型透传）。
     let (receipt_ok, guest_classification) =
-        wait_dispatch_receipt(&serial, timeout_ms, offset);
+        wait_dispatch_receipt(&serial, timeout_ms, offset, node_id);
 
     // ④ 新帧面 + 像素面（客机已拒时跳过——分型以客机为准）。
     let (frame, pixel_changed) = if receipt_ok {
-        let post_png = run.join("semdispatch-post.png");
-        let frame = control::request(
-            &run,
-            "screenshot",
-            json!({"out": post_png.display().to_string(), "settle_ms": settle_ms}),
-        )
-        .ok()
-        .and_then(|_| std::fs::read(&post_png).ok());
-        let pixel = frame.as_ref().map(|b| b != &pre_bytes[..]);
+        let pixel = capture(&run, "semdispatch-post", screen, settle_ms).ok().map(|after| after != before);
         (pixel.is_some(), pixel)
     } else {
         (false, None)
@@ -130,19 +141,31 @@ pub fn run(
     // ⑤ 兜底：客机 ok 但 marker 面缺席（marker 是宿主侧自定义确认标记，
     //    与 SEMDISPATCH 回执独立——都须新鲜）。
     let marker_fresh = if receipt_ok {
-        wait_fresh_marker(&serial, marker, timeout_ms.max(200), offset)
+        wait_fresh_marker_filtered(
+            &serial,
+            marker,
+            timeout_ms.max(200),
+            offset,
+            |line| !line.starts_with(ACK),
+        )
             == FreshMarker::Fresh
     } else {
         false
     };
 
+    let guest_classification = if receipt_ok {
+        let data = std::fs::read(&serial)?;
+        dispatch_evidence(&data, offset as usize, node_id)
+    } else {
+        guest_classification
+    };
+    let receipt_ok = guest_classification == "confirmed";
     let (verdict, classification, code) = if !receipt_ok {
         ("red", guest_classification, 8)
     } else {
         match (marker_fresh, frame, pixel_changed) {
             (true, true, Some(true)) => ("confirmed", "confirmed", 0),
-            (true, false, Some(true)) => ("confirmed", "confirmed", 0),
-            (true, _, None) => ("red", "missing-frame", 8),
+            (true, false, _) | (true, _, None) => ("red", "missing-frame", 8),
             (true, _, Some(false)) => ("red", "pixel-unchanged", 8),
             (false, _, _) => ("red", "replay", 8),
         }

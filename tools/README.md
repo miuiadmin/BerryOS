@@ -795,7 +795,7 @@ cargo nextest run --locked --manifest-path tools/berry/Cargo.toml \
 
 `python3 -B tools/verify-image-bundle.py BUNDLE --variant shell ...` 在既有四文件 checksum、build-record、架构与变体检查之后，要求同一次启动日志按序出现：`bsh> `、`guifbd not found`、`bsh is /bin/bsh`、`cli-efi-ok`、严格形态的 `mem: total=…K reserved=…K alloc=…K free=…K committed=…K`，并在结果后再次出现 `bsh> `。缺少 Shell 本体身份、内存结果、返回提示符、错序或跨启动拼接均拒绝。`tools/test-verify-image-bundle.py` 以 18 个离线 fixture 覆盖正负面；仅证明 release bundle 的串口证据闭环，不证明 VMware/VirtualBox 前台冷启动或窗口键盘操作。
 
-### x86 客机内签名桌面层验签与装卸（方向 4.15–4.16）
+### x86 无头客机的桌面层验签、状态与装卸（方向 4.18a）
 
 ```sh
 export CARGO_TARGET_DIR=cargo-target RUSTC_WRAPPER=
@@ -807,28 +807,38 @@ just smoke-x86-desktop-layer \
   /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
   /opt/homebrew/share/qemu/edk2-i386-vars.fd
 e=out/products/x86-headless/evidence-layer
-python3 -B tools/berry-x86-desktop-layer.py inspect --state guest --disk "$e/guest-installed.img"
+python3 -B tools/berry-x86-desktop-layer.py inspect --state guest --disk "$e/guest-installed.img" \
+  --trusted-key out/products/x86-headless/desktop-env.pk
 python3 -B tools/mkfat.py --check-data-disk "$e/guest.img"
 ```
 
-`stage` 只向干净 FAT16 盘投放 `BUNDLE.BAP`、`BUNDLE.SIG`、`BMAN.JSN`；
+默认只为这次 `signed` 开发构建临时签发，构建结束即删除私钥。若需在多次构建间延续信任，
+同时设置 `BERRY_X86_LAYER_SIGN_KEY`、`BERRY_X86_LAYER_TRUSTED_KEY` 为现有 `berry-sign`
+格式的两个独立文件路径；只将公钥编入客机。外部验收时从可信构建端取得 `--trusted-key`，
+不得把待验数据盘上的文件当作信任来源。`stage` 只向干净 FAT16 盘投放 `BUNDLE.BAP`、`BUNDLE.SIG`、`BMAN.JSN`；
 `desktop-layer-stage.json` 不是安装回执。`inspect --state inbox` 复核投放态。
 仅 signed + `opt/berry/debug-gift=1` 和 `opt/berry/build-type=userdebug|eng` 可提交；
 手工运行时挂载**数据盘副本**，在父 bsh 中依次执行：
 
 ```text
+desktop status --json
 berry-verify BUNDLE.BAP
-desktop-install BUNDLE.BAP
+desktop install BUNDLE.BAP
+desktop status --json
 fatread INSTALL.JSN
 berry-verify DESKTOP.BAP
-desktop-uninstall
+desktop uninstall
+desktop status --json
 fatls
 ```
 
-两条写命令均独立复验；读验签仍复用 `berry-pkgtx` proof、`berry-crypto` SHA-256、
-`berry-loader` CPIO 与逐件摘要。未启动桌面，`files=3` 不含 `INSTALL.JSN`。冒烟用原
+两条写命令保留 `desktop-install` / `desktop-uninstall` 旧入口，均独立复验。查询只读，
+不要求开启写门；`berry.x86-desktop-status.v1` 给出 `staged` → `installed` → `clean`，
+损坏或残留返回 `unknown` 和退出码 1；`tx_gate` 不代表运行许可。pkgtx 固定声明之外还须
+由 `berry-crypto` 核验清单 Ed25519 签名，再核 `berry-loader` CPIO 与整包、逐件 SHA-256。
+未启动桌面，`files=3` 不含 `INSTALL.JSN`。冒烟用原
 `BLK_RW` 在同一盘副本提交，冷靴读回收据、卸载后再次冷靴，宿主逐字节核对两态。
-篡改包、缺清单、错 proof、坏收据及无 UserDebug 门须拒绝且盘字节恒等。
+篡改包、缺清单、错 proof、旧声明、异钥签名、包和清单双改、坏收据及无 UserDebug 门的写入须拒绝且盘字节恒等。
 `receipt.json` 的 `guest_transaction` 与旧 4.14 宿主对照和 4.15 `TAMPER.BAP` 对照分账。
 默认 `layer=none` 保持 6-child/11-entry，不含完整验签器及装卸命令。
 见[现行设计 §6](../docs/x86桌面运行链与可插拔桌面-v1.0.md)。

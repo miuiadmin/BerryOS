@@ -6,13 +6,16 @@ from pathlib import Path
 import re
 import sys
 
-from release_assets import RECORD, digest, editions_for, public_names, regular, verify_bundle_manifest
+from release_assets import (MAX_RECORD_BYTES, RECORD, digest, editions_for, load_json,
+                            public_names, regular, verify_bundle_manifest)
 
 
 def verify(directory, tag, commit, run_id, *, edition=None):
-    if not re.fullmatch(r'v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*', tag):
+    if (not isinstance(tag, str)
+            or not re.fullmatch(r'v0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*', tag)):
         raise ValueError('expected a v0.x.y-beta.N tag')
-    if not re.fullmatch(r'[0-9a-f]{40}', commit) or not re.fullmatch(r'[1-9][0-9]*', run_id):
+    if (not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit)
+            or not isinstance(run_id, str) or not re.fullmatch(r'[1-9][0-9]*', run_id)):
         raise ValueError('expected a full commit and decimal tag run ID')
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError('expected a release directory')
@@ -27,7 +30,7 @@ def verify(directory, tag, commit, run_id, *, edition=None):
     build = regular(directory / RECORD)
     if build.stat().st_size > 65536:
         raise ValueError('oversized build record')
-    record = json.loads(build.read_text(encoding='utf-8'))
+    record = load_json(build, max_bytes=MAX_RECORD_BYTES)
     identity = {'schema': 1, 'repository': 'miuiadmin/BerryOS', 'version': tag[1:], 'event': 'push',
                 'ref': 'refs/tags/' + tag, 'commit': commit, 'run_id': run_id}
     if not isinstance(record, dict) or type(record.get('schema')) is not int or record != identity:

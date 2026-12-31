@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Build, verify, install, and remove the x86 signed desktop layer.
 
-The package proof and six exact members are the existing ARM64 ``berry-pkgtx``
-contract. ``stage`` only delivers an inbox. ``inspect`` independently rebuilds
+Keep the ``berry-pkgtx`` declaration and six exact members, and require a
+domain-separated Ed25519 signature over the canonical manifest. The trust
+anchor is supplied outside the disk. ``stage`` only delivers an inbox.
+``inspect`` independently rebuilds
 the expected FAT16 bytes for that inbox or a guest commit. The original 4.14
 host-only install/uninstall pair is retained as a separate regression oracle.
 """
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -30,6 +33,8 @@ SCHEMA = "berry.x86-desktop-layer.v1"
 MANIFEST_SCHEMA = "berry.x86-desktop-layer.manifest.v1"
 PACKAGE_ID = "desktop-env"
 PROOF = b"desktop-env:signed:verified:assets=6"
+PREFIX = PROOF + b"\n"
+DOMAIN = b"BerryOS/x86-headless/desktop-env/manifest/v1\x00"
 PACKAGE_NAME = b"DESKTOP.BAP"
 PROOF_NAME = b"DESKTOP.SIG"
 MANIFEST_NAME = b"DESKMAN.JSN"
@@ -84,12 +89,43 @@ def pkgtx_cli() -> Path:
     return exe
 
 
-def check_proof(data: bytes) -> None:
-    if data != PROOF:
-        raise LayerError("berry-verify: desktop layer proof is not signed+verified")
+@lru_cache(maxsize=1)
+def signer() -> Path:
+    triple = host()
+    target = TOOLS / "berry-pkgtx-verify" / "cargo-target"
+    subprocess.run(["cargo", "build", "--locked", "--offline", "--release", "--quiet",
+                    "--manifest-path", str(ROOT / "user/Cargo.toml"), "-p", "berry-crypto",
+                    "--bin", "berry-sign", "--target", triple], cwd=ROOT,
+                   env=dict(os.environ, CARGO_TARGET_DIR=str(target), RUSTC_WRAPPER=""), check=True)
+    return target / triple / "release" / "berry-sign"
+
+
+def dev_keypair(directory: Path) -> tuple[Path, Path]:
+    directory.mkdir(mode=0o700)
+    sk, pk = directory / "dev.sk", directory / "dev.pk"
+    subprocess.run([signer(), "keygen", sk, pk], check=True, stdout=subprocess.DEVNULL)
+    return sk, pk
+
+
+def sign_manifest(sk: Path, manifest: bytes) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="berry-layer-sign-") as tmp:
+        msg = Path(tmp) / "payload"
+        msg.write_bytes(DOMAIN + manifest)
+        return PREFIX + subprocess.check_output([signer(), "sign-raw", sk, msg])
+
+
+def check_proof(data: bytes, manifest: bytes, trusted_key: Path) -> None:
+    if not data.startswith(PREFIX) or len(data) != len(PREFIX) + 64:
+        raise LayerError("desktop layer proof rejected")
     with tempfile.TemporaryDirectory(prefix="berry-x86-layer-proof-") as td:
+        msg, sig = Path(td) / "payload", Path(td) / "signature"
+        msg.write_bytes(DOMAIN + manifest)
+        sig.write_bytes(data[len(PREFIX):])
+        result = subprocess.run([signer(), "verify-raw", trusted_key, msg, sig], capture_output=True)
+        if result.returncode:
+            raise LayerError("desktop layer signature rejected")
         path = Path(td) / "envelope"
-        path.write_bytes(data)
+        path.write_bytes(PROOF)
         result = subprocess.run([str(pkgtx_cli()), str(path)], cwd=ROOT,
                                 capture_output=True, text=True)
     if result.returncode:
@@ -127,17 +163,19 @@ def parse_manifest(data: bytes) -> dict:
         doc = json.loads(data.decode())
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise LayerError(f"desktop layer manifest invalid: {exc}") from exc
-    if doc.get("schema") != MANIFEST_SCHEMA or doc.get("package_id") != PACKAGE_ID \
+    if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA or doc.get("package_id") != PACKAGE_ID \
             or doc.get("asset_count") != len(ASSETS):
         raise LayerError("desktop layer manifest schema/package/count mismatch")
     rows = doc.get("assets")
-    if not isinstance(rows, list) or [r.get("path") for r in rows] != list(ASSETS):
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows) or [r.get("path") for r in rows] != list(ASSETS):
         raise LayerError("desktop layer manifest asset order mismatch")
     return doc
 
 
-def verify_bytes(package: bytes, proof: bytes, manifest: bytes) -> dict:
-    check_proof(proof)
+def verify_bytes(package: bytes, proof: bytes, manifest: bytes, trusted_key: Path) -> dict:
+    if not 0 < len(manifest) <= 8192:
+        raise LayerError("desktop layer manifest size")
+    check_proof(proof, manifest, trusted_key)
     try:
         entries = parse_entries_typed(package)
     except Exception as exc:
@@ -145,7 +183,7 @@ def verify_bytes(package: bytes, proof: bytes, manifest: bytes) -> dict:
     if len(entries) != len(ASSETS):
         raise LayerError(f"desktop layer asset count {len(entries)} != {len(ASSETS)}")
     names = [n.decode("utf-8", "strict") for n, _d, _m in entries]
-    if names != list(ASSETS) or any(m != MODE_REG for _n, _d, m in entries):
+    if names != list(ASSETS) or any(m != MODE_REG or not d for _n, d, m in entries):
         raise LayerError("desktop layer CPIO members differ from ARM64 contract")
     assets = {n.decode("utf-8", "strict"): d for n, d, _m in entries}
     doc = parse_manifest(manifest)
@@ -154,25 +192,27 @@ def verify_bytes(package: bytes, proof: bytes, manifest: bytes) -> dict:
     for row, name in zip(doc["assets"], ASSETS):
         if row.get("size") != len(assets[name]) or row.get("sha256") != sha(assets[name]):
             raise LayerError(f"desktop layer asset digest differs: {name}")
+    if manifest != render_manifest(package, assets):
+        raise LayerError("desktop layer manifest is not canonical")
     return {"package_sha256": sha(package), "asset_count": len(entries), "assets": list(ASSETS)}
 
 
-def build_layer(out: Path, proof: Path, manifest: Path, values: Iterable[str]) -> dict:
+def build_layer(out: Path, proof: Path, manifest: Path, values: Iterable[str], sk: Path, trusted_key: Path) -> dict:
     paths = parse_assets(values)
     assets = {n: p.read_bytes() for n, p in paths.items()}
     package = build_archive([(n.encode(), assets[n]) for n in ASSETS])
-    proof_data = PROOF
     manifest_data = render_manifest(package, assets)
+    proof_data = sign_manifest(sk, manifest_data)
+    info = verify_bytes(package, proof_data, manifest_data, trusted_key)
     atomic_write(out, package); atomic_write(proof, proof_data); atomic_write(manifest, manifest_data)
-    info = verify_bytes(package, proof_data, manifest_data)
     print(f"berry-verify: desktop layer PASS id={PACKAGE_ID} assets={info['asset_count']} sha256={info['package_sha256']}")
     return info
 
 
-def verify_layer(package: Path, proof: Path, manifest: Path) -> dict:
+def verify_layer(package: Path, proof: Path, manifest: Path, trusted_key: Path) -> dict:
     if not all(p.is_file() for p in (package, proof, manifest)):
         raise LayerError("desktop layer package/proof/manifest missing")
-    info = verify_bytes(package.read_bytes(), proof.read_bytes(), manifest.read_bytes())
+    info = verify_bytes(package.read_bytes(), proof.read_bytes(), manifest.read_bytes(), trusted_key)
     print(f"berry-verify: desktop layer PASS id={PACKAGE_ID} assets={info['asset_count']} sha256={info['package_sha256']}")
     return info
 
@@ -255,12 +295,12 @@ def guest_ledger(digest: str) -> bytes:
     return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def stage(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt: Path) -> dict:
+def stage(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt: Path, trusted_key: Path) -> dict:
     before = disk.read_bytes()
     if before != bytes(mkfat.build_data_disk()[0]):
         raise LayerError("inbox requires a clean x86-headless data disk")
     blob, sig, doc = package.read_bytes(), proof.read_bytes(), manifest.read_bytes()
-    info = verify_bytes(blob, sig, doc)
+    info = verify_bytes(blob, sig, doc, trusted_key)
     after = data_disk({INBOX[PACKAGE_NAME]: blob, INBOX[PROOF_NAME]: sig, INBOX[MANIFEST_NAME]: doc})
     atomic_write(disk, after)
     data = {"schema": SCHEMA, "op": "stage", "status": "PASS", "package_id": PACKAGE_ID,
@@ -276,14 +316,14 @@ def receipt(path: Path, data: dict) -> None:
     atomic_write(path, (json.dumps(data, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode())
 
 
-def install(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt: Path) -> dict:
+def install(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt: Path, trusted_key: Path) -> dict:
     before = disk.read_bytes(); before_sha = sha(before); baseline = bytes(mkfat.build_data_disk()[0])
     try:
         if before != baseline:
             raise LayerError("x86-headless data disk is not clean pre-install base")
-        info = verify_layer(package, proof, manifest)
-        after = layer_disk({PACKAGE_NAME: package.read_bytes(), PROOF_NAME: proof.read_bytes(),
-                            MANIFEST_NAME: manifest.read_bytes()})
+        blob, sig, doc = package.read_bytes(), proof.read_bytes(), manifest.read_bytes()
+        info = verify_bytes(blob, sig, doc, trusted_key)
+        after = layer_disk({PACKAGE_NAME: blob, PROOF_NAME: sig, MANIFEST_NAME: doc})
         atomic_write(disk, after)
     except Exception as exc:
         receipt(out_receipt, {"schema": SCHEMA, "op": "install", "status": "REJECTED",
@@ -302,13 +342,13 @@ def install(disk: Path, package: Path, proof: Path, manifest: Path, out_receipt:
     return data
 
 
-def uninstall(disk: Path, out_receipt: Path) -> dict:
+def uninstall(disk: Path, out_receipt: Path, trusted_key: Path) -> dict:
     before = disk.read_bytes(); before_sha = sha(before)
     try:
         files = fat_files(before)
         if not LAYER_FILES <= files.keys():
             raise LayerError("desktop layer files absent from data disk")
-        info = verify_bytes(files[PACKAGE_NAME], files[PROOF_NAME], files[MANIFEST_NAME])
+        info = verify_bytes(files[PACKAGE_NAME], files[PROOF_NAME], files[MANIFEST_NAME], trusted_key)
         expected = layer_disk({n: files[n] for n in LAYER_FILES})
         if before != expected:
             raise LayerError("data disk has unknown or modified entries; refusing uninstall")
@@ -332,13 +372,13 @@ def uninstall(disk: Path, out_receipt: Path) -> dict:
     return data
 
 
-def inspect(disk: Path, state: str = "installed") -> dict:
+def inspect(disk: Path, state: str, trusted_key: Path) -> dict:
     raw = disk.read_bytes()
     files = fat_files(raw)
     names = INBOX if state == "inbox" else {name: name for name in LAYER_FILES}
     if not set(names.values()) <= files.keys():
         raise LayerError(f"{state}: desktop layer files absent")
-    info = verify_bytes(files[names[PACKAGE_NAME]], files[names[PROOF_NAME]], files[names[MANIFEST_NAME]])
+    info = verify_bytes(files[names[PACKAGE_NAME]], files[names[PROOF_NAME]], files[names[MANIFEST_NAME]], trusted_key)
     expected = {name: files[name] for name in names.values()}
     if state == "guest":
         expected[LEDGER] = guest_ledger(info["package_sha256"])
@@ -355,36 +395,56 @@ def self_test() -> int:
             path = root / f"asset-{i}"; path.write_bytes((name + "\n").encode() + bytes([i]) * (i + 1))
             specs.append(f"{name}={path}")
         package, proof, manifest = root / "DESKTOP.BAP", root / "DESKTOP.SIG", root / "DESKMAN.JSN"
-        build_layer(package, proof, manifest, specs)
+        sk, pk = dev_keypair(root / "keys")
+        other_sk, other_pk = dev_keypair(root / "other-keys")
+        build_layer(package, proof, manifest, specs, sk, pk)
+        raw, sig, doc = package.read_bytes(), proof.read_bytes(), manifest.read_bytes()
+        noncanonical = doc.replace(b'"asset_count":6,', b'"asset_count":6,"asset_count":6,')
+        for bad, signed, key in [(PROOF, doc, pk), (sig[:-1], doc, pk), (sig + b"!", doc, pk),
+                                 (sig, doc, other_pk), (sign_manifest(other_sk, doc), doc, pk),
+                                 (sig, doc + b" ", pk), (sign_manifest(sk, noncanonical), noncanonical, pk)]:
+            try:
+                verify_bytes(raw, bad, signed, key)
+            except LayerError:
+                pass
+            else:
+                raise AssertionError("untrusted or noncanonical layer accepted")
         disk = root / "data.img"; disk.write_bytes(bytes(mkfat.build_data_disk()[0]))
-        stage(disk, package, proof, manifest, root / "stage.json")
-        info = inspect(disk, "inbox")
+        before = disk.read_bytes()
+        try:
+            stage(disk, package, proof, manifest, root / "bad-stage.json", other_pk)
+        except LayerError:
+            assert disk.read_bytes() == before and not (root / "bad-stage.json").exists()
+        else:
+            raise AssertionError("untrusted layer staged")
+        stage(disk, package, proof, manifest, root / "stage.json", pk)
+        info = inspect(disk, "inbox", pk)
         files = fat_files(disk.read_bytes())
         assert set(files) == set(INBOX.values()) | {b"HOSTPAT.TXT"}
         guest = {name: files[staged] for name, staged in INBOX.items()}
         guest[LEDGER] = guest_ledger(info["package_sha256"])
         disk.write_bytes(data_disk(guest))
-        inspect(disk, "guest")
+        inspect(disk, "guest", pk)
         for key in (LEDGER, PROOF_NAME, PACKAGE_NAME):
-            disk.write_bytes(data_disk({**guest, key: guest[key][:-1] + b"!"}))
+            disk.write_bytes(data_disk({**guest, key: guest[key][:-1] + bytes([guest[key][-1] ^ 1])}))
             try:
-                inspect(disk, "guest")
+                inspect(disk, "guest", pk)
             except LayerError:
                 pass
             else:
                 raise AssertionError(f"guest disk mutation accepted: {key}")
         disk.write_bytes(bytes(mkfat.build_data_disk()[0]))
-        install(disk, package, proof, manifest, root / "install.json"); installed = disk.read_bytes()
+        install(disk, package, proof, manifest, root / "install.json", pk); installed = disk.read_bytes()
         tampered = root / "tampered.bap"; blob = bytearray(package.read_bytes()); blob[-1] ^= 1; tampered.write_bytes(blob)
         try:
-            install(disk, tampered, proof, manifest, root / "tamper.json")
+            install(disk, tampered, proof, manifest, root / "tamper.json", pk)
         except LayerError:
             pass
         else:
             raise AssertionError("tampered desktop package accepted")
         if disk.read_bytes() != installed:
             raise AssertionError("tampered package partially changed data disk")
-        uninstall(disk, root / "uninstall.json")
+        uninstall(disk, root / "uninstall.json", pk)
         if disk.read_bytes() != bytes(mkfat.build_data_disk()[0]):
             raise AssertionError("uninstall did not restore clean x86 data disk")
         if not json.loads((root / "uninstall.json").read_text())["residue_zero"]:
@@ -400,9 +460,13 @@ def self_test() -> int:
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
+    if len(argv) == 2 and argv[0] == "dev-keypair":
+        dev_keypair(Path(argv[1]))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build"); b.add_argument("--out", type=Path, required=True); b.add_argument("--proof", type=Path, required=True); b.add_argument("--manifest", type=Path, required=True); b.add_argument("--asset", action="append", default=[])
+    b.add_argument("--sign-key", type=Path, required=True)
     v = sub.add_parser("verify"); v.add_argument("--package", type=Path, required=True); v.add_argument("--proof", type=Path, required=True); v.add_argument("--manifest", type=Path, required=True)
     for op in ("stage", "install"):
         i = sub.add_parser(op)
@@ -411,13 +475,16 @@ def main(argv: list[str]) -> int:
     u = sub.add_parser("uninstall"); u.add_argument("--disk", type=Path, required=True); u.add_argument("--receipt", type=Path, required=True)
     s = sub.add_parser("inspect"); s.add_argument("--disk", type=Path, required=True)
     s.add_argument("--state", choices=("installed", "inbox", "guest"), default="installed")
+    for command in sub.choices.values():
+        command.add_argument("--trusted-key", type=Path, required=True,
+                             help="trusted 32-byte Ed25519 public key, never from the writable disk")
     args = parser.parse_args(argv)
-    if args.command == "build": build_layer(args.out, args.proof, args.manifest, args.asset)
-    elif args.command == "verify": verify_layer(args.package, args.proof, args.manifest)
-    elif args.command == "stage": stage(args.disk, args.package, args.proof, args.manifest, args.receipt)
-    elif args.command == "install": install(args.disk, args.package, args.proof, args.manifest, args.receipt)
-    elif args.command == "uninstall": uninstall(args.disk, args.receipt)
-    else: inspect(args.disk, args.state)
+    if args.command == "build": build_layer(args.out, args.proof, args.manifest, args.asset, args.sign_key, args.trusted_key)
+    elif args.command == "verify": verify_layer(args.package, args.proof, args.manifest, args.trusted_key)
+    elif args.command == "stage": stage(args.disk, args.package, args.proof, args.manifest, args.receipt, args.trusted_key)
+    elif args.command == "install": install(args.disk, args.package, args.proof, args.manifest, args.receipt, args.trusted_key)
+    elif args.command == "uninstall": uninstall(args.disk, args.receipt, args.trusted_key)
+    else: inspect(args.disk, args.state, args.trusted_key)
     return 0
 
 
