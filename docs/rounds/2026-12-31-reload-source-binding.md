@@ -1,0 +1,7 @@
+### 方向 6.11 reload 源码绑定（2026-12-31）
+
+`berry dev reload-assert --source` 现在只在发送 `berryctl reload` 前完成三方对账：`tools/mkbui.py` 编译字节、run 目录记录的 `reload-fixture.bui`、以及 `rootfs-reload-debug.cpio` 中由 ARM64 bsh `cpio_find` 实际消费的 `/etc/APPDEMO.BUI` 成员必须逐字节相同，`run-desktop.json` 还须证明 APPDEMO、`rootfs-reemit`、guest_path、fixture/initrd 路径和 SHA-256。不同候选、非 fixture 路径、错误身份、缺失或不完整元数据均在发送前以 `source binding NOT_PROVEN` 失败，不把别的 ACK 归因于新源码；该命令不会把任意主机文件上传进客机。
+
+`berry dev reload-assert APPDEMO --run RUN --assert status=applied` 在无 `--source` 时保持只读：只观察既有 applied ACK/semantic-stable，不自动重发 run fixture。无 live run 的离线源码回执也明确标为 `NOT_PROVEN`。`run-desktop --reload-debug` 持久化已验证绑定对象；guest 适配仍复用双架 bsh 既有路径和 APP_RELOAD wire，不新增权限、syscall 或 wire。
+
+宿主单测覆盖同包绑定成功、不同包/非 fixture guest_path/错误身份拒绝、无源码只读 ACK、newc fixture 成员解析及路径遍历负例。证明范围限本次 run 的 rootfs 实物与 ACK 元数据；真实整树语义、第三方应用及硬件仍不宣称。

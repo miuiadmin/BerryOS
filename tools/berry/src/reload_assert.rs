@@ -22,11 +22,16 @@ use serde_json::{json, Value};
 
 use crate::bounded_file::read as read_bounded;
 use crate::commands;
+use crate::dev_loop::{
+    reload_fixture_member, APP_ID, APP_RELOAD_BINDING_SCHEMA, APP_RELOAD_FIXTURE_NAME,
+    APP_RELOAD_GUEST_PATH, APP_RELOAD_INITRD_NAME, APP_RELOAD_TRANSPORT,
+};
 use crate::error::{BerryError, Result};
 use crate::semantic_snapshot;
 
 pub const SCHEMA: &str = "berry.reload-assert.v1";
 const MAX_LOG: usize = 2 * 1024 * 1024;
+const MAX_BINDING: usize = 64 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 pub struct DevCmd {
@@ -49,10 +54,14 @@ pub struct ReloadAssertCmd {
     #[arg(long = "assert", alias = "predicate", action = ArgAction::Append)]
     pub assertions: Vec<String>,
     /// BUI1 source (`.bui.toml`, `.toml`, `.bui`) or a directory containing
-    /// `views/main.bui.toml`/`main.bui.toml`.
+    /// `views/main.bui.toml`/`main.bui.toml`. With `--run`, the compiled bytes
+    /// must equal that run's packed reload fixture; this flag never uploads a
+    /// host-only source into the guest.
     #[arg(long)]
     pub source: Option<PathBuf>,
-    /// Existing berry run directory or run id (APPDEMO ACK metadata only).
+    /// Existing berry run directory or run id. Without `--source` this is a
+    /// read-only APPDEMO ACK observation; with `--source` it requires a proven
+    /// fixture/guest_path binding before sending `berryctl reload`.
     #[arg(long)]
     pub run: Option<String>,
     /// Existing guest path passed to `berryctl reload --from`.
@@ -507,7 +516,7 @@ fn send_guest_reload(_run: &Path, _command: &str) -> Result<()> {
 fn run_history(run: &Path, app: &str) -> Result<(Vec<u8>, Option<AckView>)> {
     // The current bsh adapters accept exactly this identity. The ACK itself
     // has no app field, so it cannot be reassigned to an arbitrary CLI app.
-    if app.as_bytes() != crate::dev_loop::APP_ID {
+    if app.as_bytes() != APP_ID {
         return Err(BerryError::protocol(
             "reload-assert: run app identity mismatch",
         ));
@@ -523,6 +532,121 @@ fn run_history(run: &Path, app: &str) -> Result<(Vec<u8>, Option<AckView>)> {
         ));
     }
     Ok((bytes, ack))
+}
+
+fn source_binding_error(reason: impl std::fmt::Display) -> BerryError {
+    BerryError::protocol(format!(
+        "reload-assert: source binding NOT_PROVEN: {reason}"
+    ))
+}
+
+fn binding_field<'a>(binding: &'a Value, key: &str) -> Result<&'a str> {
+    binding
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| source_binding_error(format!("missing binding field {key:?}")))
+}
+
+/// Reconcile the bytes compiled from `--source` with the exact fixture packed
+/// into the run's rootfs and the path consumed by the ARM64 bsh adapter.
+///
+/// A host source file is never copied to the guest by this command.  Equality
+/// with the packed fixture is therefore a prerequisite for sending any
+/// `berryctl reload` line; otherwise an ACK would only prove some other bytes
+/// were accepted by the guest.
+fn prove_source_binding(
+    run: &Path,
+    app: &str,
+    guest_path: &str,
+    candidate: &[u8],
+) -> Result<Value> {
+    if app.as_bytes() != APP_ID {
+        return Err(source_binding_error("app identity mismatch"));
+    }
+    if guest_path != APP_RELOAD_GUEST_PATH {
+        return Err(source_binding_error(format!(
+            "guest path {guest_path:?} is not the run fixture path {APP_RELOAD_GUEST_PATH:?}"
+        )));
+    }
+    let meta_path = run.join("run-desktop.json");
+    let meta_bytes = read_bounded(&meta_path, 1024 * 1024, "reload-assert run metadata")
+        .map_err(|e| source_binding_error(format!("run metadata unavailable: {e}")))?;
+    let meta: Value = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| source_binding_error(format!("invalid run metadata: {e}")))?;
+    if meta.get("reload_debug").and_then(Value::as_bool) != Some(true) {
+        return Err(source_binding_error(
+            "run is not an explicit reload-debug fixture",
+        ));
+    }
+    let binding = meta
+        .get("reload_binding")
+        .ok_or_else(|| source_binding_error("run metadata has no reload_binding"))?;
+    if binding_field(binding, "schema")? != APP_RELOAD_BINDING_SCHEMA {
+        return Err(source_binding_error("unsupported reload binding schema"));
+    }
+    if binding_field(binding, "app")? != app {
+        return Err(source_binding_error("run fixture app identity mismatch"));
+    }
+    if binding_field(binding, "guest_path")? != guest_path {
+        return Err(source_binding_error("guest_path differs from run binding"));
+    }
+    if binding_field(binding, "fixture_path")? != APP_RELOAD_FIXTURE_NAME
+        || binding_field(binding, "initrd_path")? != APP_RELOAD_INITRD_NAME
+    {
+        return Err(source_binding_error(
+            "run binding points outside the known reload fixture",
+        ));
+    }
+    if binding_field(binding, "transport")? != APP_RELOAD_TRANSPORT
+        || binding_field(binding, "adapter")? != "arm64-bsh-rootfs-cpio"
+    {
+        return Err(source_binding_error(
+            "run binding does not identify the ARM64 bsh rootfs adapter",
+        ));
+    }
+    if binding.get("packed").and_then(Value::as_bool) != Some(true) {
+        return Err(source_binding_error("run binding lacks packed fixture proof"));
+    }
+
+    let fixture_path = run.join(APP_RELOAD_FIXTURE_NAME);
+    let fixture = read_bounded(&fixture_path, MAX_BINDING, "reload-assert packed fixture")
+        .map_err(|e| source_binding_error(format!("fixture unavailable: {e}")))?;
+    let fixture_sha256 = mkapp::cpio::sha256_hex(&fixture);
+    if binding_field(binding, "fixture_sha256")? != fixture_sha256 {
+        return Err(source_binding_error("fixture bytes differ from recorded digest"));
+    }
+    if fixture != candidate {
+        return Err(source_binding_error(
+            "compiled --source bytes differ from the packed fixture",
+        ));
+    }
+
+    let initrd_path = run.join(APP_RELOAD_INITRD_NAME);
+    let initrd = read_bounded(&initrd_path, MAX_BINDING, "reload-assert packed initrd")
+        .map_err(|e| source_binding_error(format!("packed initrd unavailable: {e}")))?;
+    let packed = reload_fixture_member(&initrd, guest_path).ok_or_else(|| {
+        source_binding_error(format!("packed initrd has no {guest_path:?} member"))
+    })?;
+    if packed != fixture.as_slice() {
+        return Err(source_binding_error(
+            "guest rootfs member differs from run fixture bytes",
+        ));
+    }
+    let packed_sha256 = mkapp::cpio::sha256_hex(packed);
+    if binding_field(binding, "packed_sha256")? != packed_sha256 {
+        return Err(source_binding_error("guest rootfs member digest mismatch"));
+    }
+    Ok(json!({
+        "status": "PROVEN",
+        "schema": APP_RELOAD_BINDING_SCHEMA,
+        "app": app,
+        "guest_path": guest_path,
+        "transport": APP_RELOAD_TRANSPORT,
+        "fixture_path": APP_RELOAD_FIXTURE_NAME,
+        "fixture_sha256": fixture_sha256,
+        "packed_sha256": packed_sha256,
+        "adapter": "arm64-bsh-rootfs-cpio",
+    }))
 }
 
 fn wait_live(
@@ -680,27 +804,15 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         .as_deref()
         .map(|id| commands::find_run(Some(id)))
         .transpose()?;
-    // A reload-debug run keeps the exact BUI1 fixture next to serial.sock;
-    // selecting it by default keeps the live loop one host command while an
-    // explicit --source still overrides it.
     let (initial, previous) = run_path
         .as_deref()
         .map(|run| run_history(run, &app))
         .transpose()?
         .unwrap_or_default();
-    let run_fixture = previous
-        .is_none()
-        .then(|| run_path.as_ref().map(|run| run.join("reload-fixture.bui")))
-        .flatten()
-        .filter(|path| path.is_file());
-    let candidate_source = args.source.as_ref().or(run_fixture.as_ref());
-    let (candidate_bytes, build_transport) = if let Some(source) = candidate_source {
+    // `--run` without `--source` is intentionally read-only: an existing
+    // applied ACK is observed, never replayed through the run fixture.
+    let (candidate_bytes, build_transport) = if let Some(source) = args.source.as_ref() {
         let (bytes, method) = build_candidate(source)?;
-        let method = if args.source.is_none() {
-            "run-fixture".to_string()
-        } else {
-            method
-        };
         (Some(bytes), method)
     } else {
         (None, "NOT_RUN (no --source)".to_string())
@@ -712,6 +824,11 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         "build": build_transport,
         "status": "NOT_RUN",
         "reason": if candidate_bytes.is_some() { "no live run" } else { "no candidate source" },
+        "source_binding": if candidate_bytes.is_some() {
+            json!("NOT_PROVEN (no live run)")
+        } else {
+            Value::Null
+        },
     });
     let mut steady = json!({"status":"NOT_RUN"});
     let mut run_ack = None;
@@ -723,6 +840,13 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| format!("/etc/{}.BUI", app.to_ascii_uppercase()));
             reload["guest_path"] = json!(guest_path);
+            let binding = prove_source_binding(
+                run,
+                &app,
+                reload["guest_path"].as_str().unwrap_or_default(),
+                candidate_bytes.as_deref().unwrap_or_default(),
+            )?;
+            reload["source_binding"] = binding;
             // The candidate build may have taken time. Never consume a
             // concurrent reload or auto-send a second fixture in its place.
             let (before, current) = run_history(run, &app)?;
@@ -822,6 +946,78 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn newc_entry(name: &[u8], data: &[u8], ino: u32) -> Vec<u8> {
+        let fields = [
+            ino,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            (name.len() + 1) as u32,
+            0,
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"070701");
+        for field in fields {
+            out.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        out.extend_from_slice(name);
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn newc_archive(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = newc_entry(path.as_bytes(), data, 1);
+        out.extend_from_slice(&newc_entry(b"TRAILER!!!", &[], 2));
+        out
+    }
+
+    fn binding_run(candidate: &[u8]) -> PathBuf {
+        let dir = unique_temp("binding");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(APP_RELOAD_FIXTURE_NAME), candidate).unwrap();
+        std::fs::write(
+            dir.join(APP_RELOAD_INITRD_NAME),
+            newc_archive("etc/APPDEMO.BUI", candidate),
+        )
+        .unwrap();
+        let digest = mkapp::cpio::sha256_hex(candidate);
+        std::fs::write(
+            dir.join("run-desktop.json"),
+            serde_json::to_vec(&json!({
+                "reload_debug": true,
+                "reload_binding": {
+                    "schema": APP_RELOAD_BINDING_SCHEMA,
+                    "app": "APPDEMO",
+                    "guest_path": APP_RELOAD_GUEST_PATH,
+                    "fixture_path": APP_RELOAD_FIXTURE_NAME,
+                    "initrd_path": APP_RELOAD_INITRD_NAME,
+                    "transport": APP_RELOAD_TRANSPORT,
+                    "adapter": "arm64-bsh-rootfs-cpio",
+                    "fixture_sha256": digest,
+                    "packed_sha256": digest,
+                    "packed": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    }
 
     fn region(node_id: u32, state: u8, label: &str) -> A11yRegion {
         let mut label_buf = [0u8; A11Y_LABEL_MAX];
@@ -1043,6 +1239,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(observed, [Ok(()), Err(8), Err(8), Err(7)]);
         assert_eq!(missing, Err(7));
+    }
+
+    #[test]
+    fn source_binding_accepts_same_packed_candidate() {
+        let candidate = crate::dev_loop::golden_bui(b"same-package");
+        let dir = binding_run(&candidate);
+        let proof = prove_source_binding(
+            &dir,
+            "APPDEMO",
+            APP_RELOAD_GUEST_PATH,
+            &candidate,
+        )
+        .unwrap();
+        assert_eq!(proof["status"], "PROVEN");
+        assert_eq!(proof["guest_path"], APP_RELOAD_GUEST_PATH);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn source_binding_rejects_different_candidate_before_send() {
+        let packed = crate::dev_loop::golden_bui(b"packed");
+        let candidate = crate::dev_loop::golden_bui(b"different");
+        let dir = binding_run(&packed);
+        let err = prove_source_binding(
+            &dir,
+            "APPDEMO",
+            APP_RELOAD_GUEST_PATH,
+            &candidate,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NOT_PROVEN"));
+        assert!(err.to_string().contains("differ"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn source_binding_rejects_non_fixture_path_and_wrong_identity() {
+        let candidate = crate::dev_loop::golden_bui(b"bound");
+        let dir = binding_run(&candidate);
+        let path_err = prove_source_binding(&dir, "APPDEMO", "/etc/OTHER.BUI", &candidate)
+            .unwrap_err();
+        assert!(path_err.to_string().contains("NOT_PROVEN"));
+        assert!(path_err.to_string().contains("guest path"));
+        let id_err = prove_source_binding(
+            &dir,
+            "OTHER",
+            APP_RELOAD_GUEST_PATH,
+            &candidate,
+        )
+        .unwrap_err();
+        assert!(id_err.to_string().contains("NOT_PROVEN"));
+        assert!(id_err.to_string().contains("identity"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_without_source_is_read_only_ack_observation() {
+        let dir = unique_temp("readonly");
+        std::fs::create_dir(&dir).unwrap();
+        let log = dir.join("serial.log");
+        std::fs::write(
+            &log,
+            "APP_RELOAD ACK request=1 status=applied generation=1 committed_frame=1 diagnostic=committed\n\
+             dev-loop: semantic-stable generation=1 frame=1 nodes=ok\n",
+        )
+        .unwrap();
+        let cmd = DevCmd::try_parse_from([
+            "dev",
+            "reload-assert",
+            "APPDEMO",
+            "--run",
+            dir.to_str().unwrap(),
+            "--assert",
+            "status=applied",
+        ])
+        .unwrap();
+        command(cmd, true).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

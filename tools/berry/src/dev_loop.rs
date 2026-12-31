@@ -16,9 +16,76 @@ use berry_svcctl::{
 };
 
 pub const APP_ID: &[u8] = b"APPDEMO";
+/// The only guest path emitted by the ARM64 rootfs-reemit bsh adapter.  The
+/// x86 adapter consumes the same basename from its FAT16 view; keeping this
+/// path in the host contract prevents a host-only source from being mistaken
+/// for a payload that was never placed in either guest view.
+pub const APP_RELOAD_GUEST_PATH: &str = "/etc/APPDEMO.BUI";
+pub const APP_RELOAD_FIXTURE_NAME: &str = "reload-fixture.bui";
+pub const APP_RELOAD_INITRD_NAME: &str = "rootfs-reload-debug.cpio";
+pub const APP_RELOAD_BINDING_SCHEMA: &str = "berry.reload-source-binding.v1";
+pub const APP_RELOAD_TRANSPORT: &str = "rootfs-reemit";
 pub const SERVICE_SLOT: &[u8] = b"warm-count";
 pub const SERVICE_LAYER: &str = "native-service";
 pub const SERVICE_TRANSPORT: &str = "rootfs-reemit";
+
+/// Return one regular-file member from a `newc` rootfs archive.
+///
+/// Both the ARM64 adapter (`cpio_find(rootfs_h(), ...)`) and the host image
+/// producer consume this same archive shape.  This bounded parser is only a
+/// byte witness: it does not create or install a guest file.
+pub fn reload_fixture_member<'a>(archive: &'a [u8], guest_path: &str) -> Option<&'a [u8]> {
+    let name = guest_path.strip_prefix('/').unwrap_or(guest_path);
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains("//")
+        || name.starts_with('.')
+        || name.ends_with('/')
+    {
+        return None;
+    }
+    let target = name.as_bytes();
+    let mut pos = 0usize;
+    while pos.checked_add(110)? <= archive.len() {
+        let header = archive.get(pos..pos + 110)?;
+        if &header[..6] != b"070701" {
+            return None;
+        }
+        let field = |index: usize| -> Option<usize> {
+            let start = 6usize.checked_add(index.checked_mul(8)?)?;
+            let raw = header.get(start..start + 8)?;
+            usize::from_str_radix(core::str::from_utf8(raw).ok()?, 16).ok()
+        };
+        let mode = field(1)?;
+        let size = field(6)?;
+        let namesize = field(11)?;
+        if namesize == 0 {
+            return None;
+        }
+        let name_start = pos.checked_add(110)?;
+        let name_end = name_start.checked_add(namesize)?;
+        let raw_name = archive.get(name_start..name_end)?;
+        if raw_name.last().copied() != Some(0) {
+            return None;
+        }
+        let member_name = &raw_name[..raw_name.len() - 1];
+        let align4 = |n: usize| n.checked_add(3).map(|v| v & !3);
+        let data_start = pos.checked_add(align4(name_end - pos)?)?;
+        let data_end = data_start.checked_add(size)?;
+        let data = archive.get(data_start..data_end)?;
+        if member_name == b"TRAILER!!!" {
+            return None;
+        }
+        if member_name == target {
+            if mode & 0o170000 != 0o100000 {
+                return None;
+            }
+            return Some(data);
+        }
+        pos = data_start.checked_add(align4(size)?)?;
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
@@ -592,6 +659,38 @@ fn service_command(
 mod tests {
     use super::*;
 
+    fn newc_entry(name: &[u8], data: &[u8], ino: u32) -> Vec<u8> {
+        let fields = [
+            ino,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            (name.len() + 1) as u32,
+            0,
+        ];
+        let mut out = b"070701".to_vec();
+        for field in fields {
+            out.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        out.extend_from_slice(name);
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
     #[test]
     fn golden_two_iterations_and_duplicate_rejection() {
         let mut s = DevLoopSession::new(APP_ID, BuildType::UserDebug, true, true);
@@ -689,5 +788,17 @@ mod tests {
             session.apply(2, 99, SERVICE_SLOT, &elf, "counter-initial=2"),
             Err(ServiceReject::StaleGeneration)
         );
+    }
+
+    #[test]
+    fn reload_binding_contract_matches_arm64_bsh_rootfs_path() {
+        let candidate = golden_bui(b"fixture");
+        let mut archive = newc_entry(b"etc/APPDEMO.BUI", &candidate, 1);
+        archive.extend_from_slice(&newc_entry(b"TRAILER!!!", &[], 2));
+        assert_eq!(APP_RELOAD_GUEST_PATH, "/etc/APPDEMO.BUI");
+        assert_eq!(APP_RELOAD_TRANSPORT, "rootfs-reemit");
+        assert_eq!(reload_fixture_member(&archive, APP_RELOAD_GUEST_PATH), Some(candidate.as_slice()));
+        assert!(reload_fixture_member(&archive, "/etc/OTHER.BUI").is_none());
+        assert!(reload_fixture_member(&archive, "/etc/../APPDEMO.BUI").is_none());
     }
 }
