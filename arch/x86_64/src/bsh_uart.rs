@@ -3,7 +3,7 @@
 //! whole command line (typed by a host harness in one write) survives while the
 //! shell is still processing the previous byte; ONLY authorized recv consumes
 //! a byte from the ring.
-use super::*;
+use super::*; #[cfg(not(feature = "bsh-desktop-session"))] macro_rules! session_mask { ($m:expr) => { $m } } #[cfg(feature = "bsh-desktop-session")] macro_rules! session_mask { ($m:expr) => { if efi_keyboard::usb_active() { 0xfc } else { $m } } }
 use core::sync::atomic::AtomicU8;
 
 static WAKES: AtomicUsize = AtomicUsize::new(0);
@@ -96,8 +96,8 @@ pub(super) unsafe fn start() -> bool {
         if !efi_keyboard::start_irq() {
             return false;
         }
-        outb(PIC1_DATA, 0xfd);
-        return inb(PIC1_DATA) == 0xfd && inb(PIC2_DATA) == 0xff;
+        outb(PIC1_DATA, session_mask!(0xfd));
+        return inb(PIC1_DATA) == session_mask!(0xfd) && inb(PIC2_DATA) == 0xff;
     }
     if inb(COM1 + 5) == 0xff || inb(COM1 + 3) & 0x80 != 0 {
         return false;

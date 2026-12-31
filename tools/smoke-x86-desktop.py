@@ -21,6 +21,15 @@ handle name), and that generation 2 is live again while generation 1's
 handles stay dead. ``--hotplug-negative`` boots the same disk without the
 fw_cfg pair: the fixture must stay inert and the ordinary probe must pass.
 
+Slice 4.17 adds the explicit persistent-session image variant (``--persistent``,
+built with ``X86_DESKTOP_SESSION=persistent``): after the live desktop prints
+``svcmgr: desktop READY keyboard=launcher`` the cohort holds without a probe
+deadline, PS/2 keys still reach the launcher's focused search through the
+signed TREE_QUERY path, and the stop is explicit: the host writes
+``desktop-stop`` on the COM1 socket chardev, the kernel latches it for init,
+and init runs the 4.13 hot-stop path (reverse reaps, lease/frame release,
+zero residue, every stale name rejected) before bsh regains the console.
+
 Usage::
 
     tools/smoke-x86-desktop.py --self-test
@@ -29,6 +38,7 @@ Usage::
     tools/smoke-x86-desktop.py --usb-keyboard --output out/logs/x86-desktop-usb
     tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
     tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
+    tools/smoke-x86-desktop.py --persistent --output out/logs/x86-desktop-persistent
 
 Firmware/image can be overridden with ``--ovmf-code``, ``--ovmf-vars`` and
 ``--image`` (or ``OVMF_CODE``, ``OVMF_VARS``, ``X86_DESKTOP_IMAGE``).
@@ -42,6 +52,7 @@ import os
 import re
 import runpy
 import secrets
+import socket
 import shutil
 import subprocess
 import sys
@@ -57,7 +68,7 @@ from imgledger import LedgerError, fat_files
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v7"
+SCHEMA = "berry.x86-desktop.v8"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 # 12.9h: the signed TREE_QUERY exporter is the sixth window. init reaps it
 # first (it is stopped before the GUI undo), so every cohort-wide ordering
@@ -90,6 +101,19 @@ HOT_STALE = "svcmgr: hotplug gen=1 process-names-dead rejected=4/4"
 LEASES_REVOKED = "X86 launcher leases revoked gifts[5]=0 gifts[6]=0 backing=retained"
 FRAMES_RELEASED = "X86 guifbd frames released created=0"
 HOT_GENERATIONS = 2
+# 4.17 persistent desktop session: explicit image variant behind the same
+# fw_cfg pair.  The stop control is a COM1 line the kernel latches for init.
+SESSION_MARKER = "etc/x86-desktop-persistent"
+SESSION_MARKER_BYTES = b"BerryOS x86 desktop persistent session v1\n"
+SESSION_BEGIN = "svcmgr: desktop session persistent gen=1"
+SESSION_READY = "svcmgr: desktop READY keyboard=launcher"
+STOP_REQUESTED = "X86 desktop stop requested"
+STOP_ACCEPTED = "svcmgr: desktop stop accepted"
+STOP_LINE = re.compile(r"svcmgr: desktop stop residue=0 stale=17/17")
+STOP_COMMAND = b"desktop-stop\n"
+STOP_TRANSPORT = "COM1 socket chardev"
+SHELL_TRANSPORT = "HMP sendkey (usb-kbd)"
+TREE_REAPED = "svcmgr: reap berryctl code=0"
 
 
 def _debug_baseline(lines: list[str]) -> bool:
@@ -144,6 +168,61 @@ def _usb_keys(qmp: Path, serial_path: Path) -> None:
     GOP["qmp_session"](qmp, send)
 
 
+def _hmp_send(qmp: Path, keys: list[str]) -> None:
+    """HMP sendkey reaches the usb-kbd the kernel backend keeps polling; the
+    i8042 is not fed while a usb-kbd owns the QMP key stream.  bsh polls the
+    backend on PIT ticks (10 ms guest time, far slower in wall time under a
+    loaded host), and QEMU's usb-kbd delivers the current key state, not a
+    queue, so a press released before the next poll is lost: hold long."""
+    def send(request):
+        for key in keys:
+            reply = request("human-monitor-command", {"command-line": f"sendkey {key} 1000"})
+            if reply != "":
+                raise ValueError(f"HMP sendkey: {reply!r}")
+            time.sleep(0.3)
+
+    GOP["qmp_session"](qmp, send)
+
+
+def _console_line(serial_path: Path, mark: int) -> bytes:
+    """bsh's own bytes after ``mark``: the kernel's capped USB HID trace
+    fragments (always newline-terminated) are not console output."""
+    data = serial_path.read_bytes()[mark:] if serial_path.is_file() else b""
+    return re.sub(rb"X86 USB HID UHCI [^\n]*\n", b"", data)
+
+
+def _prompt_seen(serial_path: Path, mark: int) -> bool:
+    return b"\nbsh> " in _console_line(serial_path, mark)
+
+
+def _echo_seen(serial_path: Path, mark: int, challenge: bytes) -> bool:
+    return bool(re.search(rb"echo " + challenge + rb"\n" + challenge + rb"\nbsh> ",
+                          _console_line(serial_path, mark)))
+
+
+def _hmp_type(qmp: Path, serial_path: Path, text: str, mark: int) -> bool:
+    """Type ``text`` into bsh through the usb-kbd, one held key at a time,
+    confirming each echoed character and resending a key the backend missed."""
+    typed = b""
+    for ch in text:
+        key = {" ": "spc"}.get(ch, ch)
+        for _ in range(3):
+            _hmp_send(qmp, [key])
+            until = time.monotonic() + 2.0
+            echoed = False
+            while time.monotonic() < until:
+                if _console_line(serial_path, mark).endswith(typed + ch.encode("ascii")):
+                    typed += ch.encode("ascii")
+                    echoed = True
+                    break
+                time.sleep(0.1)
+            if echoed:
+                break
+        else:
+            return False
+    return True
+
+
 class SmokeError(RuntimeError):
     pass
 
@@ -172,7 +251,8 @@ def _manifest_names(text: str) -> list[str]:
     return rows
 
 
-def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool = False) -> dict:
+def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool = False,
+              allow_persistent: bool = False) -> dict:
     """Bind the receipt to the actual boot disk, including --image overrides."""
     rootfs = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
     entries = parse_entries_typed(rootfs)
@@ -193,8 +273,16 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
             raise SmokeError("malformed x86 desktop hotplug debug marker")
         if crash_debug:
             raise SmokeError("crash and hotplug debug markers never share one disk")
-        if not allow_hotplug:
-            raise SmokeError("x86 desktop hotplug debug marker requires --hotplug-debug/--hotplug-negative")
+            if not allow_hotplug:
+                raise SmokeError("x86 desktop hotplug debug marker requires --hotplug-debug/--hotplug-negative")
+    session_persistent = SESSION_MARKER in files
+    if session_persistent:
+        if files[SESSION_MARKER] != SESSION_MARKER_BYTES:
+            raise SmokeError("malformed x86 desktop persistent session marker")
+        if crash_debug or hotplug_debug:
+            raise SmokeError("the persistent session marker never shares one disk with a debug fixture")
+        if not allow_persistent:
+            raise SmokeError("x86 desktop persistent session marker requires --persistent")
     text = files.get("etc/x86-exec.manifest", b"").decode("ascii")
     names = _manifest_names(text)
     if names != [*GUI_CHILDREN, "svcmgr", "berryctl"]:
@@ -210,7 +298,8 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
         raise SmokeError("boot disk P1 / product mismatch")
     return dict(image_sha256=hashlib.sha256(_read(image)).hexdigest(),
                 rootfs_sha256=hashlib.sha256(rootfs).hexdigest(), manifest_names=names,
-                crash_debug=crash_debug, hotplug_debug=hotplug_debug)
+                crash_debug=crash_debug, hotplug_debug=hotplug_debug,
+                session_persistent=session_persistent)
 
 
 def _semtree(lines: list[str]) -> bool:
@@ -249,10 +338,16 @@ def _focused_semtree_text(lines: list[str]) -> str | None:
     return None
 
 
-def _usb_input(boot: list[str]) -> tuple[bool, bool]:
+def _prompt_after(serial_path: Path, mark: int, tolerant: bool) -> bool:
+    """A fresh ``bsh> `` after ``mark``.  The 4.17 leg tolerates the kernel's
+    USB HID trace lines that may follow the first prompt of a USB session."""
+    data = serial_path.read_bytes()[mark:]
+    return bool(re.search(rb"\nbsh> ", data)) if tolerant else data.endswith(b"\nbsh> ")
+
+
+def _usb_input(boot: list[str], closed: str = "svcmgr: preload unready closed=0") -> tuple[bool, bool]:
     """Match guest HID presses/releases and the signed search slot, not the injected string alone."""
     found = USB_PREFIX + "controller found"
-    closed = "svcmgr: preload unready closed=0"
     if any(boot.count(line) != 1 for line in (found, USB_READY, "LAUNCH ok", closed)):
         return False, False
     launch = boot.index("LAUNCH ok")
@@ -385,7 +480,8 @@ def _boot_face(boot: list[str], fb: str | None) -> dict:
                 input_poll=keyboard, ps2_input_poll=bridge)
 
 
-def _marker_state(serial: str, *, usb: bool = False) -> dict[str, object]:
+def _marker_state(serial: str, *, usb: bool = False,
+                  usb_terminator: str = "svcmgr: preload unready closed=0") -> dict[str, object]:
     # Ignore inventory, profile echo, shell prompts and any previous boot.
     lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
     boot = lines[:lines.index("X86 bsh pages ready")] if "X86 bsh pages ready" in lines else lines
@@ -433,7 +529,7 @@ def _marker_state(serial: str, *, usb: bool = False) -> dict[str, object]:
                            and int(input_verified[0][2]) == len(KEY_SEQUENCE))
     usb_state = {}
     if usb:
-        hid, focused = _usb_input(boot)
+        hid, focused = _usb_input(boot, usb_terminator)
         usb_state["usb_hid_sequence"] = hid
         input_tree_observed = focused and tree["tree_export"] and tree["signature_refused"]
     focused_search_text = _focused_semtree_text(boot)
@@ -732,6 +828,8 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
                 hotplug=True, hotplug_debug=True, hot_gate_negative="NOT_RUN", generations=state["generations"],
                 hot_stop="PASS" if hot_stop else "NOT_PROVEN",
                 hot_restart="PASS" if hot_restart else "NOT_PROVEN",
+                session_persistent=False, persistent_session="NOT_RUN", desktop_stop="NOT_RUN",
+                stop_control="NOT_RUN", persistent_gate_negative="NOT_RUN", desktop_stop_ignored="NOT_RUN",
                 tier_wm="PASS" if tier_wm else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if frame_present else "NOT_PROVEN",
                 input_bridge="NOT_PROVEN",
@@ -740,6 +838,147 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
                 client_frame="PASS" if client_frame else "NOT_PROVEN", evidence=state,
                 semtree="NOT_PROVEN", signature_refused="NOT_PROVEN",
                 not_proven=[key for key, ok in verdicts.items() if not ok] + ["semtree", "input_bridge"])
+
+
+# ---- 4.17 persistent desktop session (explicit image variant) -------------
+
+def _persistent_state(serial: str) -> dict[str, object]:
+    """One persistent session, judged on ordered receipts only.
+
+    READY follows the real launcher acknowledgement and guifbd's client
+    frame; the desktop then holds with the USB HID keyboard owned by
+    gui-inputd and the launcher while the signed TREE_QUERY rounds observe
+    the typed keys (12.9m topology: the i8042 model alone cannot carry five
+    keys into the launcher);
+    no child is reaped before the explicit stop; the stop segment carries the
+    same kernel and init receipts as the 4.13 hot stop; bsh returns last.
+    """
+    lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
+    boot = lines[:lines.index("X86 bsh pages ready")] if "X86 bsh pages ready" in lines else lines
+    base = _marker_state(serial, usb=True, usb_terminator=TREE_REAPED)
+    begins = [i for i, line in enumerate(boot) if line == SESSION_BEGIN]
+    readies = [i for i, line in enumerate(boot) if line == SESSION_READY]
+    stops = [i for i, line in enumerate(boot) if STOP_LINE.fullmatch(line)]
+    launch = boot.index("LAUNCH ok") if "LAUNCH ok" in boot else -1
+    faces = [i for i, line in enumerate(boot) if RE_FACE.search(line)]
+    requested = boot.index(STOP_REQUESTED) if STOP_REQUESTED in boot else -1
+    accepted = boot.index(STOP_ACCEPTED) if STOP_ACCEPTED in boot else -1
+    structure = (len(begins) == 1 and len(readies) == 1 and len(stops) == 1 and launch >= 0 and bool(faces)
+                 and faces[0] < launch and begins[0] < launch < readies[0] < requested < accepted < stops[0]
+                 and base["usb_hid_sequence"])
+    state: dict[str, object] = dict(structure=structure, gop_vmo=base["gop_vmo"], ready_lines=len(readies),
+                                    stop_requested=requested >= 0, stop_accepted=accepted >= 0)
+    if not structure:
+        return state
+    reaps = [i for i, line in enumerate(boot) if RE_REAP.fullmatch(line)]
+    gui_reaps = [i for i in reaps if boot[i].split()[2] != TREE_CLIENT]
+    tree_reap = boot.index(TREE_REAPED) if TREE_REAPED in boot else -1
+    verified = [i for i, line in enumerate(boot) if INPUT_VERIFIED.fullmatch(line)]
+    decoded = [i for i, line in enumerate(boot) if line.startswith(USB_PREFIX + "decoded=")]
+    # The exporter is reaped before the stop; every GUI reap follows it.
+    late_reaps = (0 <= tree_reap < requested and len(gui_reaps) == 4
+                  and all(accepted < i for i in gui_reaps))
+    stop = _stop_receipt(boot[requested:stops[0] + 1])
+    stop["residue_line"] = boot[stops[0]]
+    stop["kernel_latch_first"] = boot[requested + 1] == STOP_ACCEPTED
+    # Keys are typed only once READY is on the wire: every HID decode and
+    # every check follow READY and precede the stop.
+    keys_after_ready = (bool(decoded) and bool(verified)
+                        and readies[0] < decoded[0] <= decoded[-1] < verified[0] < requested)
+    input_ok = (base["input_tree_observed"] and base["focused_search_text"] == KEY_SEQUENCE.decode("ascii")
+                and keys_after_ready)
+    state.update(
+        late_reaps=late_reaps, stop=stop, tree_reap=tree_reap,
+        input_verified=base["input_verified"], usb_hid_sequence=base["usb_hid_sequence"],
+        keys_after_ready=keys_after_ready, input_ok=input_ok,
+        debug_lines=base["debug_lines"], debug_baseline=base["debug_baseline"],
+        lines=len(lines),
+    )
+    return state
+
+
+def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None) -> dict:
+    serial = _read(out / "serial.log")
+    text = serial.decode("utf-8", "replace").replace("\r\n", "\n")
+    base = _marker_state(text, usb=True, usb_terminator=TREE_REAPED)
+    state = dict(base)
+    state.update(_persistent_state(text))
+    state["serial_sha256"] = hashlib.sha256(serial).hexdigest()
+    fb = state.get("gop_vmo")
+    face = out / "boot.ppm"
+    state["boot_sha256"] = hashlib.sha256(_read(face)).hexdigest() if face.is_file() else None
+    state["boot_rgb"] = _boot_rgb(face, fb)
+    state["boot_pixels"] = base["boot_present"] and state["boot_rgb"] == base["expected_rgb"]
+    for key, name in (("session", "session.ppm"), ("launch", "launch.ppm"), ("frame", "frame.ppm")):
+        path = out / name
+        state[f"{key}_nonblank"] = _frame_nonblank(path)
+        state[f"{key}_sha256"] = hashlib.sha256(_read(path)).hexdigest() if path.is_file() else None
+    # The kernel's USB HID trace lines (capped) may trail the first prompt;
+    # they are not bsh output and are dropped before the roundtrip check.
+    clean = re.sub(r"X86 USB HID UHCI [^\n]*\n", "", text)
+    state["shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", clean))
+    state.update(artifact)
+    client_present = bool(base["negotiation"] and base["frame_lease"] and base["client_frame"]
+                          and base["launcher_start"] and state["launch_nonblank"])
+    state["client_present"] = client_present
+    injection = input_injection or {}
+    stop_control = (injection.get("stop_command") == "desktop-stop"
+                    and injection.get("stop_transport") == STOP_TRANSPORT
+                    and injection.get("stop_sent") is True and bool(state.get("stop_requested")))
+    session = bool(state.get("structure")) and bool(
+        base["negotiation"] and base["frame_lease"] and base["client_frame"] and base["launcher_start"]
+        and state["boot_pixels"] and base["desktop_input_no_bsh"] and state.get("late_reaps")
+        and base["debug_baseline"] and base["input_source"] and state["session_nonblank"])
+    input_bridge = bool(session and state.get("input_ok")
+                        and injection.get("sent") is True
+                        and injection.get("sequence") == KEY_SEQUENCE.decode("ascii")
+                        and injection.get("transport") == USB_TRANSPORT)
+    stop = state.get("stop") or {}
+    desktop_stop = bool(state.get("structure")) and bool(
+        stop.get("ordered") and stop.get("kernel_latch_first") and base["rollback"] and base["wm_detached"]
+        and stop.get("residue_line") == "svcmgr: desktop stop residue=0 stale=17/17")
+    diag = base["ready_diag"]
+    console = bool(base["shell_restored"] and base["shell_ipc"] and state["shell_roundtrip"]
+                   and injection.get("shell_transport") == SHELL_TRANSPORT
+                   and injection.get("shell_typed") is True
+                   and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
+                   and diag.get("policy") == "required" and diag.get("form") == "desktop")
+    semtree = bool(base["semtree"])
+    signature = bool(base["signature_refused"])
+    verdicts = dict(persistent_session=session, input_bridge=input_bridge, desktop_stop=desktop_stop,
+                    console_restored=console, semtree=semtree, signature_refused=signature)
+    reasons = []
+    if not session:
+        reasons.append("READY after the live desktop (tier/WM/frame/client frame, keyboard with the launcher) not proven")
+    if not input_bridge:
+        reasons.append("Typed keys were not observed in the focused launcher search while the session held")
+    if not desktop_stop:
+        reasons.append("Explicit stop did not produce the 4.13 hot-stop receipts (DETACH, reverse reaps, lease/frame release, residue=0 stale=17/17)")
+    if not console:
+        reasons.append("bsh did not regain the console after the stop (grants revoked, READY_DIAG, keyboard echo)")
+    if not semtree or not signature:
+        reasons.append("Signed TREE_QUERY export or the refused tampered TextEdit was not proven during the hold")
+    proven = all(verdicts.values()) and stop_control
+    return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime=USB_RUNTIME,
+                crash_debug=False, debug_selector=True, debug_gate_negative="NOT_RUN",
+                hotplug=False, hotplug_debug=False, hot_gate_negative="NOT_RUN",
+                session_persistent=True,
+                persistent_session="PASS" if session else "NOT_PROVEN",
+                stop_control="PASS" if stop_control else "NOT_PROVEN",
+                persistent_gate_negative="NOT_RUN", desktop_stop_ignored="NOT_RUN",
+                desktop_stop="PASS" if desktop_stop else "NOT_PROVEN",
+                console_restored="PASS" if console else "NOT_PROVEN",
+                tier_wm="PASS" if base["negotiation"] else "NOT_PROVEN",
+                frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
+                input_bridge="PASS" if input_bridge else "NOT_PROVEN",
+                client_frame="PASS" if client_present else "NOT_PROVEN",
+                semtree="PASS" if semtree else "NOT_PROVEN",
+                signature_refused="PASS" if signature else "NOT_PROVEN",
+                supervisor_rollback="NOT_RUN(reason=persistent session: failure path not exercised)",
+                bounded_teardown="NOT_RUN(reason=persistent session: the bounded probe is not this leg)",
+                reasons=reasons, evidence=state, input_injection=injection,
+                not_proven=[key for key, ok in verdicts.items() if not ok]
+                + ([] if stop_control else ["stop_control"]))
 
 
 def _boot_rgb(path: Path, fb: str | None) -> str | None:
@@ -1104,6 +1343,154 @@ def _self_test() -> int:
                        "svcmgr: reap berry-launcher code=-9\nsvcmgr: reap gui-wmd code=-9\n" + DETACHED
                        + "\nsvcmgr: reap gui-inputd code=-9\n" + FRAMES_RELEASED
                        + "\nsvcmgr: reap guifbd code=-9\n" + stop1)["stop1"]["ordered"]
+    # 4.17 persistent session: READY after the live desktop, keys through the
+    # signed path while the cohort holds, the explicit COM1 stop, the 4.13
+    # residue receipts and bsh last.  Every claim is an ordered receipt.
+    session_stop = [STOP_REQUESTED, STOP_ACCEPTED, LEASES_REVOKED, "svcmgr: reap berry-launcher code=-9", DETACHED,
+                    "svcmgr: reap gui-wmd code=-9", "svcmgr: reap gui-inputd code=-9", FRAMES_RELEASED,
+                    "svcmgr: reap guifbd code=-9", "svcmgr: desktop stop residue=0 stale=17/17"]
+
+    def session_lines(rgb):
+        head = negotiated.replace(VMO_FAILURE + "\n", "").replace(
+            "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n",
+            "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n" + SESSION_BEGIN + "\n").strip().splitlines()
+        decoded = [line for key in KEY_SEQUENCE
+                   for line in (f"{USB_PREFIX}decoded=1 first={key:x}", USB_PREFIX + "decoded=0")]
+        rounds = []
+        for line in (reads.removeprefix("LAUNCH ok\n") + refused.replace("0->0", "5->5")).splitlines():
+            if line.startswith("eco: tq seq="):
+                rounds.append("launcher: input verified node=214 bytes=5 focused=1")
+            if line.startswith("eco: tq seq=5 "):
+                rounds.append(record.strip())
+            rounds.append(line)
+        return (debug.strip().splitlines() + ["X86 bsh console=ps2+gop", USB_PREFIX + "controller found", USB_READY]
+                + head
+                + [line.replace("11111111", rgb) for line in face.splitlines()[:4]]
+                + ["guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0",
+                   "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1", "LAUNCH ok", SESSION_READY]
+                + decoded + rounds + [TREE_DONE, TREE_REAPED]
+                + session_stop + [ROLLED_BACK, GRANTS_REVOKED,
+                                  "READY_DIAG state=UNREADY product=berryos-x86-desktop board=x86-uefi-virt "
+                                  "reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop",
+                                  "X86 bsh pages ready", "VMO ok create/map/read/write", "VMO ok create/map/read/write",
+                                  "IPC ok create/send/recv/wait", f"bsh> echo {challenge}", challenge, "bsh> "])
+
+    with tempfile.TemporaryDirectory(prefix="berry-x86-desktop-persistent-") as td:
+        out = Path(td)
+        for name in ("launch.ppm", "session.ppm", "frame.ppm"):
+            (out / name).write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        (out / "boot.ppm").write_bytes(b"P6\n1280 800\n255\n" + bytes((3 + i * 5) & 0xff for i in range(3 * 1280 * 800)))
+        rgb = _boot_rgb(out / "boot.ppm", fb_line)
+        assert rgb and rgb != "11111111"
+        session_text = "\n".join(session_lines(rgb)) + "\n"
+        (out / "serial.log").write_text(session_text, encoding="utf-8")
+        artifact = dict(session_persistent=True, debug_selector=True, crash_debug=False, hotplug_debug=False)
+        injected = dict(sequence="berry", transport=USB_TRANSPORT, sent=True, stop_command="desktop-stop",
+                        stop_transport=STOP_TRANSPORT, stop_sent=True, shell_transport=SHELL_TRANSPORT,
+                        shell_typed=True)
+        receipt = _receipt(out, artifact, injected)
+        assert receipt["schema"] == SCHEMA and receipt["status"] == "PASS", receipt["reasons"]
+        for key in ("persistent_session", "input_bridge", "desktop_stop", "stop_control", "console_restored",
+                    "semtree", "signature_refused", "tier_wm", "frame_present", "client_frame"):
+            assert receipt[key] == "PASS", (key, receipt[key])
+        assert receipt["bounded_teardown"].startswith("NOT_RUN") and receipt["not_proven"] == []
+        assert receipt["evidence"]["stop"]["residue_line"] == "svcmgr: desktop stop residue=0 stale=17/17"
+        assert _persistent_receipt(out, artifact, injected) == receipt
+        assert _persistent_receipt(out, artifact, dict(injected, stop_sent=False))["status"] == "NOT_PROVEN"
+        assert _persistent_receipt(out, artifact, dict(injected, sent=False))["input_bridge"] == "NOT_PROVEN"
+        assert _persistent_receipt(out, artifact, dict(injected, stop_transport="QMP sendkey"))["stop_control"] == "NOT_PROVEN"
+        assert _persistent_receipt(out, artifact, dict(injected, shell_transport="QMP input-send-event"))["console_restored"] == "NOT_PROVEN"
+        assert _persistent_receipt(out, artifact, dict(injected, shell_typed=False))["console_restored"] == "NOT_PROVEN"
+        (out / "session.ppm").write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03" * 4)
+        assert _persistent_receipt(out, artifact, injected)["persistent_session"] == "NOT_PROVEN"
+        (out / "session.ppm").write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        assert _persistent_receipt(out, artifact, injected) == receipt
+
+        def session_broken(old, new):
+            (out / "serial.log").write_text(session_text.replace(old, new, 1), encoding="utf-8")
+            return _persistent_receipt(out, artifact, injected)
+
+        assert session_broken(SESSION_READY + "\n", "")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken(SESSION_READY + "\n", "svcmgr: reap gui-inputd code=-9\n" + SESSION_READY + "\n")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken("stale=17/17", "stale=16/17")["status"] == "NOT_PROVEN"
+        assert session_broken(STOP_REQUESTED + "\n", "")["status"] == "NOT_PROVEN"
+        assert session_broken(STOP_ACCEPTED + "\n" + LEASES_REVOKED, LEASES_REVOKED)["desktop_stop"] == "NOT_PROVEN"
+        assert session_broken("svcmgr: reap berry-launcher code=-9\n" + DETACHED, "svcmgr: reap berry-launcher code=-9")["desktop_stop"] == "NOT_PROVEN"
+        assert session_broken(FRAMES_RELEASED + "\n", "")["desktop_stop"] == "NOT_PROVEN"
+        assert session_broken("launcher: input verified node=214 bytes=5 focused=1\n", "")["input_bridge"] == "NOT_PROVEN"
+        assert session_broken(SESSION_READY + "\n" + USB_PREFIX + "decoded=1 first=62",
+                              SESSION_READY + "\nlauncher: input verified node=214 bytes=5 focused=1\n"
+                              + USB_PREFIX + "decoded=1 first=62")["input_bridge"] == "NOT_PROVEN"
+        assert session_broken("bytes=5 focused=1", "bytes=4 focused=1")["input_bridge"] == "NOT_PROVEN"
+        assert session_broken(record, "")["input_bridge"] == "NOT_PROVEN"
+        # HID decodes belong after READY: a key seen before the hold is not
+        # a key typed into the holding desktop.
+        assert session_broken(SESSION_READY + "\n" + USB_PREFIX + "decoded=1 first=62",
+                              USB_PREFIX + "decoded=1 first=62\n" + SESSION_READY)["input_bridge"] == "NOT_PROVEN"
+        assert session_broken(USB_PREFIX + "decoded=0\n", "")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken(TREE_REAPED, "svcmgr: reap berryctl code=1")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken(TREE_DONE, TREE_DONE.replace("rounds=5", "rounds=3"))["semtree"] == "NOT_PROVEN"
+        assert session_broken(SESSION_READY + "\n", SESSION_READY + "\nbsh> erry\n")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken(ROLLED_BACK + "\n", "")["desktop_stop"] == "NOT_PROVEN"
+        assert session_broken(GRANTS_REVOKED + "\n", "")["desktop_stop"] == "NOT_PROVEN"
+        assert session_broken("DEBUG stop kind=swbreak vec=3 rax=0x0\n", "")["persistent_session"] == "NOT_PROVEN"
+        assert session_broken(f"bsh> echo {challenge}\n{challenge}\n", f"bsh> echo {challenge}\n")["console_restored"] == "NOT_PROVEN"
+        assert session_broken("state=UNREADY", "state=READY")["console_restored"] == "NOT_PROVEN"
+        # Capped kernel USB trace lines after the first prompt are not bsh output.
+        assert session_broken("X86 bsh pages ready\n",
+                              "X86 bsh pages ready\nbsh> X86 USB HID UHCI pending status=19880000\n"
+                              "bsh> X86 USB HID UHCI pending status=19880000\n")["console_restored"] == "PASS"
+        assert not _persistent_state(session_text.replace(SESSION_BEGIN, "svcmgr: desktop session persistent gen=2"))["structure"]
+        # The exporter's reap is not a GUI reap, and a stop before the keys is not an input proof.
+        assert session_broken(TREE_REAPED + "\n" + STOP_REQUESTED, STOP_REQUESTED + "\n" + TREE_REAPED)["persistent_session"] == "NOT_PROVEN"
+        for flag in ("--no-enter", "--crash-debug", "--negative-debug", "--hotplug-debug", "--hotplug-negative", "--usb-keyboard"):
+            try:
+                main(["--persistent", flag])
+            except SmokeError as exc:
+                assert "--persistent" in str(exc) or "--usb-keyboard" in str(exc)
+            else:
+                raise AssertionError(f"accepted --persistent combined with {flag}")
+    # 4.17 negative: the marker disk without the UserDebug pair runs the
+    # ordinary bounded probe; a host-written desktop-stop is inert and no
+    # session line may appear.  Forged READY/latch/residue lines are a FAIL,
+    # and a forged READY without the gate never counts as a session either.
+    with tempfile.TemporaryDirectory(prefix="berry-x86-desktop-persistent-negative-") as td:
+        out = Path(td)
+        for name in ("launch.ppm", "frame.ppm"):
+            (out / name).write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+        (out / "boot.ppm").write_bytes(b"P6\n1280 800\n255\n" + bytes((3 + i * 5) & 0xff for i in range(3 * 1280 * 800)))
+        rgb = _boot_rgb(out / "boot.ppm", fb_line)
+        undo_live = undo.replace("svcmgr: reap gui-wmd", "svcmgr: WM shell detached\nsvcmgr: reap gui-wmd").replace(
+            "X86 init grants revoked\n", "X86 init grants revoked\nREADY_DIAG state=UNREADY product=berryos-x86-desktop "
+            "board=x86-uefi-virt reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop\n")
+        probe = ("X86 bsh console=ps2+gop\n" + negotiated.replace(VMO_FAILURE + "\n", "")
+                 + "\n".join(line.replace("11111111", rgb) for line in face.splitlines()[:4]) + "\n"
+                 + "guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0\n"
+                 + "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1\nLAUNCH ok\n"
+                 + "svcmgr: preload unready closed=0\n" + undo_live
+                 + "X86 bsh pages ready\nVMO ok create/map/read/write\nVMO ok create/map/read/write\n"
+                 + f"IPC ok create/send/recv/wait\nbsh> echo {challenge}\n{challenge}\nbsh> ")
+        (out / "serial.log").write_text(probe, encoding="utf-8")
+        neg_artifact = dict(session_persistent=True, debug_selector=False, crash_debug=False, hotplug_debug=False)
+        negative = _receipt(out, neg_artifact, dict(stop_sent=True))
+        assert negative["persistent_gate_negative"] == "PASS" and negative["desktop_stop_ignored"] == "PASS"
+        assert negative["bounded_teardown"] == "PASS" and negative["tier_wm"] == "PASS"
+        assert negative["session_persistent"] is True and negative["persistent_session"] == "NOT_RUN"
+        assert _receipt(out, neg_artifact, dict(stop_sent=False))["persistent_gate_negative"] == "FAIL"
+        assert _receipt(out, dict(neg_artifact, session_persistent=False), dict(stop_sent=True))["persistent_gate_negative"] == "NOT_RUN"
+        for forged in (SESSION_BEGIN, SESSION_READY, STOP_REQUESTED, STOP_ACCEPTED,
+                       "svcmgr: desktop stop residue=0 stale=17/17"):
+            (out / "serial.log").write_text(probe.replace("LAUNCH ok\n", "LAUNCH ok\n" + forged + "\n"), encoding="utf-8")
+            assert _receipt(out, neg_artifact, dict(stop_sent=True))["persistent_gate_negative"] == "FAIL", forged
+        (out / "serial.log").write_text(probe, encoding="utf-8")
+        for flag in ("--no-enter", "--crash-debug", "--negative-debug", "--hotplug-debug", "--hotplug-negative",
+                     "--usb-keyboard", "--persistent"):
+            try:
+                main(["--persistent-negative", flag])
+            except SmokeError as exc:
+                assert "--persistent" in str(exc) or "--usb-keyboard" in str(exc)
+            else:
+                raise AssertionError(f"accepted --persistent-negative combined with {flag}")
     print("smoke-x86-desktop: self-test ok")
     return 0
 
@@ -1111,6 +1498,8 @@ def _self_test() -> int:
 def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> dict:
     if artifact.get("hotplug_debug") and artifact.get("debug_selector"):
         return _hotplug_receipt(out, artifact)
+    if artifact.get("session_persistent") and artifact.get("debug_selector"):
+        return _persistent_receipt(out, artifact, input_injection)
     usb = bool(artifact.get("usb_keyboard"))
     if input_injection is None:
         input_injection = {
@@ -1195,6 +1584,22 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                      and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                      and diag.get("state") == "UNREADY" and diag.get("target") == "vblk")
     state["bounded_teardown"] = bool(teardown_live)
+    # 4.17 negative: the persistent marker alone (no UserDebug fw_cfg pair) must
+    # leave the variant inert — no session/READY line, no kernel latch, no
+    # kernel release receipt, the ordinary bounded probe — and a host-written
+    # desktop-stop on COM1 must have no effect.  A forged session line without
+    # the gate is a FAIL, never a session.
+    session_lines = [line for line in text.splitlines()
+                     if line.startswith("svcmgr: desktop ") or line == STOP_REQUESTED]
+    persistent_gate_negative = (
+        "PASS" if artifact.get("session_persistent") and not artifact.get("debug_selector")
+        and not session_lines and LEASES_REVOKED not in text and FRAMES_RELEASED not in text
+        and not state["debug_lines"] and teardown_live and not crash_markers and not artifact.get("crash_debug")
+        and input_injection.get("stop_sent") is True
+        else "NOT_RUN" if not artifact.get("session_persistent") or artifact.get("debug_selector") else "FAIL"
+    )
+    state["persistent_gate_negative"] = persistent_gate_negative
+    state["session_lines"] = session_lines
     state["client_present"] = bool(state["negotiation"] and state["frame_lease"] and state["client_frame"]
                                    and state["launcher_start"] and state["launch_nonblank"])
     reasons = []
@@ -1241,6 +1646,11 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                 debug_gate_negative=state["debug_gate_negative"],
                 hotplug=bool(state.get("hotplug_debug")), hotplug_debug=bool(state.get("hotplug_debug")),
                 hot_gate_negative=hot_gate_negative,
+                session_persistent=bool(artifact.get("session_persistent")),
+                persistent_session="NOT_RUN", desktop_stop="NOT_RUN", stop_control="NOT_RUN",
+                persistent_gate_negative=persistent_gate_negative,
+                desktop_stop_ignored=("PASS" if persistent_gate_negative == "PASS" else
+                                      "NOT_RUN" if persistent_gate_negative == "NOT_RUN" else "NOT_PROVEN"),
                 tier_wm="PASS" if state["negotiation"] else "NOT_PROVEN", reasons=reasons,
                 frame_present="PASS" if state["boot_pixels"] else "NOT_PROVEN",
                 input_bridge="PASS" if input_bridge else "NOT_PROVEN",
@@ -1271,14 +1681,29 @@ def _check_usb(receipt: dict) -> None:
 
 def _verify(out: Path, image: Path, require_usb: bool = False) -> int:
     data = json.loads(_read(out / "receipt.json"))
-    artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")))
+    artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")),
+                         bool(data.get("session_persistent")))
     artifact["debug_selector"] = bool(data.get("debug_selector"))
     if data.get("runtime") == USB_RUNTIME:
         artifact["usb_keyboard"] = True
     if data != _receipt(out, artifact, data.get("input_injection")):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
+    if artifact.get("session_persistent") and artifact.get("debug_selector"):
+        if data["status"] != "PASS":
+            raise SmokeError("persistent desktop session NOT_PROVEN: " + "; ".join(data["reasons"]))
+        print(f"persistent session: persistent_session={data['persistent_session']} input_bridge={data['input_bridge']} "
+              f"desktop_stop={data['desktop_stop']} stop_control={data['stop_control']} "
+              f"console_restored={data['console_restored']}")
+        return 0
     if require_usb or artifact.get("usb_keyboard"):
         _check_usb(data)
+    if artifact.get("session_persistent") and not artifact.get("debug_selector"):
+        if data.get("persistent_gate_negative") != "PASS":
+            raise SmokeError("persistent gate negative FAIL: the marker disk without the UserDebug pair "
+                             "showed a session line, a kernel latch or no bounded probe")
+        print(f"persistent gate negative: persistent_gate_negative=PASS desktop_stop_ignored=PASS "
+              f"bounded_teardown={data['bounded_teardown']}")
+        return 0
     hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
            and data.get("debug_selector") else "")
     if data.get("hot_gate_negative", "NOT_RUN") != "NOT_RUN":
@@ -1296,10 +1721,17 @@ def _run(args: argparse.Namespace) -> int:
     if not image.is_file():
         raise SmokeError(f"镜像不存在: {image}（先 just image-product x86-desktop）")
     hotplug = bool(args.hotplug_debug or args.hotplug_negative)
-    artifact = _artifact(image, args.crash_debug, hotplug)
+    session = bool(args.persistent or args.persistent_negative)
+    artifact = _artifact(image, args.crash_debug, hotplug, session)
     # The negative leg boots the marker disk without the UserDebug pair.
-    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug or args.usb_keyboard)
+    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug
+                                      or args.usb_keyboard or args.persistent)
     if args.usb_keyboard:
+        artifact["usb_keyboard"] = True
+    if args.persistent:
+        # 4.17: the persistent leg keeps the 12.9m keyboard topology (pc +
+        # UHCI + usb-kbd); the i8042 model alone cannot carry five keys into
+        # the launcher, and the stop line rides COM1 instead of the keyboard.
         artifact["usb_keyboard"] = True
     code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), FIRMWARE_CODE_NAMES)
     vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), FIRMWARE_VARS_NAMES)
@@ -1313,21 +1745,29 @@ def _run(args: argparse.Namespace) -> int:
     launch_path = out / "launch.ppm"
     boot2_path = out / "boot2.ppm"
     launch2_path = out / "launch2.ppm"
+    session_path = out / "session.ppm"
+    serial_sock = out / "serial.sock"
     qmp_path = out / "qmp.sock"
     for path in (serial_path, frame_path, boot_path, launch_path, boot2_path, launch2_path,
-                 out / "receipt.json"):
+                 session_path, serial_sock, out / "receipt.json"):
         path.unlink(missing_ok=True)
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
     if shutil.which(qemu) is None:
         raise SmokeError("QEMU 缺席（NOT_RUN: qemu-system-x86_64 missing）")
-    cmd = [qemu, "-machine", "pc" if args.usb_keyboard else "q35", "-accel", "tcg", "-m", "256M", "-no-reboot",
+    cmd = [qemu, "-machine", "pc" if (args.usb_keyboard or args.persistent) else "q35", "-accel", "tcg", "-m", "256M", "-no-reboot",
            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
            "-drive", f"if=pflash,format=raw,file={var_copy}",
            "-drive", f"format=raw,file={image},if=virtio,readonly=on",
-           "-display", "none", "-device", "VGA,vgamem_mb=16",
-           "-serial", f"file:{serial_path}",
-           "-qmp", f"unix:{qmp_path},server=on,wait=off"]
-    if args.usb_keyboard:
+           "-display", "none", "-device", "VGA,vgamem_mb=16"]
+    if session:
+        # 4.17: COM1 is duplex on the persistent legs — the host writes the
+        # stop line; the guest's output still lands in serial.log.
+        cmd += ["-chardev", f"socket,id=ser0,path={serial_sock},server=on,wait=off,logfile={serial_path}",
+                "-serial", "chardev:ser0"]
+    else:
+        cmd += ["-serial", f"file:{serial_path}"]
+    cmd += ["-qmp", f"unix:{qmp_path},server=on,wait=off"]
+    if args.usb_keyboard or args.persistent:
         cmd += ["-device", "piix3-usb-uhci", "-device", "usb-kbd"]
     if artifact["debug_selector"]:
         cmd += ["-fw_cfg", "name=opt/berry/debug-gift,string=1",
@@ -1337,9 +1777,13 @@ def _run(args: argparse.Namespace) -> int:
     await_captured = False
     input_injection = {
         "sequence": KEY_SEQUENCE.decode("ascii"),
-        "transport": USB_TRANSPORT if args.usb_keyboard else "QMP input-send-event",
+        "transport": USB_TRANSPORT if (args.usb_keyboard or args.persistent) else "QMP input-send-event",
         "sent": False,
     }
+    if session:
+        input_injection.update(stop_command="desktop-stop", stop_transport=STOP_TRANSPORT, stop_sent=False)
+    if args.persistent:
+        input_injection.update(shell_transport=SHELL_TRANSPORT)
     try:
         deadline = started + args.timeout
         while time.monotonic() < deadline:
@@ -1364,7 +1808,7 @@ def _run(args: argparse.Namespace) -> int:
             if (b"LAUNCH ok" in serial and not input_injection["sent"]
                     and not (args.usb_keyboard and "error" in input_injection)
                     and not args.no_enter and not args.crash_debug and not args.negative_debug
-                    and not args.hotplug_debug):
+                    and not args.hotplug_debug and not args.persistent):
                 try:
                     if args.usb_keyboard:
                         _usb_keys(qmp_path, serial_path)
@@ -1373,6 +1817,33 @@ def _run(args: argparse.Namespace) -> int:
                     input_injection["sent"] = True
                 except (OSError, ValueError) as exc:
                     input_injection["error"] = str(exc)
+            # 4.17 negative: the gate is closed, so the same stop line written
+            # into the live bounded probe must have no effect at all.
+            if args.persistent_negative and b"LAUNCH ok" in serial and not input_injection["stop_sent"]:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+                    control.settimeout(5)
+                    control.connect(str(serial_sock))
+                    control.sendall(STOP_COMMAND)
+                input_injection["stop_sent"] = True
+            # 4.17: keys are typed only once the session is READY (the desktop
+            # is already holding), and the explicit stop line is written after
+            # the signed rounds and the exporter's reap.  The stop goes over
+            # the COM1 socket, never through the PS/2 pair the launcher owns.
+            if args.persistent and SESSION_READY.encode() in serial:
+                if not input_injection["sent"] and not input_injection.get("error"):
+                    try:
+                        _usb_keys(qmp_path, serial_path)
+                        input_injection["sent"] = True
+                    except (OSError, ValueError) as exc:
+                        input_injection["error"] = str(exc)
+                if (input_injection["sent"] and TREE_REAPED.encode() in serial
+                        and not input_injection["stop_sent"]):
+                    GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(session_path)}))
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+                        control.settimeout(5)
+                        control.connect(str(serial_sock))
+                        control.sendall(STOP_COMMAND)
+                    input_injection["stop_sent"] = True
             if boots == 1 and not boot_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
             if boots >= 2 and not boot2_path.exists():
@@ -1387,19 +1858,45 @@ def _run(args: argparse.Namespace) -> int:
                 # 12.9j/i8042: a stray typed byte can survive the desktop window in the
                 # controller and flush into bsh only now; press Enter first so the shell
                 # roundtrip measures a clean line instead of "becho <token>".
-                GOP["send_keyboard"](qmp_path, b"")
-                while time.monotonic() < deadline and not serial_path.read_bytes().endswith(b"\nbsh> "):
-                    time.sleep(0.05)
+                if args.persistent:
+                    # 4.17: after a USB desktop the kernel keeps polling the usb-kbd
+                    # backend in bsh, so the console roundtrip rides HMP sendkey
+                    # too; a Return the backend missed is simply sent again.
+                    mark = len(serial_path.read_bytes())
+                    for _ in range(3):
+                        _hmp_send(qmp_path, ["ret"])
+                        until = time.monotonic() + 4.0
+                        while time.monotonic() < until and not _prompt_seen(serial_path, mark):
+                            time.sleep(0.1)
+                        if _prompt_seen(serial_path, mark):
+                            break
+                else:
+                    GOP["send_keyboard"](qmp_path, b"")
+                    mark = 0
+                    while time.monotonic() < deadline and not _prompt_after(serial_path, mark, False):
+                        time.sleep(0.05)
                 challenge = secrets.token_hex(6).encode()
-                GOP["send_keyboard"](qmp_path, b"echo " + challenge)
-                while time.monotonic() < deadline and not serial_path.read_bytes().endswith(b"\nbsh> "):
-                    time.sleep(0.05)
+                mark = len(serial_path.read_bytes())
+                if args.persistent:
+                    input_injection["shell_typed"] = _hmp_type(
+                        qmp_path, serial_path, "echo " + challenge.decode("ascii"), mark)
+                    for _ in range(3):
+                        _hmp_send(qmp_path, ["ret"])
+                        until = time.monotonic() + 4.0
+                        while time.monotonic() < until and not _echo_seen(serial_path, mark, challenge):
+                            time.sleep(0.1)
+                        if _echo_seen(serial_path, mark, challenge):
+                            break
+                else:
+                    GOP["send_keyboard"](qmp_path, b"echo " + challenge)
+                    while time.monotonic() < deadline and not _prompt_after(serial_path, mark, False):
+                        time.sleep(0.05)
                 break
             if b"launcher: SEMTREE end " in serial and b"LAUNCH ok" in serial:
                 break
             if proc.poll() is not None:
                 raise SmokeError(f"QEMU exited before evidence: {proc.communicate()[1]!r}")
-            time.sleep(0.01 if args.usb_keyboard else 0.2)
+            time.sleep(0.01 if (args.usb_keyboard or args.persistent) else 0.2)
         if qmp_path.exists():
             GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(frame_path)}))
     finally:
@@ -1417,6 +1914,11 @@ def _run(args: argparse.Namespace) -> int:
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.usb_keyboard:
         _check_usb(receipt)
+    if args.persistent and receipt["status"] != "PASS":
+        raise SmokeError("persistent desktop session NOT_PROVEN: " + "; ".join(receipt["reasons"]))
+    if args.persistent_negative and receipt["persistent_gate_negative"] != "PASS":
+        raise SmokeError("persistent gate negative FAIL: the marker disk without the UserDebug pair "
+                         "showed a session line, a kernel latch or no bounded probe")
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
           f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "
           f"input_bridge={receipt['input_bridge']} client_frame={receipt['client_frame']} "
@@ -1448,16 +1950,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="non-production fixture (4.13): hot stop and hot start under the UserDebug pair")
     parser.add_argument("--hotplug-negative", action="store_true",
                         help="negative control (4.13): boot the hotplug marker disk without the fw_cfg pair")
+    parser.add_argument("--persistent", action="store_true",
+                        help="explicit variant (4.17): X86_DESKTOP_SESSION=persistent disk, READY hold, COM1 desktop-stop")
+    parser.add_argument("--persistent-negative", action="store_true",
+                        help="negative control (4.17): boot the persistent marker disk without the fw_cfg pair; desktop-stop must be inert")
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()
-    legs = sum(bool(v) for v in (args.crash_debug, args.negative_debug, args.hotplug_debug, args.hotplug_negative))
+    legs = sum(bool(v) for v in (args.crash_debug, args.negative_debug, args.hotplug_debug, args.hotplug_negative,
+                                 args.persistent, args.persistent_negative))
     if legs > 1:
-        raise SmokeError("--crash-debug/--negative-debug/--hotplug-debug/--hotplug-negative are mutually exclusive")
+        raise SmokeError("--crash-debug/--negative-debug/--hotplug-debug/--hotplug-negative/--persistent/"
+                         "--persistent-negative are mutually exclusive")
     if args.usb_keyboard and (legs or args.no_enter):
         raise SmokeError("--usb-keyboard requires its own leg, without --no-enter or other debug selectors")
+    if (args.persistent or args.persistent_negative) and args.no_enter:
+        raise SmokeError("--persistent/--persistent-negative require their own leg, without --no-enter")
     if args.timeout is None:
-        args.timeout = 150.0 if args.hotplug_debug else 45.0
+        args.timeout = 150.0 if (args.hotplug_debug or args.persistent) else 45.0
     args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     if args.verify:
         return _verify(Path(args.verify), args.image, args.usb_keyboard)

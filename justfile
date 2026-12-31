@@ -3774,6 +3774,22 @@ image-product product:
       esac
       bsh_verify_feature=""
       kernel_verify_feature=""
+      # 4.17: the persistent desktop session is an explicit image variant; the
+      # kernel and svcmgr compile it only when asked, so default images keep
+      # their bytes.  `bounded` (the default) is the historical boot probe.
+      session_mode="${X86_DESKTOP_SESSION:-bounded}"
+      kernel_session_feature=""
+      case "$session_mode" in
+        bounded|'') session_mode=bounded ;;
+        persistent)
+          [ "$product" = x86-desktop ] || { echo "image-product: X86_DESKTOP_SESSION=persistent 只允许 x86-desktop" >&2; exit 1; }
+          if [ "${X86_CRASH_ROLLBACK_DEBUG:-0}" = 1 ] || [ "${X86_DESKTOP_HOTPLUG_DEBUG:-0}" = 1 ]; then
+            echo "image-product: X86_DESKTOP_SESSION=persistent 与 X86_CRASH_ROLLBACK_DEBUG/X86_DESKTOP_HOTPLUG_DEBUG 互斥（一盘一夹具）" >&2; exit 1
+          fi
+          kernel_session_feature="--features bsh-desktop-session"
+          ;;
+        *) echo "image-product: X86_DESKTOP_SESSION 只收 bounded|persistent" >&2; exit 1 ;;
+      esac
       if [ "$layer_mode" = signed ]; then
         bsh_verify_feature="--features x86-guest-verify"
         kernel_verify_feature="--features bsh-verify-child"
@@ -3868,9 +3884,13 @@ image-product product:
             cenc="${cenc:+$cenc$us}$f"
           done
           touch "${manifest_path%/Cargo.toml}/src/main.rs"
+          gui_features="berry-libc/x86-guest-stdio,berry-sys/x86-guest-gui"
+          if [ "$name" = svcmgr ] && [ "$session_mode" = persistent ]; then
+            gui_features="$gui_features,x86-desktop-session"
+          fi
           RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
               cargo build --bin "$bin" --release --locked --manifest-path "$manifest_path" \
-              --target "$t" --features berry-libc/x86-guest-stdio,berry-sys/x86-guest-gui
+              --target "$t" --features "$gui_features"
           test -f "$gui_td/$t/release/$bin" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
           i=$((i + 1))
         done
@@ -3938,7 +3958,7 @@ image-product product:
           --package "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc $kernel_verify_feature)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc $kernel_verify_feature $kernel_session_feature)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
@@ -4017,6 +4037,17 @@ image-product product:
         python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-hotplug.cpio" \
             --add "etc/x86-desktop-hotplug-debug=$hotplug_marker"
         mv "$plan_dir/rootfs-hotplug.cpio" "$plan_dir/rootfs.cpio"
+      fi
+      # 4.17 x86 persistent desktop session: explicit variant, own marker,
+      # never on one disk with the crash or hotplug fixtures.  Only the
+      # UserDebug fw_cfg pair lets the kernel forward BERRY_X86_DESKTOP_PERSISTENT;
+      # without it the disk runs the ordinary bounded probe.
+      if [ "$product" = x86-desktop ] && [ "$session_mode" = persistent ]; then
+        session_marker="$plan_dir/x86-desktop-persistent"
+        printf 'BerryOS x86 desktop persistent session v1\n' > "$session_marker"
+        python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-session.cpio" \
+            --add "etc/x86-desktop-persistent=$session_marker"
+        mv "$plan_dir/rootfs-session.cpio" "$plan_dir/rootfs.cpio"
       fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \

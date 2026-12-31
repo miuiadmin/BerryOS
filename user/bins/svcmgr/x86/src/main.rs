@@ -19,7 +19,7 @@ use svcmgr::{
 };
 
 mod input_relay;
-use input_relay::{InputRelay, Owner, RelayError, ReplyAction};
+use input_relay::{InputRelay, Owner, RelayError, ReplyAction}; #[cfg(feature = "x86-desktop-session")] mod persistent;
 
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
@@ -920,7 +920,7 @@ fn supervise_hotplug(info: Handle) -> Result<(), i32> {
 fn supervise(info: Handle) -> Result<(), i32> {
     if hotplug_debug() {
         return supervise_hotplug(info);
-    }
+    } #[cfg(feature = "x86-desktop-session")] if persistent::session_control().is_some() { return persistent::supervise(info); }
     // No fsmgr, appd or launcher frame VMAR on this port. The boot fallback
     // consumes the input endpoint instead of granting it to an unready shell.
     let [handoff, stdin] = pair()?;

@@ -110,7 +110,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 与 USB 键盘证据（方向 12.8、12.9、4.13）
+### x86 desktop OVMF/GOP/PS2 与 USB 键盘证据（方向 12.8、12.9、4.13、4.17）
 
 ```sh
 just image-product x86-desktop
@@ -127,9 +127,17 @@ python3 -B tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desk
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug
 python3 -B tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug-negative
+# 4.17 显式常驻会话变体（marker 盘 + UserDebug fw_cfg 对；COM1 socket 承载 desktop-stop）
+X86_DESKTOP_SESSION=persistent just image-product x86-desktop
+just verify-product-image x86-desktop
+python3 -B tools/smoke-x86-desktop.py --persistent --output out/logs/x86-desktop-persistent
+python3 -B tools/smoke-x86-desktop.py --persistent --verify out/logs/x86-desktop-persistent
+# 4.17 关门负例：同一变体盘不带 fw_cfg 对，desktop-stop 无控制效力
+python3 -B tools/smoke-x86-desktop.py --persistent-negative --output out/logs/x86-desktop-persistent-negative
+python3 -B tools/smoke-x86-desktop.py --persistent-negative --verify out/logs/x86-desktop-persistent-negative
 ```
 
-`berry.x86-desktop.v7` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
+`berry.x86-desktop.v8` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
@@ -139,6 +147,14 @@ PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `t
 `gifts=5`；`frame_lease` 记 PANEL ok 后无 `vmo create`）：`client_frame=PASS` 要求
 guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bounded_teardown=PASS`
 记有界开机探针对活体四件的逆序拆除（closed=0），该腿不是失败回滚也不是稳态。
+4.17 `--persistent` 腿要求 `svcmgr: desktop READY keyboard=launcher` 在 `LAUNCH ok` 与客户端帧之后、
+任何 reap 之前，READY 之后 HMP 五键的 HID 解码与四次 `input verified bytes=5` 全部落在停止之前，
+宿主经串口 socket 写 `desktop-stop` 后 `X86 desktop stop requested` → `desktop stop accepted` →
+租约撤销/逆序 reap/DETACH/帧释放 → `desktop stop residue=0 stale=17/17` 按序，随后 bsh 经 usb-kbd 的 HMP 回显（逐键确认、漏键重发）；
+`persistent_session`、`input_bridge`、`desktop_stop`、`stop_control`、`console_restored` 任一落
+`NOT_PROVEN` 即失败（无 `--no-enter`，不与其他夹具同腿）。`--persistent-negative` 用同一变体盘不带
+fw_cfg 对启动：`persistent_gate_negative=PASS` 要求零 `svcmgr: desktop`/锁存/DEBUG 行、零租约撤销/帧释放，
+普通探针四键 PASS，且宿主写入的 `desktop-stop` 被记录为 `stop_sent` 而无任何效力（`desktop_stop_ignored=PASS`）。
 `frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
 

@@ -1983,8 +1983,8 @@ fn pinned(archive: &[u8]) -> Option<&[u8]> {
             // `etc/` entries beside the manifest (each ≤ 4 KiB; the archive
             // view serves them to bsh, which runs the profile once per boot).
             #[cfg(feature = "bsh-archive")]
-            if matches!(item.name, "etc/motd" | "etc/profile.bsh" | "etc/dev-loop-debug"
-                | "etc/x86-crash-rollback-debug" | "etc/x86-desktop-hotplug-debug")
+            if match item.name { "etc/motd" | "etc/profile.bsh" | "etc/dev-loop-debug"
+                | "etc/x86-crash-rollback-debug" | "etc/x86-desktop-hotplug-debug" => true, #[cfg(feature = "bsh-desktop-session")] "etc/x86-desktop-persistent" => true, _ => false }
                 && item.data.len() <= 4096
             {
                 continue;

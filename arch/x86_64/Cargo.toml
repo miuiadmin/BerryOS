@@ -53,6 +53,12 @@ bsh-ipc = ["bsh-exec", "dep:berry-tierface", "dep:berry-hofface"]
 # Signed x86 desktop layer only: reserve one additional dormant verifier child
 # window.  The default headless kernel remains the original six-window image.
 bsh-verify-child = ["bsh-exec"]
+# 4.17 persistent desktop session: explicit `X86_DESKTOP_SESSION=persistent`
+# image variant only.  Behind the UserDebug fw_cfg gate and its own rootfs
+# marker the kernel owns the COM1 `desktop-stop` control line and latches it
+# into the info page lent to init; the default desktop/headless kernels never
+# compile this path.
+bsh-desktop-session = ["bsh-trace", "bsh-env", "bsh-ipc"]
 
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }

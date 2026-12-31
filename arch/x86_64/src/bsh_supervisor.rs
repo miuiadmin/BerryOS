@@ -2,7 +2,7 @@
 //! create processes. Each syscall returns to the boot stack; the kernel never
 //! keeps a Rust syscall frame suspended on the shared syscall stack. One
 //! runnable window at a time, no timer preemption or general process VMAR.
-use super::*;
+use super::*; #[cfg(not(feature = "bsh-desktop-session"))] macro_rules! session_or { ($e:expr) => { $e } } #[cfg(feature = "bsh-desktop-session")] macro_rules! session_or { ($e:expr) => { $e || session_armed() } } #[cfg(feature = "bsh-desktop-session")] #[path = "bsh_session.rs"] mod session; #[cfg(feature = "bsh-desktop-session")] use session::armed as session_armed;
 use berry_tierface::{
     classify, derive_policies, GfxBackend, HardwareCaps, RuntimePressure, TierReceipt,
 };
@@ -228,7 +228,7 @@ impl Task {
         self.drop_frame_lease();
         #[cfg(feature = "bsh-trace")]
         if let Some((_a, _b)) = lease {
-            if crash_debug_armed() || hotplug_armed() {
+            if session_or!(crash_debug_armed() || hotplug_armed()) {
                 // The launcher names are cleared above while SERVICE_FB still
                 // owns the backing pair. Report actual post-drop slots and the
                 // backing lookup; this is a diagnostic receipt, not a sentinel.
@@ -250,7 +250,7 @@ impl Task {
         // launcher (sole lease holder) is already gone in the reverse stop
         // order and the service slot is withdrawn, so the tails may be
         // scrubbed and the names retired while the cohort lives on.
-        if self.display && hotplug_armed() {
+        if self.display && session_or!(hotplug_armed()) {
             unsafe { (&mut *core::ptr::addr_of_mut!(SERVICE_FB)).release() };
             serial_puts(b"X86 guifbd frames released created=0\n");
         }
@@ -986,7 +986,7 @@ impl Cohort<'_> {
                     b"BERRY_PROD_FORM=1\0BERRY_X86_USB_PROBE=1\0"
                 } else {
                     b"BERRY_PROD_FORM=1\0"
-                };
+                }; #[cfg(feature = "bsh-desktop-session")] let (env_buf, env_len) = session::env_bytes(); #[cfg(feature = "bsh-desktop-session")] let env: &[u8] = if index == self.init && session_armed() { &env_buf[..env_len] } else { env };
                 return task.session.receive_env(
                     arg,
                     args,
@@ -1121,7 +1121,7 @@ impl Cohort<'_> {
         // time; this is the loud last resort (~17 s of full-speed spinning).
         // The hotplug fixture (4.13) runs two such generations: double cap,
         // gated, so the production cohort keeps its historic budget.
-        let turns = if hotplug_armed() { 1_048_576 } else { 524_288 };
+        let turns = if hotplug_armed() { 1_048_576 } else { 524_288 }; #[cfg(feature = "bsh-desktop-session")] let turns = if session_armed() { u64::MAX } else { turns };
         for _ in 0..turns {
             // Only accept IRQ0 between turns with all CPL3 windows withdrawn.
             // Halt only once the whole cohort is parked: a waiting init with
@@ -1138,7 +1138,7 @@ impl Cohort<'_> {
                 asm!("sti", "hlt", "cli", options(nostack));
             } else {
                 asm!("sti", "nop", "cli", options(nostack));
-            }
+            } #[cfg(feature = "bsh-desktop-session")] if session_armed() { session::poll(); }
             if let Some(tx) = self
                 .keyboard
                 // The kernel keyboard backend is the sole PS/2 + HID reader while
@@ -1301,11 +1301,11 @@ pub(super) unsafe fn boot() {
     let hotplug_debug = crate::x86_trace::armed() && !crash_debug
         && entry(b"etc/x86-desktop-hotplug-debug").is_some();
     #[cfg(feature = "bsh-trace")]
-    HOTPLUG_DEBUG.store(hotplug_debug, Ordering::Release);
+    HOTPLUG_DEBUG.store(hotplug_debug, Ordering::Release); #[cfg(feature = "bsh-desktop-session")] let persistent = session::arm(owner, crash_debug, hotplug_debug, entry(b"etc/x86-desktop-persistent").is_some());
     #[cfg(feature = "bsh-env")]
     if crash_debug_armed() || hotplug_armed() {
         tasks[init].session.grant_once_env();
-    }
+    } #[cfg(all(feature = "bsh-env", feature = "bsh-desktop-session"))] if persistent { tasks[init].session.grant_once_env(); }
     let info = fbinfo(owner);
     // A supervisor identity mapping (e.g. an overlapping BAR) always wins.
     let slot = core::ptr::addr_of!(pdpt).cast::<u64>().add(ServiceFb::SLOT);
@@ -1354,7 +1354,7 @@ pub(super) unsafe fn boot() {
         let i = (h - IPC_VMO_BASE) as usize;
         IPC_VMOS[i] = IpcVmoSlot::EMPTY;
         core::ptr::write_bytes(core::ptr::addr_of_mut!(IPC_VMO_BYTES[i]), 0, 1);
-    }
+    } #[cfg(feature = "bsh-desktop-session")] session::release_page();
     let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
     for n in 0..3 {
         l2.add(1 + n).write_volatile(pt.add(n * 512) as u64 | 7);
