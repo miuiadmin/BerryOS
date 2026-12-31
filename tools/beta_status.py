@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 import build_download_site as site
-from download_edition import REPO, asset_url, fetch
+from download_edition import REPO, asset_url, fetch, published_beta, tag_commit
 from release_assets import RECORD, read_tag_record, version_key
 from ver_inventory import inventory, resolve_revision
 
@@ -34,7 +34,7 @@ def inspect(commit, version):
         return result
     # Resolve the fully qualified tag (an annotated tag's object SHA is not
     # the commit, and target_commitish may simply be the moving branch main).
-    tagged = site.api('/commits/refs/tags/' + tag)['sha']
+    tagged = tag_commit(tag, site.api)
     if tagged != commit:
         return dict(result, state='OTHER_COMMIT', tag_commit=tagged)
     if not matches:
@@ -42,8 +42,7 @@ def inspect(commit, version):
     release = matches[0]
     if release['draft'] is True:
         return dict(result, state='DRAFT')
-    if release['draft'] is not False or release['prerelease'] is not True or not release['published_at']:
-        raise ValueError('not a published prerelease')
+    published_beta(release, tag)
     assets = site.catalog(release)
     for name, metadata in assets.items():
         asset_url(name, metadata, tag)

@@ -235,13 +235,13 @@ class EditionTest(unittest.TestCase):
         import download_edition as dl
         from unittest.mock import patch
         stage(self.root, self.dest, self.tag)
-        release = dict(tag_name=self.tag, draft=False,
+        release = dict(tag_name=self.tag, draft=False, prerelease=True, published_at='2026-12-30T00:00:00Z',
                        assets=[dict(name=f.name) for f in self.dest.iterdir()])
         record = (self.dest / RECORD).read_text()
         # Rightmost value is valid: ordinary json.loads would accept it.
         duplicate = '{"run_id":"777",' + record[1:]
         endpoints = {'/releases/tags/' + self.tag: release,
-                     '/commits/' + self.tag: {'sha': 'a' * 40}}
+                     '/commits/refs/tags/' + self.tag: {'sha': 'a' * 40}}
         def only_record(folder, name, metadata, tag):
             self.assertEqual(name, RECORD)
             (folder / name).write_text(duplicate)
@@ -273,18 +273,26 @@ class EditionTest(unittest.TestCase):
             (hashlib.sha256(files[img]).hexdigest() + '  ' + img) if line.endswith('  ' + img) else line
             for line in checksum_lines
         ) + '\n').encode()
-        release = dict(tag_name=self.tag, draft=False, assets=[
+        release = dict(tag_name=self.tag, draft=False, prerelease=True, published_at='2026-12-30T00:00:00Z', assets=[
             dict(name=n, size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest(),
                  state='uploaded', browser_download_url=dl.DOWNLOAD + self.tag + '/' + n)
             for n, data in files.items()])
         run = dict(id=42, repository={'full_name': dl.REPO}, status='completed', conclusion='success',
                    head_branch=self.tag, head_sha='a' * 40, event='push', path='.github/workflows/release.yml')
-        endpoints = {'/releases/tags/' + self.tag: release, '/commits/' + self.tag: {'sha': 'a' * 40},
+        endpoints = {'/releases/tags/' + self.tag: release, '/commits/refs/tags/' + self.tag: {'sha': 'a' * 40},
                      '/actions/runs/42': run}
         out = self.root / 'downloads'
         def get(url):
             return io.BytesIO(files[url.rsplit('/', 1)[-1]])
         with patch.object(dl, 'api', side_effect=endpoints.__getitem__), patch.object(dl, 'get', side_effect=get):
+            for field, wrong in [('draft', True), ('prerelease', 1), ('published_at', None)]:
+                with patch.dict(release, {field: wrong}), self.assertRaisesRegex(ValueError, 'prerelease'):
+                    dl.download('diagnostics', self.tag, out)
+                self.assertFalse(out.exists())
+            for bad in (42.0, '42', True):
+                with patch.dict(run, {'id': bad}), self.assertRaisesRegex(ValueError, 'workflow'):
+                    dl.download('diagnostics', self.tag, out)
+                self.assertEqual(list(out.iterdir()), [])
             run['conclusion'] = 'failure'
             with self.assertRaisesRegex(ValueError, 'workflow'):
                 dl.download('diagnostics', self.tag, out)
@@ -298,6 +306,10 @@ class EditionTest(unittest.TestCase):
                     dl.download('diagnostics', self.tag, out)
                 self.assertEqual(list(out.iterdir()), [])
             files[img] = original
+            with patch.object(dl, 'tag_commit', side_effect=['a' * 40, 'b' * 40]), \
+                    self.assertRaisesRegex(ValueError, 'tag changed'):
+                dl.download('diagnostics', self.tag, out)
+            self.assertEqual(list(out.iterdir()), [])
             path = dl.download('diagnostics', self.tag, out)
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual({p.name for p in path.parent.iterdir()}, {*names.values(), sums})
