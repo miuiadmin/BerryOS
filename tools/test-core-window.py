@@ -182,7 +182,8 @@ class X86WindowTest(unittest.TestCase):
             path = self.root / platform / 'receipt.json'
             receipt = json.loads(path.read_text())
             receipt.update(conditions_confirmed=True, host_arch='x86_64', controller='SATA',
-                           firmware='UEFI', version='17.6.0' if platform == 'vmware' else '7.2.0')
+                           firmware='UEFI', hypervisor=platform,
+                           version='17.6.0' if platform == 'vmware' else '7.2.0')
             steps = [['bsh> '], ['bsh> sysinfo', 'os      BerryOS 0.2.1-beta.18', 'machine x86_64',
                                 'board   x86-uefi-virt', 'form    server-headless', 'bsh> '],
                      ['bsh> type guifbd', 'guifbd not found', 'bsh> '],
@@ -217,6 +218,14 @@ class X86WindowTest(unittest.TestCase):
             self.path.write_text(json.dumps(dict(receipt, **{key: wrong})))
             with self.subTest(key=key), self.assertRaises(ValueError):
                 api['verify'](self.root, self.identity)
+
+    def test_cross_hypervisor_receipt_is_rejected(self):
+        self.fill()
+        receipt = json.loads(self.path.read_text())
+        receipt.update(hypervisor='virtualbox', controller='VirtualBox SATA Controller', firmware='VirtualBox UEFI')
+        self.path.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, 'hypervisor does not match'):
+            api['verify'](self.root, self.identity)
 
     def test_scrolled_prompt_and_transcription(self):
         self.fill(640, 200)

@@ -150,7 +150,7 @@ def template(identity, platform, token):
 
 def topology_fields(identity):
     fields = ('version', 'host_arch', 'controller')
-    return fields + ('firmware',) if identity.get('variant') == X86_CORE else fields
+    return fields + ('firmware', 'hypervisor') if identity.get('variant') == X86_CORE else fields
 
 
 def bsh_binding_from_bundle(bundle):
@@ -365,6 +365,8 @@ def verify(root, identity, bundle=None):
         if x86:
             require(re.fullmatch(r'[0-9]+(?:\.[0-9]+)+(?:r[0-9]+)?', receipt['version'])
                     and receipt['host_arch'].lower() in ('x86_64', 'amd64'), 'expected external x86 VM version and host')
+            require(receipt['hypervisor'] == platform,
+                    f'{platform}: receipt hypervisor does not match evidence slot')
             require(not re.search(r'qemu|tcg|qmp|headless', receipt['controller'] + ' ' + receipt['firmware'], re.I),
                     'simulator or headless evidence is not a foreground window')
         steps = receipt.pop('steps', None)
