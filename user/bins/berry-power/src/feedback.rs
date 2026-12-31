@@ -22,8 +22,12 @@ pub struct Feedback {
 }
 
 impl Feedback {
-    pub fn for_watch() -> Self {
-        Self { panel: Some(PanelLevel::default()), ..Self::default() }
+    /// An endpoint alone does not prove the producer actually received its
+    /// writer. Boot requires a valid first level from the display service.
+    pub fn for_watch(initial: &[u8], now: u64) -> Option<Self> {
+        let mut panel = PanelLevel::default();
+        if !panel.accept(initial, now) || panel.off() { return None; }
+        Some(Self { receiver: panel.reset_frame(), panel: Some(panel), ..Self::default() })
     }
 
     pub fn screen_off(&self) -> bool {
@@ -186,7 +190,10 @@ mod tests {
     #[test]
     fn panel_requires_private_watch_role_and_no_handles_and_drops_old_boost() {
         use berry_pwproto::frame::panel_report;
-        let mut watch = Feedback::for_watch();
+        assert!(Feedback::for_watch(&[], 1).is_none());
+        assert!(Feedback::for_watch(&panel_report(true, 1), 1).is_none());
+        assert!(Feedback::for_watch(&packet(100), 100).is_none());
+        let mut watch = Feedback::for_watch(&panel_report(false, 1), 1).unwrap();
         let mut other = Feedback::default();
         let mut closed = 0;
         let mut deliver = |target: &mut Feedback, msg: [u8; LEN], gifts: usize| {

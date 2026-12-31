@@ -335,6 +335,17 @@ python3 -B tools/test-watch-semantic-budget.py
 能力拒绝与桌面 40 条大缓冲复用负例。回执固定 `host_contract=PROVEN`、`runtime_guest=NOT_PROVEN`、
 `hardware=NOT_PROVEN`；不把宿主合同或模拟器结果写成手表真机功耗证据。
 
+### Watch 显示与 PM 的客机等待（方向 1/2/5）
+
+```sh
+just image-product qemu-virt-watch
+just verify-product-image qemu-virt-watch
+python3 -B tools/smoke-watch-power.py --self-test
+python3 -B tools/smoke-watch-power.py --accel auto
+```
+
+`AAVMF_CODE`、`AAVMF_VARS` 可指定现有固件。三个 `--leg` 依次为 `base`（原盘和三次按需语义读取）、`off`（仅在临时 INITRD 增加 `etc/watch-screen-off`，实际触发显示关屏后拒绝查询）、`cycle`（另换成同源 `watch-cycle-probe` 测试表壳，定时一次复明，再查语义）。原盘始终为快照输入。只有 PM 自己报告的起止时间达到 60 秒、撤票成功、同一个 tick、一次无时限等待、期间没有采样心跳和新帧，才接受周期证据。测试表壳不进入产品，语义查询不是唤醒源。`--self-test` 只验解析器，`smoke-forms.py` 仍只计自身的堆证据。
+
 ### Watch CPIO 包体合同（方向 1/4）
 
 ```sh

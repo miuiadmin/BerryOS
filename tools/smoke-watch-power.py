@@ -32,6 +32,7 @@ OFF = b'watch-shell: power off committed'
 ON = b'watch-shell: cycle wake committed'
 SLEEP = rb'PWRT watch off at=([1-9]\d*) tick=(\d+) votes=0'
 WAKE = rb'PWRT watch on at=([1-9]\d*) since=([1-9]\d*) tick=(\d+) waits=1'
+DISPLAY = rb'BDS watch resumed start=([1-9]\d*) end=([1-9]\d*) timeouts=(\d+)'
 MIN_NS = 60_000_000_000
 FAULTS = (b'PANIC', b'EXCEPTION', b'EXC panic', b'panicked at', b'PWRT watch wait failed',
           b'PWRT watch withdrawal failed', b'eco: guifbd died', b'eco: wmd died')
@@ -54,21 +55,28 @@ def verify_cycle(data):
     require(not any(bad in data for bad in FAULTS), 'guest fault')
     stop, resume = once(data, SLEEP), once(data, WAKE)
     off, on = once(data, OFF), once(data, ON)
-    require(max(stop.start(), off.start()) < min(resume.start(), on.start()), 'reordered edges')
-    require(data.count(b'PWRT watch ') == 2, 'unknown or partial PM transition')
+    display = once(data, DISPLAY)
+    require(max(stop.start(), off.start()) < min(resume.start(), on.start(), display.start()), 'reordered edges')
+    require(data.count(b'PWRT watch ') == 2 and data.count(b'BDS watch ') == 1,
+            'unknown or partial display or PM transition')
     require(stop[1] == resume[2] and stop[2] == resume[3], 'different epoch or tick advanced')
     duration = int(resume[1]) - int(stop[1])
-    require(duration >= MIN_NS, 'less than 60 guest seconds')
+    display_ns = int(display[2]) - int(display[1])
+    require(int(display[1]) <= int(stop[1]) < int(display[2]) <= int(resume[1]), 'display/PM clocks disagree')
+    require(int(display[2]) - int(stop[1]) >= MIN_NS, 'less than 60 shared guest seconds')
+    require(display[3] == b'0', 'display timed out during OFF')
     quiet = data[stop.end():resume.start()]
     require(not any(s in quiet for s in (b'PWRT tick', b'watch-shell: presented', b'PWRT watch ')),
             'unexpected PM sample or redraw during OFF')
-    return dict(guest_ns=duration, tick=int(stop[2]), waits=1, timed_pm_wakes=0)
+    return dict(guest_ns=duration, display_ns=display_ns, shared_ns=int(display[2]) - int(stop[1]),
+                tick=int(stop[2]), waits=1, timed_pm_wakes=0, display_timeouts=int(display[3]))
 
 
 def self_test():
     stop = b'PWRT watch off at=125 tick=9 votes=0\n'
     wake = b'PWRT watch on at=60000000125 since=125 tick=9 waits=1\n'
-    data = OFF + b'\n' + stop + wake + ON + b'\n'
+    edge = b'BDS watch resumed start=120 end=60000000125 timeouts=0\n'
+    data = OFF + b'\n' + stop + edge + wake + ON + b'\n'
     require(verify_cycle(data)['guest_ns'] == MIN_NS, 'boundary')
     verify_cycle(data.replace(b'\n', b'\r\n'))
     bad = [data.replace(b'60000000125', b'60000000124'), data.replace(b'since=125', b'since=126'),
@@ -76,7 +84,9 @@ def self_test():
            data.replace(stop, stop * 2), data.replace(wake, b''), data.replace(OFF, b''),
            data.replace(stop, stop + b'PWRT tick n=9\n'), data.replace(b'votes=0', b'votes=1'),
            data + b'KERNEL PANIC\n', data.replace(stop, stop + b'watch-shell: presented seq=2\n'),
-           data[:-1], data + b'PWRT watch on', wake + stop + OFF + b'\n' + ON + b'\n']
+           data[:-1], data + b'PWRT watch on', wake + stop + OFF + b'\n' + edge + ON + b'\n',
+           data.replace(edge, b''), data.replace(edge, edge + edge), data.replace(b'timeouts=0', b'timeouts=1'),
+           data.replace(b'start=120', b'start=126'), data.replace(b'end=60000000125', b'end=60000000124')]
     for index, sample in enumerate(bad):
         try:
             verify_cycle(sample)
@@ -145,11 +155,14 @@ def boot(args, work, image, leg, product, version):
                 require(log.stat().st_size <= 4 * 1024 * 1024, 'excessive serial output')
                 data = log.read_bytes()
                 require(not any(b in data for b in FAULTS + ready['FAIL']), 'guest fault')
-                require(vm.poll() is None, 'QEMU exited')
+                arm64_accel.require_running(vm, log)
                 if all(token in data[offset:] for token in tokens):
+                    # Offset only qualifies a fresh response. Preserve the full
+                    # prefix for the boot-identity and OFF-window verifiers.
                     return data
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f'{leg}: waiting for {tokens!r}')
+                    error = arm64_accel.BootTimeout if offset == 0 and b'bsh> ' not in data else TimeoutError
+                    raise error(f'{leg}: waiting for {tokens!r}')
                 time.sleep(.1)
 
         def send(command):
@@ -169,7 +182,7 @@ def boot(args, work, image, leg, product, version):
             diag = ready['verify'](raw, product, b'watch', version)
             proof = dict(product_state=diag['state'], optional=diag['target'])
             if leg == 'cycle':
-                raw = wait(0, ON, b'PWRT watch on ')
+                raw = wait(0, ON, b'PWRT watch on ', b'BDS watch resumed ')
                 proof.update(verify_cycle(raw))
             if leg == 'off':
                 wait(0, OFF, b'PWRT watch off ')
@@ -213,14 +226,18 @@ def main():
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--leg', choices=['base', 'off', 'cycle', 'all'], default='all')
     parser.add_argument('--code', default=os.getenv('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
-    parser.add_argument('--vars', default=os.getenv('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-aarch64-vars.fd'))
-    parser.add_argument('--accel', choices=('auto', 'hvf', 'tcg'), default='auto')
+    parser.add_argument('--vars', default=os.getenv('AAVMF_VARS'))
+    parser.add_argument('--accel', choices=arm64_accel.ACCELS, default='auto')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--timeout', type=int, default=240)
     args = parser.parse_args()
     if args.self_test:
         return self_test()
-    args.accel = arm64_accel.resolve(args.accel)
+    if not args.vars:
+        base = Path(args.code).parent
+        args.vars = next((base / name for name in ('edk2-aarch64-vars.fd', 'edk2-arm-vars.fd', 'AAVMF_VARS.fd')
+                          if (base / name).is_file()), None)
+        require(args.vars is not None, 'specify matching AAVMF_VARS or --vars')
     image = PRODUCT / 'berryos-qemu-virt-watch.img'
     manifest = (PRODUCT / 'qemu-virt-watch.manifest.txt').read_text()
     plan = json.loads((PRODUCT / 'resolved-plan.json').read_bytes())
@@ -239,7 +256,14 @@ def main():
             work = Path(td)
             face = probe_face(work) if leg == 'cycle' else entries[FACE]
             source = image if leg == 'base' else derive(work, files, items, face)
-            boot(args, work, source, leg, plan['product'], version)
+            def attempt(accel):
+                current = argparse.Namespace(**vars(args))
+                current.accel = accel
+                # Give each attempt new writable media and a new serial log.
+                for item in ('data.img', 'vars.fd'):
+                    (work / item).unlink(missing_ok=True)
+                boot(current, work, source, leg, plan['product'], version)
+            arm64_accel.with_fallback(args.accel, attempt, serial_log=work / 'serial.log')
         require(sha(image) == original, 'product disk changed')
 
 

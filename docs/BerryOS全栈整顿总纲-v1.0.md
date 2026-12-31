@@ -15,8 +15,8 @@
 | 方向 | 实况 | 关键证据 |
 |---|---|---|
 | 1 五形态正交 | Watch 与 launcher 首帧不可互代；无头不从图形进程推断就绪。手机、平板、桌面另验对应壳名、应用目录和输入拓扑。P2 由形态和完整合同正文绑定；模拟器可选能力缺席的验收不等于产品 READY。 | products/*/product.toml、tools/berry_assemble.py、tools/smoke-form-ready-matrix.py、[形态与首帧](rounds/2026-12-31-profile-contract.md) |
-| 2 六维能力 | `TierReceipt` 驱动策略；帧缓冲与窗口服务共用新代判据。后台帧在新提交和排队放行时均重验冻结位，前台与空闲不新增读取。仍缺真机 CPU×GPU 画像、六维动态联测及功耗；2D 不算 3D。 | tierface、user/berry-policy、user/bins/{svcmgr,gui-wmd,guifbd}、tools/smoke-tier-loop.py、[动态消费](rounds/2026-12-31-tier-transition.md) |
-| 3 骁龙真机与 Vendor HAL | R11s 仍 `L1_ASSEMBLABLE`。Stage 5 按锁定 HAL 工件逐槽对账，PIL 同子系统多段共用业务槽；拒重复路径和 HAL 槽。静态通过不证明独立来源、实机或运行时隔离。 | tools/check-vendor-bridge.py、tools/check-pil-firmware.py、tools/check-board-evidence.py、tools/vendor_bringup.py、[工件绑定](rounds/2026-12-31-board-evidence-binding.md) |
+| 2 六维能力 | `TierReceipt` 驱动策略，后台帧在新提交和排队放行时均重验冻结位。Watch 的采样服务按私有显示事件进入熄屏等待，复明后重新采样。仍缺真机 CPU×GPU 画像、六维动态联测及整机唤醒功耗；2D 不算 3D。 | tierface、user/berry-policy、user/bins/{svcmgr,gui-wmd,guifbd,berry-power}、tools/smoke-tier-loop.py、[穿戴屏态](rounds/2027-01-01-watch-power.md) |
+| 3 骁龙真机与 Vendor HAL | R11s 仍 `L1_ASSEMBLABLE`。Stage 5 按锁定 HAL 工件逐槽对账，PIL 同子系统多段共用业务槽；包入口、固件目录或载荷穿过链接均拒绝。静态通过不证明独立来源、实机或运行时隔离。 | tools/check-vendor-bridge.py、tools/check-pil-firmware.py、tools/check-board-evidence.py、tools/vendor_bringup.py、[固件路径](rounds/2027-01-01-board-proof.md) |
 | 4 无头 Shell + 可插拔桌面 | x86 无头分离式层按产品固定公钥验清单，`desktop status --json` 只读介质；写门、运行代与包来源分别校验。四子运行、键盘和帧租约为另一组门控证据。后续 4.18b 验产品动作授权、撤权与运行期回收。 | user/bins/{bsh,berry-verify,svcmgr/x86}、tools/smoke-x86-desktop-layer.py、[x86 运行链](x86桌面运行链与可插拔桌面-v1.0.md) |
 | 5 AI 测试调试 | `semdispatch` 按目标节点核新 ACK，效果标记独立；取帧核屏幕几何与解码像素。输入和滑动的宿主状态回读不替代客机；生产命令与 GUI8 的身份、能力和输入路径仍分开。下一片验同一会话的目标树与画面联动。 | tools/berry/src/semantic_*.rs、tools/berry/src/png.rs、tools/smoke-test-plan.py、tools/smoke-syscall-trace.py、[动作取证](rounds/2026-12-31-action-proof.md) |
 | 6 热重载 | ARM64 同次预装双候选，`reload-assert` 显式源码须对齐装包与活动槽，单独 `--run` 保持只读。ARM64/x86 均核坏包与陈旧代保留原槽。原生服务只受控重启；启动后新数据、窗口呈现及活客户端迁移另验。 | user/berry-svcctl、tools/mkbui.py、tools/smoke-dev-loop.py、[双候选](rounds/2026-12-31-reload-pair.md)、[活动快照](rounds/2026-12-31-reload-active-proof.md) |

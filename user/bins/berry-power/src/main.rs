@@ -87,6 +87,18 @@ const LINE_CAP: usize = 256;
 /// 合成帧流缓冲（三设备四帧 ≤ 640B——loopback 代源，会话机自检用）。
 const WIRE_CAP: usize = 640;
 
+fn watch_feedback(rx: Handle) -> Option<berry_power::feedback::Feedback> {
+    let mut observed = 0;
+    if rx == 0 || berry_object_wait_one(rx, SIGNAL_READABLE, now() + 10_000_000_000, &mut observed) != 0 {
+        return None;
+    }
+    let mut level = [0; berry_pwproto::frame::LEN];
+    let (mut len, mut gifts) = (level.len(), 0usize);
+    if berry_channel_recv(rx, level.as_mut_ptr(), &mut len, core::ptr::null_mut(), &mut gifts) != 0
+        || len != level.len() || gifts != 0 { return None; }
+    berry_power::feedback::Feedback::for_watch(&level, now())
+}
+
 #[link_section = ".text.entry"]
 #[no_mangle]
 pub extern "C" fn _start(env: Handle) -> ! {
@@ -110,7 +122,11 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let frame_rx = if nh == 5 { hs[4] } else { 0 };
     let watch = &blob[..nb] == b"bin/berry-power\0--boot-ack\0--watch\0";
     let mut feedback = if watch {
-        berry_power::feedback::Feedback::for_watch()
+        let Some(connected) = watch_feedback(frame_rx) else {
+            if nh >= 2 { let _ = berry_channel_send(hs[1], &0, 1, core::ptr::null(), 0); }
+            berry_sys::berry_process_exit(1);
+        };
+        connected
     } else {
         berry_power::feedback::Feedback::default()
     };
@@ -182,7 +198,6 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let quiet_until = now() + BOOT_QUIET_NS;
     let mut next_commit_ok = quiet_until; // 静默窗 + ≥1s 重提交节流
     let mut commits = PowerCommits::default();
-    if watch && frame_rx == 0 { berry_sys::berry_process_exit(1); }
     let poll_policy = AdaptivePollPolicy::new(if watch {
         PowerFormTier::MicroWatch
     } else {
@@ -195,10 +210,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
         // 每拍重置权威字段 presence 位；上一拍安全值只存于 committer，
         // 不能把停报源误当本拍新鲜值续写。
         pressure_inputs = PressureInputs::empty();
-        // ① 失采不当空闲，也不让旧频点在续写时获得无限生命。
-        let complete = !feedback.screen_off() && read_util(&mut core);
-        let t = now();
-        let sample = samples.observe(complete, t);
+        // Preserve the established sampling order for non-Watch probes.
+        // Watch must consume a queued OFF before it starts a util sample.
+        let prior = (!watch).then(|| (read_util(&mut core), now()));
         #[cfg(feature = "frame-probe")]
         let previous_rejects = feedback.counts().1;
         core.jank_misses = feedback.drain(
@@ -254,10 +268,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
             let _ = writeln!(line, "PWRT watch on at={at} since={since} tick={tick} waits={off_waits}");
             line.flush(console);
             idle_ticks = 0;
-            // The first pass through this branch deliberately skipped util;
-            // re-sample before any new caps, floor or policy4 submission.
-            continue;
         }
+        let (complete, t) = prior.unwrap_or_else(|| (read_util(&mut core), now()));
+        let sample = samples.observe(complete, t);
         // 设备源增量进入完整压力快照；缺失的内存/显示/唤醒/GPU/a11y 权威面
         // 保持 None，因此本片不会把不完整输入写成零压力。
         if let Some(level) = core.thermal_level {
