@@ -9,8 +9,8 @@
 use std::io::Write;
 
 use berry_guiproto::app_reload::{
-    encode_app_reload_request, parse_app_reload_ack, AppReloadAck, AppReloadRequest,
-    AppReloadStatus, APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX, APP_RELOAD_PAYLOAD_MAX,
+    encode_app_reload_request, parse_app_reload_ack, AppReloadRequest,
+    APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX, APP_RELOAD_PAYLOAD_MAX,
     APP_RELOAD_REQUEST_HEADER_LEN,
 };
 use berry_exec::cpio_find;
@@ -66,9 +66,8 @@ fn read_rootfs(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn diagnostic<'a>(ack: &'a AppReloadAck<'a>) -> &'a str {
-    core::str::from_utf8(ack.diagnostic).unwrap_or("invalid-diagnostic")
-}
+#[path = "../../bsh/src/reload_receipt.rs"]
+mod receipt;
 
 /// Execute `berryctl reload --app APPDEMO --from <rootfs path>` on ARM64.
 pub fn run(args: &[String], out: &mut std::io::Stdout) -> i32 {
@@ -155,43 +154,5 @@ pub fn run(args: &[String], out: &mut std::io::Stdout) -> i32 {
         writeln!(out, "berryctl reload: malformed AAK").ok();
         return 1;
     };
-    let status = match ack.status {
-        AppReloadStatus::Applied => "applied",
-        AppReloadStatus::BadFrame => "bad-frame",
-        AppReloadStatus::Unauthorized => "unauthorized",
-        AppReloadStatus::Stale => "stale",
-        AppReloadStatus::Duplicate => "duplicate",
-        AppReloadStatus::Busy => "busy",
-        AppReloadStatus::Rejected => "rejected",
-        AppReloadStatus::Internal => "internal",
-    };
-    writeln!(
-        out,
-        "APP_RELOAD ACK request={} status={} generation={} committed_frame={} diagnostic={}",
-        ack.request_id,
-        status,
-        ack.generation,
-        ack.committed_frame,
-        diagnostic(&ack)
-    )
-    .ok();
-    if ack.status != AppReloadStatus::Applied {
-        return 1;
-    }
-    writeln!(
-        out,
-        "dev-loop: semantic-stable generation={} frame={} nodes=ok",
-        ack.generation, ack.committed_frame
-    )
-    .ok();
-    // The debug console carries a compact semantic-tree witness alongside the
-    // stable-frame line; host tooling treats both as metadata, never as an
-    // executable payload or a capability grant.
-    writeln!(
-        out,
-        "dev-loop: semantic-tree generation={} frame={} status=ok",
-        ack.generation, ack.committed_frame
-    )
-    .ok();
-    0
+    i32::from(!receipt::emit(out, sess, &ack).unwrap_or(false))
 }

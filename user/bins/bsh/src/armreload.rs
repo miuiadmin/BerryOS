@@ -9,8 +9,8 @@ use std::io::Write;
 
 use berry_exec::cpio_find;
 use berry_guiproto::app_reload::{
-    encode_app_reload_request, parse_app_reload_ack, AppReloadAck, AppReloadRequest,
-    AppReloadStatus, APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX,
+    encode_app_reload_request, parse_app_reload_ack, AppReloadRequest,
+    APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX,
     APP_RELOAD_PAYLOAD_MAX, APP_RELOAD_REQUEST_HEADER_LEN,
 };
 use berry_libc::io::rootfs_h;
@@ -55,9 +55,8 @@ fn read_rootfs(path: &str) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn diagnostic<'a>(ack: &'a AppReloadAck<'a>) -> &'a str {
-    core::str::from_utf8(ack.diagnostic).unwrap_or("invalid-diagnostic")
-}
+#[path = "reload_receipt.rs"]
+mod receipt;
 
 pub fn run(args: &[String], out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
     if args.len() < 5 || args[0] != "reload" || args[1] != "--app" || args[3] != "--from" {
@@ -114,22 +113,5 @@ pub fn run(args: &[String], out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "berryctl reload: malformed AAK").ok();
         return (Vec::new(), 1);
     };
-    let status = match ack.status {
-        AppReloadStatus::Applied => "applied",
-        AppReloadStatus::BadFrame => "bad-frame",
-        AppReloadStatus::Unauthorized => "unauthorized",
-        AppReloadStatus::Stale => "stale",
-        AppReloadStatus::Duplicate => "duplicate",
-        AppReloadStatus::Busy => "busy",
-        AppReloadStatus::Rejected => "rejected",
-        AppReloadStatus::Internal => "internal",
-    };
-    writeln!(out, "APP_RELOAD ACK request={} status={} generation={} committed_frame={} diagnostic={}",
-        ack.request_id, status, ack.generation, ack.committed_frame, diagnostic(&ack)).ok();
-    if ack.status != AppReloadStatus::Applied {
-        return (Vec::new(), 1);
-    }
-    writeln!(out, "dev-loop: semantic-stable generation={} frame={} nodes=ok", ack.generation, ack.committed_frame).ok();
-    writeln!(out, "dev-loop: semantic-tree generation={} frame={} status=ok", ack.generation, ack.committed_frame).ok();
-    (Vec::new(), 0)
+    (Vec::new(), i32::from(!receipt::emit(out, sess, &ack).unwrap_or(false)))
 }

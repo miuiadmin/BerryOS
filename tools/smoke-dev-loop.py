@@ -2,9 +2,9 @@
 """6.4/6.5 development-loop smoke.
 
 Two source edits are compiled with ``mkbui.py``, written to a FAT16 data disk,
-and consumed by the explicit UserDebug x86 profile.  The guest emits ARQ/AAK
-metadata and semantic-stable lines; this host checker treats those lines as the
-only semantic evidence and rejects stale/malformed iterations.
+and consumed by the explicit UserDebug x86 profile. Match the actual active
+slot digest after each commit and both rejections. This is not a P0 tree or
+a pixel witness.
 ``--arch x86_64`` keeps the FAT16 data-disk path.  ``--arch aarch64`` uses
 the ARM64 EFI/pflash path and re-emits the rootfs CPIO as each BUI generation
 is prepared; the guest then reads the payload from its rootfs tree.
@@ -78,8 +78,7 @@ def compile_sources(td: Path) -> dict[str, bytes]:
 def ensure_dev_image() -> None:
     # The ordinary product image intentionally lacks the debug gift.  Rebuild
     # once with the explicit dev profile rather than weakening production boot.
-    if IMAGE.is_file() and b"etc/dev-loop-debug" in IMAGE.read_bytes():
-        return
+    # A marker in an arbitrary stale image says nothing about this checkout.
     env = os.environ.copy()
     env["X86_PROFILE"] = "products/x86-headless/profile.dev-loop.bsh"
     env["X86_DEV_LOOP"] = "1"
@@ -100,13 +99,12 @@ def boot(code: Path, vars_template: Path, image: Path, data: Path, log: Path) ->
             "-drive", f"if=none,id=data,format=raw,file={data}",
             "-device", "virtio-blk-pci,drive=data,disable-legacy=on", "-vga", "none",
         ]
-        with log.open("wb") as fh:
-            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 180
             marker = b"dev-loop: PASS iterations=2"
             while time.monotonic() < deadline:
-                if marker in log.read_bytes() if log.exists() else False:
+                if log.exists() and marker in log.read_bytes().splitlines():
                     break
                 if proc.poll() is not None:
                     raise RuntimeError("QEMU exited before dev-loop marker")
@@ -141,7 +139,7 @@ def arm_firmware() -> tuple[Path, Path]:
     return c, v
 
 
-def arm_rootfs(td: Path) -> tuple[Path, Path]:
+def arm_rootfs(td: Path) -> tuple[Path, dict[str, bytes]]:
     """Build two rootfs generations through cpio_filter and return the final one."""
     if not ARM_ROOTFS.is_file():
         raise RuntimeError(f"missing {ARM_ROOTFS}; run just build-user first")
@@ -185,7 +183,7 @@ def arm_rootfs(td: Path) -> tuple[Path, Path]:
     }
     items = [item for item in items if item[0] in priority] + [item for item in items if item[0] not in priority]
     second.write_bytes(build_archive_with_modes(items))
-    return second, files["ITER1.BUI"]
+    return second, files
 
 
 def arm_image(td: Path, rootfs: Path) -> Path:
@@ -216,15 +214,18 @@ def arm_boot(code: Path, vars_template: Path, image: Path, log: Path) -> None:
             "-drive", f"if=none,file={image},format=raw,id=bb,snapshot=on", "-device",
             "qemu-xhci", "-device", "usb-storage,drive=bb", "-global",
             "virtio-mmio.force-legacy=false", "-device", "ramfb",
+            # The independent demo tasks write single characters to the same
+            # UART, even in the middle of a receipt. Keep ktest and the strict
+            # parser; suppress only the unrelated demo fleet on this boot.
+            "-fw_cfg", "name=opt/berry/demo-face,string=off",
         ]
-        with log.open("wb") as fh:
-            proc = subprocess.Popen(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 420
             marker = b"dev-loop: PASS iterations=2"
             while time.monotonic() < deadline:
                 data = log.read_bytes() if log.exists() else b""
-                if marker in data:
+                if marker in data.splitlines():
                     return
                 # The ARM64 boot self-test deliberately exercises expected
                 # user D-aborts/BRKs; only a kernel panic is fatal here.
@@ -244,48 +245,42 @@ def arm_boot(code: Path, vars_template: Path, image: Path, log: Path) -> None:
                     proc.wait()
 
 
-def arm_verify(log: bytes) -> dict:
-    lines = log.decode("utf-8", "replace").splitlines()
-    applied = [line for line in lines if "APP_RELOAD ACK" in line and "status=applied" in line]
-    semantic = [line for line in lines if "dev-loop: semantic-stable" in line]
-    tree = [line for line in lines if "dev-loop: semantic-tree" in line and "status=ok" in line]
-    rejected = [line for line in lines if "APP_RELOAD ACK" in line and ("status=rejected" in line or "status=stale" in line)]
-    if len(applied) != 2 or len(semantic) != 2 or len(tree) != 2:
-        raise RuntimeError(f"expected two applied/semantic/tree lines, got {len(applied)}/{len(semantic)}/{len(tree)}")
-    if "generation=1 committed_frame=1" not in applied[0] or "generation=2 committed_frame=2" not in applied[1]:
-        raise RuntimeError("ARM64 generation/frame sequence is not 1→2")
-    if len(rejected) < 2 or not any("status=stale" in line for line in rejected):
-        raise RuntimeError("stale/malformed rejection missing")
-    if b"dev-loop: PASS iterations=2" not in log:
-        raise RuntimeError("PASS marker missing")
-    if b"debug gift unavailable" in log:
-        raise RuntimeError("debug gift gate unexpectedly denied ARM64 profile")
-    return {
-        "schema": "berry.dev-loop-e2e.v1", "status": "PASS", "arch": "aarch64",
-        "transport": "rootfs-reemit", "iterations": 2, "applied": len(applied),
-        "semantic": len(semantic), "semantic_tree": len(tree), "rejected": len(rejected),
-        "log_sha256": hashlib.sha256(log).hexdigest(),
-        "not_proven": ["real_device", "arbitrary_third_party_app", "native_code_replacement"],
-    }
-
-
-def verify(log: bytes) -> dict:
-    lines = log.decode("utf-8", "replace").splitlines()
-    applied = [line for line in lines if "APP_RELOAD ACK" in line and "status=applied" in line]
-    semantic = [line for line in lines if "dev-loop: semantic-stable" in line]
-    rejected = [line for line in lines if "APP_RELOAD ACK" in line and ("status=rejected" in line or "status=stale" in line)]
-    if len(applied) != 2 or len(semantic) != 2:
-        raise RuntimeError(f"expected two applied/semantic lines, got {len(applied)}/{len(semantic)}")
-    if len(rejected) < 2 or not any("status=stale" in line for line in rejected):
-        raise RuntimeError("stale/malformed rejection missing")
-    if b"dev-loop: PASS iterations=2" not in log:
-        raise RuntimeError("PASS marker missing")
-    if b"debug gift unavailable" in log:
-        raise RuntimeError("debug gift gate unexpectedly denied dev profile")
-    return {"schema": "berry.dev-loop-e2e.v1", "status": "PASS", "iterations": 2,
-            "applied": len(applied), "semantic": len(semantic), "rejected": len(rejected),
-            "log_sha256": hashlib.sha256(log).hexdigest(),
-            "not_proven": ["arm64_guest_loop", "arbitrary_third_party_app", "native_code_replacement"]}
+def verify(log: bytes, files: dict[str, bytes], arch: str) -> dict:
+    """A→B→bad→stale. The last two snapshots must both still be B."""
+    if arch not in ("aarch64", "x86_64") or files["ITER1.BUI"] == files["ITER2.BUI"]:
+        raise RuntimeError("expected two distinct candidates and a supported guest")
+    if any(marker in log for marker in (b"KERNEL PANIC", b"EXC panic", b"debug gift unavailable")):
+        raise RuntimeError("guest panic or debug gift denial")
+    if arch == "aarch64" and log.splitlines().count(b"DEMO gate off") != 1:
+        raise RuntimeError("missing unique ARM64 demo-off witness")
+    records = []
+    for line in log.splitlines(keepends=True):
+        if line.startswith((b"APP_RELOAD ACK", b"dev-loop: active", b"dev-loop: semantic-", b"dev-loop: PASS")):
+            if not line.endswith(b"\n"):
+                raise RuntimeError("partial transaction receipt")
+            records.append(line.removesuffix(b"\n").removesuffix(b"\r"))
+    expected, snapshots = [], []
+    for request, (status, gen) in enumerate((("applied", 1), ("applied", 2), ("rejected", 2), ("stale", 2)), 1):
+        active = files[f"ITER{gen}.BUI"]
+        nodes = int.from_bytes(active[6:8], "little")
+        sha = hashlib.sha256(active).hexdigest()
+        diag = "committed" if status == "applied" else "rejected"
+        expected.append(f"APP_RELOAD ACK request={request} status={status} generation={gen} committed_frame={gen} diagnostic={diag}".encode())
+        expected.append(f"dev-loop: active request={request} generation={gen} frame={gen} nodes={nodes} bytes={len(active)} sha256={sha}".encode())
+        if status == "applied":
+            expected.append(f"dev-loop: semantic-stable generation={gen} frame={gen} nodes=ok".encode())
+        snapshots.append(dict(request=request, status=status, generation=gen, frame=gen, bui_nodes=nodes,
+                              bytes=len(active), sha256=sha))
+    expected.append(b"dev-loop: PASS iterations=2")
+    if records != expected:
+        pos = next((i for i, pair in enumerate(zip(records, expected)) if pair[0] != pair[1]),
+                   min(len(records), len(expected)))
+        raise RuntimeError(f"bad transaction evidence at record {pos + 1}: got {records[pos:pos+1]!r}")
+    return dict(schema="berry.dev-loop-e2e.v2", status="PASS", arch=arch,
+                transport="rootfs-reemit" if arch == "aarch64" else "fat16",
+                iterations=2, applied=2, semantic=2, rejected=2, active_snapshots=snapshots,
+                log_sha256=hashlib.sha256(log).hexdigest(),
+                not_proven=["P0_tree", "display_pixels", "real_device", "arbitrary_third_party_app", "native_code_replacement"])
 
 
 def main() -> int:
@@ -298,12 +293,11 @@ def main() -> int:
     args.output.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="berry-dev-loop-src-", dir="/tmp") as td:
         if args.arch == "aarch64":
-            rootfs, _ = arm_rootfs(Path(td))
+            rootfs, files = arm_rootfs(Path(td))
             image = arm_image(Path(td), rootfs)
             code, vars_template = arm_firmware()
             log = args.output / "console.log"
             arm_boot(code, vars_template, image, log)
-            receipt = arm_verify(log.read_bytes())
         else:
             files = compile_sources(Path(td))
             data = Path(td) / "data.img"
@@ -312,7 +306,7 @@ def main() -> int:
             code, vars_template = ovmf()
             log = args.output / "console.log"
             boot(code, vars_template, IMAGE, data, log)
-            receipt = verify(log.read_bytes())
+        receipt = verify(log.read_bytes(), files, args.arch)
     (args.output / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(receipt, sort_keys=True))
     return 0

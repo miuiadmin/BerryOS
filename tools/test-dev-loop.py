@@ -9,9 +9,12 @@ guest marker for production or an invalid transaction.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import runpy
 import struct
 from dataclasses import dataclass
+from pathlib import Path
 
 
 class Reject(ValueError):
@@ -81,6 +84,52 @@ class GuestModel:
                 "changed": changed}
 
 
+def transcript_matrix(first: bytes, second: bytes) -> int:
+    verify = runpy.run_path(str(Path(__file__).with_name("smoke-dev-loop.py")))["verify"]
+    files = {"ITER1.BUI": first, "ITER2.BUI": second}
+    a = hashlib.sha256(first).hexdigest()
+    b = hashlib.sha256(second).hexdigest()
+    trace = [
+        "APP_RELOAD ACK request=1 status=applied generation=1 committed_frame=1 diagnostic=committed",
+        f"dev-loop: active request=1 generation=1 frame=1 nodes=2 bytes=19 sha256={a}",
+        "dev-loop: semantic-stable generation=1 frame=1 nodes=ok",
+        "APP_RELOAD ACK request=2 status=applied generation=2 committed_frame=2 diagnostic=committed",
+        f"dev-loop: active request=2 generation=2 frame=2 nodes=2 bytes=20 sha256={b}",
+        "dev-loop: semantic-stable generation=2 frame=2 nodes=ok",
+        "APP_RELOAD ACK request=3 status=rejected generation=2 committed_frame=2 diagnostic=rejected",
+        f"dev-loop: active request=3 generation=2 frame=2 nodes=2 bytes=20 sha256={b}",
+        "APP_RELOAD ACK request=4 status=stale generation=2 committed_frame=2 diagnostic=rejected",
+        f"dev-loop: active request=4 generation=2 frame=2 nodes=2 bytes=20 sha256={b}",
+        "dev-loop: PASS iterations=2",
+    ]
+    log = "\r\n".join(trace + [""])
+    mutations = [log.replace(line + "\r\n", "") for line in trace] + [
+        log.replace("request=2", "request=1"), log.replace("nodes=2", "nodes=12"),
+        log.replace("frame=1 nodes=ok", "frame=7 nodes=ok"), log.replace("bytes=20", "bytes=19"),
+        log.replace("status=rejected", "status=stale"), log.replace(trace[7], trace[7].replace(b, a)),
+        log.replace(trace[9], trace[9].replace(b, a)), log.replace(trace[4], trace[4] + "\r\n" + trace[4]),
+        log.replace(trace[2], trace[5]), log.replace(trace[0], "echo " + trace[0]),
+        log + trace[0] + "\n", log + "KERNEL PANIC\n", log.replace(a, b),
+        log.replace(trace[5], "uuuuuussssssssd" + trace[5]), log.rstrip(),
+    ]
+    for arch in ("x86_64", "aarch64"):
+        preamble = b"DEMO gate off\r\n" if arch == "aarch64" else b""
+        assert verify(preamble + log.encode(), files, arch)["active_snapshots"][-1]["sha256"] == b
+        for bad in mutations:
+            try:
+                verify(preamble + bad.encode(), files, arch)
+            except RuntimeError:
+                continue
+            raise AssertionError(f"accepted corrupt {arch} transaction evidence")
+    for marker in (b"", b"DEMO gate off\n" * 2):
+        try:
+            verify(marker + log.encode(), files, "aarch64")
+        except RuntimeError:
+            continue
+        raise AssertionError("missing or repeated demo gate evidence accepted")
+    return 2 * len(mutations) + 2
+
+
 def selftest(arch: str = "x86_64") -> dict:
     if arch not in ("x86_64", "aarch64"):
         raise Reject("unknown architecture")
@@ -128,7 +177,7 @@ def selftest(arch: str = "x86_64") -> dict:
     return {"schema": "berry.test-dev-loop.v1", "status": "PASS", "arch": arch,
             "transport": "rootfs-reemit" if arch == "aarch64" else "fat16",
             "mutations": 5, "generation": g.generation, "committed_frame": g.frame,
-            "production_markers": 0}
+            "production_markers": 0, "receipt_mutations": transcript_matrix(first, second)}
 
 
 def main() -> int:

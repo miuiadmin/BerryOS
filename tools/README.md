@@ -619,9 +619,11 @@ just verify-product-image qemu-virt-rich
 EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串口中的
 `bsh> ` 与 `dev-loop: profile armed transport=rootfs-reemit`。`reload-assert`
 仅在显式 `--source` 与本次 run 的 BUI1 fixture 和实际 INITRD 内唯一常规文件逐字节一致时发送；
-`--run` 单独使用只读已有回执。该路径不上传不同的候选，不将旧包 ACK 归于新源码。核验只消费
-`APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
-`berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
+`--run` 单独使用只读已有回执。显式发送只认本次新增的 `APP_RELOAD ACK … status=applied`、
+`dev-loop: active` 和 `dev-loop: semantic-stable` 三条顺序匹配的回执。客机从已提交槽采样；
+`reload.active_snapshot.sha256` 必须等于 `reload.source_binding.packed_sha256`，同时核对请求、代、
+帧、BUI 记录数和长度。无活动槽证据或错配返回 7，谓词失败返回 8；不重发。`--run` 与离线三类
+证据互斥，旧树或别的应用截图不能代替本次提交。`bui_nodes` 不等于 P0 可访问性记录数。
 
 同一 ARM64 调试会话还可预装两份不同的纯数据候选。`A`、`B` 是已有的 `.bui.toml`、
 应用目录或 `.bui` 文件；每份编译产物 ≤64 KiB。默认槽不变，第二槽必须显式指定。

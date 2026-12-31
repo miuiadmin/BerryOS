@@ -447,6 +447,9 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
 
     # 3. 固件与 [blob] 锁定校验（含可选落盘 SHA-256 对账）
     non_cargo_entries: list[tuple[str, dict[str, Any]]] = []
+    firmware_paths: set[str] = set()
+    blob_paths: set[str] = set()
+    blob_slots: set[str] = set()
     if "firmware" in doc:
         if not isinstance(doc["firmware"], list):
             errors.append("[[firmware]] 须为表数组")
@@ -457,6 +460,10 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                     for k in ("subsystem", "path", "license", "origin", "usage"):
                         if k in fw and not _is_nonempty_str(fw[k]):
                             errors.append(f"{where}.{k} 须为非空字符串")
+                    if _is_nonempty_str(fw.get("path")):
+                        if fw["path"] in firmware_paths:
+                            errors.append(f"{where}.path 重复：{fw['path']}")
+                        firmware_paths.add(fw["path"])
                     if "sha256" in fw and not _is_hex64(fw["sha256"]):
                         errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
                     if "size" in fw and (not _is_int(fw["size"]) or fw["size"] < 0):
@@ -473,6 +480,14 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                     for k in ("slot", "path", "license", "origin", "usage"):
                         if k in bl and not _is_nonempty_str(bl[k]):
                             errors.append(f"{where}.{k} 须为非空字符串")
+                    if _is_nonempty_str(bl.get("slot")):
+                        if bl["slot"] in blob_slots:
+                            errors.append(f"{where}.slot 重复：{bl['slot']}")
+                        blob_slots.add(bl["slot"])
+                    if _is_nonempty_str(bl.get("path")):
+                        if bl["path"] in blob_paths:
+                            errors.append(f"{where}.path 重复：{bl['path']}")
+                        blob_paths.add(bl["path"])
                     if "sha256" in bl and not _is_hex64(bl["sha256"]):
                         errors.append(f"{where}.sha256 须为 64 位小写十六进制串")
                     if "size" in bl and (not _is_int(bl["size"]) or bl["size"] < 0):
@@ -1200,6 +1215,16 @@ def _selftest() -> int:
         "拒面：Stage 5 外置 DMA Vendor HAL 未开 smmu_enforced 禁报 L4_SUPPORTED",
         lambda d: d["inputs"]["board"].update({"smmu_enforced": False, "smmu_disclosure": "ADR-82-D7"}),
         "smmu_enforced",
+    )
+    expect_invalid(
+        "拒面：重复 Vendor HAL 槽位",
+        lambda d: d["blobs"].append(copy.deepcopy(d["blobs"][0])),
+        ".slot 重复",
+    )
+    expect_invalid(
+        "拒面：重复固件路径",
+        lambda d: d["firmware"].append(copy.deepcopy(d["firmware"][0])),
+        ".path 重复",
     )
 
     # ④b EL1 × S4 诚实门（BSP §3.3 / §5.1 闸门 3）：只咬 el1 板上的 S4 产品面。

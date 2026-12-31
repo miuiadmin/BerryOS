@@ -10,8 +10,8 @@
 use std::io::Write;
 
 use berry_guiproto::app_reload::{
-    encode_app_reload_request, parse_app_reload_ack, AppReloadAck, AppReloadRequest,
-    AppReloadStatus, APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX,
+    encode_app_reload_request, parse_app_reload_ack, AppReloadRequest,
+    APP_RELOAD_ACK_HEADER_LEN, APP_RELOAD_DIAGNOSTIC_MAX,
     APP_RELOAD_PAYLOAD_MAX, APP_RELOAD_REQUEST_HEADER_LEN,
 };
 use berry_svcctl::{AppReloadDebugGift, BuildType, GuestAppReloadSession};
@@ -53,9 +53,8 @@ fn file_name(path: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains('/')).then_some(name)
 }
 
-fn diagnostic<'a>(ack: &'a AppReloadAck<'a>) -> &'a str {
-    core::str::from_utf8(ack.diagnostic).unwrap_or("invalid-diagnostic")
-}
+#[path = "reload_receipt.rs"]
+mod receipt;
 
 /// Execute `berryctl reload --app APPDEMO --from <8.3>` in the x86 shell.
 /// Returns data bytes for redirection and a shell status code.
@@ -142,37 +141,5 @@ pub fn run(args: &[String], out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
         writeln!(out, "berryctl reload: malformed AAK").ok();
         return (Vec::new(), 1);
     };
-    let status = match ack.status {
-        AppReloadStatus::Applied => "applied",
-        AppReloadStatus::BadFrame => "bad-frame",
-        AppReloadStatus::Unauthorized => "unauthorized",
-        AppReloadStatus::Stale => "stale",
-        AppReloadStatus::Duplicate => "duplicate",
-        AppReloadStatus::Busy => "busy",
-        AppReloadStatus::Rejected => "rejected",
-        AppReloadStatus::Internal => "internal",
-    };
-    writeln!(
-        out,
-        "APP_RELOAD ACK request={} status={} generation={} committed_frame={} diagnostic={}",
-        ack.request_id,
-        status,
-        ack.generation,
-        ack.committed_frame,
-        diagnostic(&ack)
-    )
-    .ok();
-    if ack.status != AppReloadStatus::Applied {
-        return (Vec::new(), 1);
-    }
-    // This is the semantic assertion input consumed by smoke-dev-loop.  It is
-    // deliberately metadata-only: labels remain in host-side expectations and
-    // the guest never executes bytes from the BUI payload.
-    writeln!(
-        out,
-        "dev-loop: semantic-stable generation={} frame={} nodes=ok",
-        ack.generation, ack.committed_frame
-    )
-    .ok();
-    (Vec::new(), 0)
+    (Vec::new(), i32::from(!receipt::emit(out, sess, &ack).unwrap_or(false)))
 }

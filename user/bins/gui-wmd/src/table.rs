@@ -664,6 +664,23 @@ impl WmTable {
             .is_some_and(|(i, w)| self.is_app_win(i) && self.focus != Some(w.id))
     }
 
+    /// Only background frames can be affected by the freeze bit. Recheck
+    /// focus and generation when a queued SUBMIT is released, not on Hold.
+    pub fn submit_frozen(
+        &self,
+        surface_id: u32,
+        current: &mut berry_policy::TierProjection,
+        read: impl FnOnce() -> Option<berry_policy::TierProjection>,
+    ) -> bool {
+        if !self.surface_is_background(surface_id) {
+            return false;
+        }
+        if let Some(next) = read().and_then(|raw| current.accept_newer_for_gfx(raw)) {
+            *current = next;
+        }
+        current.freeze_bg_strict
+    }
+
     /// 受管的会话应用窗：应用窗 ∧ 属主是 apps 表在册的通道（挂接过的应用
     /// 会话）。单可见执法只动这一类——wm_srv 直达窗（boot 自验件、未挂接
     /// 的旧式客户端）永不被系统收起，防「角色未标注的桌面窗被新应用窗
@@ -1960,6 +1977,31 @@ mod tests {
         let (b, _) = create_via_app(&mut t, &mut p, 66, gp::WM_LAYER_APP);
         assert!(t.surface_is_background(a as u32));
         assert!(!t.surface_is_background(b as u32));
+    }
+
+    #[test]
+    fn waiting_submit_observes_focus_change_freeze_and_recovery() {
+        use berry_policy::TierProjection;
+        use berry_sys::TierReceipt;
+        let projection = |gen, freeze_bg_strict| TierProjection::from_receipt(TierReceipt {
+            gen, freeze_bg_strict, screen_tier: 2, gpu_tier: 1, ..TierReceipt::zeroed()
+        });
+        let mut tier = projection(1, 0);
+        let (mut table, mut port) = mk();
+        attach(&mut table, &mut port, 55);
+        attach(&mut table, &mut port, 66);
+        let (a, _) = create_via_app(&mut table, &mut port, 55, gp::WM_LAYER_APP);
+        let a = u32::from(a);
+        assert!(!table.submit_frozen(a, &mut tier, || panic!("foreground poll")));
+        let (b, _) = create_via_app(&mut table, &mut port, 66, gp::WM_LAYER_APP);
+        assert!(table.submit_frozen(a, &mut tier, || Some(projection(2, 1))));
+        assert!(!table.submit_frozen(u32::from(b), &mut tier, || panic!("foreground poll")));
+        for invalid in [None, Some(projection(1, 0)), Some(projection(2, 0))] {
+            assert!(table.submit_frozen(a, &mut tier, || invalid));
+            assert_eq!(tier.receipt.gen, 2);
+        }
+        assert!(!table.submit_frozen(a, &mut tier, || Some(projection(3, 0))));
+        assert_eq!(tier.receipt.gen, 3);
     }
 
     // —— 僵尸窗销毁（死亡对账）——

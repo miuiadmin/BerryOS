@@ -325,6 +325,16 @@ def self_test():
         contract = assembler.product_files(p.form, p.name, p.board, p.services, p.capabilities)[assembler.CONTRACT_ENTRY]
         require(contract[32:34] == b'P2' and tuple(int.from_bytes(contract[i:i+4], 'little') for i in (34, 38)) == want,
                 f'probe mask drift: {name}')
+        # The P2 digest covers the declared product identity as well as the
+        # masks. A product-name swap therefore cannot reuse this contract;
+        # same-bit shell aliases remain a runtime receipt concern, so the
+        # exact shell line mutations below are kept as a separate gate.
+        swapped = assembler.product_files(p.form, p.name + '-swap', p.board, p.services,
+                                          p.capabilities)[assembler.CONTRACT_ENTRY]
+        require(swapped[:32] != contract[:32], f'product identity not bound: {name}')
+        for entry in (contract, swapped):
+            require(hashlib.sha256(p.form.encode() + b'\n' + entry[32:]).digest() == entry[:32],
+                    f'P2 form/body digest mismatch: {name}')
     product = dict(form='server-headless', board='qemu-virt', name='test', services=dict(optional=['mgmt-net']),
                    capabilities=dict(optional=['mgmt:net'], required=['mgmt:serial', 'net:stack']))
     line = (b'state=DEGRADED product=test board=qemu-virt reason=OPTIONAL_DEGRADED target=mgmt-net '
@@ -409,7 +419,8 @@ def self_test():
              .replace(b'form    server-headless', b'form    watch')
              .replace(b'sysinfo\n', b'sintent: hop budget cap (send)\nintent: chain budget cap (recv)\nysinfo\n'))
     verify(trace, watch, b'watch', b'1')
-    watch_mutations = [(frame, b''), (frame, frame * 2), (b'split=0', b'split=1'),
+    watch_mutations = [(frame, b''), (frame, frame * 2), (frame, frame.replace(b'watch-shell', b'desktop-shell')),
+                       (b'split=0', b'split=1'),
                        (b'ysinfo', b'ysinf'), (b'hop budget cap', b'other'), (b'optional', b'required'),
                        (b'input:crown', b'input:touch'), (b'gpu=ok', b'gpu=pending'),
                        (b'target=crown', b'target=watch-shell'), (b'launcher=absent', b'launcher=present'),

@@ -5044,20 +5044,12 @@ fn render_cmd_items(
             match f.split_first() {
                 Some((_, [name, rargs @ ..])) => {
                     #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
-                    if name == "berryctl" {
-                        let mut argv = Vec::with_capacity(1 + rargs.len());
-                        argv.push(name.clone());
-                        argv.extend(rargs.iter().cloned());
-                        if argv.get(1).map(String::as_str) == Some("reload") {
-                            return x86reload::run(&argv[1..], out);
-                        }
+                    if name == "berryctl" && rargs.first().map(String::as_str) == Some("reload") {
+                        return x86reload::run(rargs, out);
                     }
                     #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
                     if name == "berryctl" && rargs.first().map(String::as_str) == Some("reload") {
-                        let mut argv = Vec::with_capacity(1 + rargs.len());
-                        argv.push(name.clone());
-                        argv.extend(rargs.iter().cloned());
-                        return armreload::run(&argv[1..], out);
+                        return armreload::run(rargs, out);
                     }
                     let argv: Vec<&str> = rargs.iter().map(String::as_str).collect();
                     run_output(name, &argv, &env_set, out)
@@ -5068,8 +5060,14 @@ fn render_cmd_items(
                 }
             }
         }
+        // The x86 product compiles trace and FAT16 together. Dispatch by the
+        // parsed subcommand so trace cannot shadow reload (or vice versa).
+        #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
+        "berryctl" if args.first().map(String::as_str) == Some("reload") => x86reload::run(args, out),
+        #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+        "berryctl" if args.first().map(String::as_str) == Some("reload") => armreload::run(args, out),
         #[cfg(all(feature = "x86-guest-trace", target_arch = "x86_64", target_env = "musl"))]
-        "berryctl" => x86trace::save(rest, out),
+        "berryctl" if args.first().map(String::as_str) == Some("trace") => x86trace::save(rest, out),
         "cat" if !has => {
             writeln!(out, "usage: cat <file>").unwrap();
             (Vec::new(), 2)
@@ -5322,20 +5320,6 @@ fn render_cmd_items(
             }
             if !name.contains('/') {
                 let argv: Vec<&str> = f[1..].iter().map(String::as_str).collect();
-                #[cfg(all(feature = "x86-guest-blk", target_arch = "x86_64", target_env = "musl"))]
-                if name == "berryctl" && argv.first().copied() == Some("reload") {
-                    let mut full = Vec::with_capacity(1 + argv.len());
-                    full.push("berryctl".to_string());
-                    full.extend(argv.iter().map(|s| (*s).to_string()));
-                    return x86reload::run(&full[1..], out);
-                }
-                #[cfg(all(target_arch = "aarch64", target_env = "musl"))]
-                if name == "berryctl" && argv.first().copied() == Some("reload") {
-                    let mut full = Vec::with_capacity(1 + argv.len());
-                    full.push("berryctl".to_string());
-                    full.extend(argv.iter().map(|s| (*s).to_string()));
-                    return armreload::run(&full[1..], out);
-                }
                 // x86 客机实验：跳过 cpio 存在性预检——rootfs 句柄缺席会让
                 // 预检恒假，名字权威验证在内核 spawn（run_output 的实验分支）。
                 #[cfg(not(all(feature = "x86-guest-exec", target_arch = "x86_64", target_env = "musl")))]

@@ -80,17 +80,22 @@ impl Observed {
             .into_iter().rev().fold(self.inputs() >> 17, |bits, on| bits << 1 | on as u32)
     }
 
-    fn verified(self) -> u32 {
+    fn verified(self, form: &[u8]) -> u32 {
         // Both ACKs follow WM setup, input, frame callback and buffer return.
         // The launcher's also requires a complete nonempty APP_LIST reply.
-        // Neither shell can stand in for the other.
+        // A frame ACK is shape-bound: a Watch ACK cannot stand in for a
+        // launcher form, and a launcher ACK cannot stand in for Watch. The
+        // process/presence bits remain independent so a wrong ACK is reported
+        // as unproven rather than being mistaken for a missing process.
         let ok = self.ok;
-        let launcher = ok.launcher && self.launcher && self.appd;
-        let frame = (ok.watch || launcher) && self.screen && self.display && self.wm;
+        let launcher = matches!(form, b"desktop" | b"phone" | b"tablet")
+            && ok.launcher && self.launcher && self.appd;
+        let watch = form == b"watch" && ok.watch;
+        let frame = (watch || launcher) && self.screen && self.display && self.wm;
         let route = frame && self.input;
         [self.block, false, self.shell && ok.serial, self.net && ok.net, frame,
          self.fs && ok.fs, self.devmgr, frame, route, frame,
-         route && ok.watch, route && launcher, launcher, ok.power, true, false,
+         route && watch, route && launcher, launcher, ok.power, true, false,
          ok.thermal]
             .into_iter().rev().fold(self.inputs() >> 17, |bits, on| bits << 1 | on as u32)
     }
@@ -126,7 +131,7 @@ pub fn snapshot(form: &[u8], bytes: &[u8], obs: Observed, env: &mut [u8], line: 
 {
     let parsed = contract(form, bytes);
     let (required, optional, board, name) = parsed.unwrap_or((1 << 15, 0, b"unknown", b"unknown"));
-    let verified = obs.verified();
+    let verified = obs.verified(form);
     #[cfg(not(feature = "watch-semantic-consumer"))]
     let selfheal_flag = u32::from(obs.selfheal_unready);
     #[cfg(not(feature = "watch-semantic-consumer"))]
@@ -239,6 +244,23 @@ mod tests {
         String::from_utf8(line[..end].to_vec()).unwrap()
     }
 
+    fn run_p2(form: &[u8], required: u32, optional: u32, obs: Observed) -> String {
+        let mut body = b"P2".to_vec();
+        body.extend(required.to_le_bytes());
+        body.extend(optional.to_le_bytes());
+        body.extend(b"\x09qemu-virtberryos-qemu-");
+        body.extend(form);
+        let mut hash = berry_crypto::sha256::Sha256::new();
+        hash.update(form);
+        hash.update(b"\n");
+        hash.update(&body);
+        let contract = [hash.finalize().as_slice(), &body].concat();
+        let mut env = [0; 230];
+        let mut line = [0; 256];
+        let (_, end) = snapshot(form, &contract, obs, &mut env, &mut line).unwrap();
+        String::from_utf8(line[..end].to_vec()).unwrap()
+    }
+
     #[test]
     fn required_beats_optional_and_spawn_is_not_ready() {
         let obs = Observed { net: true, ..Observed::default() };
@@ -338,8 +360,92 @@ mod tests {
                         Observed { ok: Confirmed { net: false, ..ok }, ..obs }] {
                 assert!(diag(bad).contains("state=UNREADY "));
             }
-            assert_eq!(obs.verified() & (1 << 10), 0);
+            assert_eq!(obs.verified(form) & (1 << 10), 0);
         }
+    }
+
+    #[test]
+    fn p2_full_presence_and_each_required_probe_is_real() {
+        let desktop = Observed {
+            screen: true, display: true, wm: true, input: true, launcher: true,
+            appd: true, block: true, fs: true, shell: true, devmgr: true, net: true,
+            ok: Confirmed {
+                fs: true, net: true, power: true, thermal: true, inputs: 7, launcher: true,
+                ..Confirmed::default()
+            },
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            selfheal_unready: false,
+        };
+        let ready = run_p2(b"desktop", 0x197bf1, 0x20000, desktop);
+        assert!(ready.contains("state=READY "), "{ready}");
+
+        // Every instrumented desktop-required bit has a distinct negative
+        // leg. Bit 14 is the supervisor's own always-present probe; it has no
+        // external ACK to remove and is intentionally covered by the positive
+        // vector above.
+        for bit in [0usize, 4, 5, 6, 7, 8, 9, 11, 12, 13, 16, 19, 20] {
+            let mut bad = desktop;
+            match bit {
+                0 => bad.block = false,
+                4 => bad.screen = false,
+                5 => bad.fs = false,
+                6 => bad.devmgr = false,
+                7 => bad.display = false,
+                8 => bad.input = false,
+                9 => bad.wm = false,
+                11 => bad.ok.launcher = false,
+                12 => bad.appd = false,
+                13 => bad.ok.power = false,
+                16 => bad.ok.thermal = false,
+                19 => bad.ok.inputs = 5, // touch + relative pointer, no keyboard
+                20 => bad.ok.inputs = 3, // touch + keyboard, no relative pointer
+                _ => unreachable!(),
+            }
+            let diag = run_p2(b"desktop", 0x197bf1, 0x20000, bad);
+            assert!(diag.contains("state=UNREADY "), "bit {bit} was accepted: {diag}");
+        }
+
+        let watch = Observed {
+            screen: true, display: true, wm: true, input: true,
+            appd: false, launcher: false, block: true, fs: true, shell: true,
+            devmgr: true, net: false,
+            ok: Confirmed {
+                fs: true, power: true, thermal: true, inputs: 1, watch: true,
+                ..Confirmed::default()
+            },
+            #[cfg(not(feature = "watch-semantic-consumer"))]
+            selfheal_unready: false,
+        };
+        let crown_optional = run_p2(b"watch", 0x367f1, 0x40000, watch);
+        assert!(crown_optional.contains("state=DEGRADED ")
+            && crown_optional.contains("target=crown"), "{crown_optional}");
+
+        // The other shell's ACK is not a frame proof, even when all shared WM
+        // and input observations are present.
+        let mut watch_wrong = watch;
+        watch_wrong.ok.watch = false;
+        watch_wrong.launcher = true;
+        watch_wrong.appd = true;
+        watch_wrong.ok.launcher = true;
+        let diag = run_p2(b"watch", 0x367f1, 0x40000, watch_wrong);
+        assert!(diag.contains("state=UNREADY "), "wrong launcher ACK accepted: {diag}");
+        const FRAME_BITS: u32 = (1 << 4) | (1 << 7) | (1 << 8) | (1 << 9);
+        assert_eq!(watch_wrong.verified(b"watch") & FRAME_BITS, 0,
+                   "launcher ACK must not verify Watch's shared frame bits");
+
+        let mut desktop_wrong = desktop;
+        desktop_wrong.ok.launcher = false;
+        desktop_wrong.ok.watch = true;
+        let diag = run_p2(b"desktop", 0x197bf1, 0x20000, desktop_wrong);
+        assert!(diag.contains("state=UNREADY "), "wrong Watch ACK accepted: {diag}");
+        assert_eq!(desktop_wrong.verified(b"desktop") & FRAME_BITS, 0,
+                   "Watch ACK must not verify desktop's shared frame bits");
+
+        let mut headless = desktop;
+        headless.ok.launcher = true;
+        let verified = headless.verified(b"server-headless");
+        assert_eq!(verified & (1 << 12), 0,
+                   "headless must not derive appd from a launcher ACK");
     }
 
     #[test]

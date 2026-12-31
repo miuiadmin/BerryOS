@@ -72,6 +72,15 @@ def self_test():
             bad['supply_chain']['canonical_sha256'] = compute_canonical_sha256(bad)
             require(any('占位' in e for e in verify_lock(bad, root)), '占位漏检')
             rejected.append(f'固件占位 {field}')
+        duplicate_slots = copy.deepcopy(doc)
+        duplicate_slots['blobs'].append(copy.deepcopy(duplicate_slots['blobs'][0]))
+        reject('Stage 5 重复槽位不得折叠成一条证据',
+               lambda: check_manifest(path.read_bytes(), root, duplicate_slots))
+        multi_segment = copy.deepcopy(doc)
+        multi_segment['firmware'].append(copy.deepcopy(multi_segment['firmware'][0]))
+        multi_segment['firmware'][-1]['path'] = 'fw/adsp.mbn.b01'
+        require(check_manifest(path.read_bytes(), root, multi_segment)['stage'] == 5,
+                '同一 PIL 子系统的多段固件须共用一个业务槽位')
         raw = path.read_bytes()
         for label, before, after in (
             ('跳级', b'stage = 2', b'stage = 3'),

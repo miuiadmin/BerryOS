@@ -117,3 +117,84 @@ fn guest_wire_debug_gift_and_atomic_tree_matrix() {
     assert_eq!(guest.snapshot().generation, 1);
     assert_eq!(guest.snapshot().bytes, NEXT);
 }
+
+#[test]
+fn guest_binds_request_gift_session_and_epoch_before_callbacks() {
+    let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
+    let mut session = GuestAppReloadSession::new(&mut a, &mut b, b"APPDEMO", 7).unwrap();
+    let gift = AppReloadDebugGift::new(BuildType::UserDebug, true, b"APPDEMO", 7).unwrap();
+    session.apply(gift, 1, 0, OLD, 1, |_| true, |_| true).unwrap();
+    let mut wire = [0; 256];
+    let mut out = [0; 128];
+    let other = AppReloadDebugGift::new(BuildType::UserDebug, true, b"OTHER", 7).unwrap();
+    for (id, app_id, presented) in [
+        (2, b"OTHER".as_slice(), gift),
+        (3, b"APPDEMO", other),
+        (4, b"OTHER", other),
+        (5, b"APPDEMO", AppReloadDebugGift { capability_epoch: 6, ..gift }),
+        (6, b"APPDEMO", AppReloadDebugGift { capability_epoch: 8, ..gift }),
+        (7, b"APPDEMO", AppReloadDebugGift { debuggable: false, ..gift }),
+    ] {
+        let n = encode_app_reload_request(&mut wire, &AppReloadRequest {
+            request_id: id, expected_generation: 1, app_id, payload: NEXT,
+        }).unwrap();
+        let called = core::cell::Cell::new(false);
+        let callback = |_: &[u8]| { called.set(true); true };
+        let size = session.handle_wire(presented, &wire[..n], 2, &mut out, callback, callback).unwrap();
+        let ack = parse_app_reload_ack(&out[..size]).unwrap();
+        assert_eq!(ack.status, AppReloadStatus::Unauthorized, "request {id}");
+        assert_eq!((ack.request_id, ack.generation, ack.committed_frame), (id, 1, 1));
+        assert!(!called.get());
+        assert_eq!(session.last_request_id(), id);
+        assert_eq!(session.capability_epoch(), 7);
+        assert_eq!(session.snapshot().bytes, OLD);
+    }
+    assert!(session.apply(gift, 7, 1, NEXT, 2, |_| true, |_| true).is_err());
+    session.apply(gift, 8, 1, NEXT, 2, |_| true, |_| true).unwrap();
+    assert_eq!(session.snapshot().bytes, NEXT);
+    assert_eq!((session.snapshot().generation, session.committed_frame()), (2, 2));
+}
+
+#[test]
+fn guest_short_ack_cannot_commit_or_consume_a_request() {
+    let (mut a, mut b) = ([0; 128], [0; 128]);
+    let mut session = GuestAppReloadSession::new(&mut a, &mut b, b"APPDEMO", 7).unwrap();
+    let gift = AppReloadDebugGift::new(BuildType::Eng, true, b"APPDEMO", 7).unwrap();
+    let mut wire = [0; 256];
+    let n = encode_app_reload_request(&mut wire, &AppReloadRequest {
+        request_id: 1, expected_generation: 0, app_id: b"APPDEMO", payload: OLD,
+    }).unwrap();
+    let mut out = [0; berry_guiproto::app_reload::APP_RELOAD_ACK_HEADER_LEN + 9];
+    for len in [0, out.len() - 1] {
+        assert!(session.handle_wire(gift, &wire[..n], 1, &mut out[..len], |_| true, |_| true).is_none());
+        assert_eq!(session.last_request_id(), 0);
+        assert_eq!((session.snapshot().generation, session.committed_frame()), (0, 0));
+        assert!(session.snapshot().bytes.is_empty());
+    }
+    let len = session.handle_wire(gift, &wire[..n], 1, &mut out, |_| true, |_| true).unwrap();
+    assert_eq!(parse_app_reload_ack(&out[..len]).unwrap().status, AppReloadStatus::Applied);
+    assert_eq!(session.snapshot().bytes, OLD);
+}
+
+#[test]
+fn guest_validates_data_and_budget_before_invoking_application() {
+    use berry_svcctl::GuestReloadError;
+    let (mut a, mut b) = ([0; 128], [0; 32]);
+    let mut session = GuestAppReloadSession::new(&mut a, &mut b, b"APPDEMO", 7).unwrap();
+    let gift = AppReloadDebugGift::new(BuildType::UserDebug, true, b"APPDEMO", 7).unwrap();
+    let large = [b"BUI1\x01\0\x01\0\x04\x20\0".as_slice(), &[b'x'; 32]].concat();
+    for (id, payload) in [(1, b"bad".as_slice()), (2, large.as_slice())] {
+        let called = core::cell::Cell::new(false);
+        let callback = |_: &[u8]| { called.set(true); true };
+        assert!(matches!(session.apply(gift, id, 0, payload, 1, callback, callback),
+                         Err(GuestReloadError::Bui(_))));
+        assert!(!called.get());
+        assert!(!session.is_busy());
+    }
+    assert_eq!(session.apply(gift, 3, 0, OLD, 1, |_| false, |_| unreachable!()),
+               Err(GuestReloadError::RenderRejected));
+    assert_eq!(session.apply(gift, 4, 0, OLD, 1, |_| true, |_| false),
+               Err(GuestReloadError::SemanticRejected));
+    assert!(session.snapshot().bytes.is_empty());
+    assert!(!session.is_busy());
+}

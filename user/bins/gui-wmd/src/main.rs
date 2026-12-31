@@ -358,7 +358,7 @@ impl Port for ChanPort {
 #[cfg(target_env = "musl")]
 fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
          present_cli: Handle, hdi_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle],
-         tier: &TierProjection) {
+         tier: &mut TierProjection) {
     match msg.first() {
         Some(&op) if (gp::OP_GETINFO..=gp::OP_FRAME_TIMING).contains(&op) => {
             let pop = if op == gp::OP_SUBMIT {
@@ -377,18 +377,7 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq:
                 st_rep(ch, gp::ST_BUSY);
                 return;
             }
-            if pop == PresentOp::Submit && !hs.is_empty() {
-                if let Some(sid) = gp::parse_submit_surface_id(msg) {
-                    if tier.freeze_bg_strict && table.surface_is_background(sid) {
-                        close_all(hs);
-                        st_rep(ch, gp::ST_BUSY);
-                        return;
-                    }
-                    let mut port = ChanPort;
-                    table.record_frame(&mut port, ch, sid, hs[0]);
-                }
-            }
-            present_gate(rstate, arb, wq, present_cli, ch, msg, hs, pop);
+            present_gate(table, tier, rstate, arb, wq, present_cli, ch, msg, hs, pop);
         }
         Some(&op) if (gp::OP_REG_VBLANK..=gp::OP_VBLANK_TIMING).contains(&op) => {
             // hdi 域不入闸门（PresentOp::Other 只作属主活跃刷新面——owner
@@ -441,8 +430,19 @@ fn on_wm(table: &mut WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq:
 /// ST_BUSY）；非属主 RELEASE 的 Busy（boot 跨代清账）与域毒化在席仍快答；
 /// DrainForward/Forward 同原面。
 #[cfg(target_env = "musl")]
-fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
+fn present_gate(table: &mut WmTable, tier: &mut TierProjection,
+                rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
                 present_cli: Handle, ch: Handle, msg: &[u8], hs: &[Handle], pop: PresentOp) {
+    let surface = if pop == PresentOp::Submit && !hs.is_empty() {
+        gp::parse_submit_surface_id(msg)
+    } else { None };
+    if let Some(sid) = surface {
+        if table.submit_frozen(sid, tier, || read_tier_projection(berry_libc::io::self_proc_h())) {
+            close_all(hs);
+            st_rep(ch, gp::ST_BUSY);
+            return;
+        }
+    }
     match arb.gate(now_ns(), ch, pop) {
         ArbGate::Busy => {
             if presarb::busy_action(pop, rstate.poisoned(Domain::Present)) == presarb::BusyAction::Enqueue
@@ -454,6 +454,7 @@ fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueu
             // 客户端 pump 侧步进重试）。
             close_all(hs);
             st_rep(ch, gp::ST_BUSY);
+            return;
         }
         ArbGate::DrainForward => {
             // 属主挂死/空闲帽外——先代发 RELEASE_WAIT 清场（held/parked
@@ -463,17 +464,21 @@ fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueu
             let mut port = ChanPort;
             if presarb::drain_orphans(rstate, arb, &mut port, Domain::Present, present_cli) {
                 arb.on_sent(now_ns(), ch, PresentOp::Release);
-                relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
             } else {
                 println!("gui-wmd: presarb drain 未成（毒化/帽到点——快答 ST_BUSY present）");
                 close_all(hs);
                 st_rep(ch, gp::ST_BUSY);
+                return;
             }
         }
-        ArbGate::Forward => {
-            relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
-        }
+        ArbGate::Forward => {}
     }
+    // Never export a snapshot of a just-queued frame: it may freeze before
+    // the queue opens. Capture only at the common forwarding edge.
+    if let Some(sid) = surface {
+        table.record_frame(&mut ChanPort, ch, sid, hs[0]);
+    }
+    relay_dispatch(rstate, arb, Domain::Present, ch, pop, present_cli, msg, hs);
 }
 
 /// 让位队列服务（serve 顶、每次 on_wm 返回后的回环顶——属主事务收口的下一拍
@@ -482,7 +487,8 @@ fn present_gate(rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueu
 /// 时随行 alias 关收，放行时打一行非标记证据（等待时长 = 入队到转发）再走
 /// [`present_gate`]（DrainForward 在那里清场抢占），Hold 即收。
 #[cfg(target_env = "musl")]
-fn serve_waiters(table: &WmTable, rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
+fn serve_waiters(table: &mut WmTable, tier: &mut TierProjection,
+                 rstate: &mut RelayState, arb: &mut PresentArb, wq: &mut WaitQueue,
                  present_cli: Handle, wm_srv: Handle) {
     loop {
         match presarb::wait_serve_step(arb, wq, rstate.poisoned(Domain::Present), wm_srv, |c| app_alive(table, c), now_ns()) {
@@ -492,7 +498,7 @@ fn serve_waiters(table: &WmTable, rstate: &mut RelayState, arb: &mut PresentArb,
             }
             presarb::WaitStep::Release(e) => {
                 println!("gui-wmd: 让位放行 ch={} wait_ms={}", e.ch, now_ns().saturating_sub(e.enq_ns) / 1_000_000);
-                present_gate(rstate, arb, wq, present_cli, e.ch, &e.msg[..e.len], &e.hs[..e.nh], PresentOp::Submit);
+                present_gate(table, tier, rstate, arb, wq, present_cli, e.ch, &e.msg[..e.len], &e.hs[..e.nh], PresentOp::Submit);
             }
             presarb::WaitStep::Hold => break,
         }
@@ -611,6 +617,7 @@ fn main() {
         eprintln!("gui-wmd: no-screen tier; park");
         berry_libc::park();
     };
+    let mut tier = tier;
 
     // —— 启动序①：收割四端（extras 4 枚恰 8/8——Q12 冻结面）。0 值 =
     // 协议破缺（EFI 链 svcmgr arm Ok 恒随行）：eprintln + park 兜底。
@@ -731,10 +738,10 @@ fn main() {
         }
         // 让位队列服务（GUI 根修 D03）：属主事务收口后的回环顶先于一切新到请求。
         if !wq.is_empty() {
-            serve_waiters(&table, &mut rstate, &mut arb, &mut wq, present_cli, wm_srv);
+            serve_waiters(&mut table, &mut tier, &mut rstate, &mut arb, &mut wq, present_cli, wm_srv);
         }
         if let Some((msg, hs)) = poll(wm_srv) {
-            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1], &tier);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, wm_srv, &msg.0[..msg.1], &hs.0[..hs.1], &mut tier);
             continue;
         }
         if let Some((msg, hs)) = poll(push_srv) {
@@ -744,7 +751,7 @@ fn main() {
         // apps 轮询段（K1 I1）：一路至多一帧（串行 RPC 纪律同上；命中帧
         // 同走 on_wm——应答参数化回该通道；病态通道在段内 close+摘表）。
         if let Some(f) = table.poll_apps(&mut port) {
-            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh], &tier);
+            on_wm(&mut table, &mut rstate, &mut arb, &mut wq, present_cli, hdi_cli, f.ch, &f.msg[..f.n], &f.hs[..f.nh], &mut tier);
             continue;
         }
         // wait 集 = [wm_srv, push_srv] + 事件通道（属主+订阅者）+ apps，
