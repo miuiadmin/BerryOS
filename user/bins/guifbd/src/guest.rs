@@ -1533,11 +1533,8 @@ impl<'a> Srv<'a> {
     /// generation updates the arbiter before this loop's frame tick.  No extra
     /// channel, waiter, or polling loop is introduced.
     fn refresh_tier_projection(&mut self) {
-        let Some(next) = read_tier_projection(self_proc_h()) else { return };
-        if next.receipt.gen <= self.tier.receipt.gen {
-            return;
-        }
-        let Some((_, next)) = next.for_gfx() else { return };
+        let Some(raw) = read_tier_projection(self_proc_h()) else { return };
+        let Some(next) = self.tier.accept_newer_for_gfx(raw) else { return };
         let now = now_ns();
         let Some(update) = self.arb.apply_tier_projection(
             next.receipt.gen,

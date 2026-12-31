@@ -85,6 +85,20 @@ impl TierProjection {
         }
         Some((backend, self))
     }
+
+    /// Accept a newer receipt after intersecting it with the installed raster
+    /// backend.  Older/duplicate generations and headless projections are
+    /// ignored so a consumer keeps its last effective policy until a valid
+    /// same-display update arrives.
+    pub const fn accept_newer_for_gfx(self, candidate: Self) -> Option<Self> {
+        if candidate.receipt.gen <= self.receipt.gen {
+            return None;
+        }
+        match candidate.for_gfx() {
+            Some((_, projected)) => Some(projected),
+            None => None,
+        }
+    }
 }
 
 /// Read the current same-generation TierReceipt through the caller's process
@@ -418,5 +432,69 @@ mod tests {
         // 无屏仍 fail-closed：不产生任何投影。
         let headless = TierReceipt { screen_tier: 0, ..gfx_receipt(3, 4, 4, 240, 240) };
         assert!(TierProjection::from_receipt(headless).for_gfx().is_none());
+    }
+
+    #[test]
+    fn accepts_only_new_display_generations_and_keeps_gfx_intersection() {
+        let current = TierProjection::from_receipt(TierReceipt {
+            gen: 1,
+            cpu_tier: 3,
+            screen_tier: 4,
+            gpu_tier: 4,
+            effects_tier: 4,
+            max_refresh_hz: 240,
+            target_fps_cap: 240,
+            ..TierReceipt::zeroed()
+        })
+        .for_gfx()
+        .unwrap()
+        .1;
+
+        let older = TierProjection::from_receipt(TierReceipt {
+            gen: 0,
+            freeze_bg_strict: 1,
+            ..current.receipt
+        });
+        assert!(current.accept_newer_for_gfx(older).is_none());
+        let duplicate = TierProjection::from_receipt(TierReceipt {
+            gen: 1,
+            freeze_bg_strict: 1,
+            ..current.receipt
+        });
+        assert!(current.accept_newer_for_gfx(duplicate).is_none());
+
+        let down = TierProjection::from_receipt(TierReceipt {
+            gen: 2,
+            gpu_tier: 4,
+            effects_tier: 2,
+            max_refresh_hz: 60,
+            target_fps_cap: 60,
+            freeze_bg_strict: 1,
+            ..current.receipt
+        });
+        let accepted_down = current.accept_newer_for_gfx(down).expect("new generation");
+        assert_eq!(accepted_down.receipt.gen, 2);
+        assert_eq!((accepted_down.max_refresh_hz, accepted_down.target_fps_cap), (60, 60));
+        assert!(accepted_down.freeze_bg_strict);
+
+        let restored = TierProjection::from_receipt(TierReceipt {
+            gen: 3,
+            gpu_tier: 4,
+            effects_tier: 4,
+            max_refresh_hz: 240,
+            target_fps_cap: 240,
+            ..accepted_down.receipt
+        });
+        let accepted_restore = accepted_down.accept_newer_for_gfx(restored).expect("recovery generation");
+        assert_eq!(accepted_restore.receipt.gen, 3);
+        assert_eq!((accepted_restore.max_refresh_hz, accepted_restore.target_fps_cap), (120, 120));
+
+        let headless = TierProjection::from_receipt(TierReceipt {
+            gen: 4,
+            screen_tier: 0,
+            gpu_tier: 0,
+            ..accepted_down.receipt
+        });
+        assert!(accepted_restore.accept_newer_for_gfx(headless).is_none());
     }
 }
