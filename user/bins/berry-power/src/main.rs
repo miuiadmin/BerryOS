@@ -242,6 +242,10 @@ pub extern "C" fn _start(env: Handle) -> ! {
                     let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{} rx={}",
                         feedback.last_stamp(), at, floor, status, accepted, rejected, applied,
                         feedback.received_at());
+                    // The channel cap is per message. Two complete lines may
+                    // exceed 256 bytes at long uptime; never truncate SAMPLE.
+                    trace.flush(console);
+                    trace.reset();
                     let stamp = feedback.last_stamp();
                     let receive_age = feedback.received_at().saturating_sub(stamp);
                     let age = at.saturating_sub(stamp);

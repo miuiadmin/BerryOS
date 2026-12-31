@@ -274,7 +274,7 @@ fn wait_ready(
     child: &mut Child,
     timeout: Duration,
     reload_debug: bool,
-) -> Result<String, NotReady> {
+) -> std::result::Result<String, NotReady> {
     let mut tail = Tail::open(serial);
     let deadline = Instant::now() + timeout;
     let tail_hint = |tail: &Tail| format!("serial tail:\n{}", tail.tail_text(4000));
@@ -282,9 +282,6 @@ fn wait_ready(
         tail.read_new();
         let ready = tail.contains(READY_MARKER);
         let armed = !reload_debug || tail.contains(RELOAD_ARMED_MARKER);
-        if ready && armed {
-            return Ok(tail.tail_text(16 * 1024));
-        }
         if let Some(marker) = GUEST_PANIC_MARKERS.iter().find(|marker| tail.contains(marker)) {
             return Err(NotReady::Guest(
                 BerryError::device(format!(
@@ -309,6 +306,9 @@ fn wait_ready(
                 });
             }
             Err(e) => return Err(NotReady::Backend(e.into())),
+        }
+        if ready && armed {
+            return Ok(tail.tail_text(16 * 1024));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -411,8 +411,14 @@ pub fn command(
             // QEMU may have written UEFI variables or left Unix listeners from
             // that boot, so rebuild every other mutable input before TCG.
             let failed = candidates[index - 1].as_arg();
-            let _ = fs::rename(&serial, run.path().join(format!("serial.failed-{failed}.log")));
-            let _ = fs::rename(&log, run.path().join(format!("qemu.failed-{failed}.log")));
+            for (file, name) in [(&serial, "serial"), (&log, "qemu")] {
+                let dest = run.path().join(format!("{name}.failed-{failed}.log"));
+                if let Err(e) = fs::rename(file, dest) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(fail_run(&mut run, accel_name, &attempts, e.into()));
+                    }
+                }
+            }
             vars = qemu::vars_store(run.path(), 64)?;
             let _ = fs::remove_file(&serial_sock);
             if let Endpoint::Unix(path) = &vnc {
