@@ -28,6 +28,7 @@ import json
 import os
 import re
 import runpy
+import secrets
 import socket
 import shutil
 import subprocess
@@ -80,7 +81,6 @@ STOP_ACCEPTED = "svcmgr: desktop stop accepted"
 STOP_LINE_RE = re.compile(r"^svcmgr: desktop stop residue=0 stale=17/17$")
 STOP_COMMAND = b"desktop-stop\n"
 STOP_TRANSPORT = "COM1 socket chardev"
-SHELL_TOKEN = "b22a9f3c11de"
 FRAME_RE = re.compile(
     r"^launcher: on_pointer_frame phase=(down|up) x=([0-9]+) y=([0-9]+) buttons=([0-7])$")
 PERSISTENT_KEYS = frozenset({
@@ -89,7 +89,7 @@ PERSISTENT_KEYS = frozenset({
     "evidence", "not_proven", "pointer_bridge", "pointer_frame", "ui_action", "desktop_ready",
     "stop_control", "reverse_teardown", "console_restored", "aux_packets", "pointer_frames",
     "malformed_aux", "aux_before_boundary", "frame_before_boundary", "directional_motion", "reasons",
-    "status", "shell_token", "session_persistent",
+    "status", "shell_token", "session_persistent", "control_page",
 })
 
 
@@ -271,7 +271,7 @@ def _persistent_boundary(serial: bytes, offset: object, marker: str) -> int:
     prefix = serial[:offset].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if not prefix.endswith(b"\n"):
         raise ValueError("persistent injection offset splits a serial line")
-    complete = prefix.decode("utf-8", "replace").splitlines()
+    complete = prefix.decode("utf-8", "replace").split("\n")[:-1]
     if marker not in complete:
         raise ValueError(f"no complete {marker!r} before persistent injection")
     return len(complete)
@@ -289,7 +289,7 @@ def _persistent_marker(image: Path) -> dict:
 
 
 def persistent_judge(serial: str, injected: bool, error: str | None,
-                     offsets: dict, stop_sent: bool, shell_sent: bool) -> dict:
+                     offsets: dict, stop_sent: bool, shell_sent: bool, token: str) -> dict:
     """Strict offline verdict for the marker+UserDebug q35 persistent session."""
     lines = _normalise(serial)
     reasons: list[str] = []
@@ -303,7 +303,7 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
     try:
         candidate: dict[str, int] = {}
         for name in ("motion", "down", "up", "stop"):
-            candidate[name] = _persistent_boundary(serial.encode("utf-8"), offsets.get(name), SESSION_READY)
+            candidate[name] = _persistent_boundary(serial.encode("utf-8", "surrogateescape"), offsets.get(name), SESSION_READY)
         if not (candidate["motion"] < candidate["down"] < candidate["up"] < candidate["stop"]):
             raise ValueError("persistent phase offsets are not strictly increasing")
         bounds = candidate
@@ -339,7 +339,7 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
             aux_ranges["up"].append(packet)
     malformed_frames: list[str] = []
     pointer_frames: list[dict] = []
-    frame_ranges: dict[str, list[dict]] = {"down": [], "up": []}
+    frame_positions = []
     for index, line in enumerate(active, motion_b):
         if not line.startswith("launcher: on_pointer_frame "):
             continue
@@ -349,25 +349,20 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
             continue
         frame = {"phase": match[1], "x": int(match[2]), "y": int(match[3]), "buttons": int(match[4])}
         pointer_frames.append(frame)
-        if index < up_b and frame["phase"] == "down":
-            frame_ranges["down"].append(frame)
-        elif index >= up_b and frame["phase"] == "up":
-            frame_ranges["up"].append(frame)
+        frame_positions.append(index)
 
-    directional_motion = bool(aux_ranges["motion"] and any(
-        packet["dx"] < 0 and packet["dy"] < 0 and packet["buttons"] == 0
-        for packet in aux_ranges["motion"]))
-    aux_ok = (directional_motion and bool(aux_ranges["down"]) and bool(aux_ranges["up"])
-              and all(packet["buttons"] == 1 for packet in aux_ranges["down"])
-              and all(packet["buttons"] == 0 for packet in aux_ranges["up"])
-              and not malformed)
-    frame_order_ok = all(frame["phase"] == "down" for frame in frame_ranges["down"])
-    frame_order_ok &= all(frame["phase"] == "up" for frame in frame_ranges["up"])
-    pointer_frame = (bool(frame_ranges["down"]) and bool(frame_ranges["up"])
-                     and all(frame["buttons"] == 1 for frame in frame_ranges["down"])
-                     and all(frame["buttons"] == 0 for frame in frame_ranges["up"])
-                     and frame_order_ok
-                     and not malformed_frames)
+    directional_motion = aux_ranges["motion"] == [{"dx": -64, "dy": -32, "buttons": 0}]
+    aux_ok = (directional_motion and not malformed
+              and aux_ranges["down"] == [{"dx": 0, "dy": 0, "buttons": 1}]
+              and aux_ranges["up"] == [{"dx": 0, "dy": 0, "buttons": 0}])
+    # A press or release in another injection window, even next to a valid
+    # pair, is not the requested click. There is no intervening motion.
+    aux_positions = [i for i in range(motion_b, stop_b) if lines[i].startswith(AUX_PREFIX)]
+    pointer_frame = (aux_ok and not malformed_frames and len(pointer_frames) == 2
+                     and down_b <= aux_positions[1] < frame_positions[0] < up_b
+                     <= aux_positions[2] < frame_positions[1] < stop_b
+                     and [(f['phase'], f['buttons']) for f in pointer_frames] == [('down', 1), ('up', 0)]
+                     and all(pointer_frames[0][k] == pointer_frames[1][k] for k in ('x', 'y')))
 
     desktop_ready = (len(begin) == len(ready) == len(launch) == 1
                      and begin[0] < launch[0] < ready[0] < motion_b)
@@ -398,7 +393,7 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
     stop_receipt: dict = {}
     if len(stop_requested) != 1 or len(stop_accepted) != 1 or len(stop_done) != 1:
         reasons.append("COM1 stop lacks one requested, accepted and residue=0 receipt")
-    elif not (stop_requested[0] < stop_accepted[0] < stop_done[0]):
+    elif not (stop_b <= stop_requested[0] < stop_accepted[0] < stop_done[0]):
         reasons.append("COM1 stop receipts are out of order")
     else:
         stop_segment = lines[stop_accepted[0]:stop_done[0] + 1]
@@ -407,12 +402,17 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
         if not stop_order:
             reasons.append("4.13 reverse teardown receipt is incomplete or out of order")
     stop_control = bool(stop_sent and len(stop_requested) == len(stop_accepted) == len(stop_done) == 1
-                        and stop_requested[0] < stop_accepted[0] < stop_done[0])
+                        and stop_b <= stop_requested[0] < stop_accepted[0] < stop_done[0])
     if not stop_sent:
         reasons.append("desktop-stop was not written through the COM1 socket")
     normal_serial = serial.replace("\r\n", "\n").replace("\r", "\n")
-    console = bool(shell_sent and "X86 bsh pages ready" in lines and "X86 init grants revoked" in lines
-                   and re.search(rf"bsh> echo {SHELL_TOKEN}\n{SHELL_TOKEN}\nbsh> ", normal_serial))
+    control_page = DESKTOP['_control_page'](normal_serial, persistent=True)
+    if not control_page['valid']:
+        reasons.append('init control loan/erase evidence is not valid')
+    console = bool(shell_sent and control_page['valid'] and re.fullmatch('[0-9a-f]{12}', token)
+                   and lines.count('X86 bsh pages ready') == 1
+                   and lines.index('X86 init grants revoked') < lines.index('X86 bsh pages ready')
+                   and f'bsh> echo {token}\n{token}\nbsh> ' in normal_serial.partition('X86 bsh pages ready\n')[2])
     if not console:
         reasons.append("bsh console return echo was not proven after persistent teardown")
     bridge = bool(injected and error is None and desktop_ready and aux_ok and pointer_frame
@@ -446,6 +446,7 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
         "frame_before_boundary": frame_before,
         "directional_motion": directional_motion,
         "stop_receipt": stop_receipt,
+        "control_page": control_page,
         "reasons": reasons,
         "not_proven": not_proven,
     }
@@ -453,9 +454,9 @@ def persistent_judge(serial: str, injected: bool, error: str | None,
 
 def build_persistent_receipt(serial: bytes, injected: bool, error: str | None, image_sha: str,
                              image_size: int, qemu: str, offsets: dict, stop_sent: bool,
-                             shell_sent: bool) -> dict:
-    verdict = persistent_judge(serial.decode("utf-8", "replace"), injected, error, offsets,
-                               stop_sent, shell_sent)
+                             shell_sent: bool, token: str) -> dict:
+    verdict = persistent_judge(serial.decode("utf-8", "surrogateescape"), injected, error, offsets,
+                               stop_sent, shell_sent, token)
     return {
         "schema": PERSISTENT_SCHEMA,
         "runtime": PERSISTENT_RUNTIME,
@@ -474,7 +475,8 @@ def build_persistent_receipt(serial: bytes, injected: bool, error: str | None, i
         "shell_sent": shell_sent,
         "evidence": PERSISTENT_EVIDENCE,
         "not_proven": verdict["not_proven"],
-        "shell_token": SHELL_TOKEN,
+        "shell_token": token,
+        "control_page": verdict['control_page'],
         "session_persistent": True,
         **{key: verdict[key] for key in (
             "status", "pointer_bridge", "pointer_frame", "ui_action", "desktop_ready", "stop_control",
@@ -569,7 +571,7 @@ def verify_persistent(out: Path, image: Path | None) -> dict:
     if (r["schema"] != PERSISTENT_SCHEMA or r["runtime"] != PERSISTENT_RUNTIME
             or r["topology"] != PERSISTENT_TOPOLOGY or r["transport"] != PERSISTENT_TRANSPORT
             or r["evidence"] != PERSISTENT_EVIDENCE or r["session_persistent"] is not True
-            or r["shell_token"] != SHELL_TOKEN):
+            or not isinstance(r['shell_token'], str) or not re.fullmatch('[0-9a-f]{12}', r['shell_token'])):
         raise ValueError("persistent receipt identity drift")
     if (not isinstance(r["injected"], bool) or not isinstance(r["stop_sent"], bool)
             or not isinstance(r["shell_sent"], bool) or not isinstance(r["qemu"], str) or not r["qemu"]
@@ -591,12 +593,12 @@ def verify_persistent(out: Path, image: Path | None) -> dict:
     serial = (out / LOG).read_bytes()
     if r["serial_sha256"] != _sha256(serial):
         raise ValueError("serial digest drift")
-    fresh = persistent_judge(serial.decode("utf-8", "replace"), r["injected"], r["error"],
-                             offsets, r["stop_sent"], r["shell_sent"])
+    fresh = persistent_judge(serial.decode("utf-8", "surrogateescape"), r["injected"], r["error"],
+                             offsets, r["stop_sent"], r["shell_sent"], r['shell_token'])
     for key in ("status", "pointer_bridge", "pointer_frame", "ui_action", "desktop_ready",
                 "stop_control", "reverse_teardown", "console_restored", "aux_packets",
                 "pointer_frames", "malformed_aux", "aux_before_boundary", "frame_before_boundary",
-                "directional_motion", "reasons"):
+                "directional_motion", "reasons", "control_page"):
         if r[key] != fresh[key]:
             raise ValueError(f"persistent verdict drift: {key}")
     if r["not_proven"] != fresh["not_proven"]:
@@ -776,7 +778,9 @@ def _self_test() -> int:
     # 4.17 persistent fixture: every QMP phase has its own complete-line
     # boundary, inputd and launcher both report down/up, then COM1 stop follows
     # the shared 4.13 reverse-teardown receipt before bsh is returned.
-    persistent_prefix = ("X86 bsh console=ps2+gop\n" + SESSION_BEGIN + "\n"
+    token = 'aabbccddeeff'
+    persistent_prefix = ("X86 bsh console=ps2+gop\nX86 bootstrap svcmgr gifts=2\n"
+                         + DESKTOP['CONTROL_GRANTED'] + "\nsvcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n" + SESSION_BEGIN + "\n"
                          "LAUNCH ok\n" + SESSION_READY + "\n")
     persistent_serial = persistent_prefix
     persistent_offsets = {"motion": len(persistent_serial.encode())}
@@ -797,9 +801,10 @@ def _self_test() -> int:
                           "svcmgr: reap gui-inputd code=-9\n"
                           "svcmgr: reap guifbd code=-9\n"
                           "svcmgr: desktop stop residue=0 stale=17/17\n"
-                          "svcmgr: preload rolled back\nX86 init grants revoked\nX86 bsh pages ready\n"
-                          f"bsh> echo {SHELL_TOKEN}\n{SHELL_TOKEN}\nbsh> ")
-    pv = persistent_judge(persistent_serial, True, None, persistent_offsets, True, True)
+                          "svcmgr: preload rolled back\nREADY_DIAG state=UNREADY target=vblk\n"
+                          + DESKTOP['CONTROL_ERASED'] + "\nX86 init grants revoked\nX86 bsh pages ready\n"
+                          f"bsh> echo {token}\n{token}\nbsh> ")
+    pv = persistent_judge(persistent_serial, True, None, persistent_offsets, True, True, token)
     assert pv["status"] == "PASS" and pv["pointer_bridge"] == "PASS", pv
     assert pv["pointer_frame"] == "PASS" and pv["ui_action"] == "NOT_PROVEN", pv
     assert pv["reverse_teardown"] == "PASS" and pv["console_restored"] == "PASS", pv
@@ -807,13 +812,18 @@ def _self_test() -> int:
                                   {"dx": 0, "dy": 0, "buttons": 1},
                                   {"dx": 0, "dy": 0, "buttons": 0}], pv
     for bad_serial in (
+        persistent_serial.replace("phase=up x=320", "phase=up x=321"),
+        persistent_serial.replace("gui-inputd: ps2 aux dx=0 dy=0 buttons=1\nlauncher: on_pointer_frame phase=down x=320 y=240 buttons=1\n",
+                                  "launcher: on_pointer_frame phase=down x=320 y=240 buttons=1\ngui-inputd: ps2 aux dx=0 dy=0 buttons=1\n"),
         persistent_serial.replace("launcher: on_pointer_frame phase=up x=320 y=240 buttons=0\n", ""),
         persistent_serial.replace("gui-inputd: ps2 aux dx=-64 dy=-32 buttons=0\n",
                                    "gui-inputd: ps2 aux dx=64 dy=32 buttons=0\n"),
         persistent_serial.replace("gui-inputd: ps2 aux dx=0 dy=0 buttons=1\n",
                                    "gui-inputd: ps2 aux dx=abc dy=0 buttons=1\n"),
     ):
-        assert persistent_judge(bad_serial, True, None, persistent_offsets, True, True)["pointer_bridge"] == "NOT_PROVEN"
+        assert persistent_judge(bad_serial, True, None, persistent_offsets, True, True, token)["pointer_bridge"] == "NOT_PROVEN"
+    for bad in (persistent_serial.replace('page=zero', 'page=live'), persistent_serial.replace(token, 'cafef00d5678')):
+        assert persistent_judge(bad, True, None, persistent_offsets, True, True, token)['status'] == 'NOT_PROVEN'
     with tempfile.TemporaryDirectory(prefix="berry-x86-pointer-persistent-selftest-") as td:
         out = Path(td) / "ev"
         out.mkdir()
@@ -821,7 +831,7 @@ def _self_test() -> int:
         img.write_bytes(b"persistent-image-fixture")
         receipt = build_persistent_receipt(
             persistent_serial.encode(), True, None, _sha256(img.read_bytes()), img.stat().st_size,
-            "qemu-system-x86_64", persistent_offsets, True, True)
+            "qemu-system-x86_64", persistent_offsets, True, True, token)
         assert set(receipt) == PERSISTENT_KEYS
         (out / LOG).write_bytes(persistent_serial.encode())
         (out / RECORD).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -866,12 +876,26 @@ def _wait_serial(path: Path, start: int, predicate, deadline: float) -> bool:
     return False
 
 
+def _write_boundary(path: Path, deadline: float) -> int:
+    # One read, not stat() followed by a racing read of a different prefix.
+    while time.monotonic() < deadline:
+        prefix = _serial(path)
+        if prefix.endswith(b'\n'):
+            return len(prefix)
+        time.sleep(0.01)
+    raise ValueError('serial line not complete before injection deadline')
+
+
 def _persistent_qmp_phase(qmp: Path, serial_path: Path, phase: dict, deadline: float) -> int:
     """Write exactly one motion/down/up QMP command and await inputd receipt."""
-    offset = serial_path.stat().st_size if serial_path.is_file() else 0
-    if offset <= 0 or not _serial(serial_path).endswith(b"\n"):
-        raise ValueError(f"{phase['phase']} QMP boundary is not a complete serial line")
-    GOP["qmp_session"](qmp, lambda request: request("input-send-event", {"events": phase["events"]}))
+    offset = 0
+
+    def send(request):
+        nonlocal offset
+        offset = _write_boundary(serial_path, deadline)
+        request('input-send-event', {'events': phase['events']})
+
+    GOP["qmp_session"](qmp, send)
     want = {
         "motion": lambda line: (parse_aux(line) is not None and parse_aux(line)[0] < 0
                                  and parse_aux(line)[1] < 0 and parse_aux(line)[2] == 0),
@@ -884,13 +908,13 @@ def _persistent_qmp_phase(qmp: Path, serial_path: Path, phase: dict, deadline: f
 
 
 def _send_com1_stop(serial_sock: Path, serial_path: Path, deadline: float) -> int:
-    offset = serial_path.stat().st_size if serial_path.is_file() else 0
     last_error: OSError | None = None
     while time.monotonic() < deadline:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
                 control.settimeout(max(0.1, deadline - time.monotonic()))
                 control.connect(str(serial_sock))
+                offset = _write_boundary(serial_path, deadline)
                 control.sendall(STOP_COMMAND)
                 return offset
         except OSError as exc:
@@ -904,9 +928,9 @@ def _run_persistent(args: argparse.Namespace) -> int:
     image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     out = Path(args.output).resolve()
     serial_path, receipt_path = out / LOG, out / RECORD
+    out.mkdir(parents=True, exist_ok=True)
     for stale in (serial_path, receipt_path, out / "qmp.sock", out / "serial.sock"):
         stale.unlink(missing_ok=True)
-    out.mkdir(parents=True, exist_ok=True)
     if not image.is_file():
         print(f"smoke-x86-pointer: NOT_RUN image missing: {image}")
         return 2
@@ -933,6 +957,7 @@ def _run_persistent(args: argparse.Namespace) -> int:
     injected = False
     stop_sent = False
     shell_sent = False
+    token = secrets.token_hex(6)
     error: str | None = None
     with tempfile.TemporaryDirectory(prefix="berry-x86-pointer-persistent-") as td:
         vars_copy = Path(td) / "vars.fd"
@@ -1000,14 +1025,14 @@ def _run_persistent(args: argparse.Namespace) -> int:
             if stop_sent:
                 _wait_serial(serial_path, offsets["stop"], lambda line: line == "X86 bsh pages ready",
                              min(deadline, time.monotonic() + 8))
-                data = _serial(serial_path)
-                if b"bsh> " in data and qmp.exists():
+                if _wait_serial(serial_path, offsets['stop'], lambda line: line == 'bsh> ',
+                                min(deadline, time.monotonic() + 8)) and qmp.exists():
                     try:
                         mark = serial_path.stat().st_size
-                        GOP["send_keyboard"](qmp, f"echo {SHELL_TOKEN}".encode())
+                        GOP["send_keyboard"](qmp, f"echo {token}".encode())
                         shell_sent = _wait_serial(
                             serial_path, mark,
-                            lambda line: line == SHELL_TOKEN,
+                            lambda line: line == token,
                             min(deadline, time.monotonic() + 8),
                         )
                         if shell_sent:
@@ -1033,7 +1058,7 @@ def _run_persistent(args: argparse.Namespace) -> int:
         error = "image changed during the run"
     serial = _serial(serial_path)
     receipt = build_persistent_receipt(serial, injected, error, image_sha, image_size, qemu,
-                                       offsets, stop_sent, shell_sent)
+                                        offsets, stop_sent, shell_sent, token)
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print("smoke-x86-pointer: persistent status={} pointer_bridge={} pointer_frame={} "
           "stop_control={} reverse_teardown={} console_restored={} ui_action=NOT_PROVEN "
