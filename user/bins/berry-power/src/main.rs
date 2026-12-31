@@ -57,6 +57,8 @@ use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
 };
+#[cfg(feature = "frame-probe")]
+use berry_pwproto::frame::TTL_NS;
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
@@ -183,6 +185,8 @@ pub extern "C" fn _start(env: Handle) -> ! {
         let complete = read_util(&mut core);
         let t = now();
         let sample = samples.observe(complete, t);
+        #[cfg(feature = "frame-probe")]
+        let previous_rejects = feedback.counts().1;
         core.jank_misses = feedback.drain(
             frame_rx,
             |rx, bytes, handles| {
@@ -207,6 +211,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。
         let ready = complete && gen_echo.is_ok();
+        let mut floor_status = None;
         let writes = commits.tick(
             // Expiry only withdraws previously accepted votes on the same
             // handle. The commit syscall checks MANAGE again on each write.
@@ -216,15 +221,38 @@ pub extern "C" fn _start(env: Handle) -> ! {
             t,
             |h, tier, khz| berry_power_cap_commit(h, tier, khz),
             |h, floor| {
-                let status = berry_power_uclamp_commit(h, floor);
-                feedback.note_floor(floor, Some(status));
+                floor_status = feedback.commit_floor(floor, now, || berry_power_uclamp_commit(h, floor));
+                let Some(status) = floor_status else {
+                    // Fail the cache update, but never invent a kernel ACK.
+                    #[cfg(feature = "frame-probe")]
+                    {
+                        let mut trace = Line::new();
+                        let _ = writeln!(trace, "BFR PM skipped=stale stamp={}", feedback.last_stamp());
+                        trace.flush(console);
+                    }
+                    return BERRY_ERR_TIMEDOUT;
+                };
                 #[cfg(feature = "frame-probe")]
                 if feedback.last_stamp() != 0 {
+                    // Observe the ACK before formatting or writing any trace.
+                    // The util snapshot and the original rx are not commit times.
+                    let at = now();
                     let (accepted, rejected, applied) = feedback.counts();
                     let mut trace = Line::new();
                     let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{} rx={}",
-                        feedback.last_stamp(), now(), floor, status, accepted, rejected, applied,
+                        feedback.last_stamp(), at, floor, status, accepted, rejected, applied,
                         feedback.received_at());
+                    // The channel cap is per message. Two complete lines may
+                    // exceed 256 bytes at long uptime; never truncate SAMPLE.
+                    trace.flush(console);
+                    trace.reset();
+                    let stamp = feedback.last_stamp();
+                    let receive_age = feedback.received_at().saturating_sub(stamp);
+                    let age = at.saturating_sub(stamp);
+                    let margin = TTL_NS.saturating_sub(age);
+                    let _ = writeln!(trace,
+                        "BFR SAMPLE stamp={} sample={} age_ns={} margin_ns={} rx_age_ns={} phase=commit",
+                        stamp, at, age, margin, receive_age);
                     trace.flush(console);
                 }
                 status
@@ -242,6 +270,24 @@ pub extern "C" fn _start(env: Handle) -> ! {
             } else {
                 let _ = writeln!(trace, "BFR REJECT first={}", reason);
             }
+            trace.flush(console);
+        }
+        #[cfg(feature = "frame-probe")]
+        if previous_rejects <= 1 && feedback.counts().1 > 1 {
+            // Even when there is no subsequent PM write, a second rejection
+            // must invalidate this boot's single-retry evidence.
+            let mut trace = Line::new();
+            let _ = writeln!(trace, "BFR REJECT total={}", feedback.counts().1);
+            trace.flush(console);
+        }
+        #[cfg(feature = "frame-probe")]
+        if let Some((stamp, sample_ns)) = feedback.take_sampling_retry() {
+            let age = sample_ns.saturating_sub(stamp);
+            let margin = TTL_NS.saturating_sub(age);
+            let mut trace = Line::new();
+            let _ = writeln!(trace,
+                "BFR SAMPLE RETRY retry=1 stamp={} sample={} age_ns={} margin_ns={} phase=guest-clock",
+                stamp, sample_ns, age, margin);
             trace.flush(console);
         }
 
@@ -289,7 +335,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 writes.caps.iter().filter(|&&s| s == Some(0)).count(),
                 writes.caps.iter().flatten().count()
             );
-            let _ = match writes.floor {
+            let _ = match floor_status {
                 Some(status) => write!(line, "{}", status),
                 None => line.write_str("skip"),
             };

@@ -19,7 +19,7 @@ Boot form: 复用 gui8 的 EFI/pflash 图像靴形（-kernel 主路结构性无 
     CARGO_TARGET_DIR=$PWD/tools/mkimage/cargo-target cargo build --locked \\
       --release --manifest-path tools/mkimage/Cargo.toml --target <host>
   再跑本脚本：
-    python3 tools/smoke-desktop-rt.py --output out/desktop-rt [--accel hvf]
+    python3 tools/smoke-desktop-rt.py --output out/desktop-rt [--accel auto|hvf|tcg]
   实际 QEMU 命令落 <output>/desktop-rt.cmd.txt（每跑覆写）。
 
 Assertions（berry.desktop-rt.v1，按序 + 计数，主进程序列）：
@@ -51,6 +51,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+import arm64_accel
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -116,7 +118,7 @@ def verify(data, log):
                 assets_semantics='protocol-model-only', steady_state=False)
 
 
-def boot(args, tmp, log):
+def boot(args, tmp, log, accelerator=None):
     gui = runpy.run_path(str(TOOLS / 'gui8-smoke.py'))
     sentinel = tmp / 'sentinel'
     sentinel.write_bytes(b'1')
@@ -136,13 +138,9 @@ def boot(args, tmp, log):
     nvram = tmp / 'vars.fd'
     shutil.copyfile(args.vars, nvram)
     cmd = gui['qemu_command'](args, disk, nvram, tmp / 'qmp', log)
-    if args.accel == 'hvf':
-        cmd[cmd.index('cortex-a72')] = 'host'
-        # 平台自识键（FP-FPSR 判例 2026-11-13，berry qemu.rs fwcfg_plan 同源）：
-        # QEMU HVF 后端不保存/恢复 guest FPSR，ktest 的 FPSR 对拍在该后端恒红；
-        # 键告知 guest 只豁免该断言，其余 ktest 照跑。TCG 不注（完整仿真）。
-        cmd.extend(['-fw_cfg', 'name=opt/berry/accel,string=hvf'])
-    cmd.extend(['-accel', args.accel])
+    # One shared policy owns -cpu/-accel and opt/berry/accel.  TCG keeps the
+    # key absent so the guest executes the complete FPSR assertion.
+    cmd = arm64_accel.configure(cmd, accelerator or args.accel)
     log.write_bytes(b'')
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
     try:
@@ -151,10 +149,12 @@ def boot(args, tmp, log):
             data = log.read_bytes()
             if DONE + b'\n' in data or any(x in data for x in FAIL):
                 break
-            require(vm.poll() is None, f'QEMU 提前退出: {log}')
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(.25)
         else:
-            raise TimeoutError(f'未见 rt done: {log}')
+            raise arm64_accel.BootTimeout(f'未见 rt done: {log}')
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -169,10 +169,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--timeout', type=float, default=300)
-    ap.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg')
+    ap.add_argument('--accel', choices=('auto', 'tcg', 'hvf'), default='auto')
     ap.add_argument('--qemu', default='qemu-system-aarch64')
     ap.add_argument('--code', default=os.environ.get('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
-    ap.add_argument('--vars', default=os.environ.get('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-arm-vars.fd'))
+    ap.add_argument('--vars', default=os.environ.get('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-aarch64-vars.fd'))
     args = ap.parse_args()
 
     def interrupted(sig, _frame):
@@ -185,9 +185,15 @@ def main():
     log = out / 'desktop-rt.log'
     report = out / 'desktop-rt.json'
     report.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix='drt-', dir='/tmp') as tmp:
-        boot(args, Path(tmp), log)
-    result = verify(log.read_bytes(), log)
+    def attempt(accelerator):
+        attempt_args = argparse.Namespace(**vars(args))
+        attempt_args.accel = accelerator
+        with tempfile.TemporaryDirectory(prefix='drt-', dir='/tmp') as tmp:
+            boot(attempt_args, Path(tmp), log, accelerator)
+        return verify(log.read_bytes(), log)
+
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
+    result.update(accel_receipt)
     result['commit'] = command('git', 'rev-parse', 'HEAD')
     report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print('PASS desktop-rt', result)

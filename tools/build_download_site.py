@@ -63,15 +63,22 @@ def notes_html(tag):
     return release_notes.render_site_html(path.read_text(encoding='utf-8'))
 
 
-def render(output):
-    release = latest(releases())
+def catalog(release):
+    """The public catalog is versioned and distinct from the Actions bundles."""
     tag = release['tag_name']
-    commit = api('/commits/' + tag)['sha']
     assets = {a['name']: a for a in release['assets']}
     expected = {name for k in editions_for(tag) for names, sums in [public_names(k, tag[1:])]
                 for name in (*names.values(), sums)}
     if len(assets) != len(release['assets']) or assets.keys() != expected:
         raise ValueError('incomplete or unexpected assets: ' + tag)
+    return assets
+
+
+def render(output):
+    release = latest(releases())
+    tag = release['tag_name']
+    commit = api('/commits/' + tag)['sha']
+    assets = catalog(release)
     if output.exists() or output.is_symlink():
         raise ValueError('use a new site directory')
     with tempfile.TemporaryDirectory() as tmp:
@@ -80,7 +87,7 @@ def render(output):
         record = json.loads((folder / RECORD).read_bytes())
         run_id = record['run_id']
         verify_run(tag, commit, run_id)
-        for name in sorted(expected - {RECORD}):
+        for name in sorted(assets.keys() - {RECORD}):
             fetch(folder, name, assets[name], tag)
         html = build(folder, tag, commit, run_id, notes_html=notes_html(tag))
     if latest(releases())['tag_name'] != tag or api('/commits/' + tag)['sha'] != commit:

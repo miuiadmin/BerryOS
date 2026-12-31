@@ -21,15 +21,15 @@ KERNEL_RELEASE := `bash tools/paths.sh kernel-release`
 # 不带 `-smp`（QEMU 默认 1 核）是 v1 有意定值：免锁根基 = 单核串行
 # （SMP设计草案 §1.1）；S-1 起双核只进 smoke-smp 线（`-smp 2`）。
 QEMU   := "qemu-system-aarch64"
-# 交互配方的加速器（2026-12-11）：与 tools/berry CLI 的 auto_accel 同一裁决——macOS arm64
-# 宿主取 Hypervisor.framework（近原生），Linux aarch64 宿主有 /dev/kvm 取 kvm，其余回落
-# TCG；环境变量 ACCEL=auto|hvf|kvm|tcg 可强制。显式 auto 先按宿主裁决，未知值在 QEMU
-# 启动前 loud 退出。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72，基线数值要可复现）。
+# 交互配方的加速器（2026-12-31）：所有本地 ARM64 入口与
+# tools/arm64_accel.py / tools/berry CLI 共用同一裁决——Darwin arm64 默认 HVF，Linux
+# arm64 有 /dev/kvm 取 KVM，其余回落 TCG；CI=true 固定 TCG。BERRY_ACCEL/ACCEL 或
+# ACCEL=auto|hvf|kvm|tcg 可强制。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72）。
 # 冒烟与对拍不走这里——tools/smoke*.sh 自己钉 TCG：确定性归确定性，交互归交互。
 # run-el2 也不用（virtualization=on 只有 TCG 支持）。
 # 非 TCG 档把实际后端注入 opt/berry/accel，供内核的 FPSR 可靠性门与启动剖面使用；
 # HVF 另注 noktest（生产交互形），KVM 保留其余 ktest，只豁免不可靠的 FPSR 对拍。
-ACCEL := `a="${ACCEL:-auto}"; case "$a" in ""|auto) if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi ;; hvf|kvm|tcg) echo "$a" ;; *) printf 'just: ACCEL must be auto|hvf|kvm|tcg (got %s)\n' "$a" >&2; exit 2 ;; esac`
+ACCEL := `python3 -B tools/arm64_accel.py --resolve auto`
 ACCELFW := if ACCEL == "tcg" { "" } else { "-fw_cfg name=opt/berry/accel,string=" + ACCEL }
 HVFN   := if ACCEL == "hvf" { "-fw_cfg name=opt/berry/noktest,string=1" } else { "" }
 MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if ACCELFW == "" { "" } else { " " + ACCELFW }) + (if HVFN == "" { "" } else { " " + HVFN })
@@ -896,13 +896,15 @@ test-host: check-contributor-links
     # 方向 11：组件 SDK_CURRENT/ABI_REVISION 以 berry-manifest 为单一事实源。
     python3 -B tools/check-sdk-current.py --self-test
     python3 -B tools/check-sdk-current.py
+    # 方向 6.11：shared ARM64 auto-HVF/TCG selector and receipt fallback policy.
+    python3 -B tools/arm64_accel.py --self-test
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
     python3 -B tools/check-public-names.py --self-test
     python3 -B tools/check-public-names.py
     python3 -B tools/check-version-sources.py --self-test
     python3 -B tools/check-version-sources.py
-    # 发布说明门（版本管理标准 §3.2）：四节面向用户正文 + 内部工程折叠块。
+    # 发布说明门（版本管理标准 §3.2）：五节面向用户正文 + 内部工程折叠块。
     python3 -B tools/release_notes.py --self-test
     python3 -B tools/release_notes.py --check-all
     python3 -B tools/release_assets.py --self-test
@@ -910,6 +912,7 @@ test-host: check-contributor-links
     # artifact bundles; the rehearsal stays offline and never creates a tag.
     python3 -B tools/beta_release.py --self-test
     python3 -B tools/beta_release.py --rehearsal > /dev/null
+    python3 -B tools/beta_status.py --self-test
     python3 -B tools/test-release-data-disk.py --self-test
     python3 -B tools/test-mainline-gate.py
     python3 -B tools/test-x86-static-gate.py --self-test
@@ -917,6 +920,7 @@ test-host: check-contributor-links
     # 12.8 x86 desktop: deterministic manifest/GOP/PS2 evidence parser gate;
     # the OVMF/QMP leg is explicit and never hidden in host tests.
     python3 -B tools/smoke-x86-desktop.py --self-test
+    python3 -B tools/smoke-x86-pointer.py --self-test
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
@@ -2149,6 +2153,10 @@ test-host: check-contributor-links
     # 方向 12.7：GOP 几何、只读设备映射与角块差分；实靴另走 --output。
     rustc --edition 2021 --test arch/x86_64/src/efi_gop.rs -o target-cargo/efi_gop_test
     target-cargo/efi_gop_test
+    rustc --edition 2021 --test arch/x86_64/src/efi_aux.rs -o target-cargo/efi_aux_test
+    target-cargo/efi_aux_test
+    rustc --edition 2021 --test arch/x86_64/src/bsh_control.rs -o target-cargo/bsh_control_test
+    target-cargo/bsh_control_test
     rustc --edition 2021 --test arch/x86_64/src/bsh_links.rs -o target-cargo/bsh_links_test
     target-cargo/bsh_links_test
     # 12.9f：launcher 帧租约名的撤销律（退出整对 + HANDLE_CLOSE 单槽，邻居不动）——
@@ -3769,6 +3777,22 @@ image-product product:
       esac
       bsh_verify_feature=""
       kernel_verify_feature=""
+      # 4.17: the persistent desktop session is an explicit image variant; the
+      # kernel and svcmgr compile it only when asked, so default images keep
+      # their bytes.  `bounded` (the default) is the historical boot probe.
+      session_mode="${X86_DESKTOP_SESSION:-bounded}"
+      kernel_session_feature=""
+      case "$session_mode" in
+        bounded|'') session_mode=bounded ;;
+        persistent)
+          [ "$product" = x86-desktop ] || { echo "image-product: X86_DESKTOP_SESSION=persistent 只允许 x86-desktop" >&2; exit 1; }
+          if [ "${X86_CRASH_ROLLBACK_DEBUG:-0}" = 1 ] || [ "${X86_DESKTOP_HOTPLUG_DEBUG:-0}" = 1 ]; then
+            echo "image-product: X86_DESKTOP_SESSION=persistent 与 X86_CRASH_ROLLBACK_DEBUG/X86_DESKTOP_HOTPLUG_DEBUG 互斥（一盘一夹具）" >&2; exit 1
+          fi
+          kernel_session_feature="--features bsh-desktop-session"
+          ;;
+        *) echo "image-product: X86_DESKTOP_SESSION 只收 bounded|persistent" >&2; exit 1 ;;
+      esac
       if [ "$layer_mode" = signed ]; then
         bsh_verify_feature="--features x86-guest-verify"
         kernel_verify_feature="--features bsh-verify-child"
@@ -3863,9 +3887,13 @@ image-product product:
             cenc="${cenc:+$cenc$us}$f"
           done
           touch "${manifest_path%/Cargo.toml}/src/main.rs"
+          gui_features="berry-libc/x86-guest-stdio,berry-sys/x86-guest-gui"
+          if [ "$name" = svcmgr ] && [ "$session_mode" = persistent ]; then
+            gui_features="$gui_features,x86-desktop-session"
+          fi
           RUSTC_WRAPPER= CARGO_TARGET_DIR="$gui_td" CARGO_ENCODED_RUSTFLAGS="$cenc" \
               cargo build --bin "$bin" --release --locked --manifest-path "$manifest_path" \
-              --target "$t" --features berry-libc/x86-guest-stdio,berry-sys/x86-guest-gui
+              --target "$t" --features "$gui_features"
           test -f "$gui_td/$t/release/$bin" || { echo "image-product: x86 GUI 缺席 $name"; exit 1; }
           i=$((i + 1))
         done
@@ -3933,7 +3961,7 @@ image-product product:
           --package "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
-          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc $kernel_verify_feature)
+          cargo build --locked --release --target x86_64-unknown-none --features bsh-session,bsh-exec,bsh-clock,bsh-archive,bsh-pipe,bsh-ramfs,bsh-env,bsh-blk,bsh-trace,bsh-ipc $kernel_verify_feature $kernel_session_feature)
       kernel="$td/x86_64-unknown-none/release/berry-x86"
       test -f "$kernel" || { echo "image-product: x86 内核缺席 $kernel"; exit 1; }
       CARGO_TARGET_DIR="$td" cargo build --locked --release --manifest-path bootloader/berrydump/Cargo.toml \
@@ -4012,6 +4040,17 @@ image-product product:
         python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-hotplug.cpio" \
             --add "etc/x86-desktop-hotplug-debug=$hotplug_marker"
         mv "$plan_dir/rootfs-hotplug.cpio" "$plan_dir/rootfs.cpio"
+      fi
+      # 4.17 x86 persistent desktop session: explicit variant, own marker,
+      # never on one disk with the crash or hotplug fixtures.  Only the
+      # UserDebug fw_cfg pair lets the kernel forward BERRY_X86_DESKTOP_PERSISTENT;
+      # without it the disk runs the ordinary bounded probe.
+      if [ "$product" = x86-desktop ] && [ "$session_mode" = persistent ]; then
+        session_marker="$plan_dir/x86-desktop-persistent"
+        printf 'BerryOS x86 desktop persistent session v1\n' > "$session_marker"
+        python3 tools/cpio_filter.py "$plan_dir/rootfs.cpio" "$plan_dir/rootfs-session.cpio" \
+            --add "etc/x86-desktop-persistent=$session_marker"
+        mv "$plan_dir/rootfs-session.cpio" "$plan_dir/rootfs.cpio"
       fi
       HOST=$(rustc -vV | sed -n 's/^host: //p')
       CARGO_TARGET_DIR="$PWD/tools/mkimage/cargo-target" \

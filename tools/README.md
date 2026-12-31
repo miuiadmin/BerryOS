@@ -1,5 +1,38 @@
 # BerryOS 工具说明
 
+### ARM64 本地 QEMU 加速策略（方向 6.11）
+
+ARM64 桌面、服务重载及产品就绪探针共用 `tools/arm64_accel.py`：Darwin arm64 的
+`--accel auto` 首选 HVF，Linux arm64 有 `/dev/kvm` 时首选 KVM，其他主机回落
+TCG。未指定后端的 CI 默认 TCG，`--accel` 在 `BERRY_ACCEL` / `ACCEL` 之前解析。
+`--accel hvf` 单后端严格执行；需要 `-icount` 的产品探针直接使用 TCG。
+auto 的 HVF 只有在后端不可用或未见来宾判定的启动窗口到期时才重试一次 TCG，
+保留首次日志，成功回执含 `accel_attempts`、`accel_fallback_reason` 与各次 `wall_seconds`。
+已见 panic、启动后的命令超时、sysinfo 或契约偏差均按失败处理。`smoke-frame-link.py`
+另有确定性时钟要求，默认固定 TCG，不自动改用硬件加速。
+
+```sh
+python3 -B tools/arm64_accel.py --self-test
+python3 -B tools/arm64_accel.py --resolve auto
+
+# 三条验收腿（默认 auto；CI 调用显式 --accel tcg 或 CI=true）
+python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt --accel auto
+python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady --accel auto
+python3 -B tools/smoke-product-ready.py --output out/logs/product-ready --accel auto
+
+# 强制 TCG 对照；每条腿的 receipt.json/JSON 需与 HVF 的 verdict 相同
+python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt-tcg --accel tcg
+python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady-tcg --accel tcg
+python3 -B tools/smoke-product-ready.py --output out/logs/product-ready-tcg --accel tcg
+```
+
+硬件加速腿统一注入既有 `-fw_cfg name=opt/berry/accel,string=hvf`（或 `kvm`）键；
+TCG 有意不注该键，以保留来宾完整 FPSR 断言。回执的 `accel`、`accel_attempts`
+和 `accel_wall_seconds` 是判读加速器与回退的唯一来源；HVF/TCG 只比较现有 PASS/FAIL
+序列，不放宽任何来宾 verdict。`just run`、`just run-smp`、`just run-rootfs` 与
+`just run-release` 通过同一 helper 解析 `ACCEL`；`just smoke` 及 CI 的确定性 smoke
+仍固定 TCG。
+
 ### Native service dev-loop（方向 6.6）
 
 `berry dev-loop --service <child-ELF> --arch aarch64` 是宿主驱动的原生服务
@@ -79,7 +112,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 与 USB 键盘证据（方向 12.8、12.9、4.13）
+### x86 desktop OVMF/GOP/PS2 与 USB 键盘证据（方向 12.8、12.9、4.13、4.17）
 
 ```sh
 just image-product x86-desktop
@@ -96,9 +129,17 @@ python3 -B tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desk
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug
 python3 -B tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop-hotplug-negative
+# 4.17 显式常驻会话变体（marker 盘 + UserDebug fw_cfg 对；COM1 socket 承载 desktop-stop）
+X86_DESKTOP_SESSION=persistent just image-product x86-desktop
+just verify-product-image x86-desktop
+python3 -B tools/smoke-x86-desktop.py --persistent --output out/logs/x86-desktop-persistent
+python3 -B tools/smoke-x86-desktop.py --persistent --verify out/logs/x86-desktop-persistent
+# 4.17 关门负例：同一变体盘不带 fw_cfg 对，desktop-stop 无控制效力
+python3 -B tools/smoke-x86-desktop.py --persistent-negative --output out/logs/x86-desktop-persistent-negative
+python3 -B tools/smoke-x86-desktop.py --persistent-negative --verify out/logs/x86-desktop-persistent-negative
 ```
 
-`berry.x86-desktop.v7` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
+`berry.x86-desktop.v8` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
@@ -108,8 +149,22 @@ PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `t
 `gifts=5`；`frame_lease` 记 PANEL ok 后无 `vmo create`）：`client_frame=PASS` 要求
 guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bounded_teardown=PASS`
 记有界开机探针对活体四件的逆序拆除（closed=0），该腿不是失败回滚也不是稳态。
+4.17 `--persistent` 腿要求 `svcmgr: desktop READY keyboard=launcher` 在 `LAUNCH ok` 与客户端帧之后、
+任何 reap 之前，READY 之后 HMP 五键的 HID 解码与四次 `input verified bytes=5` 全部落在停止之前，
+宿主经串口 socket 写 `desktop-stop` 后 `X86 desktop stop requested` → `desktop stop accepted` →
+租约撤销/逆序 reap/DETACH/帧释放 → `desktop stop residue=0 stale=17/17` 按序，随后 bsh 经 usb-kbd 的 HMP 回显（逐键确认、漏键重发）；
+`persistent_session`、`input_bridge`、`desktop_stop`、`stop_control`、`console_restored` 任一落
+`NOT_PROVEN` 即失败（无 `--no-enter`，不与其他夹具同腿）。`--persistent-negative` 用同一变体盘不带
+fw_cfg 对启动：`persistent_gate_negative=PASS` 要求零 `svcmgr: desktop`/锁存/DEBUG 行、零租约撤销/帧释放，
+普通有界探针正常拆除，且 `stop_offset` 位于 `LAUNCH ok` 与回滚之间，COM1 写入的
+`desktop-stop` 已记录为 `stop_sent` 而无任何效力（`desktop_stop_ignored=PASS`）。
 `frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
+
+默认盘的 PS/2 AUX 单独用 `python3 -B tools/smoke-x86-pointer.py --output OUT`，
+再用 `python3 -B tools/smoke-x86-pointer.py --verify OUT --image IMG` 对拍原盘和串口。
+`pointer_bridge=PASS` 只证明双轴位移送至 inputd；注入前或拆除后出现的动作不计，
+UI 按放/打开另看 `ui_action`。`--verify` 返回 0 只表示证据一致。
 
 `--usb-keyboard` 与 `--no-enter`、其他调试腿互斥。它用 `-machine pc -device piix3-usb-uhci -device usb-kbd`，在 `LAUNCH ok` 后经 QMP `human-monitor-command` 逐键 `sendkey`（按住 40 ms，间隔 125 ms），不用 `input-send-event`，回收后也不向 bsh 打字。USB 与 UserDebug 双门只控制 2 s 查询延后和签名快照焦点记录，真实键盘编辑不依赖调试门。该腿采集和 `--verify` 均要求 `input_bridge=PASS`，缺证退出非零：五组 HID 按下/释放、四次 `input verified`、错误签名拒绝、`5→5` 读回与同一焦点节点的 `SEMTREE` 标签 `berry` 必须吻合。`bounded_teardown` 的 PS/2 回显仍由默认腿验证；此处不宣称常驻桌面或 GUI8 全树。见[12.9m](../docs/rounds/2026-12-31-x86-usb-hid-launcher.md)。
 

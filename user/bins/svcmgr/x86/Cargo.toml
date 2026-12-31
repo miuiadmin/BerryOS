@@ -14,6 +14,12 @@ berry-libc = { path = "../../../berry-libc" }
 berry-guiproto = { path = "../../../berry-guiproto" }
 berry-sys = { path = "../../../berry-sys", features = ["x86-guest-ipc"] }
 
+[features]
+# 4.17 persistent desktop session: only `X86_DESKTOP_SESSION=persistent
+# just image-product x86-desktop` compiles it.  The bounded-probe product
+# image never enables the feature, so its svcmgr bytes stay identical.
+x86-desktop-session = []
+
 [profile.release]
 opt-level = "z"
 lto = true

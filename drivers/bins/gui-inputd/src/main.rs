@@ -72,8 +72,9 @@ mod guest {
     // 的号镜像（内核车道 `berry_boot_event` 文档所指，与 berry-bootprogress::stage 同值互钉）。
     use berry_telface::STAGE_SYS_INPUTD;
     use gui_inputd::{
-        classify_input_device, key_frame, plan_inputs, raw_from_wire, AbsCal, InputDevClass, InputPlan,
-        KeyPump, PointerPump, PumpConfig, PumpEvent, ScreenGeom,
+        classify_input_device, key_frame, parse_ps2_aux_packet, plan_inputs, raw_from_wire, AbsCal,
+        InputDevClass, InputPlan, KeyPump, PointerPump, PumpConfig, PumpEvent, RawInputEvent,
+        ScreenGeom,
     };
 
     // 链接种子（vprobe/vnet 同款）：无引用则 berry-libc 的 crt0 不进链接。
@@ -1187,7 +1188,9 @@ mod guest {
         rep: &mut [u8],
     ) {
         #[cfg(target_arch = "x86_64")]
-        if pointer.is_none() && kb.is_none() { return ps2_poll(h, rep); }
+        if pointer.is_none() && kb.is_none() {
+            return ps2_poll(h, pump, kpump, max_events, rep);
+        }
         let deadline = now() + POLL_BLOCK_CAP_NS;
         let mut evs = [ZERO_PE; gp::INPUT_EVENTS_MAX];
         loop {
@@ -1555,19 +1558,104 @@ mod guest {
     // The existing decoder already produced a translated byte. Do not feed
     // this through EV_KEY a second time or expose a synthetic input device.
     #[cfg(target_arch = "x86_64")]
-    fn ps2_poll(h: Handle, rep: &mut [u8]) {
+    fn ps2_poll(
+        h: Handle,
+        pump: &mut PointerPump,
+        kpump: &mut KeyPump,
+        max_events: u8,
+        rep: &mut [u8],
+    ) {
         let source = berry_libc::io::stdin_h();
-        let mut observed = 0;
-        let mut byte = 0u8;
-        let (mut nb, mut nh) = (1, 0);
-        let n = if berry_object_wait_one(source, SIGNAL_READABLE, now() + POLL_BLOCK_CAP_NS, &mut observed) == 0
-            && berry_channel_recv(source, &mut byte, &mut nb, core::ptr::null_mut(), &mut nh) == 0
-            && nb == 1 && nh == 0
-        {
-            gp::encode_input_events_rep(rep, &[to_wire(&key_frame(now(), byte))])
-                .unwrap_or_else(|| trap())
-        } else {
+        let mut key = None;
+        // A previous packet may have produced more than the caller's batch
+        // cap. Drain that existing pointer queue before waiting on stdin.
+        if pump.pending() == 0 && kpump.pending() == 0 {
+            let mut observed = 0;
+            let mut buf = [0u8; 256];
+            let (mut nb, mut nh) = (buf.len(), 0);
+            if berry_object_wait_one(source, SIGNAL_READABLE, now() + POLL_BLOCK_CAP_NS, &mut observed) == 0
+                && berry_channel_recv(source, buf.as_mut_ptr(), &mut nb, core::ptr::null_mut(), &mut nh) == 0
+                && nh == 0
+            {
+                match nb {
+                    1 => key = Some(buf[0]),
+                    3 => {
+                        let ts = now();
+                        if let Some(packet) = parse_ps2_aux_packet(&buf[..nb]) {
+                            println!(
+                                "gui-inputd: ps2 aux dx={} dy={} buttons={}",
+                                packet.dx, packet.dy, packet.buttons
+                            );
+                            if packet.dx != 0 {
+                                pump.feed(RawInputEvent {
+                                    ts_ns: ts,
+                                    ev_type: vio::input::EV_REL,
+                                    code: gui_inputd::REL_X,
+                                    value: packet.dx,
+                                });
+                            }
+                            if packet.dy != 0 {
+                                pump.feed(RawInputEvent {
+                                    ts_ns: ts,
+                                    ev_type: vio::input::EV_REL,
+                                    code: gui_inputd::REL_Y,
+                                    value: packet.dy,
+                                });
+                            }
+                            for (code, mask) in [
+                                (vio::input::BTN_LEFT, gp::BUTTON_L),
+                                (vio::input::BTN_RIGHT, gp::BUTTON_R),
+                                (vio::input::BTN_MIDDLE, gp::BUTTON_M),
+                            ] {
+                                pump.feed(RawInputEvent {
+                                    ts_ns: ts,
+                                    ev_type: vio::input::EV_KEY,
+                                    code,
+                                    value: if packet.buttons & mask != 0 { 1 } else { 0 },
+                                });
+                            }
+                            pump.feed(RawInputEvent {
+                                ts_ns: ts,
+                                ev_type: vio::input::EV_SYN,
+                                code: vio::input::SYN_REPORT,
+                                value: 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut evs = [ZERO_PE; gp::INPUT_EVENTS_MAX];
+        let cap = max_events as usize;
+        let pointer_n = pump.drain(&mut evs[..cap]);
+        let mut total = pointer_n;
+        if total < cap {
+            if let Some(byte) = key {
+                evs[total] = key_frame(now(), byte);
+                total += 1;
+            } else {
+                let mut kbuf = [0u8; gp::INPUT_EVENTS_MAX];
+                let n = kpump.drain(&mut kbuf[..cap - total]);
+                for i in 0..n {
+                    evs[total + i] = key_frame(now(), kbuf[i]);
+                }
+                total += n;
+            }
+        }
+        let n = if total == 0 {
             gp::encode_status_rep(rep, gp::ST_EAGAIN)
+        } else {
+            let mut wire = [ZERO_WPE; gp::INPUT_EVENTS_MAX];
+            for i in 0..pointer_n {
+                wm_annotate(&evs[i]);
+                wire[i] = to_wire(&evs[i]);
+            }
+            for i in pointer_n..total {
+                wire[i] = to_wire(&evs[i]);
+            }
+            gp::encode_input_events_rep(rep, &wire[..total]).unwrap_or_else(|| trap())
         };
         send_rep(h, &rep[..n]);
     }

@@ -23,6 +23,32 @@ const RICH_PRODUCT: &str = "qemu-virt-rich";
 const SCHEMA: &str = "berry.run-desktop.v1";
 const READY_MARKER: &str = "bsh> ";
 const RELOAD_ARMED_MARKER: &str = "dev-loop: profile armed transport=rootfs-reemit";
+/// Guest panic markers.  Once one of these is on serial, an expired boot
+/// window is the guest's own verdict and never a reason to retry TCG.
+const GUEST_PANIC_MARKERS: [&str; 2] = ["KERNEL PANIC", "EXC panic"];
+
+/// Why one accelerator attempt did not reach desktop readiness.  Only the
+/// host-side cases may retry the next candidate; a guest verdict is final.
+enum NotReady {
+    /// QEMU itself failed: a non-zero exit (or an I/O error) before readiness.
+    Backend(BerryError),
+    /// The guest already panicked on serial, or asked QEMU to exit (status 0).
+    Guest(BerryError),
+    /// The boot window expired with no guest verdict on serial.
+    Window(BerryError),
+}
+
+impl NotReady {
+    fn retryable(&self) -> bool {
+        matches!(self, NotReady::Backend(_) | NotReady::Window(_))
+    }
+
+    fn into_error(self) -> BerryError {
+        match self {
+            NotReady::Backend(error) | NotReady::Guest(error) | NotReady::Window(error) => error,
+        }
+    }
+}
 
 /// The exact profile text consumed by the existing ARM64 bsh fixture hook.
 /// Keeping the marker as a shell `echo` makes the armed state observable on the
@@ -248,34 +274,56 @@ fn wait_ready(
     child: &mut Child,
     timeout: Duration,
     reload_debug: bool,
-) -> Result<String> {
+) -> std::result::Result<String, NotReady> {
     let mut tail = Tail::open(serial);
     let deadline = Instant::now() + timeout;
+    let tail_hint = |tail: &Tail| format!("serial tail:\n{}", tail.tail_text(4000));
     while Instant::now() < deadline {
         tail.read_new();
         let ready = tail.contains(READY_MARKER);
         let armed = !reload_debug || tail.contains(RELOAD_ARMED_MARKER);
+        if let Some(marker) = GUEST_PANIC_MARKERS.iter().find(|marker| tail.contains(marker)) {
+            return Err(NotReady::Guest(
+                BerryError::device(format!(
+                    "run-desktop: guest panic marker {marker:?} before desktop readiness"
+                ))
+                .with_hint(tail_hint(&tail)),
+            ));
+        }
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                // Only a guest power-off (status 0) ends QEMU from the guest
+                // side; any other status is QEMU failing on its own.
+                let error = BerryError::device(format!(
+                    "run-desktop: QEMU exited ({status}) before desktop readiness"
+                ))
+                .with_hint(tail_hint(&tail));
+                return Err(if status.code() == Some(0) {
+                    NotReady::Guest(error)
+                } else {
+                    NotReady::Backend(error)
+                });
+            }
+            Err(e) => return Err(NotReady::Backend(e.into())),
+        }
         if ready && armed {
             return Ok(tail.tail_text(16 * 1024));
         }
-        if let Some(status) = child.try_wait()? {
-            return Err(BerryError::device(format!(
-                "run-desktop: QEMU exited ({status}) before desktop readiness"
-            ))
-            .with_hint(format!("serial tail:\n{}", tail.tail_text(4000))));
-        }
         std::thread::sleep(Duration::from_millis(25));
     }
-    Err(BerryError::timeout(format!(
-        "run-desktop: timed out waiting for {}{}",
-        READY_MARKER,
-        if reload_debug {
-            " and APP_RELOAD armed marker"
-        } else {
-            ""
-        }
+    Err(NotReady::Window(
+        BerryError::timeout(format!(
+            "run-desktop: timed out waiting for {}{}",
+            READY_MARKER,
+            if reload_debug {
+                " and APP_RELOAD armed marker"
+            } else {
+                ""
+            }
+        ))
+        .with_hint(tail_hint(&tail)),
     ))
-    .with_hint(format!("serial tail:\n{}", tail.tail_text(4000))))
 }
 
 fn stop_child(child: &mut Child) {
@@ -289,6 +337,22 @@ fn write_meta(run: &Path, value: Value) -> Result<()> {
         serde_json::to_vec_pretty(&value)?,
     )?;
     Ok(())
+}
+
+/// Record the per-attempt outcome beside the kept logs even on a strict
+/// failure, so an HVF attempt that was not retried stays diagnosable.
+fn fail_run(run: &mut RunDir, accel_name: &str, attempts: &[Value], error: BerryError) -> BerryError {
+    let _ = write_meta(
+        run.path(),
+        json!({
+            "schema": SCHEMA,
+            "status": "FAIL",
+            "accel_requested": accel_name,
+            "accel_attempts": attempts,
+        }),
+    );
+    run.keep_fail();
+    error
 }
 
 /// Run one ARM64 desktop session and keep its serial socket available for
@@ -328,41 +392,122 @@ pub fn command(
     };
     let qemu = qemu::Qemu::discover()?;
     let firmware = qemu::firmware()?;
-    let vars = qemu::vars_store(run.path(), 64)?;
+    let mut vars = qemu::vars_store(run.path(), 64)?;
     let serial = run.file("serial.log");
     let serial_sock = run.file("serial.sock");
     let log = run.file("qemu.log");
     let vnc = Endpoint::Unix(run.file("vnc.sock"));
     let qmp = Endpoint::Unix(run.file("qmp.sock"));
-    let accel = qemu::choose_accel(accel_name, false)?;
     let memory_mib = memory.unwrap_or(1024);
     let mode = Some("800x600@60");
-    let mut child = match qemu::spawn_image(
-        &qemu,
-        &image,
-        &firmware,
-        &vars,
-        &serial,
-        &serial_sock,
-        &log,
-        &vnc,
-        &qmp,
-        accel,
-        memory_mib,
-        true,
-        mode,
-        None,
-        "desktop",
-        None,
-        None,
-        None,
-    ) {
-        Ok(child) => child,
-        Err(e) => {
-            run.keep_fail();
-            return Err(e);
+    let candidates = qemu::accel_candidates(accel_name)?;
+    let started_all = Instant::now();
+    let mut attempts = Vec::new();
+    let mut selected = None;
+    let mut child = None;
+    for (index, candidate) in candidates.iter().copied().enumerate() {
+        if index > 0 {
+            // The failed attempt's logs stay under its accelerator's name;
+            // QEMU may have written UEFI variables or left Unix listeners from
+            // that boot, so rebuild every other mutable input before TCG.
+            let failed = candidates[index - 1].as_arg();
+            for (file, name) in [(&serial, "serial"), (&log, "qemu")] {
+                let dest = run.path().join(format!("{name}.failed-{failed}.log"));
+                if let Err(e) = fs::rename(file, dest) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(fail_run(&mut run, accel_name, &attempts, e.into()));
+                    }
+                }
+            }
+            vars = qemu::vars_store(run.path(), 64)?;
+            let _ = fs::remove_file(&serial_sock);
+            if let Endpoint::Unix(path) = &vnc {
+                let _ = fs::remove_file(path);
+            }
+            if let Endpoint::Unix(path) = &qmp {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = qemu::inject_sock_path(&qmp) {
+                let _ = fs::remove_file(path);
+            }
         }
-    };
+        let started = Instant::now();
+        let spawned = qemu::spawn_image(
+            &qemu,
+            &image,
+            &firmware,
+            &vars,
+            &serial,
+            &serial_sock,
+            &log,
+            &vnc,
+            &qmp,
+            candidate,
+            memory_mib,
+            true,
+            mode,
+            None,
+            "desktop",
+            None,
+            None,
+            None,
+        );
+        let mut process = match spawned {
+            Ok(process) => process,
+            Err(e) => {
+                let reason = e.to_string();
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "FAIL",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                    "reason": reason,
+                }));
+                if index + 1 < candidates.len() {
+                    eprintln!("berry run-desktop: accel={} failed; retrying tcg", candidate.as_arg());
+                    continue;
+                }
+                return Err(fail_run(&mut run, accel_name, &attempts, e));
+            }
+        };
+        match wait_ready(&serial, &mut process, timeout, reload_debug) {
+            Ok(_) => {
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "PASS",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                }));
+                selected = Some(candidate);
+                child = Some(process);
+                break;
+            }
+            Err(failure) => {
+                // Only a host-side failure or the boot window retries TCG; a
+                // guest panic on serial is the guest's verdict and stays final.
+                let retryable = failure.retryable();
+                let error = failure.into_error();
+                let reason = error.to_string();
+                stop_child(&mut process);
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "FAIL",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                    "reason": reason,
+                }));
+                if retryable && index + 1 < candidates.len() {
+                    eprintln!("berry run-desktop: accel={} boot failed; retrying tcg", candidate.as_arg());
+                    continue;
+                }
+                return Err(fail_run(&mut run, accel_name, &attempts, error));
+            }
+        }
+    }
+    let accel = selected.expect("accelerator candidate list must produce a result");
+    let mut child = child.expect("successful accelerator attempt must return QEMU");
+    let fallback_reason = attempts
+        .iter()
+        .find(|v| v.get("status").and_then(Value::as_str) == Some("FAIL"))
+        .and_then(|v| v.get("reason"))
+        .cloned();
     let meta = json!({
         "schema": SCHEMA,
         "product": product,
@@ -370,17 +515,17 @@ pub fn command(
         "image": image,
         "base_signed_image": base_image,
         "kernel_from_tree": true,
+        "accel_requested": accel_name,
         "accel": accel.as_arg(),
+        "accel_attempts": attempts,
+        "accel_fallback": fallback_reason.is_some(),
+        "accel_fallback_reason": fallback_reason,
+        "accel_wall_seconds": started_all.elapsed().as_secs_f64(),
         "memory_mib": memory_mib,
         "serial_sock": serial_sock,
         "qemu_pid": child.id(),
     });
     write_meta(run.path(), meta.clone())?;
-    if let Err(e) = wait_ready(&serial, &mut child, timeout, reload_debug) {
-        stop_child(&mut child);
-        run.keep_fail();
-        return Err(e);
-    }
     let serial_bytes = fs::read(&serial).unwrap_or_default();
     fs::write(
         run.file("serial.sha256"),
@@ -394,6 +539,12 @@ pub fn command(
         "run": run.path(),
         "serial_sock": serial_sock,
         "serial_sha256": mkapp::cpio::sha256_hex(&serial_bytes),
+        "accel_requested": accel_name,
+        "accel": accel.as_arg(),
+        "accel_attempts": meta["accel_attempts"].clone(),
+        "accel_fallback": meta["accel_fallback"].clone(),
+        "accel_fallback_reason": meta["accel_fallback_reason"].clone(),
+        "accel_wall_seconds": meta["accel_wall_seconds"].clone(),
         "ready": READY_MARKER,
         "armed": if reload_debug { Value::String(RELOAD_ARMED_MARKER.to_string()) } else { Value::Null },
         "qemu_pid": child.id(),
@@ -402,8 +553,9 @@ pub fn command(
         println!("{receipt}");
     } else {
         println!(
-            "run-desktop: PASS run={} serial.sock={}",
+            "run-desktop: PASS run={} accel={} serial.sock={}",
             run.path().display(),
+            accel.as_arg(),
             run.file("serial.sock").display()
         );
     }
@@ -463,5 +615,15 @@ mod tests {
     fn ready_markers_are_existing_lines() {
         assert_eq!(READY_MARKER, "bsh> ");
         assert!(RELOAD_ARMED_MARKER.starts_with("dev-loop: profile armed"));
+    }
+
+    #[test]
+    fn only_host_side_failures_retry_tcg() {
+        let error = || BerryError::device("x");
+        assert!(NotReady::Backend(error()).retryable());
+        assert!(NotReady::Window(error()).retryable());
+        assert!(!NotReady::Guest(error()).retryable(), "a guest verdict is final");
+        assert_eq!(NotReady::Guest(BerryError::timeout("t")).into_error().code, 4);
+        assert!(GUEST_PANIC_MARKERS.contains(&"KERNEL PANIC"));
     }
 }

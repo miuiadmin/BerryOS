@@ -14,6 +14,10 @@ pub struct Feedback {
     expired_times: Option<(u64, u64)>,
     #[cfg(feature = "frame-probe")]
     received_at: u64,
+    #[cfg(feature = "frame-probe")]
+    retry_pending: bool,
+    #[cfg(feature = "frame-probe")]
+    sampling_retry: Option<(u64, u64)>,
 }
 
 impl Feedback {
@@ -39,6 +43,13 @@ impl Feedback {
         self.expired_times.take()
     }
 
+    /// Only the next accepted packet after a single expiry can be a retry.
+    /// Return its own completion and receive times, never the rejected packet's.
+    #[cfg(feature = "frame-probe")]
+    pub fn take_sampling_retry(&mut self) -> Option<(u64, u64)> {
+        self.sampling_retry.take()
+    }
+
     pub fn drain(
         &mut self,
         rx: Handle,
@@ -55,26 +66,33 @@ impl Feedback {
             let Some((nb, nh)) = receive(rx, &mut bytes, &mut handles) else {
                 break;
             };
+            // The channel read can straddle either end of a packet's lease.
+            // Never backdate a receive to the util sample or a previous packet.
+            let sample_ns = now();
             for &h in handles.iter().take(nh) {
                 close(h);
             }
             #[cfg(not(feature = "frame-probe"))]
-            let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, now()));
+            let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, sample_ns));
             #[cfg(feature = "frame-probe")]
             let accepted = {
                 use berry_pwproto::frame::Reject;
                 let result = if nh != 0 {
                     Err("handles")
                 } else if let Some(msg) = bytes.get(..nb) {
-                    let at = now();
-                    let outcome = self.receiver.try_accept(msg, at);
+                    let outcome = self.receiver.try_accept(msg, sample_ns);
                     if outcome.is_ok() {
-                        self.received_at = at;
+                        self.received_at = sample_ns;
+                        if self.retry_pending && self.rejected == 1 {
+                            self.retry_pending = false;
+                            self.sampling_retry = Some((self.receiver.last_stamp(), sample_ns));
+                        }
                     } else if self.rejected == 0 && outcome == Err(Reject::Expired) {
                         // Expired implies that the receiver validated the full BFR1 packet.
                         let mut bytes = [0; 8];
                         bytes.copy_from_slice(&msg[8..]);
-                        self.expired_times = Some((u64::from_le_bytes(bytes), at));
+                        self.expired_times = Some((u64::from_le_bytes(bytes), sample_ns));
+                        self.retry_pending = true;
                     }
                     outcome.map_err(|why| match why {
                         Reject::Malformed => "malformed",
@@ -87,6 +105,9 @@ impl Feedback {
                 };
                 if self.rejected == 0 {
                     self.first_reject = result.err();
+                } else if result.is_err() {
+                    self.retry_pending = false;
+                    self.sampling_retry = None;
                 }
                 result.is_ok()
             };
@@ -97,6 +118,22 @@ impl Feedback {
             }
         }
         self.receiver.misses(now())
+    }
+
+    /// Cap writes can delay the floor write past expiry. None means no syscall,
+    /// not a successful write and not a kernel error code.
+    pub fn commit_floor(
+        &mut self,
+        target: u32,
+        now: impl FnOnce() -> u64,
+        write: impl FnOnce() -> Status,
+    ) -> Option<Status> {
+        if target != 0 && self.receiver.misses(now()) == 0 {
+            return None;
+        }
+        let status = write();
+        self.note_floor(target, Some(status));
+        Some(status)
     }
 
     pub fn note_floor(&mut self, target: u32, status: Option<Status>) {
@@ -113,7 +150,8 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use berry_pwproto::frame::{Producer, LEN};
+    use berry_pwproto::frame::{Producer, LEN, TTL_NS};
+    use core::cell::Cell;
 
     fn packet(done: u64) -> [u8; LEN] {
         let mut result = [0; LEN];
@@ -122,6 +160,56 @@ mod tests {
             true
         });
         result
+    }
+
+    // The clock advances inside receive, including the final empty read.
+    fn drain_queue(f: &mut Feedback, queue: &[(u64, u64)], end: u64) -> u32 {
+        let clock = Cell::new(100);
+        let mut queue = queue.iter();
+        f.drain(
+            7,
+            |_, buf, _| {
+                let Some(&(stamp, rx)) = queue.next() else {
+                    clock.set(end);
+                    return None;
+                };
+                clock.set(rx);
+                buf[..LEN].copy_from_slice(&packet(stamp));
+                Some((LEN, 0))
+            },
+            |_| panic!(),
+            || clock.get(),
+        )
+    }
+
+    #[test]
+    fn each_packet_and_the_end_of_drain_use_their_own_clock() {
+        let mut f = Feedback::default();
+        let late = 100 + TTL_NS + 1;
+        // Expired during recv; future at recv even though valid at drain end.
+        assert_eq!(drain_queue(&mut f, &[(100, late), (late + 2, late + 1)], late + 3), 0);
+        assert_eq!(f.counts(), (0, 2, 0));
+        // A fresh packet can also arrive *after* the util snapshot.
+        assert_eq!(drain_queue(&mut f, &[(late + 4, late + 5)], late + 6), 1);
+        let stamp = late + 7;
+        assert_eq!(drain_queue(&mut f, &[(stamp, stamp + TTL_NS)], stamp + TTL_NS + 1), 0);
+        assert_eq!(f.counts(), (2, 2, 0));
+    }
+
+    #[test]
+    fn recheck_before_positive_write_but_never_block_withdrawal() {
+        for now in [99, 100 + TTL_NS, 101 + TTL_NS] {
+            let mut f = Feedback::default();
+            assert_eq!(drain_queue(&mut f, &[(100, 100)], 100), 1);
+            let live = now == 100 + TTL_NS;
+            let status = f.commit_floor(128, || now, || {
+                assert!(live);
+                0
+            });
+            assert_eq!(status, live.then_some(0));
+            assert_eq!(f.commit_floor(0, || panic!(), || 0), Some(0));
+            assert_eq!(f.counts(), (1, 0, u32::from(live)));
+        }
     }
 
     #[test]
@@ -190,17 +278,31 @@ mod tests {
     #[test]
     fn receive_time_tracks_the_accepted_packet_not_a_replay_or_withdrawal() {
         let mut f = Feedback::default();
-        let mut queue = [packet(10), packet(20), packet(20)].into_iter();
-        let mut clock = [11, 23, 24, 25].into_iter();
-        assert_eq!(f.drain(7, |_, buf, _| {
-            buf[..LEN].copy_from_slice(&queue.next()?);
-            Some((LEN, 0))
-        }, |_| panic!(), || clock.next().unwrap()), 1);
-        assert_eq!(clock.next(), None);
+        assert_eq!(drain_queue(&mut f, &[(10, 11), (20, 23), (20, 24)], 25), 1);
         assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
-        assert_eq!(f.drain(7, |_, _, _| None, |_| panic!(), || 250_000_021), 0);
+        assert_eq!(drain_queue(&mut f, &[], 21 + TTL_NS), 0);
         assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
         assert_eq!(f.counts(), (2, 1, 0));
+        assert_eq!(f.take_sampling_retry(), None);
+    }
+
+    #[cfg(feature = "frame-probe")]
+    #[test]
+    fn only_one_expiry_followed_by_a_fresh_packet_can_report_a_retry() {
+        let mut f = Feedback::default();
+        let late = 101 + TTL_NS;
+        assert_eq!(drain_queue(&mut f, &[(100, late)], late), 0);
+        assert_eq!(f.take_expired_times(), Some((100, late)));
+        assert_eq!(f.take_sampling_retry(), None);
+        assert_eq!(drain_queue(&mut f, &[(late, late + 1)], late + 2), 1);
+        assert_eq!(f.take_sampling_retry(), Some((late, late + 1)));
+        assert_eq!(drain_queue(&mut f, &[(late + 3, late + 4)], late + 5), 1);
+        assert_eq!(f.take_sampling_retry(), None);
+
+        let mut f = Feedback::default();
+        assert_eq!(drain_queue(&mut f, &[(100, late), (100, late), (late, late)], late), 1);
+        assert_eq!(f.counts(), (1, 2, 0));
+        assert_eq!(f.take_sampling_retry(), None);
     }
 
     #[cfg(feature = "frame-probe")]

@@ -22,6 +22,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import arm64_accel
+
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 SCHEMA = "berry.desktop-online.v1"
@@ -139,7 +141,7 @@ def self_test() -> dict:
             "runtime_guest": "NOT_PROVEN"}
 
 
-def boot(args, tmp: Path, log: Path) -> None:
+def boot(args, tmp: Path, log: Path, accelerator: str | None = None) -> None:
     gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
     steady = tmp / "steady"
     online = tmp / "online"
@@ -191,7 +193,7 @@ def boot(args, tmp: Path, log: Path) -> None:
     vars_path = tmp / "vars.fd"
     shutil.copyfile(args.vars, vars_path)
     cmd = gui["qemu_command"](args, disk, vars_path, tmp / "qmp", log)
-    cmd.extend(["-accel", args.accel])
+    cmd = arm64_accel.configure(cmd, accelerator or args.accel)
     log.write_bytes(b"")
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
     try:
@@ -200,10 +202,12 @@ def boot(args, tmp: Path, log: Path) -> None:
             data = log.read_bytes()
             if DONE + b"\n" in data or any(x in data for x in FAIL):
                 break
-            require(vm.poll() is None, f"QEMU exited early: {log}")
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
-            raise TimeoutError(f"online smoke timeout: {log}")
+            raise arm64_accel.BootTimeout(f"online smoke timeout: {log}")
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -221,10 +225,10 @@ def main() -> None:
     ap.add_argument("--fault", choices=("in-use", "mid-install"))
     ap.add_argument("--output", type=Path)
     ap.add_argument("--timeout", type=float, default=300)
-    ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    ap.add_argument("--accel", choices=("auto", "tcg", "hvf"), default="auto")
     ap.add_argument("--qemu", default="qemu-system-aarch64")
     ap.add_argument("--code", default=os.environ.get("AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"))
-    ap.add_argument("--vars", default=os.environ.get("AAVMF_VARS", "/opt/homebrew/share/qemu/edk2-arm-vars.fd"))
+    ap.add_argument("--vars", default=os.environ.get("AAVMF_VARS", "/opt/homebrew/share/qemu/edk2-aarch64-vars.fd"))
     args = ap.parse_args()
     if args.self_test:
         print(json.dumps(self_test(), sort_keys=True))
@@ -236,9 +240,15 @@ def main() -> None:
     log = out / "desktop-online.log"
     report = out / "desktop-online.json"
     report.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix="d-online-", dir="/tmp") as tmp_name:
-        boot(args, Path(tmp_name), log)
-    result = verify(log.read_bytes(), log, args.scenario, args.fault)
+    def attempt(accelerator):
+        attempt_args = argparse.Namespace(**vars(args))
+        attempt_args.accel = accelerator
+        with tempfile.TemporaryDirectory(prefix="d-online-", dir="/tmp") as tmp_name:
+            boot(attempt_args, Path(tmp_name), log, accelerator)
+        return verify(log.read_bytes(), log, args.scenario, args.fault)
+
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
+    result.update(accel_receipt)
     result["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("PASS desktop-online", result)

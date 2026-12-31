@@ -79,6 +79,7 @@ arch/x86_64/src/bsh_uart.rs::RX_RING	arch
 arch/x86_64/src/efi_window.rs::CSI_BUF	arch
 arch/x86_64/src/efi_window.rs::HISTORY	arch
 arch/x86_64/src/efi_window.rs::SCREEN	arch
+arch/x86_64/src/efi_keyboard.rs::AUX_DECODER	arch
 arch/x86_64/src/main.rs::CTX_A	boot
 arch/x86_64/src/main.rs::CTX_B	boot
 arch/x86_64/src/main.rs::EFI_PROBE_BSS	boot

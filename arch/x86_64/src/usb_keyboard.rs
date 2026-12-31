@@ -529,6 +529,10 @@ pub(super) fn poll() -> Option<u8> {
             serial_puts(b"\n");
         }
         for byte in decoded[..n].iter().copied() {
+            #[cfg(feature = "bsh-desktop-session")]
+            let byte = if byte == b'\r' && !crate::bsh_start::supervisor::active() {
+                b'\n'
+            } else { byte };
             let next = (KEY_HEAD + 1) % QUEUE_BYTES;
             if next == KEY_TAIL {
                 break;

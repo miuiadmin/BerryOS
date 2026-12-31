@@ -96,8 +96,12 @@ pub(super) unsafe fn start() -> bool {
         if !efi_keyboard::start_irq() {
             return false;
         }
-        outb(PIC1_DATA, 0xfd);
-        return inb(PIC1_DATA) == 0xfd && inb(PIC2_DATA) == 0xff;
+        // The variant's polled UHCI console needs the PIT as well as IRQ1.
+        let mask = if cfg!(feature = "bsh-desktop-session") && efi_keyboard::usb_active() {
+            0xfc
+        } else { 0xfd };
+        outb(PIC1_DATA, mask);
+        return inb(PIC1_DATA) == mask && inb(PIC2_DATA) == 0xff;
     }
     if inb(COM1 + 5) == 0xff || inb(COM1 + 3) & 0x80 != 0 {
         return false;

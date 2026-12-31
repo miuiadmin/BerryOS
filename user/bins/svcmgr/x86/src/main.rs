@@ -20,6 +20,8 @@ use svcmgr::{
 
 mod input_relay;
 use input_relay::{InputRelay, Owner, RelayError, ReplyAction};
+#[cfg(feature = "x86-desktop-session")]
+mod persistent;
 
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
@@ -143,16 +145,17 @@ fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// or wire operation is introduced here.
 fn tree_query_signature_vmo() -> Result<Handle, i32> {
     let sig = decode_hex::<64>(TREE_QUERY_SIG_HEX).ok_or(-22)?;
-    let mut vmo_out = 0u32;
+    // The init IPC handler writes a full u64 through req.out, not a Handle.
+    let mut vmo_out = 0u64;
     let mut create = Request {
         op: IPC_VMO_CREATE,
         n: 4096,
-        out: (&mut vmo_out as *mut Handle) as u64,
+        out: (&mut vmo_out as *mut u64) as u64,
         ..Request::default()
     };
     let create_status = x86_ipc(&mut create);
     if create_status != 0 { return Err(create_status); }
-    let vmo = vmo_out;
+    let vmo = Handle::try_from(vmo_out).map_err(|_| -9)?;
     let mut write = Request {
         op: IPC_VMO_WRITE,
         n: vmo as u64,
@@ -805,7 +808,7 @@ impl Generation {
     /// live wmd, four reaps), then init's own control ends. Zero residue in
     /// init's tables is asserted before the kernel is asked to reject every
     /// name of the generation.
-    fn hot_stop(&mut self) -> Result<GenNames, i32> {
+    fn stop_generation(&mut self) -> Result<(GenNames, usize, usize), i32> {
         let names = self.names();
         if self.tx.note_live_failed(Child::Launcher).is_err() {
             return Err(-22);
@@ -826,6 +829,11 @@ impl Generation {
         self.frame_lease = [0; 2];
         let residue = self.residue();
         let stale = dead(&names.process, false) + dead(&names.ends, true);
+        Ok((names, residue, stale))
+    }
+
+    fn hot_stop(&mut self) -> Result<GenNames, i32> {
+        let (names, residue, stale) = self.stop_generation()?;
         println!(
             "svcmgr: hotplug gen={} stop residue={residue} stale={stale}/{GEN_HANDLES}",
             self.tx.generation()
@@ -869,6 +877,7 @@ impl Generation {
     fn residue(&self) -> usize {
         self.services.iter().filter(|s| s.process != 0 || s.output != 0).count()
             + self.ends.iter().filter(|&&e| e != 0).count()
+            + self.launcher_input.iter().filter(|&&e| e != 0).count()
             + usize::from(self.frame_lease != [0; 2])
             + usize::from(self.shell.is_some())
     }
@@ -920,6 +929,10 @@ fn supervise_hotplug(info: Handle) -> Result<(), i32> {
 fn supervise(info: Handle) -> Result<(), i32> {
     if hotplug_debug() {
         return supervise_hotplug(info);
+    }
+    #[cfg(feature = "x86-desktop-session")]
+    if let Some(control) = persistent::session_control() {
+        return persistent::supervise(info, control);
     }
     // No fsmgr, appd or launcher frame VMAR on this port. The boot fallback
     // consumes the input endpoint instead of granting it to an unready shell.

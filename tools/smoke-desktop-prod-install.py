@@ -36,6 +36,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import arm64_accel
+
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
@@ -197,7 +199,7 @@ def verify_boot(data: bytes, scenario: str, path: Path) -> dict:
             "runtime_online": "NOT_CLAIMED"}
 
 
-def boot_one(args, tmp: Path, scenario: str, log: Path) -> None:
+def boot_one(args, tmp: Path, scenario: str, log: Path, accelerator: str | None = None) -> None:
     # The production-form QEMU command (virtio-gpu, fw_cfg accel/noktest keys,
     # memory-backend-file) is the one gui-prod-smoke already boots under hvf.
     gui = runpy.run_path(str(TOOLS / "gui-prod-smoke.py"))
@@ -236,18 +238,26 @@ def boot_one(args, tmp: Path, scenario: str, log: Path) -> None:
     cmd = gui["qemu_command"](
         args.qemu, image, args.code, vars_path, disk, tmp / f"ram-{scenario}.bin", log,
         tmp / f"qmp-{scenario}", "800x600@60", args.accel, 5)
+    cmd = arm64_accel.configure(cmd, accelerator or args.accel)
     log.write_bytes(b"")
     vm = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
             data = log.read_bytes()
+            # A guest failure line is this leg's verdict (verify_boot reports
+            # it); it must surface now instead of expiring the boot window,
+            # which would otherwise be retried on TCG.
+            if any(bad in data for bad in FAIL):
+                break
             if b"LAUNCH ok" in data and b"READY_DIAG" in data:
                 break
-            require(vm.poll() is None, f"QEMU exited early: {log}")
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
-            raise TimeoutError(f"production boot timeout: {log}")
+            raise arm64_accel.BootTimeout(f"production boot timeout: {log}")
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -262,7 +272,7 @@ def main() -> None:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--output", type=Path)
     ap.add_argument("--timeout", type=float, default=300)
-    ap.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    ap.add_argument("--accel", choices=("auto", "tcg", "hvf"), default="auto")
     ap.add_argument("--qemu", default="qemu-system-aarch64")
     ap.add_argument("--code", default=os.environ.get("AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"))
     vars_default = next((p for p in ("/opt/homebrew/share/qemu/edk2-aarch64-vars.fd",
@@ -281,8 +291,14 @@ def main() -> None:
         tmp = Path(td)
         for scenario in ("signed", "signed-no-package", "none"):
             log = out / f"desktop-prod-{scenario}.log"
-            boot_one(args, tmp, scenario, log)
-            result = verify_boot(log.read_bytes(), scenario, log)
+            def attempt(accelerator):
+                attempt_args = argparse.Namespace(**vars(args))
+                attempt_args.accel = accelerator
+                boot_one(attempt_args, tmp, scenario, log, accelerator)
+                return verify_boot(log.read_bytes(), scenario, log)
+
+            result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
+            result.update(accel_receipt)
             result["log"] = str(log)
             results.append(result)
     report.write_text(json.dumps({"schema": SCHEMA, "boots": results,

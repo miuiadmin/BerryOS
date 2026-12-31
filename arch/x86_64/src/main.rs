@@ -36,6 +36,7 @@
 #![no_main]
 
 mod efi_keyboard;
+mod efi_aux;
 #[cfg(feature = "bsh-input")]
 mod usb_keyboard;
 #[cfg(feature = "bsh-start")]

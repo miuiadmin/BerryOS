@@ -37,7 +37,14 @@ impl Accel {
 }
 
 pub fn choose_accel(pref: &str, deterministic: bool) -> Result<Accel> {
-    let requested = match pref {
+    let pref = if pref == "auto" {
+        std::env::var("BERRY_ACCEL")
+            .or_else(|_| std::env::var("ACCEL"))
+            .unwrap_or_else(|_| pref.to_string())
+    } else {
+        pref.to_string()
+    };
+    let requested = match pref.as_str() {
         "tcg" => Some(Accel::Tcg),
         "hvf" => Some(Accel::Hvf),
         "kvm" => Some(Accel::Kvm),
@@ -56,7 +63,25 @@ pub fn choose_accel(pref: &str, deterministic: bool) -> Result<Accel> {
     Ok(requested.unwrap_or_else(auto_accel))
 }
 
+/// Resolve the local ARM64 launch candidates once.  Auto/HVF defaults may
+/// recover to TCG after a spawn or boot-readiness failure; a literal
+/// `--accel hvf` remains strict so diagnostics are not hidden.
+pub fn accel_candidates(pref: &str) -> Result<Vec<Accel>> {
+    let selected = choose_accel(pref, false)?;
+    if selected == Accel::Hvf && pref.trim() != "hvf" {
+        Ok(vec![selected, Accel::Tcg])
+    } else {
+        Ok(vec![selected])
+    }
+}
+
 fn auto_accel() -> Accel {
+    if std::env::var("CI")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+    {
+        return Accel::Tcg;
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         Accel::Hvf
@@ -995,6 +1020,12 @@ mod weak_face_tests {
     }
 
     #[test]
+    fn accel_candidates_keep_explicit_hvf_strict() {
+        assert_eq!(accel_candidates("hvf").unwrap(), vec![Accel::Hvf]);
+        assert_eq!(accel_candidates("tcg").unwrap(), vec![Accel::Tcg]);
+    }
+
+    #[test]
     fn accel_arg_and_cpu_mapping() {
         assert_eq!(Accel::Tcg.as_arg(), "tcg");
         assert_eq!(Accel::Hvf.as_arg(), "hvf");
@@ -1439,4 +1470,3 @@ pub(crate) fn inject_sock_path(qmp: &Endpoint) -> Option<std::path::PathBuf> {
     let _ = qmp;
     None
 }
-

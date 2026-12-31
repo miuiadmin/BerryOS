@@ -63,6 +63,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import arm64_accel
+
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 smoke = runpy.run_path(str(TOOLS / 'smoke-app-grants.py'))
@@ -388,7 +390,7 @@ def fault_boot_failed(data, failure_lines):
     return False
 
 
-def boot(args, tmp, log):
+def boot(args, tmp, log, accelerator=None):
     gui = runpy.run_path(str(TOOLS / 'gui8-smoke.py'))
     sentinel = tmp / 'sentinel'
     sentinel.write_bytes(b'1')
@@ -421,9 +423,7 @@ def boot(args, tmp, log):
     cmd[mouse + 1:mouse + 1] = ['-device', 'virtio-keyboard-device,id=kbd0']
     require(not any('id=tab0' in arg for arg in cmd),
             'steady topology must use relative mouse/keyboard input')
-    if args.accel == 'hvf':
-        cmd[cmd.index('cortex-a72')] = 'host'
-    cmd.extend(['-accel', args.accel])
+    cmd = arm64_accel.configure(cmd, accelerator or args.accel)
     if getattr(args, 'fault', None):
         i = cmd.index('-display')
         cmd[i:i + 2] = ['-nographic']
@@ -505,11 +505,13 @@ def boot(args, tmp, log):
                       else any(x != DETACH_RECONCILED for ln in data.splitlines() for x in fail_hits(ln)))
             if failed:
                 break
-            require(vm.poll() is None, f'QEMU 提前退出: {log}')
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(.25)
         else:
             missing = 'steady done' if FLOW_DONE + b'\n' not in data else 'self-heal completion'
-            raise TimeoutError(f'未见 {missing}: {log}')
+            raise arm64_accel.BootTimeout(f'未见 {missing}: {log}')
         if fault and runtime_done is None:
             require(first is not None, f'{log}: rollback-window challenge not reached')
             # The dedicated endpoint is one transaction wide and closes at
@@ -552,10 +554,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--output', type=Path, required=True)
     ap.add_argument('--timeout', type=float, default=420)
-    ap.add_argument('--accel', choices=('tcg', 'hvf'), default='tcg')
+    ap.add_argument('--accel', choices=('auto', 'tcg', 'hvf'), default='auto')
     ap.add_argument('--qemu', default='qemu-system-aarch64')
     ap.add_argument('--code', default=os.environ.get('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
-    ap.add_argument('--vars', default=os.environ.get('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-arm-vars.fd'))
+    ap.add_argument('--vars', default=os.environ.get('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-aarch64-vars.fd'))
     ap.add_argument('--fault', choices=tuple(FAULTS), default=None,
                     help='inject one partial-start fault (slice 4.3 rollback verification)')
     ap.add_argument('--stability', type=float, default=10.0,
@@ -574,20 +576,27 @@ def main():
     log = out / 'desktop-steady.log'
     report = out / 'desktop-steady.json'
     report.unlink(missing_ok=True)
-    with tempfile.TemporaryDirectory(prefix='dst-', dir='/tmp') as tmp:
-        artifacts = boot(args, Path(tmp), log)
-    challenges = artifacts.pop('challenges', [])
-    attempts = artifacts.pop('challenge_attempts', 0)
-    if args.fault:
-        result = verify_fault(log.read_bytes(), log, args.fault, challenges)
-    else:
-        # Ordinary boots (no fault selector) produce no tx diagnostic lines.
-        require(TX not in log.read_bytes(), f'{log}: ordinary boot produced tx/fault lines')
-        result = verify(log.read_bytes(), log)
+    def attempt(accelerator):
+        attempt_args = argparse.Namespace(**vars(args))
+        attempt_args.accel = accelerator
+        with tempfile.TemporaryDirectory(prefix='dst-', dir='/tmp') as tmp:
+            artifacts = boot(attempt_args, Path(tmp), log, accelerator)
+        challenges = artifacts.pop('challenges', [])
+        artifacts.pop('challenge_attempts', 0)
+        if args.fault:
+            result = verify_fault(log.read_bytes(), log, args.fault, challenges)
+        else:
+            # Ordinary boots (no fault selector) produce no tx diagnostic lines.
+            require(TX not in log.read_bytes(), f'{log}: ordinary boot produced tx/fault lines')
+            result = verify(log.read_bytes(), log)
+        result.update(artifacts)
+        result['raw_log_sha256'] = _sha256(log)
+        result['firmware'] = 'AAVMF_CODE+AAVMF_VARS'
+        return result
+
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
+    result.update(accel_receipt)
     result['commit'] = command('git', 'rev-parse', 'HEAD')
-    result.update(artifacts)
-    result['raw_log_sha256'] = _sha256(log)
-    result['firmware'] = 'AAVMF_CODE+AAVMF_VARS'
     report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     print('PASS desktop-steady', result)
 

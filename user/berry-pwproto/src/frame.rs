@@ -3,7 +3,13 @@
 
 pub const LEN: usize = 16;
 pub const MAX_DRAIN: usize = 8;
-const TTL: u64 = 250_000_000;
+/// Maximum guest-clock age for a frame feedback snapshot.
+///
+/// The receiver and the probe receipt use this same exported value so a
+/// sampling schedule can be derived from guest timestamps without duplicating
+/// the policy as a host wall-clock tolerance.
+pub const TTL_NS: u64 = 250_000_000;
+const TTL: u64 = TTL_NS;
 const REFRESH: u64 = 100_000_000;
 
 #[derive(Default)]

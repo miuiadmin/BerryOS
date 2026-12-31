@@ -1,6 +1,6 @@
 ---
 name: release-notes
-description: 撰写与改写 BerryOS 发布说明（中英双语、英文在前）和官网下载中心的「版本特性」区。覆盖取材（提交与 PR 事实）、分点详写、说人话、禁用内部行话、四节必备、机检、打标与 GitHub Release 回写。用户说要写/改 release notes、发版说明、版本特性、官网更新内容、beta 发布说明时使用。
+description: 撰写与改写 BerryOS 发布说明（中英双语、英文在前）和官网下载中心的「版本特性」区。覆盖取材（提交与 PR 事实）、分点详写、说人话、禁用内部行话、五节必备、机检、打标与 GitHub Release 回写。用户说要写/改 release notes、发版说明、版本特性、官网更新内容、beta 发布说明时使用。
 ---
 
 # BerryOS 发布说明（release notes）
@@ -91,7 +91,7 @@ One or two plain-language sentences covering what changed for users in this rele
 ## Downloads / 下载
 
 - [ARM64 Desktop](https://github.com/miuiadmin/BerryOS/releases/download/v<版本>/berryos-<版本>-desktop-arm64.img) · [SHA256](…sha256)
-- …（按 `tools/release_assets.py` 的版别表写全，五版别 21 件：desktop-arm64、core-arm64、core-x86_64、core-preview-x86_64、diagnostics-x86_64）
+- …（按 `tools/release_assets.py` 的版别表写全，beta.18 起五版别 23 件：desktop-arm64、core-arm64、core-x86_64、core-preview-x86_64、diagnostics-x86_64）
 
 <details>
 <summary>Internal engineering changes / 内部工程变更</summary>
@@ -144,7 +144,7 @@ One or two plain-language sentences covering what changed for users in this rele
    python3 -B tools/test-download-center.py
    ```
    要求全绿；没有性能项/没有内部项也要保留必填节或用固定句式。
-4. **进仓库与打标**：说明文件随升版提交（bump PR）一起进 `main`；`tools/tag_beta.py` 打标前会检查 `releases/notes/<tag>.md` 存在且过检，缺失即拒绝打标。
+4. **进仓库与打标**：说明文件随升版提交一起进 `main`，合并和主线镜像构建均不等于发布。`tools/tag_beta.py` 核对说明和同一提交上的主线四作业后仅创建本地标签；推标与公开各由维护者执行。只读核对使用 `python3 -B tools/beta_status.py --revision <合入提交>`；公开后加 `--require-public`，磁盘内容和官网部署另验。
 5. **发到 GitHub Release**：
    ```sh
    gh release create <tag> --repo miuiadmin/BerryOS --draft --prerelease --verify-tag \
@@ -160,7 +160,7 @@ One or two plain-language sentences covering what changed for users in this rele
    python3 tools/test-release-assets.py
    ```
    发布动作由 GitHub 的 Download center 工作流完成；本机只做构建与测试。
-7. **改历史版本说明**：直接用 `gh release edit <tag> --notes-file releases/notes/<tag>.md` 回写；若只改措辞不改意，保持下载链接与版别数与该标签一致（beta.15 是四版别 16 件，beta.16 起五版别 21 件）。
+7. **改历史版本说明**：直接用 `gh release edit <tag> --notes-file releases/notes/<tag>.md` 回写；若只改措辞不改意，保持下载链接与版别数与该标签一致（beta.15 四版别 16 件，beta.16–17 五版别 21 件，beta.18 起五版别 23 件，新增 x86_64 Core 数据盘及束清单）。
 
 ## 自查清单
 
