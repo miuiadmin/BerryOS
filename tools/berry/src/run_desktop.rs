@@ -126,7 +126,7 @@ fn ensure_product(root: &Path, product: &str, force_rebuild: bool) -> Result<Pat
 
 fn make_fixture(root: &Path, run: &Path) -> Result<PathBuf> {
     let source = run.join("reload-fixture.bui.toml");
-    let output = run.join("reload-fixture.bui");
+    let output = run.join(APP_RELOAD_FIXTURE_NAME);
     // This is the same tiny BUI1 fixture shape used by the existing ARM64
     // dev-loop smoke.  The resulting bytes are copied into the image and kept
     // in the run directory so `reload-assert` can reuse the exact candidate.
@@ -203,7 +203,7 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
     let profile = run.join("dev-loop-profile");
     fs::write(&marker, b"BerryOS APP_RELOAD UserDebug fixture v1\n")?;
     fs::write(&profile, RELOAD_PROFILE.as_bytes())?;
-    let initrd = run.join("rootfs-reload-debug.cpio");
+    let initrd = run.join(APP_RELOAD_INITRD_NAME);
     let filter = Command::new("python3")
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -219,7 +219,7 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
             "--add",
             &format!("etc/dev-loop-profile={}", profile.display()),
             "--add",
-            &format!("etc/APPDEMO.BUI={}", fixture.display()),
+            &format!("{}={}", &APP_RELOAD_GUEST_PATH[1..], fixture.display()),
         ])
         .status()
         .map_err(|e| BerryError::device(format!("run-desktop: spawn cpio_filter: {e}")))?;

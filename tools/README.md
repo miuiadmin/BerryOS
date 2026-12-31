@@ -601,9 +601,9 @@ just verify-product-image qemu-virt-rich
   --product qemu-virt-rich --reload-debug --keep
 
 # 另一个终端：生产者输出的 run 目录含 serial.sock、serial.log、
-# reload-fixture.bui 与 serial.sha256。
+# reload-fixture.bui、rootfs-reload-debug.cpio 与 serial.sha256。
 "cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
-  --assert status=applied --run "$RUN_DIR"
+  --source "$RUN_DIR/reload-fixture.bui" --assert status=applied --run "$RUN_DIR"
 "cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
   --assert generation=999 --run "$RUN_DIR"   # FAIL，rc=8，旧 ACK/代数保持
 ```
@@ -614,7 +614,8 @@ just verify-product-image qemu-virt-rich
 `/etc/APPDEMO.BUI` fixture，最后用 Rust `mkimage --gpt` 生成本次 run 的派生
 EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串口中的
 `bsh> ` 与 `dev-loop: profile armed transport=rootfs-reemit`。`reload-assert`
-优先使用 run 目录保存的同一 BUI1 fixture，ACK oracle 只消费既有
+仅在显式 `--source` 与本次 run 的 BUI1 fixture 和实际 INITRD 内唯一常规文件逐字节一致时发送；
+`--run` 单独使用只读已有回执。该路径不上传不同的候选，不将旧包 ACK 归于新源码。核验只消费
 `APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
 `berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
 

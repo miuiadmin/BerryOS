@@ -947,43 +947,8 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn newc_entry(name: &[u8], data: &[u8], ino: u32) -> Vec<u8> {
-        let fields = [
-            ino,
-            0o100644,
-            0,
-            0,
-            1,
-            0,
-            data.len() as u32,
-            0,
-            0,
-            0,
-            0,
-            (name.len() + 1) as u32,
-            0,
-        ];
-        let mut out = Vec::new();
-        out.extend_from_slice(b"070701");
-        for field in fields {
-            out.extend_from_slice(format!("{field:08x}").as_bytes());
-        }
-        out.extend_from_slice(name);
-        out.push(0);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out.extend_from_slice(data);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-        out
-    }
-
     fn newc_archive(path: &str, data: &[u8]) -> Vec<u8> {
-        let mut out = newc_entry(path.as_bytes(), data, 1);
-        out.extend_from_slice(&newc_entry(b"TRAILER!!!", &[], 2));
-        out
+        mkcpio::build_archive(&[(path.as_bytes().to_vec(), data.to_vec())])
     }
 
     fn binding_run(candidate: &[u8]) -> PathBuf {
