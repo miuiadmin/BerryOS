@@ -244,8 +244,8 @@ enum Cmd {
         /// P0 node to dispatch (the guest validates it against the live tree).
         #[arg(long)]
         node_id: std::num::NonZeroU32,
-        /// Substring that must appear in a NEW serial.log line after dispatch.
-        #[arg(long, default_value = "SEMDISPATCH")]
+        /// Required independent effect marker in a NEW, complete serial line (not the ACK).
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         marker: String,
         /// Fresh-marker wait budget in milliseconds.
         #[arg(long, default_value_t = 8000)]

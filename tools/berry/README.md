@@ -308,15 +308,15 @@ gold.json --node-id N --marker "CLICK node=2" [--timeout-ms 8000]
 
 ### 按客机 node_id 语义派发（semdispatch）
 
-`berry semdispatch --run <id> --node-id N [--marker SEMDISPATCH] [--timeout-ms 8000]
+`berry semdispatch --run <id> --node-id N --marker '<独立的动作效果标记>' [--timeout-ms 8000]
 [--settle-ms 200]`：经**正常输入链**（control `text` op → RFB 键事件 →
 virtio 键盘 → 启动器 `on_key` 收敛点）注入哨兵键序列 `SEMDISPATCH <N>\n`。
 客机在 smoke 门（GUI8.SMK 数据盘哨兵）内重组哨兵，在**当前活树**校验该节
 点（Activate 动作位 + 可见 + 未禁用 + 几何中心命中同一节点），然后走与
 真实点击**同一**命中路径派发，打 `launcher: SEMDISPATCH <N> ok`；任何校验
 不过打分型拒绝行（`node-absent` / `not-activate` / `not-visible` /
-`disabled` / `geometry-mismatch`）。宿主随后收三面证据（新鲜回执行 +
-marker 新行 + 控制端取帧 + 前后像素差）——客机拒绝行本身即红且分型透传
+`disabled` / `geometry-mismatch`）。`--marker` 必填，应指向目标动作独立产生的完整日志行中的特征文本。宿主在发送前完成首帧采集后才取串口边界；旧行、未换行、重复或错节点的 ACK 都不确认为成功。ACK 行本身不再兼作 marker。
+`tap-forensics`、`semloop` 和 `semdispatch` 共用 VNC 取帧校验：每次独立文件、核路径与屏幕几何、PNG 结构和校验和、有界解压、对比 RGB 扫描行。只改变压缩或沿用上轮截图不算像素改变。客机拒绝行本身即红且分型透传
 （`guest-*`），其余分型红沿用 sent-only / replay / missing-frame /
 pixel-unchanged。回执 schema = `berry.semdispatch.v1`（`dispatch:
 "guest-node-id"`、`channel: "input-chain-text-sentinel"` 如实记）。

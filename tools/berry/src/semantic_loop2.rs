@@ -258,28 +258,14 @@ pub fn run(
 
     // ③ 执行前置：串口偏移（点击前取）+ 前帧像素。
     let serial = run.join("serial.log");
-    let offset = std::fs::metadata(&serial).map(|m| m.len()).unwrap_or(0);
-    let pre_png = run.join("semloop-pre.png");
-    control::request(
-        &run,
-        "screenshot",
-        json!({"out": pre_png.display().to_string(), "settle_ms": settle_ms}),
-    )?;
-    let pre_bytes = std::fs::read(&pre_png)
-        .map_err(|e| BerryError::device(format!("semloop: read pre png: {e}")))?;
+    let before = crate::semantic_forensics::capture(&run, "semloop-pre", screen, settle_ms)?;
+    let offset = std::fs::metadata(&serial)?.len();
     // ④ 执行（坐标层 RFB 经 control tap——如实记 dispatch 面）。
     control::request(&run, "tap", json!({"x": x, "y": y}))?;
     // ⑤ 验证：三面（轮 05 wait_fresh_marker 偏移语义）。
     let fresh = crate::semantic_forensics::wait_fresh_marker(&serial, marker, timeout_ms, offset);
-    let post_png = run.join("semloop-post.png");
-    let frame = control::request(
-        &run,
-        "screenshot",
-        json!({"out": post_png.display().to_string(), "settle_ms": settle_ms}),
-    )
-    .ok()
-    .and_then(|_| std::fs::read(&post_png).ok());
-    let pixel_changed = frame.as_ref().map(|b| b != &pre_bytes[..]);
+    let pixel_changed = crate::semantic_forensics::capture(&run, "semloop-post", screen, settle_ms)
+        .ok().map(|after| after != before);
 
     let (verdict, classification, code) = match (fresh, pixel_changed) {
         (

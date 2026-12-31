@@ -16,7 +16,7 @@
 use crate::commands::find_run;
 use crate::control;
 use crate::error::{BerryError, Result};
-use crate::semantic_forensics::{wait_fresh_marker_filtered, FreshMarker};
+use crate::semantic_forensics::{capture, fresh_lines, wait_fresh_marker_filtered, FreshMarker};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ fn parse_dispatch_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(u32, &'a [u
     // Exactly `<decimal-node> <single-verdict>`; trailing fields, tabs and
     // repeated spaces are malformed rather than a successful receipt.
     if fields.next().is_some()
-        || node.is_empty()
+        || node.is_empty() || node.starts_with(b"0")
         || !node.iter().all(|byte| byte.is_ascii_digit())
         || verdict.is_empty()
         || verdict.iter().any(|byte| byte.is_ascii_whitespace())
@@ -61,7 +61,7 @@ fn wait_dispatch_receipt(
     let prefix = b"launcher: SEMDISPATCH ";
     loop {
         if let Ok(data) = std::fs::read(serial) {
-            let tail = &data[offset.min(data.len()) as usize..];
+            let tail = fresh_lines(&data, offset);
             // Only complete records count, and the receipt node must match
             // this request; another concurrent action cannot confirm it.
             let mut expected_verdict = None;
@@ -143,18 +143,12 @@ pub fn run(
 
     // ① 执行前置：串口偏移（派发前取——以动作为界）+ 前帧像素。
     let serial = run.join("serial.log");
-    let offset = std::fs::metadata(&serial).map(|m| m.len()).unwrap_or(0);
-    let pre_png = run.join("semdispatch-pre.png");
-    control::request(
-        &run,
-        "screenshot",
-        json!({"out": pre_png.display().to_string(), "settle_ms": settle_ms}),
-    )?;
-    let pre_bytes = std::fs::read(&pre_png)
-        .map_err(|e| BerryError::device(format!("semdispatch: read pre png: {e}")))?;
+    let screen = crate::semantic_tap::configured_screen(&run)?;
+    let before = capture(&run, "semdispatch-pre", screen, settle_ms)?;
 
     // ② 执行：经正常输入链注入哨兵（control text op = RFB 键事件路径）。
     let request = format!("SEMDISPATCH {node_id}\n");
+    let offset = std::fs::metadata(&serial)?.len();
     control::request(&run, "text", json!({"text": request}))?;
 
     // ③ 客机回执行（新鲜 = 偏移后新行；客机拒绝行即红且分型透传）。
@@ -163,15 +157,7 @@ pub fn run(
 
     // ④ 新帧面 + 像素面（客机已拒时跳过——分型以客机为准）。
     let (frame, pixel_changed) = if receipt_ok {
-        let post_png = run.join("semdispatch-post.png");
-        let frame = control::request(
-            &run,
-            "screenshot",
-            json!({"out": post_png.display().to_string(), "settle_ms": settle_ms}),
-        )
-        .ok()
-        .and_then(|_| std::fs::read(&post_png).ok());
-        let pixel = frame.as_ref().map(|b| b != &pre_bytes[..]);
+        let pixel = capture(&run, "semdispatch-post", screen, settle_ms).ok().map(|after| after != before);
         (pixel.is_some(), pixel)
     } else {
         (false, None)
@@ -197,8 +183,7 @@ pub fn run(
     } else {
         match (marker_fresh, frame, pixel_changed) {
             (true, true, Some(true)) => ("confirmed", "confirmed", 0),
-            (true, false, Some(true)) => ("confirmed", "confirmed", 0),
-            (true, _, None) => ("red", "missing-frame", 8),
+            (true, false, _) | (true, _, None) => ("red", "missing-frame", 8),
             (true, _, Some(false)) => ("red", "pixel-unchanged", 8),
             (false, _, _) => ("red", "replay", 8),
         }

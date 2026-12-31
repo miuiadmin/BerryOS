@@ -53,9 +53,11 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
             let reply = match op {
                 "text" => {
                     injected = true;
-                    if mode != "silent" {
+                    if !matches!(mode, "silent" | "pre-event") {
                         let (node, verdict) = match mode {
-                            "ok" | "no-frame" | "same-pixels" | "no-marker" => ("7", "ok"),
+                            "ok" | "duplicate" | "no-frame" | "same-pixels" | "no-marker"
+                            | "no-write" | "malformed-png" | "wrong-geometry" | "cut-line" => ("7", "ok"),
+                            "leading-zero" => ("07", "ok"),
                             "wrong-node" => ("8", "ok"),
                             "trailing" => ("7", "ok extra"),
                             "unknown" => ("7", "weird"),
@@ -79,14 +81,21 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
                                "message":"control screenshot: no VNC frame"})
                     } else {
                         let out = args.get("out").and_then(Value::as_str).unwrap_or("s.png");
-                        let payload: &[u8] = if shots == 1 {
-                            b"PNG-PRE-semdispatch"
-                        } else if mode == "same-pixels" {
-                            b"PNG-PRE-semdispatch"
+                        if mode == "pre-event" && shots == 1 {
+                            let mut log = fs::OpenOptions::new().append(true).open(&serial).unwrap();
+                            writeln!(log, "launcher: SEMDISPATCH 7 ok\nCLICK node=7 window-open").unwrap();
+                        }
+                        if shots > 1 && mode == "malformed-png" {
+                            fs::write(out, b"not pixels").unwrap();
+                        } else if shots > 1 && mode == "no-write" {
+                            // ACK without writing, with a real previous capture in the session.
+                            let old = serial.with_file_name("semdispatch-post.png");
+                            berry::png::write_png(&old, 128, 96, &vec![9; 128 * 96 * 3]).unwrap();
                         } else {
-                            b"PNG-POST-semdispatch-new-window"
-                        };
-                        fs::write(out, payload).unwrap();
+                            let width = if shots > 1 && mode == "wrong-geometry" { 127 } else { 128 };
+                            let px = u8::from(shots > 1 && mode != "same-pixels");
+                            berry::png::write_png(Path::new(out), width, 96, &vec![px; width as usize * 96 * 3]).unwrap();
+                        }
                         json!({"v":1,"id":1,"ok":true,
                                "result":{"path": out, "width": 128, "height": 96, "source": "vnc"}})
                     }
@@ -132,6 +141,8 @@ fn fixture(mode: &'static str, seed_receipt: bool) -> Fixture {
     if seed_receipt {
         // 重放腿：派发之前串口就已有该回执行（旧证据）。
         fs::write(&serial, "boot ok\nlauncher: SEMDISPATCH 7 ok\n").unwrap();
+    } else if mode == "cut-line" {
+        fs::write(&serial, "boot ok\npartial: ").unwrap();
     } else {
         fs::write(&serial, "boot ok\n").unwrap();
     }
@@ -243,7 +254,7 @@ fn dispatch_red_when_guest_receipt_targets_another_node() {
 
 #[test]
 fn dispatch_receipt_cannot_double_as_the_custom_marker_face() {
-    // 默认 marker 文本在 SEMDISPATCH 回执中出现；该行被排除，仍需独立事件。
+    // 即便显式传入旧默认值也仍需独立事件。
     case("no-marker", false, "SEMDISPATCH", 8, "replay");
 }
 
@@ -255,4 +266,28 @@ fn dispatch_red_when_receipt_has_trailing_fields() {
 #[test]
 fn dispatch_red_when_receipt_is_duplicated() {
     case("duplicate", false, "CLICK node=7", 8, "guest-duplicate-receipt");
+}
+
+#[test]
+fn dispatch_requires_a_new_valid_frame_of_the_requested_geometry() {
+    for mode in ["no-write", "malformed-png", "wrong-geometry"] {
+        case(mode, false, "CLICK node=7", 8, "missing-frame");
+    }
+}
+
+#[test]
+fn dispatch_boundary_excludes_pre_capture_and_inflight_lines() {
+    case("pre-event", false, "CLICK node=7", 8, "replay");
+    case("cut-line", false, "CLICK node=7", 8, "sent-only");
+    case("leading-zero", false, "CLICK node=7", 8, "guest-unknown-verdict");
+}
+
+#[test]
+fn dispatch_without_independent_marker_fails_before_injection() {
+    let f = fixture("ok", false);
+    let out = Command::new(env!("CARGO_BIN_EXE_berry"))
+        .current_dir(&f.root).env("BERRY_HOME", &f.root)
+        .args(["semdispatch", "--run", "selected", "--node-id", "7"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fs::read(run_dir(&f.root).join("serial.log")).unwrap(), b"boot ok\n");
 }
