@@ -244,6 +244,32 @@ def _read(path: Path) -> bytes:
         raise SmokeError(f"读取失败 {path}: {exc}") from exc
 
 
+def _unique_object(pairs):
+    """Reject duplicate JSON keys instead of letting the last one win."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise SmokeError(f"回执 JSON 重复字段: {key}")
+        result[key] = value
+    return result
+
+
+def _leg_name(artifact: dict) -> str:
+    """Canonical startup leg derived from the disk marker and run topology."""
+    debug = bool(artifact.get("debug_selector"))
+    if artifact.get("session_persistent"):
+        return "persistent" if debug else "persistent-negative"
+    if artifact.get("hotplug_debug"):
+        return "hotplug-debug" if debug else "hotplug-negative"
+    if artifact.get("crash_debug"):
+        return "crash-debug"
+    if artifact.get("usb_keyboard"):
+        return "usb-keyboard"
+    if debug:
+        return "negative-debug"
+    return "production"
+
+
 def _manifest_names(text: str) -> list[str]:
     rows: list[str] = []
     for line in text.splitlines():
@@ -263,8 +289,29 @@ def _manifest_names(text: str) -> list[str]:
 
 def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool = False,
               allow_persistent: bool = False) -> dict:
-    """Bind the receipt to the actual boot disk, including --image overrides."""
-    rootfs = fat_files(image, ("/ROOTFS.CPI",))["/ROOTFS.CPI"]
+    """Bind the receipt to the actual boot disk, including --image overrides.
+
+    The receipt is not allowed to describe only its self-reported rootfs hash:
+    the raw GPT geometry and all three x86 boot-chain members are read again
+    from the supplied image and carried into the recomputed receipt.
+    """
+    if image.is_symlink() or not image.is_file():
+        raise SmokeError(f"镜像不存在或不是普通文件: {image}")
+    product_doc = tomllib.loads(_read(PRODUCT / "product.toml").decode())
+    storage = product_doc.get("platform", {}).get("storage", {})
+    image_size_mib = storage.get("image_size_mib")
+    if type(image_size_mib) is not int or image_size_mib <= 0:
+        raise SmokeError("x86-desktop product.toml 缺少有效 image_size_mib")
+    expected_bytes = (image_size_mib + 17) * 1024 * 1024
+    image_size = image.stat().st_size
+    if image_size != expected_bytes:
+        raise SmokeError(f"原盘几何不符: {image_size} != {expected_bytes}")
+    boot_files = fat_files(image, ("/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI"))
+    if not boot_files["/EFI/BOOT/BOOTX64.EFI"].startswith(b"MZ"):
+        raise SmokeError("BOOTX64.EFI 不是 PE 引导件")
+    if not boot_files["/KERNEL.ELF"].startswith(b"\x7fELF"):
+        raise SmokeError("KERNEL.ELF 不是 ELF 引导件")
+    rootfs = boot_files["/ROOTFS.CPI"]
     entries = parse_entries_typed(rootfs)
     files = {name.decode("ascii"): data for name, data, _mode in entries}
     if len(files) != len(entries):
@@ -301,12 +348,14 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
         elf = files.get(f"bin/{name}", b"")
         if not elf.startswith(b"\x7fELF") or len(elf) != int(line.split()[1]):
             raise SmokeError(f"manifest ELF mismatch: {name}")
-    p = tomllib.loads(_read(PRODUCT / "product.toml").decode())["product"]
+    p = product_doc["product"]
     expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"],
                              p["desktop"]["layer_install"])
     if any(files.get(name) != data for name, data in expected.items()):
         raise SmokeError("boot disk P1 / product mismatch")
-    return dict(image_sha256=hashlib.sha256(_read(image)).hexdigest(),
+    return dict(image_sha256=hashlib.sha256(_read(image)).hexdigest(), image_size=image_size,
+                boot_parts={name: {"sha256": hashlib.sha256(data).hexdigest(),
+                                   "size": len(data)} for name, data in boot_files.items()},
                 rootfs_sha256=hashlib.sha256(rootfs).hexdigest(), manifest_names=names,
                 crash_debug=crash_debug, hotplug_debug=hotplug_debug,
                 session_persistent=session_persistent)
@@ -759,7 +808,7 @@ def _hotplug_state(serial: str) -> dict[str, object]:
     quiet = not any(line.split(":")[0] in CHILD_SPEAKERS for line in boot[stops[0][0] + 1:begins[1][0]])
     # Generation 2 is live when init proves every generation-1 process name
     # dead; that proof precedes generation 2's own reverse stop.
-    stale_line = (DETACHED in seg2_stop and HOT_STALE in seg2_stop
+    stale_line = (DETACHED in seg2_stop and seg2_stop.count(HOT_STALE) == 1
                   and seg2_stop.index(HOT_STALE) < seg2_stop.index(DETACHED))
     diag = [line for line in boot if line.startswith("READY_DIAG ")]
     ready = dict(word.split("=", 1) for word in diag[0].split()[1:] if "=" in word) if len(diag) == 1 else {}
@@ -832,7 +881,7 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
     reasons.append("SEMTREE, input bridge and the crash rollback are not part of the hotplug fixture")
     verdicts = dict(tier_wm=tier_wm, frame_present=frame_present, client_frame=client_frame,
                     hot_stop=hot_stop, hot_restart=hot_restart, bounded_teardown=teardown)
-    return dict(schema=SCHEMA, status="NOT_PROVEN", runtime="OVMF/q35/TCG",
+    return dict(schema=SCHEMA, leg=_leg_name(artifact), status="NOT_PROVEN", runtime="OVMF/q35/TCG",
                 crash_debug=bool(state.get("crash_debug")), debug_selector=bool(state.get("debug_selector")),
                 debug_gate_negative="NOT_RUN",
                 hotplug=True, hotplug_debug=True, hot_gate_negative="NOT_RUN", generations=state["generations"],
@@ -1007,7 +1056,7 @@ def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None)
     if not semtree or not signature:
         reasons.append("Signed TREE_QUERY export or the refused tampered TextEdit was not proven during the hold")
     proven = all(verdicts.values()) and stop_control
-    return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime=USB_RUNTIME,
+    return dict(schema=SCHEMA, leg=_leg_name(artifact), status="PASS" if proven else "NOT_PROVEN", runtime=USB_RUNTIME,
                 crash_debug=False, debug_selector=True, debug_gate_negative="NOT_RUN",
                 hotplug=False, hotplug_debug=False, hot_gate_negative="NOT_RUN",
                 session_persistent=True,
@@ -1358,6 +1407,15 @@ def _self_test() -> int:
     assert hot_state["rolled_back"] and hot_state["grants_revoked"] and hot_state["shell_ipc"]
     assert hot_state["ready_diag"]["state"] == "UNREADY" and hot_state["ready_diag"]["target"] == "vblk"
     assert not hot_state["crash_trigger"]
+    assert _leg_name(dict(hotplug_debug=True, debug_selector=True)) == "hotplug-debug"
+    assert _leg_name(dict(hotplug_debug=True, debug_selector=False)) == "hotplug-negative"
+    assert _leg_name(dict(session_persistent=True, debug_selector=True)) == "persistent"
+    try:
+        _unique_object((("schema", 1), ("schema", 1)))
+    except SmokeError:
+        pass
+    else:
+        raise AssertionError("duplicate receipt JSON key accepted")
 
     def broken(old, new):
         return _hotplug_state(hot_text.replace(old, new, 1))
@@ -1381,6 +1439,7 @@ def _self_test() -> int:
                       "svcmgr: reap guifbd code=-9\n" + ROLLED_BACK)["stop2"]["ordered"]
     assert not broken(LEASES_REVOKED, LEASES_REVOKED.replace("gifts[5]=0", "gifts[5]=90113"))["stop1"]["ordered"]
     assert not broken(HOT_STALE + "\n", "")["hot_stale"]
+    assert not broken(HOT_STALE + "\n", HOT_STALE + "\n" + HOT_STALE)["hot_stale"]
     assert not broken(stop1, stop1 + "\nguifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1 rp=0")["quiet_window"]
     assert not broken("LAUNCH ok\nsvcmgr: hotplug gen=2 live", "svcmgr: hotplug gen=2 live")["hot_restart"]
     # Generation 2 with a duplicated window id is not a negotiated desktop.
@@ -1754,7 +1813,7 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                         and state["client_present"] and state["input_service"] and state["rollback"]
                         and state["wm_detached"] and state["shell_restored"] and state["shell_ipc"])
         reasons.append("USB leg stops at the restored shell; no PS/2 echo or steady desktop claim")
-    return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN",
+    return dict(schema=SCHEMA, leg=_leg_name(artifact), status="PASS" if proven else "NOT_PROVEN",
                 runtime=USB_RUNTIME if usb else "OVMF/q35/TCG",
                 crash_debug=bool(state["crash_debug"]), debug_selector=bool(state["debug_selector"]),
                 debug_gate_negative=state["debug_gate_negative"],
@@ -1793,17 +1852,35 @@ def _check_usb(receipt: dict) -> None:
     print(f"USB HID: input_bridge=PASS focused_search_text={receipt['evidence']['focused_search_text']}")
 
 
-def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool | None = None) -> int:
-    data = json.loads(_read(out / "receipt.json"))
-    artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")),
-                         bool(data.get("session_persistent")))
-    artifact["debug_selector"] = bool(data.get("debug_selector"))
+def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool | None = None,
+            expected_leg: str | None = None) -> int:
+    if out.is_symlink() or not out.is_dir():
+        raise SmokeError(f"证据目录不是普通目录: {out}")
+    for name in ("serial.log", "receipt.json"):
+        path = out / name
+        if path.is_symlink() or not path.is_file():
+            raise SmokeError(f"证据件不是普通文件: {path}")
+    data = json.loads(_read(out / "receipt.json"), object_pairs_hook=_unique_object)
+    if not isinstance(data, dict):
+        raise SmokeError("回执 JSON 顶层不是对象")
+    for key in ("crash_debug", "hotplug_debug", "session_persistent", "debug_selector"):
+        if type(data.get(key)) is not bool:
+            raise SmokeError(f"回执字段类型错误: {key}")
+    if not isinstance(data.get("leg"), str) or not re.fullmatch(r"[a-z0-9-]+", data["leg"]):
+        raise SmokeError("回执缺少合法启动腿身份")
+    artifact = _artifact(image, data["crash_debug"], data["hotplug_debug"],
+                         data["session_persistent"])
+    artifact["debug_selector"] = data["debug_selector"]
     if persistent is not None and (not artifact["session_persistent"] or artifact["debug_selector"] != persistent):
         raise SmokeError("receipt does not match the requested persistent session leg")
     if require_usb and artifact["session_persistent"]:
         raise SmokeError("--usb-keyboard requires its own bounded USB receipt")
     if data.get("runtime") == USB_RUNTIME:
         artifact["usb_keyboard"] = True
+    if data["leg"] != _leg_name(artifact):
+        raise SmokeError("回执启动腿与原盘标记/串口拓扑不匹配")
+    if expected_leg is not None and data["leg"] != expected_leg:
+        raise SmokeError(f"回执启动腿不是请求的 {expected_leg}: {data['leg']}")
     if data != _receipt(out, artifact, data.get("input_injection")):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
     if artifact.get("session_persistent") and artifact.get("debug_selector"):
@@ -1821,6 +1898,12 @@ def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool 
         print(f"persistent gate negative: persistent_gate_negative=PASS desktop_stop_ignored=PASS "
               f"bounded_teardown={data['bounded_teardown']} control_page=denied,absent")
         return 0
+    if artifact.get("hotplug_debug"):
+        if artifact.get("debug_selector"):
+            if not all(data.get(key) == "PASS" for key in ("hot_stop", "hot_restart", "bounded_teardown")):
+                raise SmokeError("hotplug receipt missing ordered stop/restart/residue proof")
+        elif data.get("hot_gate_negative") != "PASS":
+            raise SmokeError("hotplug gate negative FAIL: UserDebug closed leg was not inert")
     hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
            and data.get("debug_selector") else "")
     if data.get("hot_gate_negative", "NOT_RUN") != "NOT_RUN":
@@ -2090,7 +2173,16 @@ def main(argv: list[str] | None = None) -> int:
     args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     if args.verify:
         expected = args.persistent if args.persistent or args.persistent_negative else None
-        return _verify(Path(args.verify), args.image, args.usb_keyboard, expected)
+        expected_leg = (
+            "persistent" if args.persistent else
+            "persistent-negative" if args.persistent_negative else
+            "hotplug-debug" if args.hotplug_debug else
+            "hotplug-negative" if args.hotplug_negative else
+            "crash-debug" if args.crash_debug else
+            "negative-debug" if args.negative_debug else
+            "usb-keyboard" if args.usb_keyboard else None
+        )
+        return _verify(Path(args.verify), args.image, args.usb_keyboard, expected, expected_leg)
     return _run(args)
 
 
