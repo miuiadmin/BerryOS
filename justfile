@@ -658,6 +658,18 @@ build-release: docs-guard abi-check build-user
     cargo build --release
     python3 tools/size.py --assert-flip {{KERNEL_RELEASE}}
 
+# The boot-snapshot matrix needs two release kernels. build-user-watch replaces
+# the embedded svcmgr input, so keep the generic kernel and build the Watch
+# kernel into a separate target. Never install this diagnostic pair as a release.
+build-product-ready: build-release build-user-server-headless build-user-watch build-boot
+    #!/bin/sh
+    set -eu
+    export CARGO_TARGET_DIR="$PWD/cargo-target/ready-watch"
+    cargo build --locked --release
+    kernel=$(bash tools/paths.sh kernel-release)
+    python3 tools/size.py --assert-flip "$kernel"
+    cp kernel/src/userbins/svcmgr.bin "$CARGO_TARGET_DIR/svcmgr.bin"
+
 # Compatibility prerequisite: kernel builds do not require contributor documents.
 # The contributor entry pages are checked by `just test-host` instead.
 docs-guard:

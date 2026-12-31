@@ -17,14 +17,8 @@ mod lease;
 #[cfg(feature = "bsh-desktop-session")]
 #[path = "bsh_session.rs"]
 mod session;
-
-#[inline]
-fn session_armed() -> bool {
-    #[cfg(feature = "bsh-desktop-session")]
-    { session::armed() }
-    #[cfg(not(feature = "bsh-desktop-session"))]
-    { false }
-}
+#[cfg(feature = "bsh-desktop-session")]
+use session::Op;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
@@ -230,7 +224,7 @@ impl Task {
         false
     }
 
-    fn stop(&mut self, code: i32) {
+    fn stop(&mut self, code: i32, persistent: bool) {
         let lease = if self.frame_lease {
             Some((self.gifts[lease::FRAME_A], self.gifts[lease::FRAME_B]))
         } else {
@@ -240,7 +234,7 @@ impl Task {
         self.drop_frame_lease();
         #[cfg(feature = "bsh-trace")]
         if let Some((_a, _b)) = lease {
-            if crash_debug_armed() || hotplug_armed() || session_armed() {
+            if crash_debug_armed() || hotplug_armed() || persistent {
                 // The launcher names are cleared above while SERVICE_FB still
                 // owns the backing pair. Report actual post-drop slots and the
                 // backing lookup; this is a diagnostic receipt, not a sentinel.
@@ -262,7 +256,7 @@ impl Task {
         // launcher (sole lease holder) is already gone in the reverse stop
         // order and the service slot is withdrawn, so the tails may be
         // scrubbed and the names retired while the cohort lives on.
-        if self.display && (hotplug_armed() || session_armed()) {
+        if self.display && (hotplug_armed() || persistent) {
             unsafe { (&mut *core::ptr::addr_of_mut!(SERVICE_FB)).release() };
             serial_puts(b"X86 guifbd frames released created=0\n");
         }
@@ -312,6 +306,8 @@ fn hotplug_armed() -> bool {
 
 struct Cohort<'a> {
     init: usize,
+    #[cfg(feature = "bsh-desktop-session")]
+    control: &'a mut session::Control,
     tasks: &'a mut [Task],
     contract: Option<&'a [u8]>,
     info: Option<u32>,
@@ -392,10 +388,6 @@ fn vmo_index(h: u32) -> Option<usize> {
 
 unsafe fn vmo_alias(owner: u8, h: u32, rights: u8) -> Result<u32, i32> {
     let src = vmo_index(h).ok_or(-9)?;
-    // Both HANDLE_DUPLICATE and a Links attachment use this path. The
-    // session page is a loan, not a delegable VMO, even for a read alias.
-    #[cfg(feature = "bsh-desktop-session")]
-    if session::reserved(src) { return Err(-13); }
     let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
     let slot = slots[src];
     if slot.live == 0 || slot.owner != owner { return Err(-9); }
@@ -440,8 +432,6 @@ unsafe fn vmo_create(owner: u8, size: u64) -> Result<u32, i32> {
 
 unsafe fn vmo_close(owner: u8, h: u32) -> Result<(), i32> {
     let index = vmo_index(h).ok_or(-9)?;
-    #[cfg(feature = "bsh-desktop-session")]
-    if session::reserved(index) { return Err(-13); }
     let slots = &mut *core::ptr::addr_of_mut!(IPC_VMOS);
     if slots[index].live == 0 || slots[index].owner != owner { return Err(-9); }
     slots[index] = IpcVmoSlot::EMPTY;
@@ -449,6 +439,14 @@ unsafe fn vmo_close(owner: u8, h: u32) -> Result<(), i32> {
 }
 
 impl Cohort<'_> {
+    #[inline]
+    fn session_armed(&self) -> bool {
+        #[cfg(feature = "bsh-desktop-session")]
+        { self.control.armed() }
+        #[cfg(not(feature = "bsh-desktop-session"))]
+        { false }
+    }
+
     /// Wait signals for every end the caller may legally name: init's private
     /// loopback output channels and the cohort's Links ends. Any other owner
     /// or name is -EBADF before the observed slot is touched.
@@ -478,6 +476,22 @@ impl Cohort<'_> {
             return Err(-22);
         }
         let h = u32::try_from(req.n).map_err(|_| -9)?;
+        // Direct VMO operations name the object in req.n. The two indirect
+        // paths (spawn vector and Links attachment) check before moving it.
+        #[cfg(feature = "bsh-desktop-session")]
+        if let Some(i) = vmo_index(h) {
+            let op = match req.op {
+                wire::IPC_VMO_READ => Some(Op::Read { offset: req.aux, len: req.out }),
+                wire::IPC_VMO_WRITE => Some(Op::Write),
+                wire::IPC_VMO_MAP => Some(Op::Map),
+                wire::HANDLE_DUPLICATE => Some(Op::Alias),
+                wire::HANDLE_CLOSE => Some(Op::Close),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.control.check(i, owner, op)?;
+            }
+        }
         match req.op {
             wire::POLICY_BIND => {
                 if req.buf != wire::TIER_RECEIPT
@@ -510,6 +524,8 @@ impl Cohort<'_> {
                         core::ptr::copy_nonoverlapping(req.buf as *const u8, page.add(req.aux as usize), len);
                     } else {
                         core::ptr::copy_nonoverlapping(page.add(req.aux as usize), req.buf as *mut u8, len);
+                        #[cfg(feature = "bsh-desktop-session")]
+                        self.control.note_read(slot_index, req.aux, len);
                     }
                     return Ok(0);
                 }
@@ -759,6 +775,10 @@ impl Cohort<'_> {
                     if grants[..pos].contains(&h) {
                         return -22;
                     }
+                    #[cfg(feature = "bsh-desktop-session")]
+                    if let Some(i) = vmo_index(h) {
+                        if self.control.check(i, owner, Op::Transfer).is_err() { return -9; }
+                    }
                     if display && pos == 1 {
                         continue;
                     }
@@ -896,7 +916,8 @@ impl Cohort<'_> {
     /// guarantees the launcher is gone before guifbd releases the frames.
     unsafe fn stop_child(&mut self, index: usize, code: i32) {
         let owner = (index + 1) as u8;
-        self.tasks[index].stop(code);
+        let persistent = self.session_armed();
+        self.tasks[index].stop(code, persistent);
         self.links.revoke(owner);
         if self.keyboard.is_some() && specs()[index].name() == b"gui-inputd" {
             if let Some(tx) = self.keyboard.take() {
@@ -989,25 +1010,30 @@ impl Cohort<'_> {
                     && crate::x86_trace::armed() && !crash_debug_armed() && !hotplug_armed();
                 #[cfg(not(all(feature = "bsh-input", feature = "bsh-trace")))]
                 let usb_probe = false;
+                // Only the marker+UserDebug cohort's launcher may trace real
+                // pointer frames. Keep the existing UHCI readback exclusive.
+                #[cfg(all(feature = "bsh-input", feature = "bsh-desktop-session"))]
+                let pointer_probe = spec.name() == b"berry-launcher" && self.control.armed()
+                    && !efi_keyboard::usb_active();
+                #[cfg(not(all(feature = "bsh-input", feature = "bsh-desktop-session")))]
+                let pointer_probe = false;
                 let env: &[u8] = if index == self.init && crash_debug_armed() {
                     b"BERRY_X86_CRASH_ROLLBACK=1\0"
                 } else if index == self.init && hotplug_armed() {
                     b"BERRY_X86_DESKTOP_HOTPLUG=1\0"
                 } else if usb_probe {
                     b"BERRY_PROD_FORM=1\0BERRY_X86_USB_PROBE=1\0"
+                } else if pointer_probe {
+                    b"BERRY_PROD_FORM=1\0BERRY_X86_POINTER_PROBE=1\0"
                 } else {
                     b"BERRY_PROD_FORM=1\0"
                 };
                 #[cfg(feature = "bsh-desktop-session")]
-                let control_env;
-                #[cfg(feature = "bsh-desktop-session")]
-                let env: &[u8] = if index == self.init && session_armed() {
-                    let len;
-                    (control_env, len) = session::env_bytes();
-                    &control_env[..len]
-                } else {
-                    env
-                };
+                if index == self.init && self.control.armed() {
+                    return self.control.deliver(owner, |bytes| {
+                        task.session.receive_env(arg, args, bytes, spec.stack, stack)
+                    });
+                }
                 return task.session.receive_env(
                     arg,
                     args,
@@ -1039,6 +1065,10 @@ impl Cohort<'_> {
                 serial_puts(b" gifts=");
                 put_dec(handles.len() as u32);
                 serial_puts(b"\n");
+                #[cfg(feature = "bsh-desktop-session")]
+                if index == self.init {
+                    self.control.bootstrap(task.session.raw() == bsh_channel::DELIVERED_WITH_ENV);
+                }
             }
             return rc;
         }
@@ -1067,6 +1097,8 @@ impl Cohort<'_> {
             let mut vmo_alias_h = None;
             let attached = if let Some(handle) = attached {
                 if let Some(slot) = vmo_index(handle) {
+                    #[cfg(feature = "bsh-desktop-session")]
+                    if let Err(e) = self.control.check(slot, owner, Op::Transfer) { return e; }
                     let rights = (&*core::ptr::addr_of!(IPC_VMOS))[slot].rights;
                     let alias = match vmo_alias(owner, handle, rights) {
                         Ok(alias) => alias,
@@ -1142,7 +1174,7 @@ impl Cohort<'_> {
         // time; this is the loud last resort (~17 s of full-speed spinning).
         // The hotplug fixture (4.13) runs two such generations: double cap,
         // gated, so the production cohort keeps its historic budget.
-        let turns = if session_armed() { u64::MAX }
+        let turns = if self.session_armed() { u64::MAX }
                     else if hotplug_armed() { 1_048_576 } else { 524_288 };
         for _ in 0..turns {
             // Only accept IRQ0 between turns with all CPL3 windows withdrawn.
@@ -1162,7 +1194,7 @@ impl Cohort<'_> {
                 asm!("sti", "nop", "cli", options(nostack));
             }
             #[cfg(feature = "bsh-desktop-session")]
-            session::poll();
+            self.control.poll();
             if let Some(tx) = self
                 .keyboard
                 // The kernel keyboard backend is the sole PS/2 + HID reader while
@@ -1327,9 +1359,15 @@ pub(super) unsafe fn boot() {
     #[cfg(feature = "bsh-trace")]
     HOTPLUG_DEBUG.store(hotplug_debug, Ordering::Release);
     #[cfg(feature = "bsh-desktop-session")]
-    session::arm(owner, crash_debug, hotplug_debug, entry(b"etc/x86-desktop-persistent"));
+    let mut control = session::Control::arm(
+        owner, crash_debug, hotplug_debug, entry(b"etc/x86-desktop-persistent"),
+    );
+    #[cfg(feature = "bsh-desktop-session")]
+    let persistent = control.armed();
+    #[cfg(all(feature = "bsh-env", not(feature = "bsh-desktop-session")))]
+    let persistent = false;
     #[cfg(feature = "bsh-env")]
-    if crash_debug_armed() || hotplug_armed() || session_armed() {
+    if crash_debug_armed() || hotplug_armed() || persistent {
         tasks[init].session.grant_once_env();
     }
     let info = fbinfo(owner);
@@ -1349,6 +1387,8 @@ pub(super) unsafe fn boot() {
     ACTIVE.store(true, Ordering::Relaxed);
     Cohort {
         init,
+        #[cfg(feature = "bsh-desktop-session")]
+        control: &mut control,
         tasks,
         contract: entry(b"etc/product-contract"),
         info,
@@ -1382,7 +1422,7 @@ pub(super) unsafe fn boot() {
         core::ptr::write_bytes(core::ptr::addr_of_mut!(IPC_VMO_BYTES[i]), 0, 1);
     }
     #[cfg(feature = "bsh-desktop-session")]
-    session::release_page();
+    control.release_page(owner);
     let pt = core::ptr::addr_of!(bsh_pt).cast::<u64>();
     for n in 0..3 {
         l2.add(1 + n).write_volatile(pt.add(n * 512) as u64 | 7);

@@ -24,11 +24,14 @@ fw_cfg pair: the fixture must stay inert and the ordinary probe must pass.
 Slice 4.17 adds the explicit persistent-session image variant (``--persistent``,
 built with ``X86_DESKTOP_SESSION=persistent``): after the live desktop prints
 ``svcmgr: desktop READY keyboard=launcher`` the cohort holds without a probe
-deadline, PS/2 keys still reach the launcher's focused search through the
+deadline, USB keys still reach the launcher's focused search through the
 signed TREE_QUERY path, and the stop is explicit: the host writes
 ``desktop-stop`` on the COM1 socket chardev, the kernel latches it for init,
 and init runs the 4.13 hot-stop path (reverse reaps, lease/frame release,
 zero residue, every stale name rejected) before bsh regains the console.
+The kernel separately accounts for init's 8 B read-only control loan, env
+delivery and backing wipe. The same marker disk with the gate closed must
+positively report neither a loan nor an env, not just omit READY.
 
 Usage::
 
@@ -39,6 +42,7 @@ Usage::
     tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
     tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
     tools/smoke-x86-desktop.py --persistent --output out/logs/x86-desktop-persistent
+    tools/smoke-x86-desktop.py --persistent-negative --output out/logs/x86-desktop-persistent-negative
 
 Firmware/image can be overridden with ``--ovmf-code``, ``--ovmf-vars`` and
 ``--image`` (or ``OVMF_CODE``, ``OVMF_VARS``, ``X86_DESKTOP_IMAGE``).
@@ -105,6 +109,12 @@ HOT_GENERATIONS = 2
 # fw_cfg pair.  The stop control is a COM1 line the kernel latches for init.
 SESSION_MARKER = "etc/x86-desktop-persistent"
 SESSION_MARKER_BYTES = b"BerryOS x86 desktop persistent session v1\n"
+CONTROL_PREFIX = "X86 desktop control"
+CONTROL_GRANTED = CONTROL_PREFIX + " loan=granted owner=init bytes=8 rights=read env=once"
+CONTROL_DENIED = CONTROL_PREFIX + " loan=denied env=none"
+CONTROL_ERASED = CONTROL_PREFIX + " release=revoked stop=read slot=empty page=zero"
+CONTROL_ABSENT = CONTROL_PREFIX + " release=none slot=none page=none"
+CONTROL_ENV = "BERRY_X86_DESKTOP_PERSISTENT"
 SESSION_BEGIN = "svcmgr: desktop session persistent gen=1"
 SESSION_READY = "svcmgr: desktop READY keyboard=launcher"
 STOP_REQUESTED = "X86 desktop stop requested"
@@ -842,6 +852,35 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
 
 # ---- 4.17 persistent desktop session (explicit image variant) -------------
 
+def _control_page(serial: str, *, persistent: bool) -> dict[str, object]:
+    """Two kernel receipts, within this boot only. Never retain a raw env value."""
+    lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
+    boot = lines[:lines.index("X86 bsh pages ready")] if "X86 bsh pages ready" in lines else lines
+    initial, final = ((CONTROL_GRANTED, CONTROL_ERASED) if persistent
+                      else (CONTROL_DENIED, CONTROL_ABSENT))
+    # The env receive follows argv and precedes main. The P1 snapshot is
+    # init's last output, *before* kernel revocation (not the GUI ledger).
+    def once(value: str) -> int:
+        return boot.index(value) if boot.count(value) == 1 else -1
+
+    def single_prefix(prefix: str) -> int:
+        hits = [i for i, line in enumerate(boot) if line.startswith(prefix)]
+        return hits[0] if len(hits) == 1 else -1
+
+    start = once(SESSION_BEGIN) if persistent else single_prefix("svcmgr: spawn guifbd hp=")
+    end = (single_prefix("svcmgr: desktop stop residue=") if persistent
+           else once("svcmgr: preload unready closed=0"))
+    ordered = (serial.count(CONTROL_PREFIX) == 2
+               and 0 <= once("X86 bootstrap svcmgr gifts=2") < once(initial)
+               < single_prefix("svcmgr: GOP fbinfo ") < start < once("LAUNCH ok")
+               < end < once(ROLLED_BACK) < single_prefix("READY_DIAG ")
+               < once(final) < once(GRANTS_REVOKED))
+    return dict(granted=once(CONTROL_GRANTED) >= 0, denied=once(CONTROL_DENIED) >= 0,
+                erased=once(CONTROL_ERASED) >= 0, absent=once(CONTROL_ABSENT) >= 0,
+                env_exposed=CONTROL_ENV in serial, ordered=ordered,
+                valid=ordered and CONTROL_ENV not in serial)
+
+
 def _persistent_state(serial: str) -> dict[str, object]:
     """One persistent session, judged on ordered receipts only.
 
@@ -850,7 +889,7 @@ def _persistent_state(serial: str) -> dict[str, object]:
     gui-inputd and the launcher while the signed TREE_QUERY rounds observe
     the typed keys (12.9m topology: the i8042 model alone cannot carry five
     keys into the launcher);
-    no child is reaped before the explicit stop; the stop segment carries the
+    no GUI child is reaped before the explicit stop; the stop segment carries the
     same kernel and init receipts as the 4.13 hot stop; bsh returns last.
     """
     lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
@@ -863,13 +902,15 @@ def _persistent_state(serial: str) -> dict[str, object]:
     faces = [i for i, line in enumerate(boot) if RE_FACE.search(line)]
     requested = boot.index(STOP_REQUESTED) if STOP_REQUESTED in boot else -1
     accepted = boot.index(STOP_ACCEPTED) if STOP_ACCEPTED in boot else -1
-    structure = (len(begins) == 1 and len(readies) == 1 and len(stops) == 1 and launch >= 0 and bool(faces)
+    control = _control_page(serial, persistent=True)
+    structure = (control["valid"] and len(begins) == len(readies) == len(stops) == 1
+                 and launch >= 0 and bool(faces)
                  and boot.count(STOP_REQUESTED) == boot.count(STOP_ACCEPTED) == boot.count(TREE_REAPED) == 1
                  and sum(line.startswith("svcmgr: desktop stop residue=") for line in boot) == 1
                  and faces[0] < launch and begins[0] < launch < readies[0] < requested < accepted < stops[0]
                  and base["usb_hid_sequence"])
-    state: dict[str, object] = dict(structure=structure, gop_vmo=base["gop_vmo"], ready_lines=len(readies),
-                                    stop_requested=requested >= 0, stop_accepted=accepted >= 0)
+    state: dict[str, object] = dict(structure=structure, control_page=control, gop_vmo=base["gop_vmo"],
+                                    ready_lines=len(readies), stop_requested=requested >= 0, stop_accepted=accepted >= 0)
     if not structure:
         return state
     reaps = [i for i, line in enumerate(boot) if RE_REAP.fullmatch(line)]
@@ -924,7 +965,9 @@ def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None)
                           and base["launcher_start"] and state["launch_nonblank"])
     state["client_present"] = client_present
     injection = input_injection or {}
+    stop = state.get("stop") or {}
     stop_control = (artifact.get("session_persistent") is True and artifact.get("debug_selector") is True
+                    and state["control_page"]["valid"] and stop.get("kernel_latch_first") is True
                     and injection.get("stop_command") == "desktop-stop"
                     and injection.get("stop_transport") == STOP_TRANSPORT
                     and injection.get("stop_sent") is True and bool(state.get("stop_requested")))
@@ -937,7 +980,6 @@ def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None)
                         and injection.get("sent") is True
                         and injection.get("sequence") == KEY_SEQUENCE.decode("ascii")
                         and injection.get("transport") == USB_TRANSPORT)
-    stop = state.get("stop") or {}
     desktop_stop = bool(state.get("structure")) and bool(
         stop.get("ordered") and stop.get("kernel_latch_first") and base["rollback"] and base["wm_detached"]
         and stop.get("residue_line") == "svcmgr: desktop stop residue=0 stale=17/17")
@@ -950,8 +992,10 @@ def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None)
     semtree = bool(base["semtree"])
     signature = bool(base["signature_refused"])
     verdicts = dict(persistent_session=session, input_bridge=input_bridge, desktop_stop=desktop_stop,
-                    console_restored=console, semtree=semtree, signature_refused=signature)
+                     console_restored=console, semtree=semtree, signature_refused=signature)
     reasons = []
+    if not state["control_page"]["valid"]:
+        reasons.append("Missing or invalid read-only init loan, one-shot env, stop read or page wipe")
     if not session:
         reasons.append("READY after the live desktop (tier/WM/frame/client frame, keyboard with the launcher) not proven")
     if not input_bridge:
@@ -1353,11 +1397,35 @@ def _self_test() -> int:
     session_stop = [STOP_REQUESTED, STOP_ACCEPTED, LEASES_REVOKED, "svcmgr: reap berry-launcher code=-9", DETACHED,
                     "svcmgr: reap gui-wmd code=-9", "svcmgr: reap gui-inputd code=-9", FRAMES_RELEASED,
                     "svcmgr: reap guifbd code=-9", "svcmgr: desktop stop residue=0 stale=17/17"]
+    diag = ("READY_DIAG state=UNREADY product=berryos-x86-desktop board=x86-uefi-virt "
+            "reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop")
+
+    def control_mutations(text, persistent):
+        initial, final = ((CONTROL_GRANTED, CONTROL_ERASED) if persistent
+                          else (CONTROL_DENIED, CONTROL_ABSENT))
+        assert _control_page(text, persistent=persistent) == dict(
+            granted=persistent, denied=not persistent, erased=persistent, absent=not persistent,
+            env_exposed=False, ordered=True, valid=True)
+        assert not _control_page(text, persistent=not persistent)["valid"]
+        for line in (initial, final):
+            for bad in ("", line + "\n" + line, line + " handle=69632", "bsh> " + line):
+                assert not _control_page(text.replace(line, bad), persistent=persistent)["valid"], bad
+        for old, new in ((initial, CONTROL_DENIED if persistent else CONTROL_GRANTED),
+                         (final, CONTROL_ABSENT if persistent else CONTROL_ERASED),
+                         (initial + "\n" + fb_line, fb_line + "\n" + initial),
+                         (diag + "\n" + final, final + "\n" + diag),
+                         (final + "\n" + GRANTS_REVOKED, GRANTS_REVOKED + "\n" + final),
+                         (initial, initial + "\n" + CONTROL_ENV + "=69632"),
+                         (final, "svcmgr: env " + CONTROL_ENV + "=0\n" + final)):
+            assert old in text and not _control_page(text.replace(old, new), persistent=persistent)["valid"], old
+        # Neither a recycled receipt after bsh nor an env embedded in another
+        # speaker's text may be ignored by the boot-only parser.
+        for extra in (initial, final, "echo " + CONTROL_ENV + "=1"):
+            assert not _control_page(text + "\n" + extra, persistent=persistent)["valid"]
 
     def session_lines(rgb):
         head = negotiated.replace(VMO_FAILURE + "\n", "").replace(
-            "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n",
-            "svcmgr: GOP fbinfo 1280x800 stride=5120 fmt=1\n" + SESSION_BEGIN + "\n").strip().splitlines()
+            fb_line, "\n".join((CONTROL_GRANTED, fb_line, SESSION_BEGIN))).strip().splitlines()
         decoded = [line for key in KEY_SEQUENCE
                    for line in (f"{USB_PREFIX}decoded=1 first={key:x}", USB_PREFIX + "decoded=0")]
         rounds = []
@@ -1373,9 +1441,7 @@ def _self_test() -> int:
                 + ["guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0",
                    "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1", "LAUNCH ok", SESSION_READY]
                 + decoded + rounds + [TREE_DONE, TREE_REAPED]
-                + session_stop + [ROLLED_BACK, GRANTS_REVOKED,
-                                  "READY_DIAG state=UNREADY product=berryos-x86-desktop board=x86-uefi-virt "
-                                  "reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop",
+                + session_stop + [ROLLED_BACK, diag, CONTROL_ERASED, GRANTS_REVOKED,
                                   "X86 bsh pages ready", "VMO ok create/map/read/write", "VMO ok create/map/read/write",
                                   "IPC ok create/send/recv/wait", f"bsh> echo {challenge}", challenge, "bsh> "])
 
@@ -1387,6 +1453,11 @@ def _self_test() -> int:
         rgb = _boot_rgb(out / "boot.ppm", fb_line)
         assert rgb and rgb != "11111111"
         session_text = "\n".join(session_lines(rgb)) + "\n"
+        control_mutations(session_text, True)
+        for old, new in (("owner=init", "owner=child"), ("bytes=8 rights=read", "bytes=4096 rights=read"),
+                         ("rights=read", "rights=write"), ("env=once", "env=twice"),
+                         ("stop=read", "stop=unproven"), ("slot=empty", "slot=live"), ("page=zero", "page=dirty")):
+            assert old in session_text and not _persistent_state(session_text.replace(old, new))["structure"], old
         (out / "serial.log").write_text(session_text, encoding="utf-8")
         artifact = dict(session_persistent=True, debug_selector=True, crash_debug=False, hotplug_debug=False)
         injected = dict(sequence="berry", transport=USB_TRANSPORT, sent=True, stop_command="desktop-stop",
@@ -1398,6 +1469,7 @@ def _self_test() -> int:
                     "semtree", "signature_refused", "tier_wm", "frame_present", "client_frame"):
             assert receipt[key] == "PASS", (key, receipt[key])
         assert receipt["bounded_teardown"].startswith("NOT_RUN") and receipt["not_proven"] == []
+        assert receipt["evidence"]["control_page"]["granted"] and receipt["evidence"]["control_page"]["erased"]
         assert receipt["evidence"]["stop"]["residue_line"] == "svcmgr: desktop stop residue=0 stale=17/17"
         assert _persistent_receipt(out, artifact, injected) == receipt
         assert _persistent_receipt(out, dict(artifact, debug_selector=False), injected)["status"] == "NOT_PROVEN"
@@ -1418,6 +1490,12 @@ def _self_test() -> int:
             (out / "serial.log").write_text(session_text.replace(old, new, 1), encoding="utf-8")
             return _persistent_receipt(out, artifact, injected)
 
+        for old, new in ((CONTROL_GRANTED, CONTROL_ENV + "=69632"), (CONTROL_ERASED, ""),
+                         (CONTROL_ERASED, CONTROL_ERASED + "\n" + CONTROL_ERASED)):
+            failed = session_broken(old, new)
+            assert failed["status"] == failed["stop_control"] == failed["desktop_stop"] == "NOT_PROVEN"
+        interleaved = session_broken(STOP_REQUESTED, STOP_REQUESTED + "\ninterleaved")
+        assert interleaved["desktop_stop"] == interleaved["stop_control"] == "NOT_PROVEN"
         assert session_broken(SESSION_READY + "\n", "")["persistent_session"] == "NOT_PROVEN"
         assert session_broken(SESSION_READY + "\n", "svcmgr: reap gui-inputd code=-9\n" + SESSION_READY + "\n")["persistent_session"] == "NOT_PROVEN"
         assert session_broken("stale=17/17", "stale=16/17")["status"] == "NOT_PROVEN"
@@ -1469,8 +1547,7 @@ def _self_test() -> int:
         (out / "boot.ppm").write_bytes(b"P6\n1280 800\n255\n" + bytes((3 + i * 5) & 0xff for i in range(3 * 1280 * 800)))
         rgb = _boot_rgb(out / "boot.ppm", fb_line)
         undo_live = undo.replace("svcmgr: reap gui-wmd", "svcmgr: WM shell detached\nsvcmgr: reap gui-wmd").replace(
-            "X86 init grants revoked\n", "X86 init grants revoked\nREADY_DIAG state=UNREADY product=berryos-x86-desktop "
-            "board=x86-uefi-virt reason=MISSING_REQUIRED_DEV target=vblk policy=required form=desktop\n")
+            GRANTS_REVOKED, "\n".join((diag, CONTROL_ABSENT, GRANTS_REVOKED)))
         probe = ("X86 bsh console=ps2+gop\n" + negotiated.replace(VMO_FAILURE + "\n", "")
                  + "\n".join(line.replace("11111111", rgb) for line in face.splitlines()[:4]) + "\n"
                  + "guifbd: F sid=ffff cls=SysFace full=1 k=0 r0=0,0+1280+800 px=1024000 rp=0\n"
@@ -1478,12 +1555,15 @@ def _self_test() -> int:
                  + "svcmgr: preload unready closed=0\n" + undo_live
                  + "X86 bsh pages ready\nVMO ok create/map/read/write\nVMO ok create/map/read/write\n"
                  + f"IPC ok create/send/recv/wait\nbsh> echo {challenge}\n{challenge}\nbsh> ")
+        probe = probe.replace(fb_line, CONTROL_DENIED + "\n" + fb_line)
+        control_mutations(probe, False)
         (out / "serial.log").write_text(probe, encoding="utf-8")
         neg_artifact = dict(session_persistent=True, debug_selector=False, crash_debug=False, hotplug_debug=False)
         neg_injection = dict(stop_sent=True, stop_command="desktop-stop", stop_transport=STOP_TRANSPORT,
                              stop_offset=probe.index("svcmgr: preload unready"))
         negative = _receipt(out, neg_artifact, neg_injection)
         assert negative["persistent_gate_negative"] == "PASS" and negative["desktop_stop_ignored"] == "PASS"
+        assert negative["evidence"]["control_page"]["denied"] and negative["evidence"]["control_page"]["absent"]
         assert negative["bounded_teardown"] == "PASS" and negative["tier_wm"] == "PASS"
         assert negative["session_persistent"] is True and negative["persistent_session"] == "NOT_RUN"
         assert _receipt(out, neg_artifact, dict(stop_sent=False))["persistent_gate_negative"] == "FAIL"
@@ -1492,9 +1572,15 @@ def _self_test() -> int:
             assert _receipt(out, neg_artifact, dict(neg_injection, **changes))["persistent_gate_negative"] == "FAIL"
         assert _receipt(out, dict(neg_artifact, session_persistent=False), dict(stop_sent=True))["persistent_gate_negative"] == "NOT_RUN"
         for forged in (SESSION_BEGIN, SESSION_READY, STOP_REQUESTED, STOP_ACCEPTED,
-                       "svcmgr: desktop stop residue=0 stale=17/17"):
+                       "svcmgr: desktop stop residue=0 stale=17/17", CONTROL_GRANTED, CONTROL_ERASED,
+                       CONTROL_ENV + "=69632", "svcmgr: env " + CONTROL_ENV + "=1"):
             (out / "serial.log").write_text(probe.replace("LAUNCH ok\n", "LAUNCH ok\n" + forged + "\n"), encoding="utf-8")
             assert _receipt(out, neg_artifact, neg_injection)["persistent_gate_negative"] == "FAIL", forged
+        for missing in (CONTROL_DENIED, CONTROL_ABSENT):
+            silent = probe.replace(missing + "\n", "")
+            (out / "serial.log").write_text(silent, encoding="utf-8")
+            live_write = dict(neg_injection, stop_offset=silent.index("svcmgr: preload unready"))
+            assert _receipt(out, neg_artifact, live_write)["persistent_gate_negative"] == "FAIL"
         (out / "serial.log").write_text(probe, encoding="utf-8")
         for flag in ("--no-enter", "--crash-debug", "--negative-debug", "--hotplug-debug", "--hotplug-negative",
                      "--usb-keyboard", "--persistent"):
@@ -1597,13 +1683,12 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                      and all(c["reap_code"] == -9 for c in state["gui_children"].values())
                      and diag.get("state") == "UNREADY" and diag.get("target") == "vblk")
     state["bounded_teardown"] = bool(teardown_live)
-    # 4.17 negative: the persistent marker alone (no UserDebug fw_cfg pair) must
-    # leave the variant inert — no session/READY line, no kernel latch, no
-    # kernel release receipt, the ordinary bounded probe — and a host-written
-    # desktop-stop on COM1 must have no effect.  A forged session line without
-    # the gate is a FAIL, never a session.
+    # 4.17b negative: demand explicit denial and no outstanding control page
+    # after the ordinary bounded probe. Silence alone is not a closed gate.
+    if artifact.get("session_persistent"):
+        state["control_page"] = _control_page(text, persistent=False)
     session_lines = [line for line in text.splitlines()
-                     if line.startswith(("svcmgr: desktop ", "BERRY_X86_DESKTOP_PERSISTENT=")) or line == STOP_REQUESTED]
+                     if line.startswith("svcmgr: desktop ") or line == STOP_REQUESTED]
     # Anchor the negative write to the captured live prefix, not to a prompt
     # seen after the bounded probe has already returned the console to bsh.
     offset = input_injection.get("stop_offset")
@@ -1613,6 +1698,7 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                  and input_injection.get("stop_transport") == STOP_TRANSPORT)
     persistent_gate_negative = (
         "PASS" if artifact.get("session_persistent") and not artifact.get("debug_selector")
+        and state["control_page"]["valid"]
         and not session_lines and LEASES_REVOKED not in text and FRAMES_RELEASED not in text
         and not state["debug_lines"] and teardown_live and not crash_markers and not artifact.get("crash_debug")
         and input_injection.get("stop_sent") is True and live_stop
@@ -1717,16 +1803,15 @@ def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool 
             raise SmokeError("persistent desktop session NOT_PROVEN: " + "; ".join(data["reasons"]))
         print(f"persistent session: persistent_session={data['persistent_session']} input_bridge={data['input_bridge']} "
               f"desktop_stop={data['desktop_stop']} stop_control={data['stop_control']} "
-              f"console_restored={data['console_restored']}")
+              f"console_restored={data['console_restored']} control_page=granted,erased")
         return 0
     if require_usb or artifact.get("usb_keyboard"):
         _check_usb(data)
     if artifact.get("session_persistent") and not artifact.get("debug_selector"):
         if data.get("persistent_gate_negative") != "PASS":
-            raise SmokeError("persistent gate negative FAIL: the marker disk without the UserDebug pair "
-                             "showed a session line, a kernel latch or no bounded probe")
+            raise SmokeError("persistent gate negative FAIL: require explicit no-loan/no-env, inert stop and bounded probe")
         print(f"persistent gate negative: persistent_gate_negative=PASS desktop_stop_ignored=PASS "
-              f"bounded_teardown={data['bounded_teardown']}")
+              f"bounded_teardown={data['bounded_teardown']} control_page=denied,absent")
         return 0
     hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
            and data.get("debug_selector") else "")
@@ -1944,8 +2029,7 @@ def _run(args: argparse.Namespace) -> int:
     if args.persistent and receipt["status"] != "PASS":
         raise SmokeError("persistent desktop session NOT_PROVEN: " + "; ".join(receipt["reasons"]))
     if args.persistent_negative and receipt["persistent_gate_negative"] != "PASS":
-        raise SmokeError("persistent gate negative FAIL: the marker disk without the UserDebug pair "
-                         "showed a session line, a kernel latch or no bounded probe")
+        raise SmokeError("persistent gate negative FAIL: require explicit no-loan/no-env, inert stop and bounded probe")
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
           f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "
           f"input_bridge={receipt['input_bridge']} client_frame={receipt['client_frame']} "
