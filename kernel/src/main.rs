@@ -5246,7 +5246,7 @@ fn it_h(i: usize) -> u32 {
 
 /// it_driver（declared INTERACTIVE 0x02，首手）：三发——CH1 借出 0x02 给
 /// mid、CH3 opt-out 通道照发（拒借在收方结算侧）、CH5 借出 0x02 给 slow。
-/// driver 先入队（spawn FIFO）→ 收方 recv 必不空。发完即退。
+/// 各收方按真实 READABLE 同步；不以 spawn 的顺序假设调度顺序。发完即退。
 extern "C" fn task_intent_driver(_arg: usize) -> ! {
     use crate::syscall::NR_CHANNEL_SEND;
     let msg = *b"ITK!\0\0\0\0";
@@ -5255,10 +5255,34 @@ extern "C" fn task_intent_driver(_arg: usize) -> ! {
             svc6(NR_CHANNEL_SEND as u64, it_h(slot) as u64,
                  msg.as_ptr() as u64, 8, 0, 0, 0),
             0,
-            "it_driver: send 槽 {} 须成功（driver 先于收方入队）", slot
+            "it_driver: send 槽 {} 须成功", slot
         );
     }
     berry_sched::exit_current()
+}
+
+/// One producer and one consumer per live edge (CH1/2/3/5). The run queue
+/// can choose a receiver first when the interactive band is out of budget.
+/// Wait on the actual channel; only recv settles the message's intent.
+fn intent_message(slot: usize) -> [u8; 8] {
+    use crate::handle::SIGNAL_READABLE;
+    use crate::syscall::{NR_CHANNEL_RECV, NR_CLOCK_READ, NR_OBJECT_WAIT_ONE};
+    let h = it_h(slot) as u64;
+    let mut now = 0u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+               0, "intent: clock slot={slot}");
+    let mut observed = 0u64;
+    assert_eq!(svc6(NR_OBJECT_WAIT_ONE as u64, h, SIGNAL_READABLE, now + 10_000_000_000,
+                     core::ptr::addr_of_mut!(observed) as u64, 0, 0),
+               0, "intent: wait READABLE slot={slot}");
+    assert!(observed & SIGNAL_READABLE != 0, "intent: missing READABLE slot={slot}");
+    let mut buf = [0u8; 8];
+    let (mut n, mut nh) = (8u64, 0u64);
+    assert_eq!(svc6(NR_CHANNEL_RECV as u64, h, buf.as_mut_ptr() as u64,
+                     core::ptr::addr_of_mut!(n) as u64, 0, core::ptr::addr_of_mut!(nh) as u64, 0),
+               0, "intent: recv slot={slot}");
+    assert!(n == 8 && nh == 0 && buf == *b"ITK!\0\0\0\0", "intent: payload slot={slot}");
+    buf
 }
 
 /// it_mid（declared BACKGROUND 0x04）：recv CH1 借入 0x02（hop=0 结算）→
@@ -5266,29 +5290,14 @@ extern "C" fn task_intent_driver(_arg: usize) -> ! {
 /// recv CH3（opt-out 通道：不结算，回落 declared 0x04，含清掉他途借入）。
 /// 此后纯睡不醒（deadline=MAX），留 SLEEPQ 供 probe 断言。
 extern "C" fn task_intent_mid(_arg: usize) -> ! {
-    use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND};
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(1) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_mid: recv CH1（借入 0x02）"
-    );
+    use crate::syscall::NR_CHANNEL_SEND;
+    let buf = intent_message(1); // CH1, borrow 0x02
     assert_eq!(
         svc6(NR_CHANNEL_SEND as u64, it_h(2) as u64, buf.as_ptr() as u64, 8, 0, 0, 0),
         0,
         "it_mid: 转发 CH2（借入快照 hop+1）"
     );
-    n = 8; // 容量 in-out 每次 recv 前重置
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(5) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_mid: recv CH3（opt-out 拒借回落）"
-    );
+    intent_message(5); // CH3, opt-out must clear the borrow
     // 契约包络（复盘雷 2 残留诊断）：block_current 须 IRQ 屏蔽窗内调用（SVC
     // 语境天然满足；内核任务显式 disable——sched.rs 契约）。裸调时入 SLEEPQ→
     // 摘环→置 Blocked→切走 各步间可被 tick 闯入（身份错乱/Blocked 覆写等窗口）。
@@ -5304,16 +5313,7 @@ extern "C" fn task_intent_mid(_arg: usize) -> ! {
 ///（intent 0x02 / hop 1 / acc>0）结算借入生效。此后纯睡，字段定格供 probe
 /// 断言（eff==0x02、hop==1）。
 extern "C" fn task_intent_sink_a(_arg: usize) -> ! {
-    use crate::syscall::NR_CHANNEL_RECV;
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(3) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_sinkA: recv CH2（两跳链尾）"
-    );
+    intent_message(3); // CH2, two-hop tail
     // 契约包络同 it_mid（block_current 屏蔽窗纪律；本睡永不醒；klock_enter
     // 同款——睡眠放锁由舞蹈自动）。
     berry_hal_aarch64::kern_lock::klock_enter();
@@ -5379,16 +5379,8 @@ extern "C" fn task_intent_sink_b(_arg: usize) -> ! {
 /// declared 0x04（budget_capped 计数 + trace 行）。**借入字段保持**（无回
 /// 落事件——转发降级不清自身借入，probe 断言 eff==0x02）。
 extern "C" fn task_intent_slow(_arg: usize) -> ! {
-    use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND, NR_CLOCK_READ, NR_THREAD_SLEEP};
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(10) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_slow: recv CH5（借入 0x02）"
-    );
+    use crate::syscall::{NR_CHANNEL_SEND, NR_CLOCK_READ, NR_THREAD_SLEEP};
+    let buf = intent_message(10); // CH5, borrow 0x02 before the 200 ms hold
     let mut now: u64 = 0;
     // SAFETY: 本任务内核栈局部变量，活过调用。
     let pnow = core::ptr::addr_of_mut!(now) as u64;
@@ -5443,6 +5435,9 @@ extern "C" fn task_intent_probe(_arg: usize) -> ! {
     // 口径，B16）；窗口内计数读（I50 原子化）窗外照旧安全。
     berry_hal_aarch64::kern_lock::klock_enter();
     berry_sched::for_each_sleeper(|t| {
+        // A receiver blocked on a channel or the 200 ms timer is not yet
+        // parked in the terminal state tested below.
+        if t.wait_obj != 0 || t.wait_deadline != u64::MAX { return; }
         match t.name {
             b"it_mid" => {
                 saw_mid = true;
