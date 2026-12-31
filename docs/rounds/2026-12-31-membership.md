@@ -7,4 +7,4 @@
 
 `tools/check-berry-naming.py` 撤掉两条漂移豁免，按最近工作区、相对目录和包名反查真实排除项。移除排除、换成通配符、删包、同路径换包或转为成员而未撤销约束均报错。新增漂移不论名称是否合规都失败，同一清单的 package/bin 只报一次。`tools/gui_guard.py` 复用退役依赖表检查无应用引用的残留目录；`user/berry-room` 仍退役，现役落点为 `user/berry-appwin` 和 `user/berry-sdk`。
 
-宿主 `python3 -B tools/check-berry-naming.py --self-test` 通过 69 项；实扫 247 个包、21 个显式 bin，历史例外 18/13、路径白名单 56/1 均未变，漂移 2→0，陈旧例外与违规均为 0。另用内存夹具模拟 drivers、uu/vendor、user 新增清单，各返回 1。GUI 守卫自测、实扫与 `--edge` 通过。证据限静态声明和 Python 宿主检查，未执行 Cargo 解析、编译或客机验证，不改变 SDK 稳定性。
+宿主 `python3 -B tools/check-berry-naming.py --self-test` 通过 69 项；实扫 247 个包、21 个显式 bin，历史例外 18/13、路径白名单 56/1 均未变，漂移 2→0，陈旧例外与违规均为 0。另用内存夹具模拟 drivers、uu/vendor、user 新增清单，各返回 1。GUI 守卫自测、实扫与 `--edge` 通过。`cargo metadata --offline --locked --no-deps --format-version 1` 分别验证驱动区 5、uu 区 2 个成员，两个保留目录均非成员；95 个工作区的 `check-workspace-locks.py --offline` 通过。该变化不提升 SDK 稳定级别。

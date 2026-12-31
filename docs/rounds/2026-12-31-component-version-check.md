@@ -10,4 +10,4 @@
 2. `python3 -B tools/check-version-sources.py`：当前三系统源均为 `0.2.1-beta.22`；`independent_tool.name=berry`、`version=0.1.0`、`lock_match=true`、`host_version_echo=CARGO_PKG_VERSION`。
 3. `git diff --check`：通过。
 
-**边界**：本片只做源码/清单/锁文件/宿主回显的静态约束，不改任何 Cargo 文件、版本号、锁文件、标签或发行介质；不编译 `tools/berry`，不替代 Cargo `--locked` 解析，不宣称运行中的宿主二进制或客机镜像已执行该版本回显。其余独立 workspace 仍由 `check-workspace-locks.py` 的现行锁解析门负责，后续如需纳入版本对拍应另立小片。
+**集成复核**：`ad1869200` 的 `just check`、`check-workspace-locks.py --offline`（95 个工作区）通过；另对 `tools/berry/Cargo.toml` 以宿主目标 `cargo build --locked --offline --bin berry` 构建，在独立 `BERRY_HOME` 实跑 `berry --json doctor`，`version=0.1.0` 与包清单、锁文件一致。系统仍为 `0.2.1-beta.22`。静态门自身不替代实际运行，回显只证明该宿主工具。不改版本号、锁、标签或发行介质；独立生态包不随系统刷号。

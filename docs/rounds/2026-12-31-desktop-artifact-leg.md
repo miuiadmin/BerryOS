@@ -24,4 +24,10 @@ python3 -B tools/smoke-x86-desktop.py --self-test
 python3 -B tools/smoke-x86-pointer.py --self-test
 ```
 
-本片未运行构建/QEMU；真实正负镜像仍以各自 `--output` 后的 `--verify` 回执为准。
+#### 集成实测
+
+`ad1869200` 使用 `berry.x86-desktop.v9`，复用 `imgledger` 核 GPT 与分区、`image_arch` 核 PE32+ EFI 及 ELF64 的目标机器，禁止将普通 FAT/MBR 或异构 ELF 当作桌面原盘。`--verify` 再核 PPM 普通文件身份与重算字段的 JSON 类型。旧 v8 是历史记录，不自动升格。
+
+两种门控盘都经 `just image-product x86-desktop` 和 `just verify-product-image x86-desktop`，原盘各 118489088 B。每次用相同 `--image`、相同腿选项分别跑 `--output` 和 `--verify`。常驻盘 `426904876ee66514…` 的 `--persistent` 与 `--persistent-negative` 串口前缀为 `79f1441ba72711db` 和 `52d0be1f11b7e73d`；热插拔盘 `d13d8a3ca82139dd…` 的 `--hotplug-debug` 与 `--hotplug-negative` 分别为 `ae1e28b54a321b7f` 和 `04f461238ec24a42`。四次 OVMF/TCG 实靴与原盘复核通过，原盘摘要均不变。
+
+四次互换正负腿，以及两份正例各自注入 `leg` 重键、整数替换布尔值、内核尺寸加一、镜像用软链代替，共 12 项分别返回 1。只证各自的门控场景，非生产控制权、VMware 或 VirtualBox 启动凭证。

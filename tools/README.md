@@ -149,7 +149,7 @@ python3 -B tools/smoke-x86-desktop.py --persistent-negative --output out/logs/x8
 python3 -B tools/smoke-x86-desktop.py --persistent-negative --verify out/logs/x86-desktop-persistent-negative
 ```
 
-`berry.x86-desktop.v8` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
+`berry.x86-desktop.v9` 先校验 GPT、BOOTX64.EFI 和 KERNEL.ELF 的 x86_64 身份，再从 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
