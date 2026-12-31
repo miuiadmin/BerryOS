@@ -174,7 +174,7 @@ impl Step {
                 if output {
                     target.is_some() && target == tree
                 } else {
-                    target.is_none() && a.stable.is_some()
+                    target.is_none() && a.stable.is_some() && self.stable_delay_ms().is_some()
                 }
             }
             Tap => output,
@@ -192,7 +192,7 @@ impl Step {
                             && !s.contains("BUISWAP")
                     })
             }
-            Sleep => target.is_none() && a.stable.is_some() && self.sleep_ms().is_some(),
+            Sleep => target.is_none() && a.stable.is_some() && self.stable_delay_ms().is_some(),
             Shell => {
                 // Never pass an arbitrary command line, expression or script to bsh.
                 (output || a.exit_code.is_some())
@@ -223,7 +223,15 @@ impl Step {
         require(ok, "invalid step parameters or missing assertion")
     }
 
-    pub fn sleep_ms(&self) -> Option<u64> {
+    /// Minimum delay between two captures, shared by preflight, the live
+    /// runner and replay. A label snapshot is a single shot, not a delay.
+    pub fn stable_delay_ms(&self) -> Option<u64> {
+        if self.kind == Kind::Snapshot && self.assert.stable == Some(true) {
+            return (120 < self.timeout_ms).then_some(120);
+        }
+        if self.kind != Kind::Sleep {
+            return None;
+        }
         let [s] = self.args.as_slice() else {
             return None;
         };

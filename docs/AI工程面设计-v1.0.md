@@ -164,7 +164,7 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 | kind | 入参与判据 |
 |---|---|
 | `tree` | 当前启动器 `SEMTREE` 完整帧界、同帧 `SEMTARGET` 与 click ready；解码 P0、校验森林和 Activate，按导出内容 `contains` / `matches`。GUI8 每靴只导出一次，动作消费后不得重用。 |
-| `snapshot` | `target` 为前一步树 ID 时核对语义标签并钉住当前屏，派发前再取屏，画面漂移即停；`stable: true` 则独立采集两次相同的非空 RAMFB RGB。此处是设备输出稳态，不把重读旧 P0 算成两帧呈现。 |
+| `snapshot` | `target` 为前一步树 ID 时核对语义标签并钉住当前屏，派发前再取屏，画面漂移即停；`stable: true` 则独立采集两次相同的非空 RAMFB RGB，中间至少等 120 ms。步超时必须大于 120 ms，否则连接前拒绝整份计划。重放检查总耗时下限和采样序号；这不能独立证明两张图的采集时刻，也不把重读旧 P0 算成两帧呈现。 |
 | `tap` / `swipe` / `input` | `target` 引用尚未消费的树 ID、`target_id` 为树中正整数节点 ID。tap 只接同帧 APPDEMO 按钮，也接受 `target_id: SEMTARGET`，即在本次导出中找到与该回执逐字相同的 P0 节点后绑定其 ID；缺失或漂移即停。swipe 在可见页容器内按 `args: [left]`（或 right/up/down）发物理手势，不授予 Adjust；input 只向已聚焦可编辑节点发送 `text`（1–64 字节可打印 ASCII）。动作须有新设备输出命中 `contains` / `matches` 且前后屏幕改变；无原始坐标或坐标兜底。 |
 | `shell` | `target` 为单条 bsh 内建（uname/sysinfo/pwd/uptime/echo/type/free/ps/ls），`args` 至多 8 个 `[A-Za-z0-9._/-]+` 字面参数，空格拼合 ≤96 字节。按本次界标之间的真实输出和 `$?`（默认期望 0）验收，回显不计。 |
 | `sleep` | `args: [毫秒数]`，1–5000 且小于步超时；须额外断言 `stable: true`，时间本身不是证据。 |

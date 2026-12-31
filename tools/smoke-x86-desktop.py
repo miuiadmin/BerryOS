@@ -820,12 +820,13 @@ def _hotplug_state(serial: str) -> dict[str, object]:
     diag = [line for line in boot if line.startswith("READY_DIAG ")]
     ready = dict(word.split("=", 1) for word in diag[0].split()[1:] if "=" in word) if len(diag) == 1 else {}
     debug_lines = [line for line in boot if line.startswith("DEBUG ")]
+    stopped = bool(live1["negotiation"] and live1["client_frame"] and stop1["ordered"] and quiet)
     state.update(
         structure=structure, generations=len(begins), gop_vmo=fb,
         gen1=live1, gen2=live2, stop1=stop1, stop2=stop2,
-        hot_stop=bool(live1["negotiation"] and live1["client_frame"] and stop1["ordered"] and quiet),
+        hot_stop=stopped,
         hot_stale=bool(stale_line and stop2["ordered"]),
-        hot_restart=bool(live2["negotiation"] and live2["client_frame"]),
+        hot_restart=bool(stopped and live2["negotiation"] and live2["client_frame"]),
         quiet_window=quiet,
         debug_lines=debug_lines, debug_baseline=_debug_baseline(debug_lines),
         crash_trigger="svcmgr: crash trigger armed" in boot,
@@ -873,7 +874,7 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
     client_frame = bool(g1["client_frame"] and g2["client_frame"]
                         and state["launch_nonblank"] and state["launch_nonblank2"])
     hot_stop = bool(state["hot_stop"])
-    hot_restart = bool(state["hot_restart"] and state["hot_stale"] and state["quiet_window"])
+    hot_restart = bool(hot_stop and state["hot_restart"] and state["hot_stale"])
     teardown = (bool(s2["ordered"]) and state["rolled_back"] and state["grants_revoked"]
                 and state["shell_restored"] and state["shell_ipc"] and state["ps2_shell_roundtrip"]
                 and diag.get("state") == "UNREADY" and diag.get("target") == "vblk"
@@ -882,7 +883,7 @@ def _hotplug_receipt(out: Path, artifact: dict) -> dict:
     if not hot_stop:
         reasons.append("Generation 1 hot stop receipts incomplete (DETACH, reverse reaps, lease/frame release, stale names)")
     if not hot_restart:
-        reasons.append("Generation 2 did not come back live (tier/WM/frame/client frame) or stale generation-1 names were not all rejected")
+        reasons.append("Restart requires an acknowledged stop, a live generation 2 and rejection of stale names")
     if not teardown:
         reasons.append("Final rollback did not restore bsh (reverse reaps, grants revoked, READY_DIAG, PS/2 echo)")
     reasons.append("SEMTREE, input bridge and the crash rollback are not part of the hotplug fixture")
@@ -1383,6 +1384,12 @@ def _self_test() -> int:
         assert receipt["supervisor_rollback"].startswith("NOT_RUN") and receipt["semtree"] == "NOT_PROVEN"
         assert receipt["not_proven"] == ["semtree", "input_bridge"]
         assert _receipt(out, artifact) == receipt
+        for bad in ("svcmgr: WM detach failed rc=-110", DETACHED + "\n" + DETACHED, ""):
+            (out / "serial.log").write_text(hot_text.replace(DETACHED, bad, 1), encoding="utf-8")
+            failed = _hotplug_receipt(out, artifact)
+            assert failed['hot_stop'] == 'NOT_PROVEN'
+            assert failed['hot_restart'] == 'NOT_PROVEN', 'restart after unconfirmed stop'
+        (out / 'serial.log').write_text(hot_text, encoding='utf-8')
         # A second boot face that is not the gen-2 splash (or a blank launch capture) is not a frame proof.
         (out / "serial.log").write_text(hot_text_with(rgb2, rgb1), encoding="utf-8")
         assert _hotplug_receipt(out, artifact)["frame_present"] == "NOT_PROVEN"

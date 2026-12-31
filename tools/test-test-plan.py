@@ -29,6 +29,12 @@ def self_test():
             return result.stdout
 
         # Invalid plans must fail before even trying to open a serial socket.
+        stable = (smoke['PLANS'] / 'desktop-smoke.v1.yaml').read_text()
+        for budget in (1, 119, 120):
+            plan.write_text(stable.replace('stable: true}\n    timeout_ms: 10000',
+                                           'stable: true}\n    timeout_ms: ' + str(budget)))
+            check(live, 7)
+            assert not (run / 'console.lock').exists()
         for old, new in [('v1', 'v2'), ('kind: shell', 'kind: exec'),
                          ('must-not-run', 'wrong-architecture'), ('assert:', 'expect:'),
                          ('target: uname', 'target: uname;echo'), ('timeout_ms: 15000', 'timeout_ms: 0')]:
@@ -57,7 +63,9 @@ def self_test():
                         conn.sendall(probe + b'bsh: berry.test-plan.v1 debug ' + ack + b'\n')
                         if mode != 'stale-gate':
                             sent = uart.readline()
-                            start, end = re.fullmatch(rb'echo (start-[\w-]+);uname *;echo (end-[\w-]+)\$\?\n', sent).groups()
+                            matched = re.fullmatch(rb'echo (start-[\w-]+);uname *;echo (end-[\w-]+)\$\?\n', sent)
+                            assert matched, (mode, 'unexpected console command', sent)
+                            start, end = matched.groups()
                             conn.sendall(sent + start + b'\nBerryOS aarch64 0.2.1\n')
                             if mode != 'missing-exit':
                                 conn.sendall(end + b'0\n')
