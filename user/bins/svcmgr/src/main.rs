@@ -1436,7 +1436,10 @@ fn frame_handoff(source: Handle, channel: Handle) -> bool {
     if berry_handle_duplicate(source, RIGHT_SEND | RIGHT_TRANSFER, &mut writer) != 0 {
         return false;
     }
-    if berry_channel_send(channel, b"f".as_ptr(), 1, &writer, 1) != 0 {
+    // The Watch product's private link additionally carries display levels.
+    // Neither a client request nor a media marker can acquire this writer.
+    let tag = if cfg!(feature = "watch-semantic-consumer") { b"F" } else { b"f" };
+    if berry_channel_send(channel, tag.as_ptr(), 1, &writer, 1) != 0 {
         close_frame(writer);
         return false;
     }
@@ -1893,10 +1896,8 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // ---- CP-08 闭合：PM 双服务（berry-power/berry-thermal）预拉起——vnet
     // 后（10 号 §2.5 几何阻断解除后的消费端 arm：D3 帽 128→160KiB + pager
     // 钉位 0x1E000→0x28000 扩容刀让出的 .bss 面）。bin 形态 = 起机自检后
-    // park 常驻（berry-power dry-run + policy4 诊断行自打走 stdout；
-    // berry-thermal 过检静默——真实通道/帽/票/发布位全留窗，berry-power
-    // main.rs 窗表）⇒ 拉起零行为变化（不写任何帽/票/发布位；park 10s 睡
-    // 环零产出）。spawn 形态照 simbattery 先例（musl std 档 8 页栈 +
+    // 进入调度采样与显示反馈循环；Watch 形态在屏幕关闭时撤回持有的票，
+    // 只等私有显示通道。spawn 形态照 simbattery 先例（musl std 档 8 页栈 +
     // demand 路 force_eager=false）；**POLICY4 刀（v3 四动作激活）：berry
     // -power 改递 stdin（空喂+EOF——vblk/vnet 同款 `Some(&[])` 形态）**：
     // 唯一目的 = 触发 berry-exec 自描述对条件装配（stdin 在位 → gift[2]
@@ -2115,7 +2116,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                     // （缺省安全）；单行诊断非标记。
                     eco_skip(b"fb handoff");
                 } else {
-                    frame_handoff(frame_source, fbx_a);
+                    if !frame_handoff(frame_source, fbx_a) && cfg!(feature = "watch-semantic-consumer") {
+                        close_frame(power.rx);
+                        power = BootAck::default();
+                    }
                 }
                 FRAME_SOURCE.store(core::mem::take(&mut frame_source), Ordering::Relaxed);
                 // wm 订阅私有通道刀：交接对写端升格函数域落值（下方 wmd arm
@@ -5575,6 +5579,10 @@ fn spawn_probed(probe: bool, ack: &mut BootAck, mut spec: SpawnSpec<'_>) -> Resu
     spec.stdin_feed = None;
     spec.stdin_handle = Some(tx);
     spec.args = &[b"--boot-ack"];
+    #[cfg(feature = "watch-semantic-consumer")]
+    if spec.name == b"bin/berry-power" {
+        spec.args = &[b"--boot-ack", b"--watch"];
+    }
     let child = spawn_rootfs_elf(H_ROOTFS, &spec);
     match &child {
         Ok(ch) => *ack = BootAck { rx, hp: ch.hp },

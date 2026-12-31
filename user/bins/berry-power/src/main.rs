@@ -11,8 +11,8 @@
 //!
 //! 1. 起机独立探针合成三设备帧，检查会话/策略/ACK；生产核只用真实
 //!    `0x40` 快照，首次有效采样前不提交猜测的频点和 hint。
-//! 2. 按既有 `MainsServer` 策略采样（50/200/1000 ms，缺事件源时最多退避
-//!    至 1 s），直通 `ingest_util_snapshot_direct`，不做二次 EWMA。
+//! 2. Watch 产品使用 MicroWatch；熄屏撤票后阻塞在私有显示端点，亮屏后重新
+//!    采样。其余形态保留既有市电采样基线。直通 util，不做二次 EWMA。
 //! 3. `PowerCore::freq_plan` 计算四簇目标频、Uncore DSU 与 Jank 下限；
 //!    `PowerCommits` 逐槽合并 0x65/0x66 写回，失败等下一拍，不增唤醒。
 //! 4. 四动作 hint 变化时重提交 policy4（STATUS gen 对账 → COMMIT；
@@ -39,7 +39,8 @@
 //! - **窗 2（压力写回）**：完整快照唯一经 `berry_pressure_commit`（op=8）写入；
 //!   成功后立即 `berry_tier_receipt_read`（op=10）并核对同代 `gen`。压力路径不
 //!   直接写 policy 静态槽；0x65/0x66 只保留 util/Jank 的既有 PM 面。
-//! - **窗 3（Jank/停顿输入）**：可选 gift[4] 只收显示完成统计；缺端或过期归零。
+//! - **窗 3（Jank/停顿输入）**：gift[4] 收显示完成统计，Watch 还收持续屏态；
+//!   帧反馈过期归零，屏态不靠刷新续租。Watch 缺端不能确认就绪。
 //!   PMU 停顿率遥测未接，`mem_stall_q10` 恒 0。
 //! - **窗 4（簇拓扑真机化）**：运行期 v1 单频域（全部在线 CPU 同簇）；
 //!   真机 1+3+4/四簇表随 EM 注册面（CP-09/CP-19）供表后换
@@ -107,7 +108,12 @@ pub extern "C" fn _start(env: Handle) -> ! {
     // gift[2] = 自身 Process；旧调用面缺席时跳过受权调用。
     let auth: Handle = if nh >= 3 { hs[2] } else { 0 };
     let frame_rx = if nh == 5 { hs[4] } else { 0 };
-    let mut feedback = berry_power::feedback::Feedback::default();
+    let watch = &blob[..nb] == b"bin/berry-power\0--boot-ack\0--watch\0";
+    let mut feedback = if watch {
+        berry_power::feedback::Feedback::for_watch()
+    } else {
+        berry_power::feedback::Feedback::default()
+    };
     let mut pressure_committer = PressureCommitter::new();
     let mut pressure_inputs: PressureInputs;
     let mut line = Line::new();
@@ -164,8 +170,9 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let mut gen_echo = submit_policy4(&mut line, console, auth, have_util.then_some(&first), quiet);
     // Acknowledge only the live software arbiter: real kernel sample and
     // policy status. Synthetic frames alone never prove a battery or sensor.
-    if nh >= 2 && &blob[..nb] == b"bin/berry-power\0--boot-ack\0" {
-        let ok = have_util && gen_echo.is_ok() && applied == 4 && rejected == 0 && acks == 4;
+    if nh >= 2 && (watch || &blob[..nb] == b"bin/berry-power\0--boot-ack\0") {
+        let ok = (!watch || frame_rx != 0) && have_util && gen_echo.is_ok()
+            && applied == 4 && rejected == 0 && acks == 4;
         let _ = berry_channel_send(hs[1], &u8::from(ok), 1, core::ptr::null(), 0);
         let _ = berry_sys::berry_handle_close(hs[1]);
     }
@@ -175,14 +182,21 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let quiet_until = now() + BOOT_QUIET_NS;
     let mut next_commit_ok = quiet_until; // 静默窗 + ≥1s 重提交节流
     let mut commits = PowerCommits::default();
-    let poll_policy = AdaptivePollPolicy::new(PowerFormTier::MainsServer);
+    if watch && frame_rx == 0 { berry_sys::berry_process_exit(1); }
+    let poll_policy = AdaptivePollPolicy::new(if watch {
+        PowerFormTier::MicroWatch
+    } else {
+        PowerFormTier::MainsServer
+    });
+    let mut parked = None;
+    let mut off_waits = 0u32;
     let mut idle_ticks: u32 = 0;
     loop {
         // 每拍重置权威字段 presence 位；上一拍安全值只存于 committer，
         // 不能把停报源误当本拍新鲜值续写。
         pressure_inputs = PressureInputs::empty();
         // ① 失采不当空闲，也不让旧频点在续写时获得无限生命。
-        let complete = read_util(&mut core);
+        let complete = !feedback.screen_off() && read_util(&mut core);
         let t = now();
         let sample = samples.observe(complete, t);
         #[cfg(feature = "frame-probe")]
@@ -198,6 +212,52 @@ pub extern "C" fn _start(env: Handle) -> ! {
             |h| { let _ = berry_sys::berry_handle_close(h); },
             now,
         );
+        if feedback.screen_off() {
+            if parked.is_none() {
+                // Retire only votes owned by this authority. No stale floor
+                // or cap should outlive an event-only period. Fail visibly
+                // instead of acknowledging an unsuccessful withdrawal.
+                let clear = commits.tick(auth, SampleState::Expired, &core.freq_plan(), now(),
+                    |h, tier, khz| berry_power_cap_commit(h, tier, khz),
+                    |h, floor| berry_power_uclamp_commit(h, floor));
+                if clear.caps.iter().flatten().any(|&s| s != 0) || clear.floor.is_some_and(|s| s != 0) {
+                    line.reset();
+                    let _ = line.write_str("PWRT watch withdrawal failed\n");
+                    line.flush(console);
+                    berry_sys::berry_process_exit(1);
+                }
+                let since = now();
+                parked = Some(since);
+                off_waits = 0;
+                line.reset();
+                let _ = writeln!(line, "PWRT watch off at={since} tick={tick} votes=0");
+                line.flush(console);
+            }
+            // Never add MAX to the clock. Even a spurious frame can only
+            // trigger another drain, never a util read, vote or timed sleep.
+            let deadline = poll_policy.wait_timeout_ns(feedback.screen_off(), false, false, 0);
+            let mut observed = 0;
+            off_waits = off_waits.saturating_add(1);
+            if deadline != u64::MAX
+                || berry_object_wait_one(frame_rx, SIGNAL_READABLE, deadline, &mut observed) != 0
+            {
+                line.reset();
+                let _ = line.write_str("PWRT watch wait failed\n");
+                line.flush(console);
+                berry_sys::berry_process_exit(1);
+            }
+            continue;
+        }
+        if let Some(since) = parked.take() {
+            let at = now();
+            line.reset();
+            let _ = writeln!(line, "PWRT watch on at={at} since={since} tick={tick} waits={off_waits}");
+            line.flush(console);
+            idle_ticks = 0;
+            // The first pass through this branch deliberately skipped util;
+            // re-sample before any new caps, floor or policy4 submission.
+            continue;
+        }
         // 设备源增量进入完整压力快照；缺失的内存/显示/唤醒/GPU/a11y 权威面
         // 保持 None，因此本片不会把不完整输入写成零压力。
         if let Some(level) = core.thermal_level {
@@ -357,8 +417,10 @@ pub extern "C" fn _start(env: Handle) -> ! {
             .last_batt
             .map_or(false, |b| b.capacity_pct <= core.policy.lowbatt_cap_pct)
             || matches!(core.caps.aggregate(), Some(c) if c.src == CAP_SRC_LOWBATT);
+        // There is no scheduler load event on this channel. Keep a bounded
+        // sample interval only while awake; the OFF arm above never gets here.
         let wait_ns = poll_policy
-            .next_poll_interval_ns(false, active_load, low_batt, idle_ticks)
+            .next_poll_interval_ns(feedback.screen_off(), active_load, low_batt, idle_ticks)
             .unwrap_or(1_000_000_000);
         if active_load {
             idle_ticks = 0;

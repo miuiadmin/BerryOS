@@ -728,6 +728,7 @@ struct Srv<'a> {
     #[cfg(feature = "frame-probe")]
     probe_remaining: u8,
     frame_tx: Handle,
+    watch_level_stamp: Option<u64>,
     frame_feedback: berry_pwproto::frame::Producer,
     feedback_visible: bool,
     /// 当前带集（`plan_bands` 产物——双调用点：boot 拍 fallback 底带起步
@@ -902,6 +903,7 @@ impl<'a> Srv<'a> {
             #[cfg(feature = "frame-probe")]
             probe_remaining: 3,
             frame_tx: 0,
+            watch_level_stamp: None,
             frame_feedback: Default::default(),
             feedback_visible: false,
             wm: WmFace {
@@ -1268,6 +1270,17 @@ impl<'a> Srv<'a> {
         if self.rel_park.is_some() {
             self.answer_release();
         }
+    }
+
+    fn publish_level(&mut self, off: bool, now: u64) -> bool {
+        if now <= self.watch_level_stamp.unwrap_or(0) { return false; }
+        let level = berry_pwproto::frame::panel_report(off, now);
+        if berry_channel_send(self.frame_tx, level.as_ptr(), level.len(), core::ptr::null(), 0) != 0 {
+            return false;
+        }
+        self.watch_level_stamp = Some(now);
+        self.frame_feedback = Default::default();
+        true
     }
 
     // Only successful, visible, budgeted periodic frames enter the aggregate.
@@ -1705,9 +1718,13 @@ impl<'a> Srv<'a> {
             trap(); // 非 -EAGAIN 错码 = 交接通道链断（boot 定值接线，真死亡面）
         }
         // Optional send-only feedback endpoint; never extend the WM deadline.
-        if nb == 1 && msg[0] == b'f' {
+        if nb == 1 && matches!(msg[0], b'f' | b'F') {
             if nh == 1 && self.frame_tx == 0 {
                 self.frame_tx = hout[0];
+                // Re-publish the current state on a supervised display restart.
+                if msg[0] == b'F' && !self.publish_level(self.arb.power_mode() == gp::POWER_OFF, now_ns()) {
+                    trap();
+                }
                 #[cfg(feature = "frame-probe")]
                 println!("BFR link ready");
             } else {
@@ -2662,8 +2679,17 @@ impl<'a> Srv<'a> {
                     st_rep(ch, gp::ST_BAD);
                     return;
                 }
-                // 刀3 A5：POWER_DIM 置位 = 偏好降一档（仲裁器 dim 位）。
+                // Reserve delivery of each OFF boundary on the ordered PM
+                // link before committing the infallible arbiter transition.
+                // A full queue must never silently strand a sleeping PM.
                 let now = now_ns();
+                if self.watch_level_stamp.is_some()
+                    && (mode == gp::POWER_OFF) != (self.arb.power_mode() == gp::POWER_OFF)
+                    && !self.publish_level(mode == gp::POWER_OFF, now)
+                {
+                    st_rep(ch, gp::ST_BUSY);
+                    return;
+                }
                 let d = self.arb.on_power_mode(now, self.quiet_now(now), mode);
                 self.arb_exec(d);
                 st_rep(ch, gp::ST_OK);
