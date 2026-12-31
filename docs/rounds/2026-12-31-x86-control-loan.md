@@ -24,9 +24,11 @@ X86 desktop control release=none slot=none page=none
 
 正腿还需原 READY、键盘与签名读回、COM1 停止、逆序拆除及控制台回显。负腿在同盘关闭 UserDebug，核对首收后确无待发 env、未借页、未锁存，仍需活跃期写入停止命令无效及有界探针正常拆除。`persistent_gate_negative=PASS` 不将整体 `NOT_PROVEN` 升格为稳态成功。无声、伪造或泄露 env、错序、重复、权限或尺寸错误、未读锁存、未擦除、关门腿出现授出等变异均不通过；旧变体串口缺两行须重新取证。
 
-#### 宿主结果与实靴交接
+#### 宿主与合批实靴结果
 
-宿主 `rustc --edition 2021 --test arch/x86_64/src/bsh_control.rs` **7/7 PASS**；另以临时内存槽和模拟 UART 驱动实际 `bsh_session`、`bsh_channel`，含上述 7 项共 **21/21 PASS**。`python3 -B tools/smoke-x86-desktop.py --self-test` **PASS**（合成串口与 PPM）。未构建内核、造盘或运行 QEMU；本片客机正负腿和原盘复核 **NOT_RUN**。后续实靴命令（同一变体盘，串行运行）：
+宿主 `rustc --edition 2021 --test arch/x86_64/src/bsh_control.rs` **7/7 PASS**；另以临时内存槽和模拟 UART 驱动实际 `bsh_session`、`bsh_channel`，含上述 7 项共 **21/21 PASS**。`python3 -B tools/smoke-x86-desktop.py --self-test` **PASS**（合成串口与 PPM）。
+
+合批盘 `e22a1bca833d40e902e2d4b5236e79a5b04a504296b2433e43700b6c8f2044c8`，OVMF/TCG 同盘串行：正例串口 `2c1cbc31e07cb07d…`，`granted/erased/ordered/valid=true`；关门负例 `bce543a63ee84ab3…`，`denied/absent/ordered/valid=true`。两次 `env_exposed=false`，按原盘 `--verify` 均通过。负例有界退出，不将整体状态 `NOT_PROVEN` 升为成功。权限变异是宿主验证，来宾证据只及本次实际借出、读取、回收和关门行为。复验命令：
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/cargo-target" CARGO_BUILD_JOBS=4 RUSTC_WRAPPER= PYTHONDONTWRITEBYTECODE=1
