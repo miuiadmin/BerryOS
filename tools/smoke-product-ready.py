@@ -62,11 +62,30 @@ def kernel_identity(kernel, form, watch_flat):
 
 def boot_version(entries):
     # Developer images can carry -dirty; this is not the clean-tree release gate.
-    versions = [v for k, v, mode in entries if k == b'.berryver' and mode == MODE_REG]
-    require(len(versions) == 1, 'expected one regular .berryver')
-    match = re.fullmatch(rb'(?:[0-9a-f]{12}(?:-dirty)?|nogit)\|level [1-9][0-9]*\|v([^\s|]+)', versions[0])
+    versions = [(v, mode) for k, v, mode in entries if k == b'.berryver']
+    require(len(versions) == 1 and versions[0][1] == MODE_REG, 'expected one regular .berryver')
+    match = re.fullmatch(rb'(?:[0-9a-f]{12}(?:-dirty)?|nogit)\|level [1-9][0-9]*\|v([^\s|]+)', versions[0][0])
     require(match, 'malformed .berryver')
     return match[1]
+
+
+def command_reply(window, command):
+    """Consume one exact, prompted command. Never edit its reply or the raw log.
+
+    The kernel writes bounded intent diagnostics to the same UART while bsh
+    echoes input a byte at a time. Only those three full literals can intervene.
+    """
+    prompt = b'bsh> '
+    require(window.count(prompt) == 1, f'expected one prompt for {command!r}')
+    tail = window.partition(prompt)[2]
+    diagnostics = (b'intent: hop budget cap (send)\n', b'intent: hop cap (recv)\n',
+                   b'intent: chain budget cap (recv)\n')
+    for byte in command + b'\n':
+        while tail.startswith(diagnostics):
+            tail = tail.partition(b'\n')[2]
+        require(tail[:1] == bytes([byte]), f'broken echo for {command!r}')
+        tail = tail[1:]
+    return tail
 
 
 def verify(data, product, stamp, version):
@@ -83,16 +102,27 @@ def verify(data, product, stamp, version):
     form = product['form']
     require(stamp == form.encode() and fields['form'] == form and fields['product'] == product['name']
             and fields['board'] == product['board'], 'plan/stamp/kernel identity mismatch')
-    # At the pre-bsh boundary none of these products has all required handshakes.
-    require(fields['state'] == 'UNREADY' and fields['policy'] == 'required', 'premature readiness')
-    require(fields['reason'] in ('MISSING_REQUIRED_SVC', 'MISSING_REQUIRED_DEV', 'MISSING_MGMT_NET',
-            'MISSING_MGMT_SERIAL', 'PROBE_FAILED') and fields['detail'] in ('absent', 'pending'), 'wrong reason')
+    if form != 'watch':
+        require(fields['state'] == 'UNREADY' and fields['policy'] == 'required', 'premature readiness')
+        require(fields['reason'] in ('MISSING_REQUIRED_SVC', 'MISSING_REQUIRED_DEV', 'MISSING_MGMT_NET',
+                'MISSING_MGMT_SERIAL', 'PROBE_FAILED') and fields['detail'] in ('absent', 'pending'), 'wrong reason')
     if form == 'server-headless':
         require([fields[k] for k in ('screen', 'gpu', 'appd', 'launcher')] == ['absent', 'none', 'absent', 'absent']
                 and fields['net'] in ('pending', 'ok'), 'headless topology')
     elif form == 'watch':
-        require(fields['screen'] == 'present' and fields['appd'] == fields['launcher'] == 'absent'
-                and fields['target'] == 'watch-shell', 'watch must not impersonate a graphical shell')
+        # The Watch consumer must present a real frame before reporting the
+        # product contract's one optional missing capability. A generic kernel
+        # that reports a missing watch-shell is not a successful Watch boot.
+        require('watch-shell' in product['services']['required']
+                and 'input:crown' in product['capabilities']['optional']
+                and 'input:crown' not in product['capabilities']['required'], 'wrong Watch contract')
+        presented = re.findall(rb'(?m)^watch-shell: presented seq=[1-9][0-9]* split=0$', data)
+        require(len(presented) == 1 and data.find(presented[0]) < diag.start(), 'Watch presentation missing or late')
+        require((fields['state'], fields['reason'], fields['policy'], fields['detail'], fields['target'], fields['cap']) ==
+                ('DEGRADED', 'OPTIONAL_DEGRADED', 'optional', 'unavailable', 'crown', 'input:crown'),
+                'expected only the optional crown to be degraded')
+        require(fields['screen'] == 'present' and fields['gpu'] == 'ok'
+                and fields['appd'] == fields['launcher'] == fields['net'] == 'absent', 'wrong Watch topology')
     elif form == 'desktop':
         require(fields['screen'] == fields['appd'] == fields['launcher'] == 'present'
                 and fields['gpu'] != 'none', 'desktop GUI chain missing')
@@ -102,14 +132,13 @@ def verify(data, product, stamp, version):
     identities = list(re.finditer(rb'(?m)^os      BerryOS ([^\s]+)\nmachine aarch64\nboard   ([^\s]+)\nform    ([^\s]+)\n', rest))
     require(len(identities) == 1, 'expected one complete bsh sysinfo block')
     identity = identities[0]
-    require(rest[:identity.start()].count(b'sysinfo\n') == 1, 'missing or repeated sysinfo command echo')
+    require(not command_reply(rest[:identity.start()], b'sysinfo').strip(), 'unexpected data before sysinfo reply')
     require(identity.groups() == (version, product['board'].encode(), stamp),
             f'bsh sysinfo differs from version/plan/stamp: observed {identity.groups()!r}')
     rest = rest[identity.end():]
-    require(rest.count(b'berryctl ready\n') == 1 and len(re.findall(rb'(?m)^state=', rest)) == 1,
-            'berryctl reply count')
-    reply = rest.split(b'berryctl ready\n', 1)[1]
-    require(diag[1] + b'\n' in reply and b'bsh> ' in reply.split(diag[1], 1)[1], 'berryctl verdict mismatch')
+    require(len(re.findall(rb'(?m)^state=', rest)) == 1 and rest.count(b'bsh> ') == 2, 'berryctl reply count')
+    reply = command_reply(rest.rsplit(b'bsh> ', 1)[0], b'berryctl ready')
+    require(reply == diag[1] + b'\n', 'berryctl verdict mismatch')
     return fields
 
 
@@ -223,6 +252,8 @@ def run(args, gui, kernel, product_id, form, identity, accelerator=None):
             cmd[cmd.index('-serial') + 1] = 'stdio'
             at = cmd.index('-qmp')
             del cmd[at:at + 2]
+            if form == 'watch':
+                cmd[cmd.index('-m') + 1] = '192M'
             if form == 'desktop':
                 at = cmd.index('virtio-tablet-device,id=tab0')
                 cmd[at:at + 1] = ['virtio-mouse-device,id=mouse0', '-device', 'virtio-keyboard-device,id=kbd0']
@@ -275,6 +306,28 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('mutant accepted')
+    # Real UART interleaving: the first echo byte can precede both messages.
+    watch = dict(form='watch', board='qemu-virt', name='test', services=dict(required=['watch-shell']),
+                 capabilities=dict(optional=['input:crown'], required=['input:touch']))
+    verdict = (b'state=DEGRADED product=test board=qemu-virt reason=OPTIONAL_DEGRADED target=crown '
+               b'cap=input:crown policy=optional detail=unavailable form=watch screen=present gpu=ok '
+               b'appd=absent launcher=absent net=absent\n')
+    frame = b'watch-shell: presented seq=34 split=0\n'
+    trace = (log.replace(line, verdict).replace(b'READY_DIAG ', frame + b'READY_DIAG ')
+             .replace(b'form    server-headless', b'form    watch')
+             .replace(b'sysinfo\n', b'sintent: hop budget cap (send)\nintent: chain budget cap (recv)\nysinfo\n'))
+    verify(trace, watch, b'watch', b'1')
+    watch_mutations = [(frame, b''), (frame, frame * 2), (b'split=0', b'split=1'),
+                       (b'ysinfo', b'ysinf'), (b'hop budget cap', b'other'), (b'optional', b'required'),
+                       (b'input:crown', b'input:touch'), (b'gpu=ok', b'gpu=pending'),
+                       (b'target=crown', b'target=watch-shell'), (b'launcher=absent', b'launcher=present'),
+                       (b'state=DEGRADED', b'state=READY'), (b'form    watch', b'form    unknown')]
+    for old, bad in watch_mutations:
+        try:
+            verify(trace.replace(old, bad), watch, b'watch', b'1')
+        except ValueError:
+            continue
+        raise AssertionError(f'Watch mutation accepted: {old!r}')
     # An actual mutated emitter output must not yield a publishable initrd.
     from mkcpio import build_archive
     with tempfile.TemporaryDirectory() as d:
@@ -294,7 +347,7 @@ def self_test():
         assert kernel_identity(elf, 'desktop', flat)['watch_flat_sha256'] is None
         entry = (b'.berryver', b'abcdef012345-dirty|level 1|v0.2.1-beta.9', MODE_REG)
         assert boot_version([entry]) == b'0.2.1-beta.9'
-        for entries in ([], [entry, entry], [(entry[0], b'bad', MODE_REG)]):
+        for entries in ([], [entry, entry], [entry, (entry[0], entry[1], 0)], [(entry[0], b'bad', MODE_REG)]):
             try:
                 boot_version(entries)
             except ValueError:
@@ -313,7 +366,7 @@ def self_test():
             require('etc/product-form mismatch' in str(exc) and not (tmp / 'output').exists(), 'wrong rejection')
         else:
             raise AssertionError('bad stamp accepted')
-    print(f'product-ready self-test PASS: {len(mutations)} receipt mutations + 4 kernel + 3 version + assembly mismatch')
+    print(f'product-ready self-test PASS: {len(mutations)} receipt + {len(watch_mutations)} Watch + 4 kernel + 4 version + assembly mismatch')
 
 
 def main():
