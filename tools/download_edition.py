@@ -54,7 +54,7 @@ def api(path):
     return result
 
 
-def fetch(folder, name, metadata, tag):
+def asset_url(name, metadata, tag):
     size = metadata.get('size')
     cap = 65536 if name == RECORD or name.endswith('.sha256') else 256 * 1024**2
     url = DOWNLOAD + tag + '/' + name
@@ -62,6 +62,11 @@ def fetch(folder, name, metadata, tag):
             or metadata.get('browser_download_url') != url
             or not re.fullmatch('sha256:[0-9a-f]{64}', metadata.get('digest') or '')):
         raise ValueError(f'invalid GitHub asset metadata: {name}')
+    return url, size
+
+
+def fetch(folder, name, metadata, tag):
+    url, size = asset_url(name, metadata, tag)
     sha = hashlib.sha256()
     remaining = size
     with get(url) as response, (folder / name).open('xb') as dest:
