@@ -127,7 +127,7 @@ def load_json(path, *, max_bytes=None):
         raise ValueError(f'invalid JSON: {path}') from exc
 
 
-def _validate_build_record(record):
+def _validate_build_record(record, *, allow_main=False):
     """Enforce the image-build-record schema before a bundle is staged."""
     if not isinstance(record, dict):
         raise ValueError('invalid build record fields')
@@ -143,8 +143,10 @@ def _validate_build_record(record):
         raise ValueError('invalid build record fields')
     if type(record['schema']) is not int or record['schema'] != 1:
         raise ValueError('invalid build record schema')
-    if record['event'] != 'push' or record['ref'] not in (
-            'refs/tags/v' + version, 'refs/heads/main'):
+    allowed_refs = {'refs/tags/v' + version}
+    if allow_main:
+        allowed_refs.add('refs/heads/main')
+    if record['event'] != 'push' or record['ref'] not in allowed_refs:
         raise ValueError('invalid build record ref/event')
     if record['repository'] != REPOSITORY:
         raise ValueError('invalid build record repository')
@@ -183,7 +185,7 @@ def _manifest(folder, names, hashes):
     if record.stat().st_size > 65536:
         raise ValueError('oversized build record')
     build = load_json(record, max_bytes=MAX_RECORD_BYTES)
-    _validate_build_record(build)
+    _validate_build_record(build, allow_main=True)
     version = build.get('version') if isinstance(build, dict) else None
     if not isinstance(version, str) or version.startswith('v'):
         raise ValueError('invalid build record version')
