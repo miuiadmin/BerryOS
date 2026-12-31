@@ -2362,13 +2362,21 @@ fn remount_walks_deep_and_wide_directories_without_touching_the_disk() {
 
 fn root_view(fat: &mut Option<fat::Fat>, private: bool) -> dispatch::Root<'_> {
     if private {
-        dispatch::Root::Private {
-            ram: b"DATA\0APP",
-            volume: b"SBX\0APP",
-            fat: fat.as_mut(),
-        }
+        private_root_view(fat, b"DATA\0APP", b"SBX\0APP")
     } else {
         dispatch::Root::Public(fat.as_ref())
+    }
+}
+
+fn private_root_view<'a>(
+    fat: &'a mut Option<fat::Fat>,
+    ram: &'a [u8],
+    volume: &'a [u8],
+) -> dispatch::Root<'a> {
+    dispatch::Root::Private {
+        ram,
+        volume,
+        fat: fat.as_mut(),
     }
 }
 
@@ -2386,6 +2394,47 @@ fn root_count(tree: &Tree, view: dispatch::Root<'_>) -> u32 {
     let (ty, n) = parse_reply_stat(&rep).unwrap().unwrap();
     assert_eq!(ty, TYPE_DIR);
     n
+}
+
+fn assert_root_view_for(
+    tree: &Tree,
+    fat: &mut Option<fat::Fat>,
+    ram: &[u8],
+    volume: &[u8],
+    want: &[(&str, u8)],
+) {
+    assert_eq!(
+        root_count(tree, private_root_view(fat, ram, volume)) as usize,
+        want.len()
+    );
+    let rep = root_reply(tree, private_root_view(fat, ram, volume), Req::List);
+    let mut expected = String::new();
+    for &(name, _) in want {
+        let sep = if expected.is_empty() { "" } else { " " };
+        if expected.len() + sep.len() + name.len() > berry_fsproto::LIST_MAX {
+            break;
+        }
+        expected.push_str(sep);
+        expected.push_str(name);
+    }
+    assert_eq!(parse_reply_list(&rep), Some(Ok(expected.as_bytes())));
+    for start in 0..=want.len() + 1 {
+        let req = Req::Readdir {
+            path: b"",
+            start: start as u32,
+        };
+        let rep = root_reply(tree, private_root_view(fat, ram, volume), req);
+        let page = parse_reply_dir(&rep).unwrap().unwrap();
+        let got: Vec<_> = page
+            .names
+            .split(|&b| b == 0)
+            .zip(page.ty)
+            .map(|(name, &ty)| (std::str::from_utf8(name).unwrap(), ty))
+            .collect();
+        let expected = &want[start.min(want.len())..(start + 2).min(want.len())];
+        assert_eq!(got, expected, "start={start}");
+        assert_eq!(page.more, start + 2 < want.len(), "start={start}");
+    }
 }
 
 /// 三个应答都走服务端代码。缩小类型缓冲，逐个检查所有起点（含跨层、页尾、越尾）。
@@ -2660,6 +2709,107 @@ fn fat11_reserved_aliases_resolve_to_the_same_private_owner_tree() {
         get_all(&mut f, b"SBX\0APPQUIET\0NOTE.TXT").unwrap(),
         b"owner-a"
     );
+}
+
+#[test]
+fn dual_private_roots_keep_same_named_files_isolated_after_overlay_removal() {
+    let (mut f, _) = mount16();
+    for dir in [b"SBX".as_slice(), b"SBX\0CONTACTS", b"SBX\0MMS"] {
+        assert_eq!(f.mkdir(dir), Some(ST_OK));
+    }
+    assert_eq!(
+        put_file(
+            &mut f,
+            b"SBX\0CONTACTS\0NOTE.TXT",
+            b"contacts-private",
+        ),
+        (ST_OK, 0)
+    );
+    assert_eq!(
+        put_file(&mut f, b"SBX\0MMS\0NOTE.TXT", b"messages-private"),
+        (ST_OK, 0)
+    );
+    let mut fat = Some(remount());
+    let mut tree = Tree::new();
+
+    tree.with_private(|private| {
+        assert_eq!(private.mkdir(b"DATA"), ST_OK);
+        assert_eq!(private.mkdir(b"DATA\0CONTACTS"), ST_OK);
+        assert_eq!(private.mkdir(b"DATA\0MMS"), ST_OK);
+        assert_eq!(
+            private.put(b"DATA\0CONTACTS\0NOTE.TXT", 0, b"ram-contacts"),
+            ST_OK
+        );
+        assert_eq!(
+            private.put(b"DATA\0MMS\0NOTE.TXT", 0, b"ram-messages"),
+            ST_OK
+        );
+
+        let want = [("NOTE.TXT", TYPE_FILE)];
+        assert_root_view_for(
+            private,
+            &mut fat,
+            b"DATA\0CONTACTS",
+            b"SBX\0CONTACTS",
+            &want,
+        );
+        assert_root_view_for(private, &mut fat, b"DATA\0MMS", b"SBX\0MMS", &want);
+        assert_eq!(
+            get_all(fat.as_mut().unwrap(), b"SBX\0CONTACTS\0NOTE.TXT").unwrap(),
+            b"contacts-private"
+        );
+        assert_eq!(
+            get_all(fat.as_mut().unwrap(), b"SBX\0MMS\0NOTE.TXT").unwrap(),
+            b"messages-private"
+        );
+        assert!(dispatch::cross_domain_write(
+            b"SBX\0CONTACTS\0NOTE.TXT",
+            b"MMS"
+        ));
+        assert!(dispatch::cross_domain_write(
+            b"SBX\0MMS\0NOTE.TXT",
+            b"CONTACTS"
+        ));
+        assert!(!dispatch::cross_domain_write(
+            b"SBX\0CONTACTS\0NOTE.TXT",
+            b"CONTACTS"
+        ));
+        assert!(!dispatch::cross_domain_write(
+            b"SBX\0MMS\0NOTE.TXT",
+            b"MMS"
+        ));
+
+        // Remove the RAM files and roots as an application teardown would.
+        // The physical roots must remain independently visible with the same
+        // child name and different bytes.
+        assert_eq!(private.unlink(b"DATA\0CONTACTS\0NOTE.TXT"), ST_OK);
+        assert_eq!(private.unlink(b"DATA\0MMS\0NOTE.TXT"), ST_OK);
+        assert_eq!(private.unlink(b"DATA\0CONTACTS"), ST_OK);
+        assert_eq!(private.unlink(b"DATA\0MMS"), ST_OK);
+        assert_root_view_for(
+            private,
+            &mut fat,
+            b"DATA\0CONTACTS",
+            b"SBX\0CONTACTS",
+            &want,
+        );
+        assert_root_view_for(private, &mut fat, b"DATA\0MMS", b"SBX\0MMS", &want);
+        assert_eq!(
+            get_all(fat.as_mut().unwrap(), b"SBX\0CONTACTS\0NOTE.TXT").unwrap(),
+            b"contacts-private"
+        );
+        assert_eq!(
+            get_all(fat.as_mut().unwrap(), b"SBX\0MMS\0NOTE.TXT").unwrap(),
+            b"messages-private"
+        );
+    });
+
+    // The public root keeps its own DATA view but cannot enumerate either
+    // private physical root or either same-named private child.
+    let public = root_readdir(&Tree::new(), &mut fat);
+    assert!(public.iter().any(|(name, ty)| name == "DATA" && *ty == TYPE_DIR));
+    assert!(!public.iter().any(|(name, _)| name == "SBX"));
+    assert!(!public.iter().any(|(name, _)| name == "NOTE.TXT"));
 }
 
 /// 客户端的根 READDIR 分页环——走分派层的 `readdir_reply`（服务循环里的同一段代码）。
