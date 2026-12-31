@@ -157,6 +157,16 @@ def _validate_build_record(record):
     return record
 
 
+def read_tag_record(path, tag, commit):
+    """Pin the small record before looking up a run or downloading other assets."""
+    record = _validate_build_record(load_json(path, max_bytes=MAX_RECORD_BYTES))
+    if tag != 'v' + record['version'] or record['commit'] != commit:
+        raise ValueError('build record does not match tag and commit')
+    if len(record['run_id']) > 20:
+        raise ValueError('invalid release run ID')
+    return record
+
+
 def digest(path):
     with regular(path).open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()

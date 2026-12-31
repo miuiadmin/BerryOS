@@ -216,6 +216,33 @@ class EditionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(self.dest, self.tag, 'a' * 40, '42', edition=key)
 
+    def test_record_ambiguity_stops_before_api_lookup_or_disk_transfer(self):
+        import build_download_site as site
+        import download_edition as dl
+        from unittest.mock import patch
+        stage(self.root, self.dest, self.tag)
+        release = dict(tag_name=self.tag, draft=False,
+                       assets=[dict(name=f.name) for f in self.dest.iterdir()])
+        record = (self.dest / RECORD).read_text()
+        # Rightmost value is valid: ordinary json.loads would accept it.
+        duplicate = '{"run_id":"777",' + record[1:]
+        endpoints = {'/releases/tags/' + self.tag: release,
+                     '/commits/' + self.tag: {'sha': 'a' * 40}}
+        def only_record(folder, name, metadata, tag):
+            self.assertEqual(name, RECORD)
+            (folder / name).write_text(duplicate)
+        with patch.object(dl, 'api', side_effect=endpoints.__getitem__), \
+                patch.object(dl, 'fetch', only_record), \
+                patch.object(site, 'api', side_effect=endpoints.__getitem__), \
+                patch.object(site, 'releases', return_value=[release]), \
+                patch.object(site, 'fetch', only_record):
+            with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+                dl.download('diagnostics', self.tag, self.root / 'downloads')
+            with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+                site.render(self.root / 'site')
+        self.assertFalse((self.root / 'site').exists())
+        self.assertEqual(list((self.root / 'downloads').iterdir()), [])
+
     def test_download_without_network(self):
         import io
         import download_edition as dl

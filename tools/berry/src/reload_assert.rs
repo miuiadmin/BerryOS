@@ -83,7 +83,7 @@ pub struct ReloadAssertCmd {
     /// Optional machine-readable receipt output path.
     #[arg(long)]
     pub output: Option<PathBuf>,
-    /// Wait budget for a live reload/steady-state observation.
+    /// Wait budget for a live reload/steady-state observation. Live writes require a nonzero budget.
     #[arg(long, default_value_t = 8000)]
     pub timeout_ms: u64,
     /// Run host predicate and transcript self-tests without a guest.
@@ -831,6 +831,27 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         .iter()
         .map(|p| parse_predicate(p))
         .collect::<Result<Vec<_>>>()?;
+
+    // A live write commits in the guest before an ACK is observed. Reject
+    // impossible checks for the entire request before compiling or sending.
+    // Read-only observation keeps its existing failed-assertion receipt.
+    if args.run.is_some() && args.source.is_some() {
+        for predicate in &predicates {
+            match &predicate.kind {
+                PredicateKind::Generation(_) | PredicateKind::Frame(_) | PredicateKind::Status(_) => {}
+                PredicateKind::Focused | PredicateKind::Label(_) | PredicateKind::FocusedLabel(_)
+                | PredicateKind::Entries(_) => {
+                    return Err(BerryError::protocol(format!(
+                        "reload-assert: {:?} needs P0 records; live reload not sent",
+                        predicate.raw
+                    )));
+                }
+            }
+        }
+        if args.timeout_ms == 0 {
+            return Err(BerryError::new(2, "reload-assert: live write requires --timeout-ms > 0"));
+        }
+    }
 
     let run_path = args
         .run

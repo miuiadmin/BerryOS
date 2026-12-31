@@ -9,7 +9,7 @@ import tempfile
 
 import build_download_site as site
 from download_edition import REPO, asset_url, fetch
-from release_assets import RECORD, version_key
+from release_assets import RECORD, read_tag_record, version_key
 from ver_inventory import inventory, resolve_revision
 
 
@@ -51,12 +51,7 @@ def inspect(commit, version):
     # verify-release-set.py and the separate deployed-site readback.
     with tempfile.TemporaryDirectory(prefix='berry-beta-status-') as tmp:
         fetch(Path(tmp), RECORD, assets[RECORD], tag)
-        record = json.loads((Path(tmp) / RECORD).read_bytes())
-    run_id = record['run_id']
-    if type(record['schema']) is not int or record != dict(
-            schema=1, repository=REPO, version=version, event='push', ref='refs/tags/' + tag,
-            commit=commit, run_id=run_id):
-        raise ValueError('record is not from this tag push')
+        run_id = read_tag_record(Path(tmp) / RECORD, tag, commit)['run_id']
     site.verify_run(tag, commit, run_id)
     return dict(result, state='PUBLIC_METADATA', run_id=run_id, asset_count=len(assets),
                 published_at=release['published_at'], url=release['html_url'])
@@ -115,7 +110,16 @@ def self_test():
                                  (record, 'ref', 'refs/heads/main'), (record, 'commit', 'd' * 40)):
             with patch.dict(data, {key: value}):
                 rejected()
-    print('beta-status: five states and nine publication mutations passed')
+        # The last occurrence must not silently repair a duplicate field.
+        original = json.dumps(record)
+        for raw in ('{"schema":false,' + original[1:], original + ' ' * 65536,
+                    'null', '[]', json.dumps(dict(record, run_id=True))):
+            def malformed(folder, name, metadata, expected_tag):
+                assert name == RECORD
+                (folder / name).write_text(raw)
+            with patch(__name__ + '.fetch', malformed):
+                rejected()
+    print('beta-status: five states and fourteen publication mutations passed')
 
 
 if __name__ == '__main__':
