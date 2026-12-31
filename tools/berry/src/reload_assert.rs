@@ -458,7 +458,8 @@ fn source_file(path: &Path) -> Result<PathBuf> {
 }
 
 fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
-    let source = source_file(source)?;
+    // Resolve relative paths before invoking mkbui with the repository cwd.
+    let source = std::path::absolute(source_file(source)?)?;
     let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("bui") {
         let bytes = std::fs::read(&source)?;
@@ -486,8 +487,9 @@ fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
             "reload-assert: mkbui rejected candidate: {stderr}"
         )));
     }
-    let bytes = std::fs::read(&out)?;
+    let result = std::fs::read(&out);
     let _ = std::fs::remove_file(&out);
+    let bytes = result?;
     if !validate_bui_tlv(&bytes) {
         return Err(BerryError::protocol(
             "reload-assert: mkbui emitted invalid BUI1",
@@ -883,10 +885,12 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
             json!("NOT_RUN")
         };
         reload["reason"] = Value::Null;
-        let _ = std::fs::write(
-            run.join("serial.sha256"),
-            format!("{}  serial.log\n", mkapp::cpio::sha256_hex(&bytes)),
-        );
+        if reload_requested {
+            std::fs::write(
+                run.join("serial.sha256"),
+                format!("{}  serial.log\n", mkapp::cpio::sha256_hex(&bytes)),
+            )?;
+        }
     }
     let oracle = if let Some(frame) = &args.frame {
         let (frame_id, records) = read_frame(frame)?;
@@ -1264,6 +1268,8 @@ mod tests {
         let dir = unique_temp("readonly");
         std::fs::create_dir(&dir).unwrap();
         let log = dir.join("serial.log");
+        let digest = dir.join("serial.sha256");
+        std::fs::write(&digest, b"original boot digest").unwrap();
         std::fs::write(
             &log,
             "APP_RELOAD ACK request=1 status=applied generation=1 committed_frame=1 diagnostic=committed\n\
@@ -1281,6 +1287,7 @@ mod tests {
         ])
         .unwrap();
         command(cmd, true).unwrap();
+        assert_eq!(std::fs::read(&digest).unwrap(), b"original boot digest");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

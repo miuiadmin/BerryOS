@@ -76,7 +76,15 @@ SCHED_LINE = re.compile(
     rb'(?: \|(?: band\d+ picks=\d+ rt=\d+cy(?: ovr=\d+)?)+)?\n')
 
 
-def command_reply(window, command):
+# berry-power/src/main.rs emits this heartbeat on the desktop UART too.
+# Match its entire line, not a prefix that could swallow command bytes.
+POWER_LINE = re.compile(
+    rb'PWRT tick n=\d+ util=\d+ cap=(?:none|\d+@\d+) freq=\d+/\d+/\d+/\d+ dsu=\d+'
+    rb' jank=\d+ p4=\d+ gn=\d+ pcc=\d+/\d+ puc=(?:skip|-?\d+) sample=(?:Fresh|Hold|Expired)'
+    rb'(?: fr=\d+/\d+/\d+)?\n')
+
+
+def command_reply(window, command, *, desktop=False):
     """Consume one exact, prompted command. Never edit its reply or the raw log.
 
     The kernel writes bounded intent diagnostics to the same UART while bsh
@@ -88,7 +96,7 @@ def command_reply(window, command):
     diagnostics = (b'intent: hop budget cap (send)\n', b'intent: hop cap (recv)\n',
                    b'intent: chain budget cap (recv)\n')
     for byte in command + b'\n':
-        while tail.startswith(diagnostics) or SCHED_LINE.match(tail):
+        while tail.startswith(diagnostics) or SCHED_LINE.match(tail) or (desktop and POWER_LINE.match(tail)):
             tail = tail.partition(b'\n')[2]
         require(tail[:1] == bytes([byte]), f'broken echo for {command!r}')
         tail = tail[1:]
@@ -116,7 +124,7 @@ def verify(data, product, stamp, version, *, preset=()):
 
     def optional(target, cap):
         caps = product['capabilities']
-        require(cap in caps['optional'] and cap not in caps['required'], 'not an optional capability')
+        require(caps['optional'] == [cap] and cap not in caps['required'], 'unexpected optional capability set')
         require((fields['state'], fields['reason'], fields['policy'], fields['detail'], fields['target'], fields['cap']) ==
                 ('DEGRADED', 'OPTIONAL_DEGRADED', 'optional', 'unavailable', target, cap),
                 f'expected only {cap} to be degraded; got {fields["state"]} {fields["target"]}')
@@ -161,12 +169,13 @@ def verify(data, product, stamp, version, *, preset=()):
     identities = list(re.finditer(rb'(?m)^os      BerryOS ([^\s]+)\nmachine aarch64\nboard   ([^\s]+)\nform    ([^\s]+)\n', rest))
     require(len(identities) == 1, 'expected one complete bsh sysinfo block')
     identity = identities[0]
-    require(not command_reply(rest[:identity.start()], b'sysinfo').strip(), 'unexpected data before sysinfo reply')
+    require(not command_reply(rest[:identity.start()], b'sysinfo', desktop=form == 'desktop').strip(),
+            'unexpected data before sysinfo reply')
     require(identity.groups() == (version, product['board'].encode(), stamp),
             f'bsh sysinfo differs from version/plan/stamp: observed {identity.groups()!r}')
     rest = rest[identity.end():]
     require(len(re.findall(rb'(?m)^state=', rest)) == 1 and rest.count(b'bsh> ') == 2, 'berryctl reply count')
-    reply = command_reply(rest.rsplit(b'bsh> ', 1)[0], b'berryctl ready')
+    reply = command_reply(rest.rsplit(b'bsh> ', 1)[0], b'berryctl ready', desktop=form == 'desktop')
     require(reply == diag[1] + b'\n', 'berryctl verdict mismatch')
     return fields
 
@@ -360,11 +369,29 @@ def self_test():
     def check_screen(data):
         return verify(data, desktop, b'desktop', b'1', preset=['app/A.bap', 'app/B.bap'])
     check_screen(screen)
+    heartbeat = (b'PWRT tick n=100 util=15 cap=none freq=0/0/0/250000 dsu=250000 jank=0 p4=0 gn=0 '
+                 b'pcc=0/0 puc=skip sample=Fresh fr=0/0/0\n')
+    echo = b'berryctl ready'
+    check_screen(screen.replace(echo, sched + heartbeat + echo))
+    for bad in (heartbeat[:-1], heartbeat.replace(b'Fresh', b'Unknown'), heartbeat.replace(b'0/0/0\n', b'0/0\n')):
+        try:
+            check_screen(screen.replace(echo, bad + echo))
+        except ValueError:
+            continue
+        raise AssertionError('malformed power heartbeat accepted')
+    try:
+        verify(log.replace(echo, heartbeat + echo), product, stamp, b'1')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('headless echo accepted a desktop-only heartbeat')
     desktop_mutants = [(b'ack=true', b'ack=false'), (b'input=65545', b'input=0'), (b'h=65545', b'h=65546'),
                        (b'apps=2', b'apps=1'), (b'presented=1', b'presented=0'), (gui, gui * 2),
                        (b'desktop-shell', b'phone-shell'), (b'LAUNCH ok\n', b''), (b'gpu=ok', b'gpu=pending'),
                        (b'input:touch', b'input:pointer'), (b'state=DEGRADED', b'state=UNREADY'),
-                       (b'rel kb=slot 29', b'abs'), (b'target=touch', b'target=screen')]
+                       (b'rel kb=slot 29', b'abs'), (b'target=touch', b'target=screen'),
+                       (b'ready\nstate=', b'ready\n' + heartbeat + b'state='),
+                       (b'machine aarch64', b'machine ' + heartbeat + b'aarch64')]
     for old, new in desktop_mutants:
         try:
             check_screen(screen.replace(old, new))
