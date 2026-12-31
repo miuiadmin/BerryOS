@@ -242,6 +242,7 @@ pub fn run(
     settle_ms: u64,
     json_mode: bool,
 ) -> Result<()> {
+    crate::semantic_forensics::validate_marker(marker)?;
     let run: PathBuf = find_run(id)?;
     let screen = configured_screen(&run)?;
     // ① 读树（在线树为准）。

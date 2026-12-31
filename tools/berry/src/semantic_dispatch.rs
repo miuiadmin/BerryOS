@@ -16,7 +16,7 @@
 use crate::commands::find_run;
 use crate::control;
 use crate::error::{BerryError, Result};
-use crate::semantic_forensics::{wait_fresh_marker, FreshMarker};
+use crate::semantic_forensics::{wait_fresh_marker_filtered, FreshMarker};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,29 +25,65 @@ use std::time::{Duration, Instant};
 ///
 /// 返回 (ok, classification)：ok=true 表示 `ok` 行新鲜到达；false 时
 /// classification 给红分型（客机拒绝面透传 / sent-only / replay）。
+fn parse_dispatch_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(u32, &'a [u8])> {
+    if line.last() != Some(&b'\n') || !line.starts_with(prefix) {
+        return None;
+    }
+    let body = &line[prefix.len()..line.len() - 1];
+    let body = body.strip_suffix(&[b'\r']).unwrap_or(body);
+    let mut fields = body.split(|&b| b == b' ');
+    let node = fields.next()?;
+    let verdict = fields.next()?;
+    // Exactly `<decimal-node> <single-verdict>`; trailing fields, tabs and
+    // repeated spaces are malformed rather than a successful receipt.
+    if fields.next().is_some()
+        || node.is_empty()
+        || !node.iter().all(|byte| byte.is_ascii_digit())
+        || verdict.is_empty()
+        || verdict.iter().any(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some((std::str::from_utf8(node).ok()?.parse().ok()?, verdict))
+}
+
 fn wait_dispatch_receipt(
     serial: &Path,
     timeout_ms: u64,
     offset: u64,
+    expected_node: u32,
 ) -> (bool, &'static str) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     let offset = offset as usize;
     let mut stale_classification = None;
+    let mut wrong_node = false;
+    let mut duplicate_receipt = false;
     let prefix = b"launcher: SEMDISPATCH ";
     loop {
         if let Ok(data) = std::fs::read(serial) {
             let tail = &data[offset.min(data.len()) as usize..];
-            // 新行扫描：找偏移后的完整回执行。
-            if let Some(line) = tail
-                .split(|&b| b == b'\n')
-                .filter(|l| l.starts_with(prefix))
-                .last()
-            {
-                let body = &line[prefix.len()..];
-                let verdict = body
-                    .split(|&b| b == b' ')
-                    .nth(1)
-                    .unwrap_or_default();
+            // Only complete records count, and the receipt node must match
+            // this request; another concurrent action cannot confirm it.
+            let mut expected_verdict = None;
+            for line in tail.split_inclusive(|&b| b == b'\n') {
+                if !line.starts_with(prefix) {
+                    continue;
+                }
+                let Some((node, verdict)) = parse_dispatch_line(line, prefix) else {
+                    stale_classification = Some("guest-unknown-verdict");
+                    continue;
+                };
+                if node != expected_node {
+                    wrong_node = true;
+                    continue;
+                }
+                if expected_verdict.replace(verdict).is_some() {
+                    duplicate_receipt = true;
+                }
+            }
+            if duplicate_receipt {
+                stale_classification = Some("guest-duplicate-receipt");
+            } else if let Some(verdict) = expected_verdict {
                 match verdict {
                     b"ok" => return (true, "confirmed"),
                     b"node-absent" | b"not-activate" | b"not-visible" | b"disabled"
@@ -63,9 +99,22 @@ fn wait_dispatch_receipt(
                     }
                     _ => stale_classification = Some("guest-unknown-verdict"),
                 }
-            } else if tail.windows(prefix.len()).any(|w| w == prefix) {
-                // 半行在途：继续等换行。
-            } else if data[..offset.min(data.len())].windows(prefix.len()).any(|w| w == prefix) {
+            }
+            if wrong_node && stale_classification.is_none() {
+                stale_classification = Some("guest-node-mismatch");
+            }
+            // A complete matching receipt before the action boundary is old
+            // evidence; partial lines are deliberately not receipts.
+            if stale_classification.is_none()
+                && data[..offset.min(data.len())]
+                    .split_inclusive(|&b| b == b'\n')
+                    .any(|line| {
+                        if line.last() != Some(&b'\n') || !line.starts_with(prefix) {
+                            return false;
+                        }
+                        parse_dispatch_line(line, prefix).is_some_and(|(node, _)| node == expected_node)
+                    })
+            {
                 stale_classification = Some("replay");
             }
         }
@@ -89,6 +138,7 @@ pub fn run(
     settle_ms: u64,
     json_mode: bool,
 ) -> Result<()> {
+    crate::semantic_forensics::validate_marker(marker)?;
     let run: PathBuf = find_run(id)?;
 
     // ① 执行前置：串口偏移（派发前取——以动作为界）+ 前帧像素。
@@ -109,7 +159,7 @@ pub fn run(
 
     // ③ 客机回执行（新鲜 = 偏移后新行；客机拒绝行即红且分型透传）。
     let (receipt_ok, guest_classification) =
-        wait_dispatch_receipt(&serial, timeout_ms, offset);
+        wait_dispatch_receipt(&serial, timeout_ms, offset, node_id);
 
     // ④ 新帧面 + 像素面（客机已拒时跳过——分型以客机为准）。
     let (frame, pixel_changed) = if receipt_ok {
@@ -130,7 +180,13 @@ pub fn run(
     // ⑤ 兜底：客机 ok 但 marker 面缺席（marker 是宿主侧自定义确认标记，
     //    与 SEMDISPATCH 回执独立——都须新鲜）。
     let marker_fresh = if receipt_ok {
-        wait_fresh_marker(&serial, marker, timeout_ms.max(200), offset)
+        wait_fresh_marker_filtered(
+            &serial,
+            marker,
+            timeout_ms.max(200),
+            offset,
+            |line| !line.starts_with(b"launcher: SEMDISPATCH "),
+        )
             == FreshMarker::Fresh
     } else {
         false

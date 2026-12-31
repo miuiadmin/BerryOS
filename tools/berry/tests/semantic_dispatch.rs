@@ -33,6 +33,9 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 /// - `no-frame`：text 后追加 ok 行，但**第二次**截图（派发后）失败。
 /// - `same-pixels`：前后截图字节相同。
 /// - `no-marker`：追加 ok 行但不追加客机标记行（marker 面缺席）。
+/// - `wrong-node`：追加另一个 node_id 的 ok 行，不能确认当前请求。
+/// - `trailing`：回执带尾随字段，不能当作单一 verdict。
+/// - `duplicate`：同一新鲜回执出现两次，整次判红。
 fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receiver<()>) {
     let listener = UnixListener::bind(&socket).unwrap();
     let mut shots = 0usize;
@@ -51,14 +54,19 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
                 "text" => {
                     injected = true;
                     if mode != "silent" {
-                        let verdict = match mode {
-                            "ok" | "no-frame" | "same-pixels" | "no-marker" => "ok",
-                            "unknown" => "weird",
-                            m => m.strip_prefix("reject:").unwrap_or("node-absent"),
+                        let (node, verdict) = match mode {
+                            "ok" | "no-frame" | "same-pixels" | "no-marker" => ("7", "ok"),
+                            "wrong-node" => ("8", "ok"),
+                            "trailing" => ("7", "ok extra"),
+                            "unknown" => ("7", "weird"),
+                            m => ("7", m.strip_prefix("reject:").unwrap_or("node-absent")),
                         };
                         let mut f = fs::OpenOptions::new().append(true).create(true).open(&serial).unwrap();
-                        writeln!(f, "launcher: SEMDISPATCH 7 {verdict}").unwrap();
-                        if mode != "no-marker" {
+                        writeln!(f, "launcher: SEMDISPATCH {node} {verdict}").unwrap();
+                        if mode == "duplicate" {
+                            writeln!(f, "launcher: SEMDISPATCH {node} {verdict}").unwrap();
+                        }
+                        if mode != "no-marker" && mode != "duplicate" && mode != "trailing" {
                             writeln!(f, "CLICK node=7 window-open").unwrap();
                         }
                     }
@@ -225,4 +233,26 @@ fn dispatch_red_pixel_unchanged_when_frame_bytes_identical() {
 fn dispatch_red_when_marker_face_not_fresh() {
     // 客机 ok + 帧在 + 像素差，但宿主 marker 面无新行 → replay 红。
     case("no-marker", false, "CLICK node=7", 8, "replay");
+}
+
+#[test]
+fn dispatch_red_when_guest_receipt_targets_another_node() {
+    // 新鲜的 ok 不是充分条件：回执必须指向请求的节点。
+    case("wrong-node", false, "CLICK node=7", 8, "guest-node-mismatch");
+}
+
+#[test]
+fn dispatch_receipt_cannot_double_as_the_custom_marker_face() {
+    // 默认 marker 文本在 SEMDISPATCH 回执中出现；该行被排除，仍需独立事件。
+    case("no-marker", false, "SEMDISPATCH", 8, "replay");
+}
+
+#[test]
+fn dispatch_red_when_receipt_has_trailing_fields() {
+    case("trailing", false, "CLICK node=7", 8, "guest-unknown-verdict");
+}
+
+#[test]
+fn dispatch_red_when_receipt_is_duplicated() {
+    case("duplicate", false, "CLICK node=7", 8, "guest-duplicate-receipt");
 }

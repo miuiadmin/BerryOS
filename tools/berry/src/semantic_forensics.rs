@@ -31,6 +31,53 @@ pub(crate) enum FreshMarker {
     Missing,
 }
 
+/// Marker text is a line-local witness. Empty markers match every byte, and a
+/// marker containing a line break could stitch unrelated records together.
+pub(crate) fn validate_marker(marker: &str) -> Result<()> {
+    if marker.is_empty() || marker.contains(['\r', '\n']) {
+        return Err(BerryError::protocol(
+            "semantic evidence marker must be non-empty and single-line",
+        ));
+    }
+    Ok(())
+}
+
+fn line_contains_marker(line: &[u8], marker: &[u8]) -> bool {
+    !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker)
+}
+
+/// Search only complete, newline-terminated lines. A whole-tail `contains`
+/// would accept an in-flight line or a marker spanning two records.
+fn complete_line_has_marker<F>(bytes: &[u8], marker: &[u8], accept: &F) -> bool
+where
+    F: Fn(&[u8]) -> bool,
+{
+    bytes.split_inclusive(|&byte| byte == b'\n').any(|line| {
+        line.last() == Some(&b'\n')
+            && accept(&line[..line.len() - 1])
+            && line_contains_marker(&line[..line.len() - 1], marker)
+    })
+}
+
+fn marker_state<F>(bytes: &[u8], marker: &[u8], offset: usize, accept: &F) -> (bool, bool)
+where
+    F: Fn(&[u8]) -> bool,
+{
+    let end = offset.min(bytes.len());
+    let stale = complete_line_has_marker(&bytes[..end], marker, accept);
+
+    // If the operation starts in the middle of an existing line, discard that
+    // line's remainder. Only a line fully written after the boundary is fresh.
+    let mut tail = &bytes[end..];
+    if end > 0 && bytes[end - 1] != b'\n' {
+        let Some(newline) = tail.iter().position(|&byte| byte == b'\n') else {
+            return (stale, false);
+        };
+        tail = &tail[newline + 1..];
+    }
+    (stale, complete_line_has_marker(tail, marker, accept))
+}
+
 /// 轮询 `<run>/serial.log`：以进入时的字节偏移为界，等待含 `marker` 的新行。
 ///
 /// 轮询间隔 50 ms；返回三态（新鲜/重放/缺席）。重放与缺席的区分是「仅发送
@@ -41,22 +88,32 @@ pub(crate) fn wait_fresh_marker(
     timeout_ms: u64,
     offset: u64,
 ) -> FreshMarker {
+    wait_fresh_marker_filtered(serial, marker, timeout_ms, offset, |_| true)
+}
+
+/// Variant used when a caller has a second operation-specific receipt in the
+/// same serial stream. The predicate is applied to complete lines before the
+/// marker match, so one receipt cannot double as another evidence face.
+pub(crate) fn wait_fresh_marker_filtered<F>(
+    serial: &Path,
+    marker: &str,
+    timeout_ms: u64,
+    offset: u64,
+    accept_line: F,
+) -> FreshMarker
+where
+    F: Fn(&[u8]) -> bool,
+{
     let offset = offset as usize;
+    let marker = marker.as_bytes();
     let stale = std::fs::read(serial)
-        .map(|b| {
-            let end = offset.min(b.len());
-            String::from_utf8_lossy(&b[..end]).contains(marker)
-        })
+        .map(|bytes| marker_state(&bytes, marker, offset, &accept_line).0)
         .unwrap_or(false);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     loop {
-        if let Ok(mut f) = std::fs::File::open(serial) {
-            use std::io::{Read, Seek, SeekFrom};
-            if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
-                let mut tail = String::new();
-                if f.read_to_string(&mut tail).is_ok() && tail.contains(marker) {
-                    return FreshMarker::Fresh;
-                }
+        if let Ok(bytes) = std::fs::read(serial) {
+            if marker_state(&bytes, marker, offset, &accept_line).1 {
+                return FreshMarker::Fresh;
             }
         }
         if Instant::now() >= deadline {
@@ -78,6 +135,7 @@ pub fn run(
     settle_ms: u64,
     json_mode: bool,
 ) -> Result<()> {
+    validate_marker(marker)?;
     let run: PathBuf = find_run(id)?;
     let (records, _) = semantic_snapshot::load(input, Some(expect))?;
     let screen = configured_screen(&run)?;
@@ -149,4 +207,64 @@ pub fn run(
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn log(bytes: &[u8]) -> Temp {
+        let path = std::env::temp_dir().join(format!(
+            "berry-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, bytes).unwrap();
+        Temp(path)
+    }
+
+    #[test]
+    fn marker_requires_a_fresh_complete_line() {
+        let partial = log(b"boot\nCLICK node=2");
+        assert_eq!(
+            wait_fresh_marker(&partial.0, "CLICK node=2", 0, 5),
+            FreshMarker::Missing
+        );
+
+        let stale = log(b"boot\nCLICK node=2\n");
+        assert_eq!(
+            wait_fresh_marker(&stale.0, "CLICK node=2", 18, 18),
+            FreshMarker::Replay
+        );
+
+        let split = log(b"boot\nCLICK\nnode=2\n");
+        assert_eq!(
+            wait_fresh_marker(&split.0, "CLICK\nnode=2", 0, 5),
+            FreshMarker::Missing
+        );
+    }
+
+    #[test]
+    fn empty_marker_never_becomes_execution_evidence() {
+        let file = log(b"boot\nnew event\n");
+        assert_eq!(
+            wait_fresh_marker(&file.0, "", 0, 5),
+            FreshMarker::Missing
+        );
+        assert!(validate_marker("").is_err());
+        assert!(validate_marker("line\nnext").is_err());
+        assert!(validate_marker("CLICK node=2").is_ok());
+    }
 }

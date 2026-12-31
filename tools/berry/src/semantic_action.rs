@@ -337,16 +337,38 @@ pub fn consume_fixture<const N: usize>(
 
     let (action, extra) = match validated.action {
         Dispatch::Input(edit) => {
-            if !matches!(ui.kind_of(node), Ok(ViewKind::Input | ViewKind::Edit))
-                || !ui.text_input_state(node).is_some_and(|state| state.focused)
-            {
+            let (before_text, before_caret, before_focused) = {
+                let before = ui
+                    .text_input_state(node)
+                    .ok_or_else(|| BerryError::protocol("semantic fixture text target unavailable"))?;
+                (before.text.to_vec(), before.caret, before.focused)
+            };
+            if !matches!(ui.kind_of(node), Ok(ViewKind::Input | ViewKind::Edit)) || !before_focused {
                 return Err(BerryError::protocol("semantic fixture text target is not focused"));
+            }
+            // A whole-value commit that is already present is not execution
+            // evidence. Reject it before the setter can mark damage, so a
+            // no-op request cannot return `consumed`.
+            if before_text == edit.text().as_bytes() && before_caret == edit.text().len() {
+                return Err(BerryError::protocol(
+                    "semantic fixture text commit produced no state change",
+                ));
             }
             // `set_input_text` constructs and validates the complete TextBuf
             // before replacing the slot; a failed call therefore keeps the old
             // text and damage state intact.
             ui.set_input_text(node, edit.text().as_bytes())
                 .map_err(|_| BerryError::protocol("semantic fixture text commit rejected"))?;
+            let after = ui
+                .text_input_state(node)
+                .ok_or_else(|| BerryError::protocol("semantic fixture text readback unavailable"))?;
+            if after.text != edit.text().as_bytes()
+                || (before_text == after.text && before_caret == after.caret)
+            {
+                return Err(BerryError::protocol(
+                    "semantic fixture text commit readback mismatch",
+                ));
+            }
             (
                 json!({"kind": "input", "bytes": edit.text().len()}),
                 json!({}),
@@ -366,6 +388,11 @@ pub fn consume_fixture<const N: usize>(
             // All bounds/capability/frame checks are complete before this
             // infallible state transition. No pointer coordinates are made.
             pager.snap_to(ui, to);
+            if pager.page() != to || !pager.settled() {
+                return Err(BerryError::protocol(
+                    "semantic fixture swipe readback did not reach target page",
+                ));
+            }
             (
                 json!({"kind": "swipe", "direction": direction}),
                 json!({"page_from": from, "page_to": to}),
