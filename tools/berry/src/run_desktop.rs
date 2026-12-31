@@ -328,41 +328,111 @@ pub fn command(
     };
     let qemu = qemu::Qemu::discover()?;
     let firmware = qemu::firmware()?;
-    let vars = qemu::vars_store(run.path(), 64)?;
+    let mut vars = qemu::vars_store(run.path(), 64)?;
     let serial = run.file("serial.log");
     let serial_sock = run.file("serial.sock");
     let log = run.file("qemu.log");
     let vnc = Endpoint::Unix(run.file("vnc.sock"));
     let qmp = Endpoint::Unix(run.file("qmp.sock"));
-    let accel = qemu::choose_accel(accel_name, false)?;
     let memory_mib = memory.unwrap_or(1024);
     let mode = Some("800x600@60");
-    let mut child = match qemu::spawn_image(
-        &qemu,
-        &image,
-        &firmware,
-        &vars,
-        &serial,
-        &serial_sock,
-        &log,
-        &vnc,
-        &qmp,
-        accel,
-        memory_mib,
-        true,
-        mode,
-        None,
-        "desktop",
-        None,
-        None,
-        None,
-    ) {
-        Ok(child) => child,
-        Err(e) => {
-            run.keep_fail();
-            return Err(e);
+    let candidates = qemu::accel_candidates(accel_name)?;
+    let started_all = Instant::now();
+    let mut attempts = Vec::new();
+    let mut selected = None;
+    let mut child = None;
+    for (index, candidate) in candidates.iter().copied().enumerate() {
+        if index > 0 {
+            // QEMU may have written UEFI variables or left Unix listeners from
+            // a failed HVF boot; rebuild every mutable boot input before TCG.
+            vars = qemu::vars_store(run.path(), 64)?;
+            let _ = fs::remove_file(&serial);
+            let _ = fs::remove_file(&serial_sock);
+            if let Endpoint::Unix(path) = &vnc {
+                let _ = fs::remove_file(path);
+            }
+            if let Endpoint::Unix(path) = &qmp {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = qemu::inject_sock_path(&qmp) {
+                let _ = fs::remove_file(path);
+            }
         }
-    };
+        let started = Instant::now();
+        let spawned = qemu::spawn_image(
+            &qemu,
+            &image,
+            &firmware,
+            &vars,
+            &serial,
+            &serial_sock,
+            &log,
+            &vnc,
+            &qmp,
+            candidate,
+            memory_mib,
+            true,
+            mode,
+            None,
+            "desktop",
+            None,
+            None,
+            None,
+        );
+        let mut process = match spawned {
+            Ok(process) => process,
+            Err(e) => {
+                let reason = e.to_string();
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "FAIL",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                    "reason": reason,
+                }));
+                if index + 1 < candidates.len() {
+                    eprintln!("berry run-desktop: accel={} failed; retrying tcg", candidate.as_arg());
+                    continue;
+                }
+                run.keep_fail();
+                return Err(e);
+            }
+        };
+        match wait_ready(&serial, &mut process, timeout, reload_debug) {
+            Ok(_) => {
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "PASS",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                }));
+                selected = Some(candidate);
+                child = Some(process);
+                break;
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                stop_child(&mut process);
+                attempts.push(json!({
+                    "accelerator": candidate.as_arg(),
+                    "status": "FAIL",
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                    "reason": reason,
+                }));
+                if index + 1 < candidates.len() {
+                    eprintln!("berry run-desktop: accel={} boot failed; retrying tcg", candidate.as_arg());
+                    continue;
+                }
+                run.keep_fail();
+                return Err(e);
+            }
+        }
+    }
+    let accel = selected.expect("accelerator candidate list must produce a result");
+    let mut child = child.expect("successful accelerator attempt must return QEMU");
+    let fallback_reason = attempts
+        .iter()
+        .find(|v| v.get("status").and_then(Value::as_str) == Some("FAIL"))
+        .and_then(|v| v.get("reason"))
+        .cloned();
     let meta = json!({
         "schema": SCHEMA,
         "product": product,
@@ -370,17 +440,17 @@ pub fn command(
         "image": image,
         "base_signed_image": base_image,
         "kernel_from_tree": true,
+        "accel_requested": accel_name,
         "accel": accel.as_arg(),
+        "accel_attempts": attempts,
+        "accel_fallback": fallback_reason.is_some(),
+        "accel_fallback_reason": fallback_reason,
+        "accel_wall_seconds": started_all.elapsed().as_secs_f64(),
         "memory_mib": memory_mib,
         "serial_sock": serial_sock,
         "qemu_pid": child.id(),
     });
     write_meta(run.path(), meta.clone())?;
-    if let Err(e) = wait_ready(&serial, &mut child, timeout, reload_debug) {
-        stop_child(&mut child);
-        run.keep_fail();
-        return Err(e);
-    }
     let serial_bytes = fs::read(&serial).unwrap_or_default();
     fs::write(
         run.file("serial.sha256"),
@@ -394,6 +464,12 @@ pub fn command(
         "run": run.path(),
         "serial_sock": serial_sock,
         "serial_sha256": mkapp::cpio::sha256_hex(&serial_bytes),
+        "accel_requested": accel_name,
+        "accel": accel.as_arg(),
+        "accel_attempts": meta["accel_attempts"].clone(),
+        "accel_fallback": meta["accel_fallback"].clone(),
+        "accel_fallback_reason": meta["accel_fallback_reason"].clone(),
+        "accel_wall_seconds": meta["accel_wall_seconds"].clone(),
         "ready": READY_MARKER,
         "armed": if reload_debug { Value::String(RELOAD_ARMED_MARKER.to_string()) } else { Value::Null },
         "qemu_pid": child.id(),
@@ -402,8 +478,9 @@ pub fn command(
         println!("{receipt}");
     } else {
         println!(
-            "run-desktop: PASS run={} serial.sock={}",
+            "run-desktop: PASS run={} accel={} serial.sock={}",
             run.path().display(),
+            accel.as_arg(),
             run.file("serial.sock").display()
         );
     }

@@ -21,15 +21,15 @@ KERNEL_RELEASE := `bash tools/paths.sh kernel-release`
 # 不带 `-smp`（QEMU 默认 1 核）是 v1 有意定值：免锁根基 = 单核串行
 # （SMP设计草案 §1.1）；S-1 起双核只进 smoke-smp 线（`-smp 2`）。
 QEMU   := "qemu-system-aarch64"
-# 交互配方的加速器（2026-12-11）：与 tools/berry CLI 的 auto_accel 同一裁决——macOS arm64
-# 宿主取 Hypervisor.framework（近原生），Linux aarch64 宿主有 /dev/kvm 取 kvm，其余回落
-# TCG；环境变量 ACCEL=auto|hvf|kvm|tcg 可强制。显式 auto 先按宿主裁决，未知值在 QEMU
-# 启动前 loud 退出。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72，基线数值要可复现）。
+# 交互配方的加速器（2026-12-31）：所有本地 ARM64 入口与
+# tools/arm64_accel.py / tools/berry CLI 共用同一裁决——Darwin arm64 默认 HVF，Linux
+# arm64 有 /dev/kvm 取 KVM，其余回落 TCG；CI=true 固定 TCG。BERRY_ACCEL/ACCEL 或
+# ACCEL=auto|hvf|kvm|tcg 可强制。硬件虚拟化下 -cpu 取 host（TCG 才钉 cortex-a72）。
 # 冒烟与对拍不走这里——tools/smoke*.sh 自己钉 TCG：确定性归确定性，交互归交互。
 # run-el2 也不用（virtualization=on 只有 TCG 支持）。
 # 非 TCG 档把实际后端注入 opt/berry/accel，供内核的 FPSR 可靠性门与启动剖面使用；
 # HVF 另注 noktest（生产交互形），KVM 保留其余 ktest，只豁免不可靠的 FPSR 对拍。
-ACCEL := `a="${ACCEL:-auto}"; case "$a" in ""|auto) if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi ;; hvf|kvm|tcg) echo "$a" ;; *) printf 'just: ACCEL must be auto|hvf|kvm|tcg (got %s)\n' "$a" >&2; exit 2 ;; esac`
+ACCEL := `python3 -B tools/arm64_accel.py --resolve auto`
 ACCELFW := if ACCEL == "tcg" { "" } else { "-fw_cfg name=opt/berry/accel,string=" + ACCEL }
 HVFN   := if ACCEL == "hvf" { "-fw_cfg name=opt/berry/noktest,string=1" } else { "" }
 MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if ACCELFW == "" { "" } else { " " + ACCELFW }) + (if HVFN == "" { "" } else { " " + HVFN })
@@ -896,6 +896,8 @@ test-host: check-contributor-links
     # 方向 11：组件 SDK_CURRENT/ABI_REVISION 以 berry-manifest 为单一事实源。
     python3 -B tools/check-sdk-current.py --self-test
     python3 -B tools/check-sdk-current.py
+    # 方向 6.11：shared ARM64 auto-HVF/TCG selector and receipt fallback policy.
+    python3 -B tools/arm64_accel.py --self-test
     python3 -B tools/check-berry-naming.py --self-test
     python3 -B tools/check-berry-naming.py
     python3 -B tools/check-public-names.py --self-test

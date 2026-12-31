@@ -1,5 +1,36 @@
 # BerryOS 工具说明
 
+### ARM64 本地 QEMU 加速策略（方向 6.11）
+
+所有本地 ARM64 QEMU 腿共用 `tools/arm64_accel.py`：Darwin arm64 的
+`--accel auto` 首选 HVF，Linux arm64 有 `/dev/kvm` 时首选 KVM，其他主机回落
+TCG；`CI=true` 固定 TCG，保证 CI 的确定性口径不变。`--accel tcg`、
+`--accel hvf` 和 `BERRY_ACCEL`/`ACCEL` 仍可显式选择。显式 HVF 保持严格诊断，
+auto 的 HVF 启动失败或未到 boot-ready 会重建命令自动重试 TCG，并在 JSON 回执写入
+`accel_attempts`、`accel_fallback_reason` 与每腿 `wall_seconds`。
+
+```sh
+python3 -B tools/arm64_accel.py --self-test
+python3 -B tools/arm64_accel.py --resolve auto
+
+# 三条验收腿（默认 auto；CI 调用显式 --accel tcg 或 CI=true）
+python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt --accel auto
+python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady --accel auto
+python3 -B tools/smoke-product-ready.py --output out/logs/product-ready --accel auto
+
+# 强制 TCG 对照；每条腿的 receipt.json/JSON 需与 HVF 的 verdict 相同
+python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt-tcg --accel tcg
+python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady-tcg --accel tcg
+python3 -B tools/smoke-product-ready.py --output out/logs/product-ready-tcg --accel tcg
+```
+
+硬件加速腿统一注入既有 `-fw_cfg name=opt/berry/accel,string=hvf`（或 `kvm`）键；
+TCG 有意不注该键，以保留来宾完整 FPSR 断言。回执的 `accel`、`accel_attempts`
+和 `accel_wall_seconds` 是判读加速器与回退的唯一来源；HVF/TCG 只比较现有 PASS/FAIL
+序列，不放宽任何来宾 verdict。`just run`、`just run-smp`、`just run-rootfs` 与
+`just run-release` 通过同一 helper 解析 `ACCEL`；`just smoke` 及 CI 的确定性 smoke
+仍固定 TCG。
+
 ### Native service dev-loop（方向 6.6）
 
 `berry dev-loop --service <child-ELF> --arch aarch64` 是宿主驱动的原生服务

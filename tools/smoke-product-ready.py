@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+import arm64_accel
+
 import berry_assemble as assembler
 from cpio_filter import MODE_REG, parse_entries_typed
 from imgledger import BOOT_ENTRIES, image_mismatches, manifest_sha256
@@ -134,7 +136,7 @@ def boot(cmd, log, timeout):
                     vm.wait()
 
 
-def run(args, gui, kernel, product_id, form):
+def run(args, gui, kernel, product_id, form, accelerator=None):
     out = args.output / product_id
     out.mkdir()
     plan = Path(assembler.do_product(product_id, str(out)))
@@ -188,7 +190,10 @@ def run(args, gui, kernel, product_id, form):
                 # Host scheduling jitter must not consume the guest's 25 ms band
                 # in the middle of the pre-svcmgr ping/pong benchmark.
                 cmd += ['-icount', 'shift=1,sleep=off']
-        cmd += ['-accel', 'tcg', '-fw_cfg', 'name=opt/berry/noktest,string=1',
+        # Keep the product's existing noktest/demo gates, while the shared
+        # helper owns CPU, accelerator, and opt/berry/accel injection.
+        cmd = arm64_accel.configure(cmd, accelerator or args.accel)
+        cmd += ['-fw_cfg', 'name=opt/berry/noktest,string=1',
                 '-fw_cfg', 'name=opt/berry/demo-face,string=off']
         with network_fixture() if form == 'server-headless' else nullcontext():
             boot(cmd, log, args.timeout)
@@ -198,7 +203,8 @@ def run(args, gui, kernel, product_id, form):
                     image_sha256=digest(args.image), initrd_sha256=digest(initrd),
                     plan_sha256=digest(plan), serial_sha256=digest(log),
                     boot='fw_cfg' if form == 'server-headless' else 'AAVMF',
-                    icount='shift=1,sleep=off' if '-icount' in cmd else None)
+                    icount='shift=1,sleep=off' if '-icount' in cmd else None,
+                    accelerator=accelerator or args.accel)
 
 
 def self_test():
@@ -254,6 +260,7 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--timeout', type=float, default=240)
+    parser.add_argument('--accel', choices=('auto', 'tcg', 'hvf'), default='auto')
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--code', default=os.getenv('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
     parser.add_argument('--vars', default=os.getenv('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-aarch64-vars.fd'))
@@ -268,11 +275,24 @@ def main():
     require(kernel.is_file(), 'missing release kernel: just build-release')
     gui = runpy.run_path(str(TOOLS / 'gui8-smoke.py'))
     legs = {}
-    receipt = dict(schema='berry.product-ready.v1', evidence='QEMU TCG boot snapshot', legs=legs,
-                   product_ready='NOT_PROVEN', hardware='NOT_PROVEN')
+    receipt = dict(schema='berry.product-ready.v1',
+                   evidence='QEMU ARM64 accelerator boot snapshot (CI remains TCG)',
+                   accelerator_policy='auto=HVF on Darwin arm64, TCG fallback; CI=TCG',
+                   legs=legs, product_ready='NOT_PROVEN', hardware='NOT_PROVEN')
     for key, value in PRODUCTS.items():
         try:
-            legs[key] = dict(result='PASS', **run(args, gui, kernel, key, value))
+            def attempt(accelerator):
+                # A failed HVF attempt may leave its serial/image directory in
+                # place.  Remove that attempt before the TCG retry so the
+                # output contract remains one fresh directory per product.
+                shutil.rmtree(args.output / key, ignore_errors=True)
+                attempt_args = argparse.Namespace(**vars(args))
+                attempt_args.accel = accelerator
+                return run(attempt_args, gui, kernel, key, value, accelerator)
+
+            result, accel_receipt = arm64_accel.with_fallback(
+                args.accel, attempt, needs_icount=(value == 'desktop'))
+            legs[key] = dict(result='PASS', **result, **accel_receipt)
         except Exception as exc:
             log = args.output / key / 'serial.log'
             legs[key] = dict(result='FAIL', reason=str(exc), serial_sha256=digest(log) if log.is_file() else None)
