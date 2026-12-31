@@ -17,3 +17,5 @@
 `cargo test --locked --offline --manifest-path tools/berry/Cargo.toml
 --target $(rustc --print host-tuple) --test semantic_dispatch`（含错节点与
 marker 独立性回归）。工作树产物仅位于私有 `cargo-target`，结束时清理。
+
+双门复查：`sdk_facade_ledger.py --promotion-check` 与 `api1_manifest.py --promotion-check` 实际列出同一组 9 个稳定 L4 源码项（`AppContext`、`CRT0_ANCHOR`、`FsErr`、`Instant`、`Storage`、`StorageErr`、`elapsed_ns`、`monotonic`、`uptime_ns`），另有 45 个实验项。七个语义协议面仍为实验状态。现行总纲、切片池不再沿用旧的“五项”或重复维护一份稳定性清单；本轮未修改 SDK 晋级条件。
