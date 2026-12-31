@@ -14,6 +14,8 @@ RECORD = 'build-record.json'
 DATA_DISK = 'x86-headless-data.img'
 BUNDLE = 'x86-headless.bundle.json'
 SUMS = 'SHA256SUMS.txt'
+REPOSITORY = 'miuiadmin/BerryOS'
+MAX_RECORD_BYTES = 65536
 # Stable internal artifact identifiers -> public edition, guest ISA, sidecars.
 EDITIONS = {
     'full': ('image', 'desktop', 'arm64', {
@@ -88,7 +90,8 @@ def resolve(directory, variant):
     record = directory / RECORD
     if record.is_symlink() or not record.is_file():
         raise ValueError('missing release record')
-    data = json.loads(record.read_text())
+    data = load_json(record, max_bytes=MAX_RECORD_BYTES)
+    _validate_build_record(data)
     names, sums = public_names(variant, data.get('version') if isinstance(data, dict) else None)
     if any((directory / n).exists() for n in (*files, old_sums)) or not set(candidates) <= set(names.values()) | {sums}:
         raise ValueError('mixed versions or legacy and edition assets; use a fresh directory')
@@ -99,6 +102,58 @@ def regular(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f'not a regular file: {path}')
     return path
+
+
+def _unique_object(pairs):
+    """Parse JSON objects without allowing a later duplicate key to win."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate JSON key: {key}')
+        result[key] = value
+    return result
+
+
+def load_json(path, *, max_bytes=None):
+    """Load a bounded JSON object with duplicate-key and syntax checks."""
+    file = regular(path)
+    with file.open('rb') as stream:
+        data = stream.read(max_bytes + 1 if max_bytes is not None else -1)
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(f'oversized JSON record: {path}')
+    try:
+        return json.loads(data, object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'invalid JSON: {path}') from exc
+
+
+def _validate_build_record(record):
+    """Enforce the image-build-record schema before a bundle is staged."""
+    if not isinstance(record, dict):
+        raise ValueError('invalid build record fields')
+    version = record.get('version')
+    if not isinstance(version, str):
+        raise ValueError('invalid build record version')
+    try:
+        version_key(version)
+    except ValueError as exc:
+        raise ValueError('invalid build record version') from exc
+    if set(record) != {
+            'schema', 'commit', 'version', 'ref', 'event', 'repository', 'run_id'}:
+        raise ValueError('invalid build record fields')
+    if type(record['schema']) is not int or record['schema'] != 1:
+        raise ValueError('invalid build record schema')
+    if record['ref'] != 'refs/tags/v' + version or record['event'] != 'push':
+        raise ValueError('invalid build record ref/event')
+    if record['repository'] != REPOSITORY:
+        raise ValueError('invalid build record repository')
+    if (not isinstance(record['commit'], str)
+            or not re.fullmatch(r'[0-9a-f]{40}', record['commit'])):
+        raise ValueError('invalid build record commit')
+    if (not isinstance(record['run_id'], str)
+            or not re.fullmatch(r'[1-9][0-9]*', record['run_id'])):
+        raise ValueError('invalid build record run_id')
+    return record
 
 
 def digest(path):
@@ -116,7 +171,8 @@ def _manifest(folder, names, hashes):
     record = regular(folder / RECORD)
     if record.stat().st_size > 65536:
         raise ValueError('oversized build record')
-    build = json.loads(record.read_bytes())
+    build = load_json(record, max_bytes=MAX_RECORD_BYTES)
+    _validate_build_record(build)
     version = build.get('version') if isinstance(build, dict) else None
     if not isinstance(version, str) or version.startswith('v'):
         raise ValueError('invalid build record version')
@@ -225,9 +281,9 @@ def stage(source, output, tag, flat=False):
                 manifest.write_bytes(_manifest(dest, names, public))
                 public[manifest.name] = digest(manifest)
             _write_sums(dest / sums, public)
-        record = json.loads((dest / RECORD).read_text())
-        if (record['version'] != version or record['ref'] != 'refs/tags/' + tag
-                or record['event'] != 'push' or record['repository'] != 'miuiadmin/BerryOS'):
+        record = load_json(dest / RECORD, max_bytes=MAX_RECORD_BYTES)
+        _validate_build_record(record)
+        if record['version'] != version or record['ref'] != 'refs/tags/' + tag:
             raise ValueError('release tag and build record disagree')
         expected = sum(len(files) + 1 for _, _, _, files in catalog.values()) + 1
         if len(list(dest.iterdir())) != expected:

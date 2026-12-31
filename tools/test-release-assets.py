@@ -289,6 +289,38 @@ class EditionTest(unittest.TestCase):
             with self.subTest(tag=tag, sha=sha, run=run), self.assertRaises(ValueError):
                 verify(self.dest, tag, sha, run)
 
+    def test_duplicate_build_record_key_is_rejected_after_resigning(self):
+        stage(self.root, self.dest, self.tag)
+        record = self.dest / RECORD
+        original = record.read_text()
+        duplicate = original.replace(
+            '"commit": "' + 'a' * 40 + '"',
+            '"commit": "' + 'b' * 40 + '", "commit": "' + 'a' * 40 + '"',
+        )
+        record.write_text(duplicate)
+        for variant in editions_for(self.tag):
+            _, sums = public_names(variant, self.version)
+            path = self.dest / sums
+            lines = path.read_text().splitlines()
+            path.write_text('\n'.join(
+                (digest(record) + '  ' + RECORD) if line.endswith('  ' + RECORD) else line
+                for line in lines
+            ) + '\n')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON key'):
+            verify(self.dest, self.tag, 'a' * 40, '42')
+
+    def test_stage_rejects_boolean_build_record_schema(self):
+        for variant, (key, _, _, _) in EDITIONS.items():
+            source = self.root / ('bundle-' + key)
+            record = source / RECORD
+            data = json.loads(record.read_text())
+            data['schema'] = True
+            record.write_text(json.dumps(data))
+            self.sign(source)
+        with self.assertRaisesRegex(ValueError, 'build record schema'):
+            stage(self.root, self.dest, self.tag)
+        self.assertFalse(self.dest.exists())
+
     def test_edition_members_cannot_be_exchanged_or_omitted(self):
         stage(self.root, self.dest, self.tag)
         for variant in EDITIONS:

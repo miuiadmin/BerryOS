@@ -13,15 +13,23 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+TOOLS = Path(__file__).resolve().parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+from release_assets import load_json  # noqa: E402
 
 
 SCHEMA = "berry.beta-release.v1"
 REPOSITORY = "miuiadmin/BerryOS"
 BETA_RE = re.compile(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-beta\.[1-9][0-9]*")
 CONVERSION_SUFFIXES = {".vmdk", ".vdi", ".qcow2", ".ova", ".ovf"}
+X86_HEADLESS_CHILDREN = ("true", "false", "sysinfo", "seq", "wc", "printenv")
+X86_DESKTOP_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher", "svcmgr", "berryctl")
 
 # These are the workflow artifact names and their stable internal paths.  The
 # first two are the AArch64 desktop/shell pair; the next three are the x86
@@ -35,6 +43,7 @@ ARTIFACTS = (
         "arch": "aarch64",
         "form": "desktop",
         "edition": "desktop-arm64",
+        "variant": "full",
     },
     {
         "key": "arm64-shell",
@@ -44,6 +53,7 @@ ARTIFACTS = (
         "arch": "aarch64",
         "form": "shell",
         "edition": "core-arm64",
+        "variant": "shell",
     },
     {
         "key": "x86-shell",
@@ -53,6 +63,7 @@ ARTIFACTS = (
         "arch": "x86_64",
         "form": "shell-preview",
         "edition": "core-preview-x86_64",
+        "variant": "preview",
     },
     {
         "key": "x86-headless",
@@ -62,6 +73,7 @@ ARTIFACTS = (
         "arch": "x86_64",
         "form": "headless",
         "edition": "core-x86_64",
+        "variant": "x86-headless",
     },
     {
         "key": "x86-desktop",
@@ -71,6 +83,7 @@ ARTIFACTS = (
         "arch": "x86_64",
         "form": "desktop",
         "edition": "desktop-x86_64",
+        "variant": "x86-desktop",
     },
 )
 
@@ -101,11 +114,13 @@ def _full_sha(value: Any, field: str) -> str:
 def _record(path: Path, *, commit: str, tag: str, run_id: str) -> dict[str, Any]:
     record_path = _regular(path)
     try:
-        record = json.loads(record_path.read_bytes())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        record = load_json(record_path, max_bytes=65536)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"invalid build record: {record_path}") from exc
     if not isinstance(record, dict):
         raise ValueError("build record must be an object")
+    if type(record.get("schema")) is not int:
+        raise ValueError("build record schema must be an integer")
     expected = {
         "schema": 1,
         "commit": commit,
@@ -126,10 +141,115 @@ def _reject_conversions(root: Path) -> None:
             raise ValueError(f"hypervisor conversion is not a release variant: {path}")
 
 
+def _x86_archive(image: Path):
+    from image_arch import ARCHITECTURES, efi_machine, elf_machine
+    from imgledger import X86_BOOT_ENTRIES, fat_files
+    from mkapp import _cpio_entries_typed
+
+    files = fat_files(image, X86_BOOT_ENTRIES)
+    efi, coff, elf = ARCHITECTURES["x86_64"]
+    efi_machine(files[efi], coff, efi)
+    elf_machine(files["/KERNEL.ELF"], elf, "/KERNEL.ELF")
+    entries = _cpio_entries_typed(files["/ROOTFS.CPI"])
+    archive: dict[bytes, tuple[int, bytes]] = {}
+    for name, mode, body in entries:
+        if name in archive:
+            raise ValueError(f"duplicate rootfs entry: {name!r}")
+        archive[name] = (mode, body)
+    return archive, elf_machine
+
+
+def _verify_x86_headless(image: Path, version: str) -> None:
+    """Reject desktop content under the x86 pure-Shell product metadata."""
+    from local_editions import inspect
+
+    inspect(image, "x86-headless", version)
+    archive, elf_machine = _x86_archive(image)
+    manifest = archive.get(b"etc/x86-exec.manifest")
+    if manifest is None:
+        raise ValueError("x86 headless product manifest is missing")
+    try:
+        rows = [line.split() for line in manifest[1].decode("ascii").splitlines() if line.strip()]
+    except UnicodeDecodeError as exc:
+        raise ValueError("x86 headless product manifest is not ASCII") from exc
+    if ([row[0] for row in rows if row] != list(X86_HEADLESS_CHILDREN)
+            or any(len(row) != 6 or not row[1].isdigit() or int(row[1]) <= 0 for row in rows)):
+        raise ValueError("x86 headless product manifest has the wrong component set")
+    if any(name in archive for name in (b"bin/guifbd", b"bin/gui-inputd", b"bin/gui-wmd",
+                                        b"bin/berry-launcher")):
+        raise ValueError("x86 headless product contains desktop components")
+    for row in rows:
+        name, size = row[0], int(row[1])
+        body = archive.get(f"bin/{name}".encode("ascii"))
+        if body is None:
+            raise ValueError(f"x86 headless product is missing bin/{name}")
+        elf_machine(body[1], 62, name)
+        if len(body[1]) != size:
+            raise ValueError(f"x86 headless product manifest size mismatch: {name}")
+
+
+def _verify_x86_desktop(image: Path) -> None:
+    """Check the x86 desktop boot chain and its product-specific rootfs list."""
+    archive, elf_machine = _x86_archive(image)
+    from image_arch import ARCHITECTURES, efi_machine, elf_machine
+    from imgledger import X86_BOOT_ENTRIES, fat_files
+    from mkapp import _cpio_entries_typed
+
+    files = fat_files(image, X86_BOOT_ENTRIES)
+    efi, coff, elf = ARCHITECTURES["x86_64"]
+    efi_machine(files[efi], coff, efi)
+    elf_machine(files["/KERNEL.ELF"], elf, "/KERNEL.ELF")
+    entries = _cpio_entries_typed(files["/ROOTFS.CPI"])
+    archive: dict[bytes, tuple[int, bytes]] = {}
+    for name, mode, body in entries:
+        if name in archive:
+            raise ValueError(f"duplicate rootfs entry: {name!r}")
+        archive[name] = (mode, body)
+    manifest = archive.get(b"etc/x86-exec.manifest")
+    if manifest is None:
+        raise ValueError("x86 desktop product manifest is missing")
+    try:
+        rows = [line.split() for line in manifest[1].decode("ascii").splitlines() if line.strip()]
+    except UnicodeDecodeError as exc:
+        raise ValueError("x86 desktop product manifest is not ASCII") from exc
+    expected = list(X86_DESKTOP_CHILDREN)
+    if ([row[0] for row in rows if row] != expected
+            or any(len(row) != 7 or not row[1].isdigit() or int(row[1]) <= 0 for row in rows)):
+        raise ValueError("x86 desktop product manifest has the wrong component set")
+    for row in rows:
+        name, size = row[0], int(row[1])
+        body = archive.get(f"bin/{name}".encode("ascii"))
+        if body is None:
+            raise ValueError(f"x86 desktop product is missing bin/{name}")
+        elf_machine(body[1], elf, name)
+        if len(body[1]) != size:
+            raise ValueError(f"x86 desktop product manifest size mismatch: {name}")
+
+
+def _verify_image(image: Path, spec: dict[str, str], version: str) -> None:
+    """Bind receipt metadata to the actual raw IMG structure and product."""
+    variant = spec["variant"]
+    try:
+        if variant in ("full", "shell"):
+            from image_arch import verify_image_arch
+            verify_image_arch(image, spec["arch"], variant)
+        elif variant == "preview":
+            from local_editions import inspect
+            inspect(image, variant, version)
+        elif variant == "x86-headless":
+            _verify_x86_headless(image, version)
+        elif variant == "x86-desktop":
+            _verify_x86_desktop(image)
+        else:
+            raise ValueError(f"unknown raw IMG variant: {variant}")
+    except Exception as exc:
+        raise ValueError(f"{spec['artifact']} raw IMG does not match {variant}: {exc}") from exc
+
+
 def _mainline(evidence_path: Path, commit: str) -> dict[str, Any]:
     try:
-        evidence = json.loads(_regular(evidence_path).read_bytes())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        evidence = load_json(evidence_path, max_bytes=65536)
+    except (OSError, ValueError) as exc:
         raise ValueError(f"invalid mainline evidence: {evidence_path}") from exc
     if not isinstance(evidence, dict) or evidence.get("schema") != "berry.mainline-gate.v1":
         raise ValueError("mainline evidence schema mismatch")
@@ -151,7 +271,7 @@ def _mainline(evidence_path: Path, commit: str) -> dict[str, Any]:
         pair = (job.get("workflow"), job.get("job"))
         if pair in observed or pair not in required:
             raise ValueError("mainline evidence job set mismatch")
-        if not isinstance(job.get("run_id"), int) or job["run_id"] <= 0:
+        if type(job.get("run_id")) is not int or job["run_id"] <= 0:
             raise ValueError("mainline evidence run id must be positive")
         if not isinstance(job.get("job_url"), str) or not job["job_url"]:
             raise ValueError("mainline evidence must retain job URLs")
@@ -173,7 +293,7 @@ def build_manifest(
     """Verify downloaded workflow artifacts and return a deterministic receipt."""
     version = _version(tag)
     commit = _full_sha(commit, "commit")
-    if not isinstance(run_id, str) or not run_id.isdigit() or int(run_id) <= 0:
+    if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("run-id must be a positive decimal string")
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"artifact root is not a directory: {root}")
@@ -195,6 +315,7 @@ def build_manifest(
             raise ValueError(f"missing artifact bundle: {spec['artifact']}")
         image = bundle / spec["image"]
         record = _record(bundle / "build-record.json", commit=commit, tag=tag, run_id=run_id)
+        _verify_image(image, spec, version)
         digest = _digest(image)
         records.append({"artifact": spec["artifact"], "record": record})
         images.append(
@@ -243,6 +364,9 @@ def write_manifest(path: Path, receipt: dict[str, Any]) -> None:
 
 
 def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
+    from mkcpio import build_archive
+    from mkimage import build_image
+
     root.mkdir(parents=True, exist_ok=True)
     version = _version(tag)
     record = {
@@ -254,10 +378,67 @@ def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
         "repository": REPOSITORY,
         "run_id": run_id,
     }
-    for index, spec in enumerate(ARTIFACTS, start=1):
+
+    def elf(machine: int) -> bytes:
+        data = bytearray(64)
+        data[:7] = b"\x7fELF\x02\x01\x01"
+        data[18:20] = machine.to_bytes(2, "little")
+        return bytes(data)
+
+    def efi(machine: int) -> bytes:
+        data = bytearray(158)
+        data[:2] = b"MZ"
+        data[60:64] = (64).to_bytes(4, "little")
+        data[64:68] = b"PE\0\0"
+        data[68:70] = machine.to_bytes(2, "little")
+        data[84:86] = (70).to_bytes(2, "little")
+        data[88:90] = b"\x0b\x02"
+        data[156:158] = (10).to_bytes(2, "little")
+        return bytes(data)
+
+    def image_for(variant: str) -> bytes:
+        if variant in ("full", "shell"):
+            items = [(b"bin/bsh", elf(183))]
+            if variant == "shell":
+                items.insert(0, (b"etc/berry-variant", b"shell\n"))
+            rootfs = build_archive(items)
+            image, _ = build_image([
+                ("/EFI/BOOT/BOOTAA64.EFI", efi(0xAA64)),
+                ("/KERNEL.ELF", elf(183)),
+                ("/INITRD.BIN", rootfs),
+            ], 9)
+            return image
+        if variant == "preview":
+            rootfs = build_archive([(b"bin/mini", elf(62)), (b"etc/version", version.encode())])
+        elif variant == "x86-headless":
+            names = X86_HEADLESS_CHILDREN
+            rootfs = build_archive([
+                (b".berryver", f"{commit[:12]}|level 1|v{version}".encode()),
+                (b"bin/bsh", elf(62)),
+                (b"etc/x86-exec.manifest",
+                 b"".join(f"{name} 64 0 0 0 0\n".encode() for name in names)),
+                *((f"bin/{name}".encode(), elf(62)) for name in names),
+            ])
+        elif variant == "x86-desktop":
+            names = X86_DESKTOP_CHILDREN
+            manifest = b"".join(f"{name} 64 0 0 0 0 0\n".encode() for name in names)
+            rootfs = build_archive([
+                (b"etc/x86-exec.manifest", manifest),
+                *((f"bin/{name}".encode(), elf(62)) for name in names),
+            ])
+        else:
+            raise AssertionError(f"unknown fixture variant: {variant}")
+        image, _ = build_image([
+            ("/EFI/BOOT/BOOTX64.EFI", efi(0x8664)),
+            ("/KERNEL.ELF", elf(62)),
+            ("/ROOTFS.CPI", rootfs),
+        ], 9)
+        return image
+
+    for spec in ARTIFACTS:
         bundle = root / spec["bundle"]
         bundle.mkdir()
-        (bundle / spec["image"]).write_bytes((f"raw-img-fixture-{index}\n").encode())
+        (bundle / spec["image"]).write_bytes(image_for(spec["variant"]))
         (bundle / "build-record.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return root
 
@@ -306,10 +487,12 @@ def _self_test() -> int:
         )
         assert publishable["public_ci"]["schema"] == "berry.mainline-gate.v1"
 
-        def fails(label: str, mutate, *, tag_value=tag) -> None:
+        def fails(label: str, mutate, *, tag_value=tag, publishable=False) -> None:
             mutate()
             try:
-                build_manifest(root, tag=tag_value, commit=commit, run_id=run_id)
+                build_manifest(root, tag=tag_value, commit=commit, run_id=run_id,
+                               mainline_evidence=evidence_path if publishable else None,
+                               publishable=publishable)
             except ValueError:
                 return
             raise AssertionError(f"negative fixture did not fail: {label}")
@@ -318,13 +501,38 @@ def _self_test() -> int:
         original = record.read_bytes()
         fails("tampered build record", lambda: record.write_text(record.read_text().replace(commit, "b" * 40), encoding="utf-8"))
         record.write_bytes(original)
+        typed = json.loads(original)
+        typed["schema"] = True
+        record.write_text(json.dumps(typed), encoding="utf-8")
+        fails("boolean build-record schema", lambda: None)
+        record.write_bytes(original)
+        duplicate = original.decode().replace('"commit": "' + commit + '"',
+                                               '"commit": "' + "b" * 40 + '", "commit": "' + commit + '"')
+        record.write_text(duplicate, encoding="utf-8")
+        fails("duplicate build-record key", lambda: None)
+        record.write_bytes(original)
         fails("wrong tag", lambda: None, tag_value="v0.2.1-beta.18")
-        image = root / "bundle-x86-desktop" / "berryos-x86-desktop.img"
-        image.rename(root / "bundle-x86-desktop" / "wrong-arch.img")
+        arm = root / "bundle-image" / "berryos.img"
+        x86 = root / "bundle-x86-desktop" / "berryos-x86-desktop.img"
+        arm_bytes, x86_bytes = arm.read_bytes(), x86.read_bytes()
+        arm.write_bytes(x86_bytes)
         try:
-            fails("wrong arch artifact", lambda: None)
+            fails("wrong arch image content", lambda: None)
         finally:
-            (root / "bundle-x86-desktop" / "wrong-arch.img").rename(image)
+            arm.write_bytes(arm_bytes)
+        preview = root / "bundle-x86-shell" / "berryos-x86_64-shell-preview.img"
+        headless = root / "bundle-x86-headless" / "berryos-x86-headless.img"
+        preview_bytes, headless_bytes = preview.read_bytes(), headless.read_bytes()
+        preview.write_bytes(headless_bytes)
+        try:
+            fails("wrong x86 product content", lambda: None)
+        finally:
+            preview.write_bytes(preview_bytes)
+        evidence["jobs"][0]["run_id"] = True
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+        fails("boolean mainline job run id", lambda: None, publishable=True)
+        evidence["jobs"][0]["run_id"] = 1
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
         missing = root / "bundle-x86-shell" / "berryos-x86_64-shell-preview.img"
         saved = missing.read_bytes()
         missing.unlink()
