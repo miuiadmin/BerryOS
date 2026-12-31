@@ -246,6 +246,8 @@ def x86_bundle(folder, *, seal=False):
 
 
 def stage(source, output, tag, flat=False):
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError('expected a real source directory')
     if output.exists() or output.is_symlink():
         raise ValueError('output directory already exists')
     if not tag.startswith('v'):
@@ -259,12 +261,16 @@ def stage(source, output, tag, flat=False):
         for variant, (key, _, _, _) in catalog.items():
             names, sums = public_names(variant, version)
             folder = source if flat else source / ('bundle-' + key)
-            if not flat and variant == 'x86-headless':
+            # Non-flat inputs are isolated CI artifacts. Enforce exact files
+            # for every edition before copying any of the bundle's contents.
+            if not flat:
                 _members(folder, names.keys() | {SUMS})
             checked = _checksums(folder / (f'SHA256SUMS-{key}.txt' if flat else SUMS), names)
             public = {}
             for old, new in names.items():
                 src = regular(folder / old)
+                if old == RECORD and src.stat().st_size > MAX_RECORD_BYTES:
+                    raise ValueError('oversized build record')
                 dst = dest / new
                 if dst.exists():
                     if old != RECORD or src.read_bytes() != dst.read_bytes():

@@ -353,6 +353,27 @@ class EditionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'regular file'):
             verify(self.dest, self.tag, 'a' * 40, '42')
 
+    def test_stage_rejects_non_catalog_files_in_each_source_bundle(self):
+        for key, _, _, _ in editions_for(self.version).values():
+            extra = self.root / ('bundle-' + key) / 'converted.vdi'
+            extra.touch()
+            with self.subTest(bundle=key), self.assertRaisesRegex(ValueError, 'unexpected bundle members'):
+                stage(self.root, self.dest, self.tag)
+            extra.unlink()
+            self.assertFalse(self.dest.exists())
+
+    def test_stage_rejects_symlinked_arm_bundle(self):
+        original = self.root / 'bundle-shell'
+        real = self.root / 'other'
+        original.rename(real)
+        try:
+            original.symlink_to(real, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        with self.assertRaisesRegex(ValueError, 'unexpected bundle members'):
+            stage(self.root, self.dest, self.tag)
+        self.assertFalse(self.dest.exists())
+
     def test_reject_corrupt_disk(self):
         (self.root / 'bundle-shell/berryos-shell.img').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
