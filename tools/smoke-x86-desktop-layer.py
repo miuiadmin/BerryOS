@@ -180,7 +180,7 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
     committed = disk.read_bytes()
     if committed != layer["data_disk"]({**source, layer["LEDGER"]: ledger}):
         raise SystemExit("guest install differs from expected disk bytes")
-    layer["inspect"](disk, "guest")
+    layer["inspect"](disk, "guest", args.trusted_key)
     (args.output / "guest-installed.img").write_bytes(committed)
     # No host operation below changes guest.img. A fresh no-gift boot must
     # recognize the installed media without acquiring write authorization.
@@ -213,10 +213,21 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
 
     staged = {n: files[n] for n in layer["INBOX"].values()}
     flipped = bytearray(staged[b"BUNDLE.BAP"]); flipped[len(flipped) // 2] ^= 1
+    with tempfile.TemporaryDirectory(prefix="berry-layer-foreign-") as td:
+        foreign, _ = layer["dev_keypair"](Path(td) / "test-only")
+        foreign_sig = layer["sign_manifest"](foreign, staged[b"BMAN.JSN"])
+    # This case is a real, well-formed signature, just not from the key that
+    # was pinned in the OS. A changed manifest must also fail before install.
+    altered = staged[b"BMAN.JSN"].replace(digest.encode(), sha(flipped).encode())
+    if altered == staged[b"BMAN.JSN"]:
+        raise SystemExit("manifest binding fixture not exercised")
     cases = {
         "tamper": ({**staged, b"BUNDLE.BAP": bytes(flipped)}, BAD_HASH),
         "missing": ({n: v for n, v in staged.items() if n != b"BMAN.JSN"}, MISSING),
         "proof": ({**staged, b"BUNDLE.SIG": b"!" + staged[b"BUNDLE.SIG"][1:]}, "desktop layer proof rejected"),
+        "legacy": ({**staged, b"BUNDLE.SIG": layer["PROOF"]}, "desktop layer proof rejected"),
+        "foreign": ({**staged, b"BUNDLE.SIG": foreign_sig}, "desktop layer signature rejected"),
+        "manifest": ({**staged, b"BUNDLE.BAP": bytes(flipped), b"BMAN.JSN": altered}, "desktop layer signature rejected"),
         "ledger": ({**source, b"INSTALL.JSN": b"!" + ledger[1:]}, "install receipt mismatch"),
     }
     negatives = {}
@@ -269,15 +280,15 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
 
 def run(args: argparse.Namespace) -> int:
     for path in (args.code, args.vars, args.image, args.data_disk, args.package,
-                 args.proof, args.manifest):
+                 args.proof, args.manifest, args.trusted_key):
         if not path.is_file():
             raise SystemExit(f"missing layer smoke input: {path}")
     if args.output.exists():
         raise SystemExit("--output must be a new directory")
     args.output.mkdir(parents=True)
     product_disk_before = args.data_disk.read_bytes()
-    info = layer["verify_layer"](args.package, args.proof, args.manifest)
-    layer["inspect"](args.data_disk, "inbox")
+    info = layer["verify_layer"](args.package, args.proof, args.manifest, args.trusted_key)
+    layer["inspect"](args.data_disk, "inbox", args.trusted_key)
     base = bytes(mkfat.build_data_disk()[0])
     transactions = guest_transactions(args, product_disk_before, info, base)
 
@@ -286,8 +297,8 @@ def run(args: argparse.Namespace) -> int:
     installed = args.output / "data-installed.img"
     installed.write_bytes(base)
     install_receipt = layer["install"](installed, args.package, args.proof, args.manifest,
-                                       args.output / "install-receipt.json")
-    layer["inspect"](installed)
+                                        args.output / "install-receipt.json", args.trusted_key)
+    layer["inspect"](installed, "installed", args.trusted_key)
     serial = boot_headless(args, installed, "console.log", [
         ("fatls", PUBLISHED), ("berry-verify DESKTOP.BAP",
         f"berry-verify: desktop layer PASS id=desktop-env assets=6 sha256={info['package_sha256']}"),
@@ -303,7 +314,7 @@ def run(args: argparse.Namespace) -> int:
     tampered.write_bytes(blob)
     tamper_receipt = args.output / "tamper-receipt.json"
     try:
-        layer["install"](clean, tampered, args.proof, args.manifest, tamper_receipt)
+        layer["install"](clean, tampered, args.proof, args.manifest, tamper_receipt, args.trusted_key)
     except layer["LayerError"]:
         pass
     else:
@@ -326,7 +337,7 @@ def run(args: argparse.Namespace) -> int:
         raise SystemExit("guest tamper verifier did not reject without disk mutation")
     # Uninstall from the booted control copy; the product disk stays staged.
     uninstall_receipt = args.output / "uninstall-receipt.json"
-    layer["uninstall"](installed, uninstall_receipt)
+    layer["uninstall"](installed, uninstall_receipt, args.trusted_key)
     uninstall = json.loads(uninstall_receipt.read_text(encoding="utf-8"))
     if (uninstall.get("status") != "PASS" or uninstall.get("residue_zero") is not True
             or installed.read_bytes() != base):
@@ -338,6 +349,7 @@ def run(args: argparse.Namespace) -> int:
         "runtime_start": "NOT_STARTED", "challenge": CHALLENGE,
         "gui_markers": [], "fatls_layer_files": ["DESKTOP.BAP", "DESKTOP.SIG", "DESKMAN.JSN"],
         "image_sha256": sha(args.image.read_bytes()), "package_sha256": info["package_sha256"],
+        "trusted_key_sha256": sha(args.trusted_key.read_bytes()), "signature": "Ed25519",
         "product_disk_sha256": sha(product_disk_before),
         "install_receipt": install_receipt, "guest_transaction": transactions,
         "tamper": {"status": "REJECTED", "partial_install": False, "disk_sha256": sha(clean_after),
@@ -354,7 +366,7 @@ def run(args: argparse.Namespace) -> int:
     print(json.dumps(receipt, sort_keys=True))
     print("smoke-x86-desktop-layer: PASS berry-verify=PASS install=PASS qemu=PASS "
           "tamper=REJECTED_NO_PARTIAL uninstall residue=0 guest_install=PASS "
-          "guest_uninstall=PASS clean_reboot=PASS guest_negative=4 gate_closed=PASS")
+          f"guest_uninstall=PASS clean_reboot=PASS guest_negative={len(transactions['negative'])} gate_closed=PASS")
     return 0
 
 
@@ -368,6 +380,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--data-disk", type=Path, required=True)
     p.add_argument("--package", type=Path, required=True)
     p.add_argument("--proof", type=Path, required=True)
+    p.add_argument("--trusted-key", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--timeout", type=float, default=120.0)

@@ -3807,6 +3807,21 @@ image-product product:
         *) echo "image-product: X86_DESKTOP_SESSION 只收 bounded|persistent" >&2; exit 1 ;;
       esac
       if [ "$layer_mode" = signed ]; then
+        # The trust root belongs to the image, not its writable inbox. A pair
+        # supplied by the packager is all-or-nothing; otherwise use a per-build
+        # development pair in the already trapped private plan directory.
+        layer_sk="${BERRY_X86_LAYER_SIGN_KEY:-}"
+        layer_pk="${BERRY_X86_LAYER_TRUSTED_KEY:-}"
+        if [ -z "$layer_sk" ] && [ -z "$layer_pk" ]; then
+          python3 -B tools/berry-x86-desktop-layer.py dev-keypair "$plan_dir/layer-keys"
+          layer_sk="$plan_dir/layer-keys/dev.sk"
+          layer_pk="$plan_dir/layer-keys/dev.pk"
+        fi
+        test -f "$layer_sk" && test -f "$layer_pk" || { echo 'image-product: expected a desktop signing/trust key pair' >&2; exit 1; }
+        cp "$layer_pk" "$plan_dir/desktop-env.pk"
+        layer_pk="$plan_dir/desktop-env.pk"
+        BERRY_X86_LAYER_VERIFY_PK=$(python3 -B -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(2) if len(b)!=32 else print(b.hex())' "$layer_pk")
+        export BERRY_X86_LAYER_VERIFY_PK
         bsh_verify_feature="--features x86-guest-verify"
         kernel_verify_feature="--features bsh-verify-child"
       fi
@@ -3963,6 +3978,7 @@ image-product product:
         layer_sig="$plan_dir/desktop-env.sig"
         layer_manifest="$plan_dir/desktop-env.manifest.json"
         python3 -B tools/berry-x86-desktop-layer.py build \
+          --sign-key "$layer_sk" --trusted-key "$layer_pk" \
           --out "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest" \
           --asset "bin/guifbd=$td/gui-guifbd/$t/release/guifbd" \
           --asset "bin/gui-wmd=$td/gui-gui-wmd/$t/release/gui-wmd" \
@@ -3971,6 +3987,7 @@ image-product product:
           --asset "font/BerrySansSC-Regular.otf=user/berry-gfx/fonts/BerrySansSC-Regular.otf" \
           --asset "symbols/BerrySymbols-Regular.bin=user/berry-ui/symbols/BerrySymbols-Regular.bin"
         python3 -B tools/berry-x86-desktop-layer.py verify \
+          --trusted-key "$layer_pk" \
           --package "$layer_pkg" --proof "$layer_sig" --manifest "$layer_manifest"
       fi
       (cd arch/x86_64 && CARGO_TARGET_DIR="$td" BERRY_X86_BSH_ELF="$bsh_elf" BERRY_X86_BSH_MAP="$td/bsh.map" \
@@ -4097,18 +4114,20 @@ image-product product:
         if [ "$layer_mode" = signed ]; then
           cp "$layer_pkg" "$product_dir/desktop-env.bap"
           cp "$layer_sig" "$product_dir/desktop-env.sig"
+          cp "$layer_pk" "$product_dir/desktop-env.pk"
           cp "$layer_manifest" "$product_dir/desktop-env.manifest.json"
           # 4.16: Host delivers only an inbox; the signed UserDebug bsh
           # owns the actual three-name FAT16 commit and on-disk receipt.
           rm -f "$product_dir/desktop-layer-install.json" "$product_dir/desktop-layer-uninstall.json"
           python3 -B tools/berry-x86-desktop-layer.py stage \
+            --trusted-key "$layer_pk" \
             --disk "out/$product-data.img" \
             --package "$product_dir/desktop-env.bap" \
             --proof "$product_dir/desktop-env.sig" \
             --manifest "$product_dir/desktop-env.manifest.json" \
             --receipt "$product_dir/desktop-layer-stage.json"
         else
-          rm -f "$product_dir/desktop-env.bap" "$product_dir/desktop-env.sig" \
+          rm -f "$product_dir/desktop-env.bap" "$product_dir/desktop-env.sig" "$product_dir/desktop-env.pk" \
             "$product_dir/desktop-env.manifest.json" "$product_dir/desktop-layer-install.json" \
             "$product_dir/desktop-layer-uninstall.json" "$product_dir/desktop-layer-stage.json"
         fi
@@ -4279,6 +4298,7 @@ smoke-x86-desktop-layer ovmf_code ovmf_vars output="out/products/x86-headless/ev
         --data-disk out/x86-headless-data.img \
         --package out/products/x86-headless/desktop-env.bap \
         --proof out/products/x86-headless/desktop-env.sig \
+        --trusted-key out/products/x86-headless/desktop-env.pk \
         --manifest out/products/x86-headless/desktop-env.manifest.json \
         --output {{quote(output)}}
 
