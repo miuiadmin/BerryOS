@@ -1010,12 +1010,24 @@ impl Cohort<'_> {
                     && crate::x86_trace::armed() && !crash_debug_armed() && !hotplug_armed();
                 #[cfg(not(all(feature = "bsh-input", feature = "bsh-trace")))]
                 let usb_probe = false;
+                // The pointer-frame probe is a q35-only companion to the
+                // marker+UserDebug persistent session.  Keep the existing
+                // USB probe branch byte-for-byte unchanged when usb-kbd owns
+                // the input backend; default desktops never receive this env.
+                #[cfg(all(feature = "bsh-input", feature = "bsh-trace"))]
+                let pointer_probe = spec.name() == b"berry-launcher" && session_armed()
+                    && !efi_keyboard::usb_active() && crate::x86_trace::armed()
+                    && !crash_debug_armed() && !hotplug_armed();
+                #[cfg(not(all(feature = "bsh-input", feature = "bsh-trace")))]
+                let pointer_probe = false;
                 let env: &[u8] = if index == self.init && crash_debug_armed() {
                     b"BERRY_X86_CRASH_ROLLBACK=1\0"
                 } else if index == self.init && hotplug_armed() {
                     b"BERRY_X86_DESKTOP_HOTPLUG=1\0"
                 } else if usb_probe {
                     b"BERRY_PROD_FORM=1\0BERRY_X86_USB_PROBE=1\0"
+                } else if pointer_probe {
+                    b"BERRY_PROD_FORM=1\0BERRY_X86_POINTER_PROBE=1\0"
                 } else {
                     b"BERRY_PROD_FORM=1\0"
                 };
