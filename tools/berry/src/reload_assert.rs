@@ -5,7 +5,10 @@
 //! or a production marker. A live run may be poked through its existing serial
 //! chardev; the semantic oracle is either a raw TREE_QUERY P0 frame, a
 //! `launcher: SEMTREE` transcript, or an already projected semantic-tree JSON
-//! file. Missing legs remain explicit in the receipt.
+//! file. The run directory alone proves only APPDEMO ACK/steady metadata.
+
+mod ack;
+pub use ack::{parse_latest_ack, AckView};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,8 +36,7 @@ pub struct DevCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DevAction {
-    /// Rebuild a BUI candidate, drive the existing reload path, and assert the
-    /// latest TREE_QUERY semantic tree.
+    /// Assert an APPDEMO reload receipt or explicit offline P0 evidence.
     ReloadAssert(ReloadAssertCmd),
 }
 
@@ -42,15 +44,15 @@ pub enum DevAction {
 pub struct ReloadAssertCmd {
     /// Application identity used by the existing APP_RELOAD command.
     pub app: Option<String>,
-    /// Semantic predicate(s): focused, label=TEXT, focused-label=TEXT,
-    /// entries=N (count=N is accepted as an alias).
+    /// Run: status=applied, generation=N, frame=N. Offline: focused,
+    /// label=TEXT, focused-label=TEXT, entries=N (alias count=N).
     #[arg(long = "assert", alias = "predicate", action = ArgAction::Append)]
     pub assertions: Vec<String>,
     /// BUI1 source (`.bui.toml`, `.toml`, `.bui`) or a directory containing
     /// `views/main.bui.toml`/`main.bui.toml`.
     #[arg(long)]
     pub source: Option<PathBuf>,
-    /// Existing berry run directory or run id.
+    /// Existing berry run directory or run id (APPDEMO ACK metadata only).
     #[arg(long)]
     pub run: Option<String>,
     /// Existing guest path passed to `berryctl reload --from`.
@@ -249,58 +251,12 @@ pub fn evaluate_records(records: &[A11yRegion], predicates: &[Predicate]) -> Res
     Ok(evaluate_nodes(&node_views(records)?, predicates))
 }
 
-/// The applied-ACK metadata the existing APP_RELOAD lane prints on the console.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AckView {
-    pub status: String,
-    pub generation: u64,
-    pub frame: u64,
-    pub steady: bool,
-}
-
-/// Parse the newest `APP_RELOAD ACK ...` line, remembering whether the matching
-/// `dev-loop: semantic-stable` line followed it. A line with no applied ACK is
-/// not a reload receipt and yields `None`.
-pub fn parse_latest_ack(log: &[u8]) -> Option<AckView> {
-    let text = String::from_utf8_lossy(log);
-    let mut latest: Option<AckView> = None;
-    for line in text.lines() {
-        if let Some(pos) = line.find("APP_RELOAD ACK ") {
-            let tail = &line[pos + "APP_RELOAD ACK ".len()..];
-            let mut status = String::new();
-            let mut generation = None;
-            let mut frame = None;
-            for field in tail.split_whitespace() {
-                if let Some(v) = field.strip_prefix("status=") {
-                    status = v.to_string();
-                } else if let Some(v) = field.strip_prefix("generation=") {
-                    generation = v.parse::<u64>().ok();
-                } else if let Some(v) = field.strip_prefix("committed_frame=") {
-                    frame = v.parse::<u64>().ok();
-                }
-            }
-            if let (Some(generation), Some(frame)) = (generation, frame) {
-                latest = Some(AckView {
-                    status,
-                    generation,
-                    frame,
-                    steady: false,
-                });
-            }
-            continue;
-        }
-        if line.contains("dev-loop: semantic-stable") {
-            if let Some(ack) = latest.as_mut() {
-                ack.steady = true;
-            }
-        }
-    }
-    latest
-}
-
 pub fn evaluate_ack(ack: &AckView, predicates: &[Predicate]) -> Evaluation {
     let mut checks = Vec::with_capacity(predicates.len());
-    let mut ok = true;
+    let mut ok = ack.confirmed();
+    if !ok {
+        checks.push(json!({"ok": false, "error": "missing applied ACK / semantic-stable pair"}));
+    }
     for p in predicates {
         let (matched, observed) = match &p.kind {
             PredicateKind::Generation(want) => (
@@ -532,67 +488,74 @@ fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
 }
 
 #[cfg(unix)]
-fn send_guest_commands(run: &Path, commands_to_send: &[String]) -> Result<()> {
+fn send_guest_reload(run: &Path, command: &str) -> Result<()> {
     let mut stream = commands::connect_serial(&run.join("serial.sock"))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(BerryError::from)?;
-    for command in commands_to_send {
-        stream
-            .write_all(command.as_bytes())
-            .map_err(|e| BerryError::device(format!("reload-assert: serial write: {e}")))?;
-        stream
-            .write_all(b"\n")
-            .map_err(|e| BerryError::device(format!("reload-assert: serial newline: {e}")))?;
-    }
-    Ok(())
+    writeln!(stream, "{command}")
+        .map_err(|e| BerryError::device(format!("reload-assert: serial write: {e}")))
 }
 
 #[cfg(not(unix))]
-fn send_guest_commands(_run: &Path, _commands_to_send: &[String]) -> Result<()> {
+fn send_guest_reload(_run: &Path, _command: &str) -> Result<()> {
     Err(BerryError::env(
         "reload-assert: live serial transport is Unix-only in this host tool",
     ))
 }
 
-fn wait_live(run: &Path, offset: u64, timeout: Duration, reload_requested: bool) -> Result<Value> {
+fn run_history(run: &Path, app: &str) -> Result<(Vec<u8>, Option<AckView>)> {
+    // The current bsh adapters accept exactly this identity. The ACK itself
+    // has no app field, so it cannot be reassigned to an arbitrary CLI app.
+    if app.as_bytes() != crate::dev_loop::APP_ID {
+        return Err(BerryError::protocol(
+            "reload-assert: run app identity mismatch",
+        ));
+    }
+    let bytes = read_bounded(&run.join("serial.log"), MAX_LOG, "reload-assert run serial")?;
+    let ack = ack::scan(&bytes, ack::Window::History).map_err(BerryError::protocol)?;
+    if ack
+        .as_ref()
+        .is_some_and(|a| a.status == "applied" && !a.steady)
+    {
+        return Err(BerryError::protocol(
+            "reload-assert: incomplete previous ACK",
+        ));
+    }
+    Ok((bytes, ack))
+}
+
+fn wait_live(
+    run: &Path,
+    before: &[u8],
+    previous: Option<&AckView>,
+    timeout: Duration,
+) -> Result<(Vec<u8>, AckView)> {
     let serial = run.join("serial.log");
     let deadline = Instant::now() + timeout;
-    let mut reload = false;
-    let mut steady = false;
     while Instant::now() < deadline {
-        let bytes = std::fs::read(&serial).unwrap_or_default();
-        let fresh = bytes.get(offset as usize..).unwrap_or(&[]);
-        let text = String::from_utf8_lossy(fresh);
-        reload |= text.contains("APP_RELOAD ACK") && text.contains("status=applied");
-        // A semantic steady-state receipt is either the existing dev-loop line,
-        // a SEMTREE block, or the existing production TREE_QUERY completion.
-        steady |= text.contains("dev-loop: semantic-stable")
-            || text.contains("SEMTREE end")
-            || text.contains("berryctl: tree-query done");
-        if (!reload_requested || reload) && steady {
-            break;
+        let bytes = read_bounded(&serial, MAX_LOG, "reload-assert run serial")?;
+        let fresh = bytes
+            .strip_prefix(before)
+            .ok_or_else(|| BerryError::protocol("reload-assert: serial log replaced"))?;
+        if let Some(ack) =
+            ack::scan(fresh, ack::Window::Fresh(previous)).map_err(BerryError::protocol)?
+        {
+            if ack.status != "applied" {
+                return Err(BerryError::protocol(format!(
+                    "reload-assert: ACK {}",
+                    ack.status
+                )));
+            }
+            if ack.confirmed() {
+                return Ok((bytes, ack));
+            }
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    if reload_requested && !reload {
-        return Err(BerryError::timeout(
-            "reload-assert: no fresh APP_RELOAD applied ACK",
-        ));
-    }
-    if !steady {
-        // A reload-only leg with no queryable oracle still has its applied ACK;
-        // only treat the absence of any receipt as a timeout.
-        if !reload {
-            return Err(BerryError::timeout(
-                "reload-assert: no fresh APP_RELOAD ACK or semantic receipt",
-            ));
-        }
-    }
-    Ok(json!({
-        "reload_ack": if reload_requested { "observed" } else { "NOT_RUN" },
-        "semantic_stable": "observed",
-    }))
+    Err(BerryError::timeout(
+        "reload-assert: no fresh applied ACK / semantic-stable pair",
+    ))
 }
 
 fn emit(receipt: &Value, json_mode: bool, output: Option<&Path>) -> Result<()> {
@@ -720,13 +683,13 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
     // A reload-debug run keeps the exact BUI1 fixture next to serial.sock;
     // selecting it by default keeps the live loop one host command while an
     // explicit --source still overrides it.
-    let run_has_ack = run_path.as_ref().is_some_and(|run| {
-        std::fs::read(run.join("serial.log"))
-            .ok()
-            .and_then(|bytes| parse_latest_ack(&bytes))
-            .is_some()
-    });
-    let run_fixture = (!run_has_ack)
+    let (initial, previous) = run_path
+        .as_deref()
+        .map(|run| run_history(run, &app))
+        .transpose()?
+        .unwrap_or_default();
+    let run_fixture = previous
+        .is_none()
         .then(|| run_path.as_ref().map(|run| run.join("reload-fixture.bui")))
         .flatten()
         .filter(|path| path.is_file());
@@ -751,62 +714,54 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         "reason": if candidate_bytes.is_some() { "no live run" } else { "no candidate source" },
     });
     let mut steady = json!({"status":"NOT_RUN"});
+    let mut run_ack = None;
     if let Some(run) = &run_path {
-        let offset = std::fs::metadata(run.join("serial.log"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let mut guest_commands = Vec::new();
         let reload_requested = candidate_bytes.is_some();
-        if reload_requested {
+        let (bytes, ack) = if reload_requested {
             let guest_path = args
                 .from
                 .clone()
                 .unwrap_or_else(|| format!("/etc/{}.BUI", app.to_ascii_uppercase()));
-            guest_commands.push(format!("berryctl reload --app {app} --from {guest_path}"));
             reload["guest_path"] = json!(guest_path);
-        }
-        if reload_requested {
-            // TREE_QUERY is the only oracle command. It is sent through the
-            // existing shell/serial transport; no new control operation is added.
-            guest_commands.push("berryctl tree-query 3 103".to_string());
-            send_guest_commands(run, &guest_commands)?;
-            steady = wait_live(
-                run,
-                offset,
-                Duration::from_millis(args.timeout_ms),
-                true,
-            )?;
-        } else {
-            // A negative predicate after an applied ACK is deliberately
-            // observation-only: do not send TREE_QUERY (the production form
-            // may not expose it) and do not issue a second reload.  The latest
-            // ACK is the existing real oracle and guest state remains intact.
-            let bytes = std::fs::read(run.join("serial.log")).unwrap_or_default();
-            if parse_latest_ack(&bytes).is_none() {
-                return Err(BerryError::timeout(
-                    "reload-assert: no existing APP_RELOAD ACK for observation-only assertion",
+            // The candidate build may have taken time. Never consume a
+            // concurrent reload or auto-send a second fixture in its place.
+            let (before, current) = run_history(run, &app)?;
+            if !before.starts_with(&initial) || current != previous {
+                return Err(BerryError::protocol(
+                    "reload-assert: run changed during build",
                 ));
             }
-            steady = json!({
-                "reload_ack": "existing",
-                "semantic_stable": "existing-ack",
-            });
-        }
+            send_guest_reload(
+                run,
+                &format!("berryctl reload --app {app} --from {guest_path}"),
+            )?;
+            wait_live(
+                run,
+                &before,
+                previous.as_ref(),
+                Duration::from_millis(args.timeout_ms),
+            )?
+        } else {
+            let ack = previous.filter(AckView::confirmed).ok_or_else(|| {
+                BerryError::timeout("reload-assert: no existing applied ACK / semantic-stable pair")
+            })?;
+            (initial, ack)
+        };
+        steady = json!({
+            "reload_ack": if reload_requested { "observed" } else { "existing" },
+            "semantic_stable": if reload_requested { "observed" } else { "existing-ack" },
+            "request": ack.request, "generation": ack.generation, "frame": ack.frame,
+        });
+        run_ack = Some(ack);
         reload["status"] = if reload_requested {
             json!("applied-ack-observed")
         } else {
             json!("NOT_RUN")
         };
         reload["reason"] = Value::Null;
-    }
-
-    let serial_bytes = run_path
-        .as_ref()
-        .and_then(|run| std::fs::read(run.join("serial.log")).ok());
-    if let (Some(run), Some(bytes)) = (&run_path, &serial_bytes) {
         let _ = std::fs::write(
             run.join("serial.sha256"),
-            format!("{}  serial.log\n", mkapp::cpio::sha256_hex(bytes)),
+            format!("{}  serial.log\n", mkapp::cpio::sha256_hex(&bytes)),
         );
     }
     let oracle = if let Some(frame) = &args.frame {
@@ -822,27 +777,14 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         let (frame_id, nodes) = read_tree_json(tree)?;
         let eval = evaluate_nodes(&nodes, &predicates);
         (frame_id, eval, "TREE_QUERY-semantic-tree-json", nodes.len())
-    } else if let Some(run) = &run_path {
-        let bytes = read_bounded(&run.join("serial.log"), MAX_LOG, "reload-assert run serial")?;
-        // A production-form guest never serialises the reloaded tree's P0
-        // records; the existing APP_RELOAD lane exports only the applied ACK
-        // and the steady metadata line. Fall back to that real oracle rather
-        // than claiming a record-level observation the wire cannot provide.
-        let ack = parse_latest_ack(&bytes);
-        match (parse_tree_log(&bytes), ack) {
-            (Ok((frame_id, records)), _) => {
-                let eval = evaluate_records(&records, &predicates)?;
-                (frame_id, eval, "TREE_QUERY-SEMTREE-run", records.len())
-            }
-            (Err(_), Some(ack)) => {
-                let eval = evaluate_ack(&ack, &predicates);
-                (ack.frame, eval, "APP_RELOAD-ACK-run", 0)
-            }
-            (Err(e), None) => return Err(e),
-        }
+    } else if let Some(ack) = run_ack {
+        // An unrelated launcher SEMTREE is not the reloaded app's P0 tree.
+        // Evaluate the pair we actually waited for, without reopening the log.
+        let eval = evaluate_ack(&ack, &predicates);
+        (ack.frame, eval, "APP_RELOAD-ACK-run", 0)
     } else {
         return Err(BerryError::env(
-            "reload-assert requires --frame, --tree-log, --tree, or --run with a SEMTREE/APP_RELOAD oracle",
+            "reload-assert requires --frame, --tree-log, --tree, or --run with an APP_RELOAD oracle",
         ));
     };
 
@@ -862,10 +804,10 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
         },
         "boundaries": [
             "existing APP_RELOAD transport only",
-            "existing TREE_QUERY/SEMTREE oracle only",
+            "run ACK metadata is not P0 evidence",
             "no production sentinel or new wire type",
         ],
-        "guest_confirmed": run_path.is_some(),
+        "guest_confirmed": source == "APP_RELOAD-ACK-run",
     });
     emit(&receipt, json_mode, args.output.as_deref())?;
     if !eval.ok {
@@ -1051,6 +993,7 @@ mod tests {
         assert_eq!(
             ack,
             AckView {
+                request: 2,
                 status: "applied".into(),
                 generation: 2,
                 frame: 2,
@@ -1066,8 +1009,46 @@ mod tests {
     }
 
     #[test]
+    fn run_observation_is_app_bound_and_does_not_reuse_launcher_records() {
+        let dir = unique_temp("run");
+        std::fs::create_dir(&dir).unwrap();
+        let tree = transcript(&[region(1, 0, "Launcher")], 1);
+        let ack = "APP_RELOAD ACK request=1 status=applied generation=1 committed_frame=1 diagnostic=committed\n";
+        let stable = "dev-loop: semantic-stable generation=1 frame=1 nodes=ok\n";
+        let log = dir.join("serial.log");
+        std::fs::write(&log, format!("{tree}{ack}{stable}")).unwrap();
+        // No socket; the old ACK must suppress a second fixture build/send.
+        std::fs::write(dir.join("reload-fixture.bui"), b"not a candidate").unwrap();
+        let check = |app: &str, predicate: &str| {
+            let cmd = DevCmd::try_parse_from([
+                "dev",
+                "reload-assert",
+                app,
+                "--run",
+                dir.to_str().unwrap(),
+                "--assert",
+                predicate,
+            ])
+            .unwrap();
+            command(cmd, true).map_err(|e| e.code)
+        };
+        let observed = [
+            check("APPDEMO", "status=applied"),
+            check("APPDEMO", "generation=999"),
+            check("APPDEMO", "label=Launcher"),
+            check("OTHER", "status=applied"),
+        ];
+        std::fs::write(&log, ack).unwrap();
+        let missing = check("APPDEMO", "status=applied");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(observed, [Ok(()), Err(8), Err(8), Err(7)]);
+        assert_eq!(missing, Err(7));
+    }
+
+    #[test]
     fn ack_evaluator_matches_and_reports_record_predicates_as_unevaluable() {
         let ack = AckView {
+            request: 2,
             status: "applied".into(),
             generation: 2,
             frame: 2,
@@ -1079,6 +1060,11 @@ mod tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert!(evaluate_ack(&ack, &good).ok);
+        let unpaired = AckView {
+            steady: false,
+            ..ack.clone()
+        };
+        assert!(!evaluate_ack(&unpaired, &good).ok);
         let bad = parse_predicate("generation=99").unwrap();
         let eval = evaluate_ack(&ack, &[bad.clone()]);
         assert!(!eval.ok);

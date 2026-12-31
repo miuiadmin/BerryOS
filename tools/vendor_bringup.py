@@ -223,6 +223,7 @@ def audit(root, profile, release=None, inputs=None):
     return {"schema": "berry.vendor-bringup-result.v1", "scope": doc["scope"], "static": "PASS",
             **doc["target"], "core_version": version, "board_support_level": board["board"]["support_level"],
             "release_lock": "BOUND" if lock else "NOT_RUN", "sources": "BOUND" if lock else "in-tree",
+            "input_bindings": "BOUND" if lock else "NOT_RUN", "input_layers": list(INPUT_SECTIONS) if lock else [],
             "source_independence": ABSENT, "inventory": len(bridges), "vendor_bridges": sorted(bridges),
             "firmware": doc["firmware"], "stages": stages, "runtime_cage": ABSENT, "runtime_pil": ABSENT,
             "hardware": ABSENT,

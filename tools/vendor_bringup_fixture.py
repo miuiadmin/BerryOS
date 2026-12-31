@@ -85,7 +85,8 @@ def synthetic(root, repo, profile, stage):
     put(product, read(product).replace('0' * 64, digest(b'synthetic kernel')))
     files = {'product': repo / product}
     for layer in ('core', 'soc', 'board'):
-        files[layer] = repo / f'{layer}.bin'
+        files[layer] = repo / 'selected-inputs' / f'opaque-{layer}.payload'
+        files[layer].parent.mkdir(parents=True, exist_ok=True)
         files[layer].write_bytes(f'synthetic {layer} input'.encode())
     for layer, path in files.items():
         spec['inputs'][layer][release_lock.INPUT_FILE_DIGESTS[layer]] = digest(path.read_bytes())
@@ -107,7 +108,8 @@ def self_test(audit, root):
     result = audit(root, original)
     require(result == audit(root, original) and result['hardware'] == 'NOT_PROVEN'
             and result['inventory'] == 0 and result['board_support_level'] == 'L1_ASSEMBLABLE'
-            and result['release_lock'] == 'NOT_RUN' and not result['vendor_bridges']
+            and result['release_lock'] == result['input_bindings'] == 'NOT_RUN' and not result['input_layers']
+            and not result['vendor_bridges']
             and result['stages'] == ['NOT_PROVEN'] * 6, 'local receipt or determinism drift')
     refused = []
 
@@ -175,8 +177,12 @@ def self_test(audit, root):
             receipt = check(doc, repo, release, files)
             count = stage + 1 if stage else 0
             require(receipt['inventory'] == 1 and receipt['vendor_bridges'] == ['drv-display-backend']
+                    and receipt['input_bindings'] == 'BOUND' and set(receipt['input_layers']) == set(files)
                     and receipt['hardware'] == receipt['runtime_cage'] == receipt['source_independence'] == 'NOT_PROVEN'
                     and receipt['stages'] == ['RECORDS_BOUND'] * count + ['NOT_PROVEN'] * (6 - count), 'records overclaim')
+            if stage == 0:
+                reject('artifact_sha256', lambda: check(doc, repo, release,
+                                                        dict(files, core=files['soc'])))
             if stage == 0:
                 early = copy.deepcopy(lock)
                 early['verification']['bcts_result'] = 'pass'
@@ -191,6 +197,7 @@ def self_test(audit, root):
                 topology = tomllib.loads(source.read_text())
                 for layer, key, value, reason in (
                     ('core', 'version', '7.1.9', 'core version'),
+                    ('core', 'git_commit', 'e' * 40, 'git_commit'),
                     ('board', 'platform_level', '>=1, <3', 'board range'),
                     ('product', 'platform_level', '>=2', '不满足'),
                     ('soc', 'repo', topology['sources']['board']['repo'], '同仓缺显式'),
@@ -199,7 +206,8 @@ def self_test(audit, root):
                     bad = copy.deepcopy(doc)
                     changed, data = copy.deepcopy(lock), copy.deepcopy(topology)
                     data['sources'][layer][key] = value
-                    changed['inputs'][layer]['platform_level_req' if key == 'platform_level' else key] = value
+                    if key != 'git_commit':
+                        changed['inputs'][layer]['platform_level_req' if key == 'platform_level' else key] = value
                     source.write_text(render(data))
                     sha = digest(source.read_bytes())
                     changed['supply_chain']['source_manifest_sha256'] = sha

@@ -893,6 +893,27 @@ const fn min_effects(a: EffectsTier, b: EffectsTier) -> EffectsTier {
     if (a as u8) < (b as u8) { a } else { b }
 }
 
+/// GPU 档 × CPU×GPU 协同象限对刷新率天花板的钳制（[`base_refresh_cap`] 的
+/// GPU 侧单源）。软光栅 G1 在弱 CPU 象限只能撑 60 Hz、强 CPU 象限 120 Hz；
+/// G2 入门 60、G3 中端 120、G4 旗舰 240；无头/无 GPU 恒 0。对 GPU 档不单调
+/// （G2 的 60 低于强 CPU 软光栅的 120），消费者交集只取 min、绝不抬升。
+///
+/// 消费者只凭 `TierReceipt` 做已装渲染器交集时用本函数：`min(回执天花板,
+/// gpu_refresh_cap(后端 GPU 档, 以回执 CPU 档重算的象限))` 恒等于「回执天花板
+/// ∩ 把硬件画像的 GPU 档换成后端档后重新走 `classify` + `apply_runtime_pressure`
+/// 的天花板」（回执不带 `panel_max_hz`，整条投影在消费者侧不可重做）。
+#[inline]
+pub const fn gpu_refresh_cap(gpu: GpuTier, coupling: ComputeCoupling) -> u16 {
+    match (gpu, coupling) {
+        (GpuTier::G0None, _) => 0,
+        (GpuTier::G1SwRaster, ComputeCoupling::WeakCpuWeakGpu) => 60,
+        (GpuTier::G1SwRaster, _) => 120,
+        (GpuTier::G2EntryGpu, _) => 60,
+        (GpuTier::G3MidGpu, _) => 120,
+        (GpuTier::G4FlagshipGpu, _) => 240,
+    }
+}
+
 #[inline]
 const fn classify_power_from_energy(energy_mwh: u32) -> PowerTier {
     if energy_mwh == 0 {
@@ -1047,14 +1068,7 @@ const fn base_refresh_cap(
         | ScreenTier::S3MediumTablet
         | ScreenTier::S4LargeDesktop => 240,
     };
-    let gpu_hz_cap = match (gpu, coupling) {
-        (GpuTier::G0None, _) => 0,
-        (GpuTier::G1SwRaster, ComputeCoupling::WeakCpuWeakGpu) => 60,
-        (GpuTier::G1SwRaster, _) => 120,
-        (GpuTier::G2EntryGpu, _) => 60,
-        (GpuTier::G3MidGpu, _) => 120,
-        (GpuTier::G4FlagshipGpu, _) => 240,
-    };
+    let gpu_hz_cap = gpu_refresh_cap(gpu, coupling);
     let requested = if panel_max_hz == 0 { 60 } else { panel_max_hz };
     min_u16(requested, min_u16(tier_cap, gpu_hz_cap))
 }
@@ -1987,6 +2001,7 @@ mod tests {
         assert_eq!(p_hvf.gpu, GpuTier::G1SwRaster);
         assert_eq!(p_hvf.coupling, ComputeCoupling::StrongCpuWeakGpu);
         assert_eq!(p_hvf.effects, EffectsTier::E2SimpleFadeSlide);
+        assert_eq!(p_hvf.max_refresh_hz, 120, "G1 软光栅 + 强 CPU 的刷新率天花板");
         let pol_hvf = derive_policies(p_hvf, &RuntimePressure::nominal());
         assert!(pol_hvf.compute.use_neon_sw_raster);
         assert_eq!(pol_hvf.compute.tile_raster_workers, 4);
@@ -2672,5 +2687,100 @@ mod tests {
         assert!(pol.compute.gpu_offload_blur_sdf);
         assert_eq!(pol.compute.cpu_record_budget_us, 4_000);
         assert!(!pol.compute.use_neon_sw_raster);
+    }
+
+    // ---- 25：GPU 侧刷新率天花板单源 + Raster2d 交集恒等式 ----
+
+    #[test]
+    fn gpu_refresh_cap_pins_the_gpu_side_ceiling() {
+        for coupling in [
+            ComputeCoupling::WeakCpuWeakGpu,
+            ComputeCoupling::WeakCpuStrongGpu,
+            ComputeCoupling::StrongCpuWeakGpu,
+            ComputeCoupling::StrongCpuStrongGpu,
+        ] {
+            assert_eq!(gpu_refresh_cap(GpuTier::G0None, coupling), 0);
+            assert_eq!(
+                gpu_refresh_cap(GpuTier::G1SwRaster, coupling),
+                if matches!(coupling, ComputeCoupling::WeakCpuWeakGpu) { 60 } else { 120 },
+                "{coupling:?}"
+            );
+            assert_eq!(gpu_refresh_cap(GpuTier::G2EntryGpu, coupling), 60);
+            assert_eq!(gpu_refresh_cap(GpuTier::G3MidGpu, coupling), 120);
+            assert_eq!(gpu_refresh_cap(GpuTier::G4FlagshipGpu, coupling), 240);
+        }
+    }
+
+    /// 消费者交集恒等式：`min(回执天花板, gpu_refresh_cap(G1, 回执 CPU 档重算
+    /// 的象限))` 恒等于「回执天花板 ∩ 把硬件画像 GPU 档换成 Raster2d（G1）
+    /// 后重新走 `classify` + `apply_runtime_pressure` 的天花板」。回执不带
+    /// `panel_max_hz`，消费者无法重做整条投影，但这个只凭回执的公式与完整
+    /// 重投影的交集逐值相等——这是 `berry-policy::TierProjection::for_gfx`
+    /// 完成 CPU×GPU 降档的依据。GPU 侧天花板对 GPU 档不单调（G2 入门 60 <
+    /// 强 CPU 软光栅 120），所以交集只取 min、绝不抬升。
+    #[test]
+    fn raster_backend_intersection_equals_single_source_reprojection() {
+        let backend = GfxBackend::Raster2d;
+        let nominal = RuntimePressure::nominal();
+        let pressures = [
+            nominal,
+            RuntimePressure { thermal_level: THERMAL_SEVERE, ..nominal },
+            RuntimePressure { thermal_level: THERMAL_CRITICAL, ..nominal },
+            RuntimePressure { thermal_level: THERMAL_EMERGENCY, ..nominal },
+            RuntimePressure { power_mode: POWER_MODE_OFF, ..nominal },
+            RuntimePressure { power_reserve: true, ..nominal },
+            RuntimePressure { gpu_fault_fallback: true, ..nominal },
+            RuntimePressure { battery_pct: 10, on_ac_power: false, ..nominal },
+        ];
+        let mut checked = 0u64;
+        for mut caps in [
+            caps_server_headless(),
+            caps_watch(),
+            caps_sd660_phone(),
+            caps_tablet(),
+            caps_flagship_pc(),
+        ] {
+            for shell in [ShellKind::None, ShellKind::Watch, ShellKind::Phone, ShellKind::Tablet, ShellKind::Desktop] {
+                caps.shell_kind = shell as u8;
+                for width in [0, 1, 399, 840] {
+                    caps.primary_width_vp = width;
+                    for gpu in [GpuTier::G1SwRaster, GpuTier::G2EntryGpu, GpuTier::G3MidGpu, GpuTier::G4FlagshipGpu] {
+                        for panel in [0u16, 60, 90, 120, 240, 480] {
+                            caps.gpu_kind = gpu;
+                            caps.panel_max_hz = panel;
+                            let receipt_profile = classify(&caps);
+                            let mut raster = caps;
+                            raster.gpu_kind = backend.gpu_tier();
+                            let raster_profile = classify(&raster);
+                            let ceiling = gpu_refresh_cap(
+                                backend.gpu_tier(),
+                                derive_compute_coupling(receipt_profile.cpu, backend.gpu_tier()),
+                            );
+                            assert_eq!(
+                                min_u16(receipt_profile.max_refresh_hz, ceiling),
+                                min_u16(receipt_profile.max_refresh_hz, raster_profile.max_refresh_hz),
+                                "caps={caps:?}"
+                            );
+                            assert_eq!(
+                                raster_profile.effects,
+                                min_effects(receipt_profile.effects, gpu_effects_cap(backend.gpu_tier())),
+                                "caps={caps:?}"
+                            );
+                            for pressure in &pressures {
+                                let receipt = apply_runtime_pressure(receipt_profile, pressure);
+                                let raster_eff = apply_runtime_pressure(raster_profile, pressure);
+                                assert_eq!(
+                                    min_u16(receipt.max_refresh_hz, ceiling),
+                                    min_u16(receipt.max_refresh_hz, raster_eff.max_refresh_hz),
+                                    "caps={caps:?} pressure={pressure:?}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "应覆盖万组硬件×压力矩阵，实测 {checked}");
     }
 }

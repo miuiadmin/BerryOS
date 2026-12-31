@@ -10,8 +10,8 @@
 use berry_sys::{berry_tier_receipt, Handle, TierReceipt};
 pub use berry_tierface::GfxBackend;
 use berry_tierface::{
-    spring_allowed, AnimStyle, BlurMode, EffectsPolicy, EffectsTier, GpuTier,
-    EFFECTS_FLAG_NO_BLUR,
+    derive_compute_coupling, gpu_refresh_cap, spring_allowed, AnimStyle, BlurMode, CpuSchedTier,
+    EffectsPolicy, EffectsTier, GpuTier, EFFECTS_FLAG_NO_BLUR,
 };
 
 /// A receipt plus the animation/effects projection consumed by GUI services.
@@ -21,9 +21,11 @@ pub struct TierProjection {
     pub receipt: TierReceipt,
     /// Effects policy reconstructed from receipt fields only.
     pub effects: EffectsPolicy,
-    /// Pressure-projected refresh ceiling copied from the receipt (0 = no cap).
+    /// Pressure-projected refresh ceiling: the receipt value, intersected with
+    /// the installed renderer by [`TierProjection::for_gfx`] (0 = no cap).
     pub max_refresh_hz: u16,
-    /// Pressure-projected target render FPS copied from the receipt (0 = no cap).
+    /// Pressure-projected target render FPS: the receipt value, intersected with
+    /// the installed renderer by [`TierProjection::for_gfx`] (0 = no cap).
     pub target_fps_cap: u16,
     /// Strict background freeze bit copied from the receipt.
     pub freeze_bg_strict: bool,
@@ -54,16 +56,32 @@ impl TierProjection {
 
     /// Both current scanouts use CPU pixels. Intersect the receipt with the
     /// installed renderer without changing the kernel snapshot or its caps.
+    ///
+    /// The intersection covers every axis the GPU tier feeds in the single
+    /// source: effects (`gpu_effects_cap`) and the refresh/FPS ceiling
+    /// (`gpu_refresh_cap`, with the coupling recomputed from the receipt's CPU
+    /// tier). A G3/G4 receipt on a raster scanout therefore cannot keep a
+    /// 120/240 Hz ceiling while its effects are already held at E2. The ceiling
+    /// intersection is min-only: a G2 receipt (60 Hz) is never lifted to the
+    /// 120 Hz a strong-CPU raster scanout would allow on its own.
     pub const fn for_gfx(mut self) -> Option<(GfxBackend, Self)> {
         if !self.gui_enabled() {
             return None;
         }
         let backend = GfxBackend::Raster2d;
         if self.receipt.gpu_tier > backend.gpu_tier() as u8 {
+            let gpu = backend.gpu_tier();
             self.effects = effects_from_receipt(&TierReceipt {
-                gpu_tier: backend.gpu_tier() as u8,
+                gpu_tier: gpu as u8,
                 ..self.receipt
             });
+            let ceiling = gpu_refresh_cap(
+                gpu,
+                derive_compute_coupling(cpu_tier_from_u8(self.receipt.cpu_tier), gpu),
+            );
+            self.max_refresh_hz = min_u16(self.receipt.max_refresh_hz, ceiling);
+            self.target_fps_cap = min_u16(self.receipt.target_fps_cap, ceiling);
+            self.effects.target_fps_cap = self.target_fps_cap;
         }
         Some((backend, self))
     }
@@ -162,6 +180,21 @@ const fn gpu_tier_from_u8(raw: u8) -> GpuTier {
         4 => GpuTier::G4FlagshipGpu,
         _ => GpuTier::G0None,
     }
+}
+
+/// CPU 档解码；越界值按弱 CPU（C0）收敛，得到最低的 GPU 侧刷新率天花板。
+const fn cpu_tier_from_u8(raw: u8) -> CpuSchedTier {
+    match raw {
+        1 => CpuSchedTier::C1EfficiencySmall,
+        2 => CpuSchedTier::C2MobileHetero,
+        3 => CpuSchedTier::C3HighMulti,
+        4 => CpuSchedTier::C4ServerManycore,
+        _ => CpuSchedTier::C0LowSingle,
+    }
+}
+
+const fn min_u16(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
 }
 
 const fn anim_style(tier: EffectsTier) -> AnimStyle {
@@ -321,5 +354,69 @@ mod tests {
         assert_eq!(clamp_refresh_hz(120, 30), 30);
         assert_eq!(clamp_refresh_hz(30, 60), 30);
         assert_eq!(clamp_refresh_hz(120, 0), 120);
+    }
+
+    fn gfx_receipt(cpu: u8, gpu: u8, effects: u8, refresh: u16, fps: u16) -> TierReceipt {
+        TierReceipt {
+            cpu_tier: cpu,
+            screen_tier: 4,
+            gpu_tier: gpu,
+            effects_tier: effects,
+            max_refresh_hz: refresh,
+            target_fps_cap: fps,
+            ..TierReceipt::zeroed()
+        }
+    }
+
+    /// CPU×GPU 降档单源：已装渲染器是 Raster2d（G1），G3/G4 回执的刷新率/FPS
+    /// 天花板必须和特效一样按 G1 × CPU 象限重算（强 CPU 120 / 弱 CPU 60），
+    /// 而不是沿用回执里的高 GPU 档天花板。
+    #[test]
+    fn gfx_intersection_caps_refresh_to_the_installed_renderer() {
+        let r = gfx_receipt(3, 4, 4, 240, 240);
+        let (backend, p) = TierProjection::from_receipt(r).for_gfx().unwrap();
+        assert_eq!(backend.gpu_tier(), GpuTier::G1SwRaster);
+        assert_eq!((p.max_refresh_hz, p.target_fps_cap), (120, 120));
+        assert_eq!(p.effects.tier, EffectsTier::E2SimpleFadeSlide);
+        assert_eq!(p.effects.target_fps_cap, 120, "投影内特效策略的 FPS 帽与投影字段同值");
+
+        let (_, p) = TierProjection::from_receipt(gfx_receipt(1, 3, 3, 120, 120)).for_gfx().unwrap();
+        assert_eq!((p.max_refresh_hz, p.target_fps_cap), (60, 60), "弱 CPU + 软光栅 = 60");
+
+        // 两帽各自取交：FPS 帽低于后端天花板时保持原值。
+        let (_, p) = TierProjection::from_receipt(gfx_receipt(3, 4, 4, 240, 90)).for_gfx().unwrap();
+        assert_eq!((p.max_refresh_hz, p.target_fps_cap, p.effects.target_fps_cap), (120, 90, 90));
+        // 回执是不可变内核快照：交集只落在投影字段。
+        assert_eq!((p.receipt.max_refresh_hz, p.receipt.target_fps_cap, p.receipt.gpu_tier), (240, 90, 4));
+
+        // 越界 CPU 档按弱 CPU 保守收敛。
+        let (_, p) = TierProjection::from_receipt(gfx_receipt(9, 4, 4, 240, 240)).for_gfx().unwrap();
+        assert_eq!(p.max_refresh_hz, 60);
+    }
+
+    /// 交集只向下：压力已压低的天花板不被抬回、不高于后端的 G1 回执不触碰、
+    /// 未经 `for_gfx` 的只读投影保持回执原值（现行 virtio-gpu 2D/G1 靴零漂移）。
+    #[test]
+    fn gfx_intersection_never_lifts_a_lower_ceiling() {
+        for hz in [0u16, 1, 30, 60, 90, 120, 240] {
+            let (_, p) = TierProjection::from_receipt(gfx_receipt(3, 4, 2, hz, hz)).for_gfx().unwrap();
+            assert_eq!((p.max_refresh_hz, p.target_fps_cap), (hz.min(120), hz.min(120)), "hz={hz}");
+        }
+        for (cpu, hz) in [(0u8, 60u16), (3, 60), (3, 120)] {
+            let (_, p) = TierProjection::from_receipt(gfx_receipt(cpu, 1, 2, hz, hz)).for_gfx().unwrap();
+            assert_eq!((p.max_refresh_hz, p.target_fps_cap), (hz, hz), "G1 回执 cpu={cpu}");
+        }
+        // GPU 侧天花板对 GPU 档不单调：强 CPU 上的 G2 回执（60）不得被抬到
+        // 软光栅 G1 自身的 120。
+        let (_, p) = TierProjection::from_receipt(gfx_receipt(3, 2, 2, 60, 60)).for_gfx().unwrap();
+        assert_eq!((p.max_refresh_hz, p.target_fps_cap, p.effects.tier), (60, 60, EffectsTier::E2SimpleFadeSlide));
+        let plain = TierProjection::from_receipt(gfx_receipt(3, 4, 4, 240, 240));
+        assert_eq!(plain.max_refresh_hz, 240);
+        assert_eq!(plain.target_fps_cap, 240);
+        assert_eq!(plain.effects.tier, EffectsTier::E4LiquidGlassOptical);
+        assert_eq!(plain.effects.target_fps_cap, 240);
+        // 无屏仍 fail-closed：不产生任何投影。
+        let headless = TierReceipt { screen_tier: 0, ..gfx_receipt(3, 4, 4, 240, 240) };
+        assert!(TierProjection::from_receipt(headless).for_gfx().is_none());
     }
 }
