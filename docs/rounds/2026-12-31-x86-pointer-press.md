@@ -6,7 +6,7 @@
 
 - 默认 v2 的 `pointer_events()`、`judge()`、receipt 字段和有界 QMP 批保持不变；常驻腿使用独立 `berry.x86-pointer-persistent.v1` receipt、三阶段 `injection_offsets` 和严格 `--persistent --verify`。
 - 常驻 QMP 使用 q35、TCG、OVMF pflash、只读 x86-desktop 镜像、COM1 duplex socket；停机只向 COM1 写完整 `desktop-stop\n`，不把控制串送入 launcher 输入。
-- `arch/x86_64/src/bsh_supervisor.rs` 只在 `session_armed()`、launcher 身份、非 USB 后端且既有 UserDebug/crash/hotplug 门条件满足时授予 `BERRY_X86_POINTER_PROBE=1`。既有 `BERRY_X86_USB_PROBE` 分支和默认盘环境保持不变。
+- `arch/x86_64/src/bsh_supervisor.rs` 只在 `self.control.armed()`、launcher 身份、非 USB 后端且既有 UserDebug/crash/hotplug 门条件满足时授予 `BERRY_X86_POINTER_PROBE=1`。既有 `BERRY_X86_USB_PROBE` 分支和默认盘环境保持不变。
 - `user/bins/berry-launcher/src/frameloop.rs` 仅在该 env 下的现有 `on_pointer_frame` 路径打印真实按/放帧；缺少该行时 pointer frame 判据保持 `NOT_PROVEN`。
 - 停止回执复用 4.13 的 `DETACH → launcher/wmd/inputd/guifbd 逆序 reap → leases/frame release → residue=0 stale=17/17` 判据，随后要求 `X86 init grants revoked`、`X86 bsh pages ready` 与 q35 回显 token，作为归还 bsh 的证据。
 
@@ -29,9 +29,9 @@ python3 -B tools/smoke-x86-pointer.py --persistent \
   --ovmf-code /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
   --ovmf-vars /opt/homebrew/share/qemu/edk2-i386-vars.fd \
   --output out/logs/x86-pointer-persistent
-python3 -B tools/smoke-x86-pointer.py --persistent --verify \
+python3 -B tools/smoke-x86-pointer.py --persistent \
   --image out/products/x86-desktop/berryos-x86-desktop.img \
-  out/logs/x86-pointer-persistent
+  --verify out/logs/x86-pointer-persistent
 ```
 
 实靴回执应同时给出 `pointer_bridge=PASS`、`pointer_frame=PASS`、`stop_control=PASS`、`reverse_teardown=PASS`、`console_restored=PASS`；`ui_action=NOT_PROVEN` 不因 launcher 当前没有 `app_cli` 而升格。
