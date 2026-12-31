@@ -19,6 +19,8 @@
 
 `SMOKE_PHASES=boot just smoke` 32/32；串口 `4163a3b6c11fc708…` 包含 `FAST-K ok`、`F FAST ok`（hits=128、direct=128、miss=1507、ckpt=1426，均为已有遥测计数口径）及 `I INTENT ok`。`smoke-product-ready.py --self-test` 拒 16 个通用回执、12 个 Watch、4 个内核、4 个版本和 1 个装配变异。原始生成物在复核并提取摘要后回收。
 
+**附加性能对照（非跨机绝对值认证）**：`python3 -B tools/bench.py --icount` 用仓内历史表在本机报 9 项差异，未改历史文件、未放宽 L2。按 `tools/bench_baseline_icount.txt` 的同机口径，另取原样 `main@a3cdbed2a` 独立构建并运行；它与本批均对历史表返回 1，两棵树在同台 Darwin arm64、QEMU 11.2.0、rustc 1.97.0 的十项实测逐值一致。按工具输出顺序 `cntvct_pair/frame_alloc4k/frame_alloc64k/handle_evt/pick_scan/send_recv_pair/svc_roundtrip/switch_pair/vmo_commit1p/vmo_rw4k` 均为 `0/35/39/655/262/1190/47/1173/682/6957`。结论仅为相对本机未改主线无新增漂移，不报告历史绝对门通过。
+
 ```sh
 export CARGO_TARGET_DIR="$PWD/cargo-target" RUSTC_WRAPPER= CARGO_BUILD_JOBS=4 PYTHONDONTWRITEBYTECODE=1
 just build-product-ready
