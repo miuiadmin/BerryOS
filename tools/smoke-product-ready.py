@@ -122,7 +122,8 @@ def boot(cmd, log, timeout):
                     if b'bsh> ' in data[start:]:
                         break
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f'missing bsh prompt before {command!r}: {log}')
+                        error = TimeoutError if start else arm64_accel.BootTimeout
+                        raise error(f'missing bsh prompt before {command!r}: {log}')
                     time.sleep(0.1)
                 start = len(data)
                 if command:
@@ -299,11 +300,13 @@ def main():
                 return run(attempt_args, gui, kernel, key, value, accelerator)
 
             result, accel_receipt = arm64_accel.with_fallback(
-                args.accel, attempt, needs_icount=(value == 'desktop'))
+                args.accel, attempt, needs_icount=(value == 'desktop'),
+                serial_log=args.output / key / 'serial.log', keep_directory=True)
             legs[key] = dict(result='PASS', **result, **accel_receipt)
         except Exception as exc:
             log = args.output / key / 'serial.log'
-            legs[key] = dict(result='FAIL', reason=str(exc), serial_sha256=digest(log) if log.is_file() else None)
+            legs[key] = dict(result='FAIL', reason=str(exc), attempted_accels=tried,
+                             serial_sha256=digest(log) if log.is_file() else None)
             raise
         finally:
             (args.output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')

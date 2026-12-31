@@ -10,7 +10,7 @@ the just recipes:
   TCG).  ``--accel tcg`` and ``BERRY_ACCEL=tcg`` always remain explicit.
 * A default HVF attempt may retry once with TCG, and only when QEMU itself
   could not run it (``BackendUnavailable``, see ``require_running``) or the
-  leg's own boot window expired (``TimeoutError``).  A guest verdict — PANIC,
+  leg's own boot window expired (``BootTimeout``).  A guest verdict — PANIC,
   contract/sysinfo mismatch, any other exception — propagates unchanged so the
   fallback can never hide it.  The retry reason and per-leg wall time are
   returned as receipt fields; an explicit ``--accel hvf`` stays strict.
@@ -24,11 +24,12 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import platform
-import subprocess
 import sys
+import tempfile
 import time
-from typing import Callable, Generic, Iterable, TypeVar
+from typing import Callable, Iterable, TypeVar
 
 
 ACCELS = ("auto", "hvf", "tcg", "kvm")
@@ -152,11 +153,15 @@ def accel_fwcfg(accelerator: str) -> list[str]:
     return [] if actual == "tcg" else ["-fw_cfg", f"name={ACCEL_KEY},string={actual}"]
 
 
+class BootTimeout(TimeoutError):
+    """Only a deliberate boot deadline, never a socket or guest-command timeout."""
+
+
 class BackendUnavailable(RuntimeError):
     """QEMU itself could not run the VM on the selected accelerator.
 
     Raised by ``require_running`` when QEMU exits with a non-zero status; this
-    and the leg's ``TimeoutError`` are the only failures ``with_fallback`` may
+    and the leg's ``BootTimeout`` are the only failures ``with_fallback`` may
     retry with the next candidate.
     """
 
@@ -209,13 +214,15 @@ def with_fallback(
     attempt: Callable[[str], T],
     *,
     needs_icount: bool = False,
+    serial_log: Path | None = None,
+    keep_directory: bool = False,
 ) -> tuple[T, dict[str, object]]:
     """Run an ARM64 leg, retrying the default HVF attempt with TCG once.
 
     ``attempt`` owns process cleanup and log capture.  It receives the actual
     accelerator, so a retry rebuilds the full command and keeps the failed
     attempt's log beside its own.  Only ``BackendUnavailable`` (QEMU could not
-    run the VM) and ``TimeoutError`` (the leg's boot window expired with no
+    run the VM) and ``BootTimeout`` (the leg's boot window expired with no
     guest verdict on serial) move on to the next candidate; every other
     exception is re-raised from the first attempt.  The returned receipt is
     suitable for merging into an existing JSON receipt.
@@ -228,12 +235,26 @@ def with_fallback(
         started = time.monotonic()
         try:
             value = attempt(accelerator)
-        except (BackendUnavailable, TimeoutError) as exc:
+        except (BackendUnavailable, BootTimeout) as exc:
             elapsed = time.monotonic() - started
             reason = _reason(exc)
             attempts.append(Attempt(accelerator, "FAIL", elapsed, reason))
             if index + 1 >= len(selected.candidates):
                 raise
+            if serial_log is not None and serial_log.is_file():
+                # Read after the caller has stopped QEMU. A timeout waiting
+                # for a later test action is not an accelerator boot failure.
+                serial = serial_log.read_bytes()
+                if any(m in serial for m in (b'KERNEL PANIC', b'EXC panic', b'LAUNCH ok',
+                                              b'READY_DIAG ', b'bsh> ')):
+                    raise
+                if not keep_directory:
+                    # The product-ready leg moves its entire attempt directory;
+                    # the other legs reuse a log path in the same directory.
+                    saved = serial_log.with_suffix(f'.failed-{accelerator}.log')
+                    if saved.exists() or saved.is_symlink():
+                        raise FileExistsError(f'previous failed attempt retained: {saved}') from exc
+                    serial_log.rename(saved)
             print(
                 f"arm64-accel: {accelerator} boot failed; retrying tcg ({reason})",
                 file=sys.stderr,
@@ -334,7 +355,7 @@ def _self_test() -> None:
     def slow(actual):
         seen.append(actual)
         if actual == "hvf":
-            raise TimeoutError("missing bsh prompt before 'sysinfo'")
+            raise BootTimeout("missing bsh prompt before 'sysinfo'")
         return actual
 
     def guest_verdict(actual):
@@ -353,7 +374,25 @@ def _self_test() -> None:
         assert [(a["accelerator"], a["status"]) for a in receipt["accel_attempts"]] == [("hvf", "FAIL"), ("tcg", "PASS")]
         seen.clear()
         result, receipt = with_fallback("auto", slow)
-        assert result == "tcg" and receipt["accel_fallback_reason"].startswith("TimeoutError: ")
+        assert result == "tcg" and receipt["accel_fallback_reason"].startswith("BootTimeout: ")
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'boot.log'
+            for marker in (b'KERNEL PANIC', b'EXC panic', b'LAUNCH ok', b'READY_DIAG state=UNREADY', b'bsh> '):
+                seen.clear()
+                log.write_bytes(marker)
+                _raises(BootTimeout, lambda: with_fallback('auto', slow, serial_log=log))
+                assert seen == ['hvf'] and log.read_bytes() == marker
+            log.write_bytes(b'firmware')
+            assert with_fallback('auto', slow, serial_log=log)[0] == 'tcg'
+            assert not log.exists() and (log.parent / 'boot.failed-hvf.log').read_bytes() == b'firmware'
+
+        def timed_socket(actual):
+            seen.append(actual)
+            raise TimeoutError('socket operation')
+
+        seen.clear()
+        _raises(TimeoutError, lambda: with_fallback('auto', timed_socket))
+        assert seen == ['hvf']
         for thunk in (guest_verdict, contract):
             seen.clear()
             _raises((ValueError, AssertionError), lambda: with_fallback("auto", thunk))

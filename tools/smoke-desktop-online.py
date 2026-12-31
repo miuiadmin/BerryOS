@@ -207,7 +207,7 @@ def boot(args, tmp: Path, log: Path, accelerator: str | None = None) -> None:
             arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
-            raise TimeoutError(f"online smoke timeout: {log}")
+            raise arm64_accel.BootTimeout(f"online smoke timeout: {log}")
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -247,7 +247,7 @@ def main() -> None:
             boot(attempt_args, Path(tmp_name), log, accelerator)
         return verify(log.read_bytes(), log, args.scenario, args.fault)
 
-    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt)
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
     result.update(accel_receipt)
     result["commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -154,7 +154,7 @@ def boot(args, tmp, log, accelerator=None):
             arm64_accel.require_running(vm, log)
             time.sleep(.25)
         else:
-            raise TimeoutError(f'未见 rt done: {log}')
+            raise arm64_accel.BootTimeout(f'未见 rt done: {log}')
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -192,7 +192,7 @@ def main():
             boot(attempt_args, Path(tmp), log, accelerator)
         return verify(log.read_bytes(), log)
 
-    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt)
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
     result.update(accel_receipt)
     result['commit'] = command('git', 'rev-parse', 'HEAD')
     report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

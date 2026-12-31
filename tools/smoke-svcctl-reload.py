@@ -190,7 +190,7 @@ def boot(args, tmp, log, accelerator=None):
             arm64_accel.require_running(vm, log)
             time.sleep(.25)
         else:
-            raise TimeoutError(f'未见 reload done: {log}')
+            raise arm64_accel.BootTimeout(f'未见 reload done: {log}')
         # 域收口稳定性窗（本片声明面）：事务完成后保持 VM 存活 stability_s
         # 秒——#234 缺陷（活 app stranded D-abort）在此窗内回归即红。
         time.sleep(args.stability)
@@ -233,7 +233,7 @@ def main():
             boot(attempt_args, Path(tmp), log, accelerator)
         return verify(log.read_bytes(), log, args.stability)
 
-    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt)
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
     result.update(accel_receipt)
     result['commit'] = command('git', 'rev-parse', 'HEAD')
     report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

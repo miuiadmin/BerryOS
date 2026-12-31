@@ -511,7 +511,7 @@ def boot(args, tmp, log, accelerator=None):
             time.sleep(.25)
         else:
             missing = 'steady done' if FLOW_DONE + b'\n' not in data else 'self-heal completion'
-            raise TimeoutError(f'未见 {missing}: {log}')
+            raise arm64_accel.BootTimeout(f'未见 {missing}: {log}')
         if fault and runtime_done is None:
             require(first is not None, f'{log}: rollback-window challenge not reached')
             # The dedicated endpoint is one transaction wide and closes at
@@ -594,7 +594,7 @@ def main():
         result['firmware'] = 'AAVMF_CODE+AAVMF_VARS'
         return result
 
-    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt)
+    result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
     result.update(accel_receipt)
     result['commit'] = command('git', 'rev-parse', 'HEAD')
     report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

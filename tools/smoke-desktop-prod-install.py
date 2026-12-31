@@ -257,7 +257,7 @@ def boot_one(args, tmp: Path, scenario: str, log: Path, accelerator: str | None 
             arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
-            raise TimeoutError(f"production boot timeout: {log}")
+            raise arm64_accel.BootTimeout(f"production boot timeout: {log}")
     finally:
         if vm.poll() is None:
             vm.terminate()
@@ -297,7 +297,7 @@ def main() -> None:
                 boot_one(attempt_args, tmp, scenario, log, accelerator)
                 return verify_boot(log.read_bytes(), scenario, log)
 
-            result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt)
+            result, accel_receipt = arm64_accel.with_fallback(args.accel, attempt, serial_log=log)
             result.update(accel_receipt)
             result["log"] = str(log)
             results.append(result)
