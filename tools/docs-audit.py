@@ -212,16 +212,41 @@ def read_documents(root: Path):
 
 
 def run(root: Path):
-    return audit(read_documents(root), EXPLICIT_SETTLED)
+    return audit(read_documents(root), EXPLICIT_SETTLED, root)
 
 
-def audit(documents, explicit):
+def check_live_tables(master: str, root: Path):
+    """Only the two current tables; historical rounds may cite removed tools."""
+    for section, header, cols in ((1, '| 方向 | 实况 | 关键证据 |', 3), (3, '| 轮 | 级 | 目标与验收 | 涉及面 |', 4)):
+        headings = list(re.finditer(rf'^## §{section} .*$', master, re.M))
+        if len(headings) != 1:
+            raise ValueError(f'总纲 §{section} 实施表章节缺席或重复')
+        text = master[headings[0].end():].split('\n## ', 1)[0]
+        lines = text.strip().splitlines()
+        if len(lines) < 14 or lines[0] != header or lines[1] != '|' + '---|' * cols:
+            raise ValueError(f'总纲 §{section} 实施表缺行或表头漂移')
+        for i, row in enumerate(lines[2:14], start=1):
+            key = str(i) if section == 1 else f'{i:02}'
+            if not row.startswith(f'| {key} ') or not row.endswith('|') or row.count('|') != cols + 1:
+                raise ValueError(f'总纲 §{section} 实施表断行或编号漂移，期望 {key}')
+            cells = [cell.strip() for cell in row.split('|')[1:-1]]
+            if not all(cells) or (section == 3 and cells[1] not in ('P0', 'P1', 'P2')):
+                raise ValueError(f'总纲 §{section} 实施表栏目缺失或级别错误: {key}')
+            for tool in re.findall(r'(?<![\w/])tools/[A-Za-z0-9_./-]+?\.py\b', row):
+                if '..' in Path(tool).parts or not (root / tool).is_file():
+                    raise ValueError(f'总纲 §{section} 验收工具缺席: {tool}')
+        if any(re.match(r'^\|\s*\d+\s', line) for line in lines[14:]):
+            raise ValueError(f'总纲 §{section} 实施表多余编号行')
+
+
+def audit(documents, explicit, root=REPO):
     """三面对账；自检与真仓用同一判据，漂移抛 ValueError。"""
     all_files = set(documents)
     rounds = {f for f in all_files if f.startswith(ROUNDS_PREFIX)}
     files = all_files - rounds
     if not {INDEX, MASTER} <= files:
         raise ValueError(f'审计入口缺席: {sorted({INDEX, MASTER} - files)}')
+    check_live_tables(documents[MASTER], root)
     labels = index_labels(documents[INDEX])
     heads = {name: '\n'.join(text.split('\n', 12)[:12]) for name, text in documents.items()}
     head_map = {name: head_status(head) for name, head in heads.items()}
@@ -386,6 +411,17 @@ def self_test() -> int:
     expect_red('显式枚举漂移', {standard: docs[standard].replace('Type: standard', 'Type: note', 1)})
     expect_red('头块含归档', {standard: docs[standard].replace('Status: current', 'Status: historical', 1)})
     master = docs[MASTER]
+    # Regression: two different 08 entries and a blank line once hid 09–12.
+    def live_row(section, key):
+        body = master.split(f'\n## §{section} ', 1)[1].split('\n## ', 1)[0]
+        return next(row for row in body.splitlines() if row.startswith(f'| {key} '))
+
+    sixth, eighth, last = live_row(1, '6'), live_row(3, '08'), live_row(3, '12')
+    expect_red('§3 实施表断行', {MASTER: master.replace(eighth, eighth + '\n' + eighth, 1)})
+    expect_red('§3 实施表断行', {MASTER: master.replace(eighth, '\n' + eighth, 1)})
+    expect_red('§3 实施表多余编号行', {MASTER: master.replace(last, last + '\n' + last, 1)})
+    expect_red('§1 实施表断行', {MASTER: master.replace(sixth, sixth.replace('| 6 ', '| 5 ', 1), 1)})
+    expect_red('验收工具缺席', {MASTER: master.replace(eighth, eighth[:-1] + ' tools/ZZ-missing.py |', 1)})
     expect_red('总纲 §4.1 声明 72 件', {MASTER: master.replace('73 件定稿基准', '72 件定稿基准', 1)})
     expect_red('核心摘要漂移', {MASTER: master.replace('SDK-2 四件', 'SDK-2 三件', 1)})
 
@@ -404,7 +440,7 @@ def self_test() -> int:
     except ValueError as e:
         raise AssertionError(f'合法 rounds 新条目应绿却红: {e}') from e
 
-    print(f'docs-audit self-test: PASS（{legs} 变异全红 + 基线绿）')
+    print(f'docs-audit self-test: PASS（{legs - 1} 负例检出 + 合法新增与基线绿）')
     return 0
 
 

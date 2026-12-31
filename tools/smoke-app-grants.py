@@ -81,13 +81,27 @@ def prepare(tmp):
         yield rejected, (app.encode(), reason)
 
 
+FAULT = re.compile(rb"KERNEL PANIC|EXC panic|panic|X86 FAIL|kill user task 'user_svcmgr'", re.I)
+
+
+def check_faults(data, source):
+    """Fail on the first fault, even if the last UI marker raced shutdown."""
+    hit = FAULT.search(data)
+    if hit is not None:
+        number = data.count(b'\n', 0, hit.start()) + 1
+        # CI publishes the command tail. Include the failing location and
+        # reason there, never an unbounded or terminal-interpreted guest log.
+        excerpt = data[hit.start():hit.start() + 768].split(b'\n', 5)[:5]
+        raise ValueError(f'guest fault: {source}:{number}: {excerpt!r}')
+
+
 def verify(log, denied, *, efi=False):
+    check_faults(log, 'handoff' if efi else 'fwcfg')
     source = b'handoff' if efi else b'fwcfg'
     require(log.count(b'BerryOS boot ') == 1 and log.count(b'ROOTFS ok src=' + source) == 1,
             'missing or repeated boot')
     if efi:
         require(log.count(b'BERRYBOOT ok') == 1, 'missing or repeated EFI boot')
-    require(b'panic' not in log and b'X86 FAIL' not in log, 'unexpected fault')
     expect = APPS - {denied[0]} if denied else APPS
     # Early UART trace characters may precede a line; check full receipt suffixes.
     apps = re.findall(rb'app ([A-Z0-9]+) gui deferred\n', log)
@@ -98,13 +112,18 @@ def verify(log, denied, *, efi=False):
     require(re.findall(rb'APP ok n=(\d+)\n', log) == ([] if denied else [b'10']), 'batch count')
 
 
-def boot(kernel, rootfs, log, timeout, denied, *, disk=None):
+def boot(kernel, rootfs, log, timeout, denied, *, disk=None, instruction_clock=False):
     require(rootfs.stat().st_size <= 32 * 1024**2, 'fixture needs a single fw_cfg volume')
     args = ['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '128M',
             '-accel', 'tcg', '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
             '-kernel', kernel, '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
-            '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
-            '-no-reboot']
+             '-global', 'virtio-mmio.force-legacy=false', '-device', 'virtio-tablet-device,id=tab0',
+             '-no-reboot']
+    if instruction_clock:
+        # This cold-boot matrix includes the ai_demo RT ratio before app
+        # admission. Keep the 2x assertion; don't measure runner contention.
+        # Other users of boot() retain their own device and clock contract.
+        args += ['-icount', 'shift=1,sleep=off']
     if disk is not None:
         args += ['-drive', 'if=none,id=drv0,format=raw,cache.writeback=off,file=' +
                  str(disk).replace(',', ',,'), '-device', 'virtio-blk-device,drive=drv0']
@@ -115,11 +134,10 @@ def boot(kernel, rootfs, log, timeout, denied, *, disk=None):
         try:
             while time.monotonic() < deadline:
                 data = log.read_bytes().replace(b'\r', b'')
-                require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
-                require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
+                check_faults(data, log)
                 if re.search(rb'APPUI ok n=\d+\n', data):
                     break
-                require(vm.poll() is None and b'EXC panic' not in data, f'boot failed: {log}')
+                require(vm.poll() is None, f'boot failed: {log}')
                 time.sleep(0.25)
             else:
                 raise TimeoutError(f'missing APPUI receipt: {log}')
@@ -136,12 +154,45 @@ def boot(kernel, rootfs, log, timeout, denied, *, disk=None):
           f'rootfs SHA256={hashlib.sha256(rootfs.read_bytes()).hexdigest()}')
 
 
+def self_test():
+    faults = (b'KERNEL PANIC\n  at kernel/src/main.rs:12\n  test failed\n',
+              b"kill user task 'user_svcmgr'\n", b'EXC panic\n', b'X86 FAIL\n')
+    count = 0
+    for efi in (False, True):
+        prefix = (b'BERRYBOOT ok\nBerryOS boot test\nROOTFS ok src=handoff\n' if efi else
+                  b'BerryOS boot test\nROOTFS ok src=fwcfg\n')
+        for denied in (None, (b'MMS', b'fs'), (b'TERMINAL', b'content')):
+            apps = sorted(APPS - {denied[0]} if denied else APPS)
+            normal = prefix + b''.join(b'app ' + app + b' gui deferred\n' for app in apps)
+            normal += b'eco: app %s %s denied\n' % denied if denied else b'APP ok n=10\n'
+            normal += b'APPUI ok n=%d\n' % len(apps)
+            verify(normal, denied, efi=efi)
+            for fault in faults:
+                for sample in (fault + normal, normal + fault + b'\x1b[0m' + b'x' * 2000):
+                    try:
+                        verify(sample, denied, efi=efi)
+                    except ValueError as exc:
+                        text = str(exc)
+                        require(text.startswith('guest fault:') and '\x1b' not in text and len(text) < 1000,
+                                'missing or unbounded diagnostic')
+                        if fault.startswith(b'KERNEL PANIC'):
+                            require('main.rs:12' in text and 'test failed' in text, 'lost first panic')
+                        count += 1
+                    else:
+                        raise AssertionError('fault accepted with valid application counters')
+    print(f'app-grants: six valid receipts, {count} early/late faults rejected')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True, help='new directory for serial receipts')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path, help='new directory for serial receipts')
+    mode.add_argument('--self-test', action='store_true')
     parser.add_argument('--timeout', type=int, default=900, help='seconds per cold boot')
     parser.add_argument('--efi', action='store_true', help='boot the three archives via EFI/pflash')
     args = parser.parse_args()
+    if args.self_test:
+        return self_test()
     kernel = command('bash', 'tools/paths.sh', 'kernel')
     if args.efi:
         tier = runpy.run_path(str(ROOT / 'tools/smoke-tier-consume.py'))
@@ -159,7 +210,7 @@ def main():
                 verify(log.read_bytes().replace(b'\r', b''), denied, efi=True)
                 print(f'PASS {log.name}: EFI denied={denied}, rootfs SHA256={hashlib.sha256(rootfs.read_bytes()).hexdigest()}')
             else:
-                boot(kernel, rootfs, log, args.timeout, denied)
+                boot(kernel, rootfs, log, args.timeout, denied, instruction_clock=True)
 
 
 if __name__ == '__main__':

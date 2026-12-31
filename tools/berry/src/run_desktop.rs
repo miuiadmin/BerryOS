@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::dev_loop::{
+    reload_fixture_member, APP_ID, APP_RELOAD_BINDING_SCHEMA, APP_RELOAD_FIXTURE_NAME,
+    APP_RELOAD_GUEST_PATH, APP_RELOAD_INITRD_NAME, APP_RELOAD_TRANSPORT,
+};
 use crate::error::{BerryError, Result};
 use crate::net::Endpoint;
 use crate::qemu;
@@ -122,7 +126,7 @@ fn ensure_product(root: &Path, product: &str, force_rebuild: bool) -> Result<Pat
 
 fn make_fixture(root: &Path, run: &Path) -> Result<PathBuf> {
     let source = run.join("reload-fixture.bui.toml");
-    let output = run.join("reload-fixture.bui");
+    let output = run.join(APP_RELOAD_FIXTURE_NAME);
     // This is the same tiny BUI1 fixture shape used by the existing ARM64
     // dev-loop smoke.  The resulting bytes are copied into the image and kept
     // in the run directory so `reload-assert` can reuse the exact candidate.
@@ -199,7 +203,7 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
     let profile = run.join("dev-loop-profile");
     fs::write(&marker, b"BerryOS APP_RELOAD UserDebug fixture v1\n")?;
     fs::write(&profile, RELOAD_PROFILE.as_bytes())?;
-    let initrd = run.join("rootfs-reload-debug.cpio");
+    let initrd = run.join(APP_RELOAD_INITRD_NAME);
     let filter = Command::new("python3")
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -215,7 +219,7 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
             "--add",
             &format!("etc/dev-loop-profile={}", profile.display()),
             "--add",
-            &format!("etc/APPDEMO.BUI={}", fixture.display()),
+            &format!("{}={}", &APP_RELOAD_GUEST_PATH[1..], fixture.display()),
         ])
         .status()
         .map_err(|e| BerryError::device(format!("run-desktop: spawn cpio_filter: {e}")))?;
@@ -339,6 +343,52 @@ fn write_meta(run: &Path, value: Value) -> Result<()> {
     Ok(())
 }
 
+/// Prove that the fixture beside a reload run is the byte sequence actually
+/// packed at the guest path consumed by the ARM64 bsh rootfs adapter.  The
+/// returned object is persisted in `run-desktop.json` and later checked again
+/// by `reload-assert`; it is not a transfer mechanism or a permission grant.
+fn make_reload_binding(run: &Path) -> Result<Value> {
+    let fixture_path = run.join(APP_RELOAD_FIXTURE_NAME);
+    let initrd_path = run.join(APP_RELOAD_INITRD_NAME);
+    let fixture = fs::read(&fixture_path).map_err(|e| {
+        BerryError::env(format!(
+            "run-desktop: reload fixture missing before binding: {} ({e})",
+            fixture_path.display()
+        ))
+    })?;
+    let initrd = fs::read(&initrd_path).map_err(|e| {
+        BerryError::env(format!(
+            "run-desktop: reload initrd missing before binding: {} ({e})",
+            initrd_path.display()
+        ))
+    })?;
+    let packed = reload_fixture_member(&initrd, APP_RELOAD_GUEST_PATH).ok_or_else(|| {
+        BerryError::protocol(format!(
+            "run-desktop: reload binding missing {} in {}",
+            APP_RELOAD_GUEST_PATH,
+            initrd_path.display()
+        ))
+    })?;
+    if packed != fixture.as_slice() {
+        return Err(BerryError::protocol(
+            "run-desktop: reload binding fixture bytes differ from packed rootfs member",
+        ));
+    }
+    let digest = mkapp::cpio::sha256_hex(&fixture);
+    Ok(json!({
+        "schema": APP_RELOAD_BINDING_SCHEMA,
+        "app": String::from_utf8_lossy(APP_ID),
+        "guest_path": APP_RELOAD_GUEST_PATH,
+        "fixture_path": APP_RELOAD_FIXTURE_NAME,
+        "initrd_path": APP_RELOAD_INITRD_NAME,
+        "transport": APP_RELOAD_TRANSPORT,
+        "adapter": "arm64-bsh-rootfs-cpio",
+        "fixture_sha256": digest,
+        "packed_sha256": mkapp::cpio::sha256_hex(packed),
+        "packed": true,
+    }))
+}
+
 /// Record the per-attempt outcome beside the kept logs even on a strict
 /// failure, so an HVF attempt that was not retried stays diagnosable.
 fn fail_run(run: &mut RunDir, accel_name: &str, attempts: &[Value], error: BerryError) -> BerryError {
@@ -389,6 +439,17 @@ pub fn command(
                 return Err(e);
             }
         }
+    };
+    let reload_binding = if reload_debug {
+        match make_reload_binding(run.path()) {
+            Ok(binding) => binding,
+            Err(e) => {
+                run.keep_fail();
+                return Err(e);
+            }
+        }
+    } else {
+        Value::Null
     };
     let qemu = qemu::Qemu::discover()?;
     let firmware = qemu::firmware()?;
@@ -514,6 +575,7 @@ pub fn command(
         "reload_debug": reload_debug,
         "image": image,
         "base_signed_image": base_image,
+        "reload_binding": reload_binding,
         "kernel_from_tree": true,
         "accel_requested": accel_name,
         "accel": accel.as_arg(),
@@ -536,6 +598,7 @@ pub fn command(
         "status": "PASS",
         "product": product,
         "reload_debug": reload_debug,
+        "reload_binding": meta["reload_binding"].clone(),
         "run": run.path(),
         "serial_sock": serial_sock,
         "serial_sha256": mkapp::cpio::sha256_hex(&serial_bytes),
@@ -589,6 +652,15 @@ pub fn self_test(json_mode: bool) -> Result<()> {
         "product": RICH_PRODUCT,
         "serial": "existing qemu serial chardev",
         "reload_gate": "etc/dev-loop-debug + etc/dev-loop-profile",
+        "reload_binding": {
+            "schema": APP_RELOAD_BINDING_SCHEMA,
+            "guest_path": APP_RELOAD_GUEST_PATH,
+            "fixture_path": APP_RELOAD_FIXTURE_NAME,
+            "initrd_path": APP_RELOAD_INITRD_NAME,
+            "transport": APP_RELOAD_TRANSPORT,
+            "adapter": "arm64-bsh-rootfs-cpio",
+            "proof": "NOT_RUN (image producer self-test only)",
+        },
         "new_wire_types": false,
     });
     if json_mode {

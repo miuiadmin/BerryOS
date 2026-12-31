@@ -16,9 +16,50 @@ use berry_svcctl::{
 };
 
 pub const APP_ID: &[u8] = b"APPDEMO";
+/// The only guest path emitted by the ARM64 rootfs-reemit bsh adapter.  The
+/// x86 adapter consumes the same basename from its FAT16 view; keeping this
+/// path in the host contract prevents a host-only source from being mistaken
+/// for a payload that was never placed in either guest view.
+pub const APP_RELOAD_GUEST_PATH: &str = "/etc/APPDEMO.BUI";
+pub const APP_RELOAD_FIXTURE_NAME: &str = "reload-fixture.bui";
+pub const APP_RELOAD_INITRD_NAME: &str = "rootfs-reload-debug.cpio";
+pub const APP_RELOAD_BINDING_SCHEMA: &str = "berry.reload-source-binding.v1";
+pub const APP_RELOAD_TRANSPORT: &str = "rootfs-reemit";
 pub const SERVICE_SLOT: &[u8] = b"warm-count";
 pub const SERVICE_LAYER: &str = "native-service";
 pub const SERVICE_TRANSPORT: &str = "rootfs-reemit";
+
+/// Walk the page-padded rootfs with the guest's decoder and 512-byte window.
+/// Do not stop at the first matching member: a duplicate is ambiguous.
+pub fn reload_fixture_member<'a>(archive: &'a [u8], guest_path: &str) -> Option<&'a [u8]> {
+    use berry_loader::{cpio_step, StepOutcome, CPIO_MODE_REG, CPIO_MODE_TYPE_MASK};
+    if guest_path != APP_RELOAD_GUEST_PATH {
+        return None;
+    }
+    let target = guest_path.strip_prefix('/')?;
+    let mut found = None;
+    let mut pos = 0u64;
+    while pos < archive.len() as u64 {
+        let rest = &archive[pos as usize..];
+        let window = &rest[..rest.len().min(512)];
+        let StepOutcome::Entry(entry) = cpio_step(window, pos, archive.len() as u64).ok()? else {
+            // mkcpio ends with a single page containing the empty TRAILER!!!.
+            if rest.len() != mkapp::cpio::CPIO_PAD || rest.get(54..62)? != b"00000000" {
+                return None;
+            }
+            return found;
+        };
+        if entry.name == target {
+            if found.is_some() || entry.mode & CPIO_MODE_TYPE_MASK != CPIO_MODE_REG {
+                return None;
+            }
+            let end = entry.data_off.checked_add(entry.data_len)?;
+            found = Some(archive.get(entry.data_off as usize..end as usize)?);
+        }
+        pos = entry.next_off;
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
@@ -689,5 +730,25 @@ mod tests {
             session.apply(2, 99, SERVICE_SLOT, &elf, "counter-initial=2"),
             Err(ServiceReject::StaleGeneration)
         );
+    }
+
+    #[test]
+    fn reload_binding_contract_matches_arm64_bsh_rootfs_path() {
+        let candidate = golden_bui(b"fixture");
+        let member = (b"etc/APPDEMO.BUI".to_vec(), candidate.clone());
+        let archive = mkcpio::build_archive(&[
+            (b"bin/bsh".to_vec(), vec![42; 4097]), member.clone(),
+        ]);
+        assert_eq!(APP_RELOAD_GUEST_PATH, "/etc/APPDEMO.BUI");
+        assert_eq!(APP_RELOAD_TRANSPORT, "rootfs-reemit");
+        assert_eq!(reload_fixture_member(&archive, APP_RELOAD_GUEST_PATH), Some(candidate.as_slice()));
+        assert!(reload_fixture_member(&archive, "/etc/OTHER.BUI").is_none());
+        assert!(reload_fixture_member(&archive, "/etc/../APPDEMO.BUI").is_none());
+        let partial = &archive[..archive.len() - mkcpio::CPIO_PAD];
+        assert!(reload_fixture_member(partial, APP_RELOAD_GUEST_PATH).is_none());
+        let duplicate = mkcpio::build_archive(&[member.clone(), member.clone()]);
+        assert!(reload_fixture_member(&duplicate, APP_RELOAD_GUEST_PATH).is_none());
+        let link = mkcpio::build_archive_with_modes(&[(member.0, member.1, 0o120777)]);
+        assert!(reload_fixture_member(&link, APP_RELOAD_GUEST_PATH).is_none());
     }
 }

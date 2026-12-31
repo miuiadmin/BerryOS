@@ -1565,12 +1565,13 @@ impl appshell::pump::HostHooks for LoopHost {
             let (hx, hy) = centre(self.desktop.nav.home);
             let (rx, ry) = centre(self.desktop.nav.recents);
             elog!("launcher: navgeom w={vw} h={vh} back={bx},{by} home={hx},{hy} recents={rx},{ry} end");
-            // Only the separately assembled touch shells receive this boot
-            // role. APP_LIST rejects incomplete replies (empty registry).
-            // This hook runs after FRAME_CALLBACK and buffer return, never at
-            // spawn. No desktop key or TREE_QUERY endpoint is reused.
-            #[cfg(any(feature = "phone-shell", feature = "tablet-shell"))]
-            if self.prod_form && std::env::args().nth(1).as_deref() == Some("--boot-ack") {
+            // ARM production shells use the dedicated boot endpoint only
+            // after FRAME_CALLBACK and buffer return. The supervisor also
+            // requires its own successful APP_LIST transaction. Do not steal
+            // stdin from desktop keys or a TREE_QUERY session.
+            #[cfg(target_arch = "aarch64")]
+            if self.prod_form && self.native_keys == 0 && self.tree_query_h == 0
+                && std::env::args().nth(1).as_deref() == Some("--boot-ack") {
                 let h = berry_libc::io::stdin_h();
                 let apps = icons::registry().len();
                 let nav = [(bx, by), (hx, hy), (rx, ry)].iter().all(|&(x, y)|
@@ -1578,7 +1579,9 @@ impl appshell::pump::HostHooks for LoopHost {
                 let ready = self.input_armed && self.evt_h != 0 && apps != 0 && nav;
                 #[cfg(feature = "tablet-shell")]
                 let ready = ready && self.desktop.panel.valid(ui);
-                let shell = if cfg!(feature = "tablet-shell") { "tablet-shell" } else { "phone-shell" };
+                let shell = if cfg!(feature = "tablet-shell") { "tablet-shell" }
+                    else if cfg!(feature = "phone-shell") { "phone-shell" }
+                    else { "desktop-shell" };
                 elog!("launcher: shell={shell} presented={presented} apps={apps} ack={ready}");
                 let _ = berry_channel_send(h, &u8::from(ready), 1, core::ptr::null(), 0);
                 let _ = berry_handle_close(h);

@@ -32,6 +32,10 @@ python3 -B tools/smoke-product-ready.py --output out/logs/product-ready-tcg --ac
 命令回执吻合；产品状态以 `legs[产品].fields.state` 为准，不能用探针通过替代服务就绪。
 Watch 内核逐字包含专属 svcmgr flat，来宾内存为 192 MiB，独立于 1 MiB 的穿戴壳堆预算。
 
+固定探针不接表冠、远程管理服务或桌面触控板，分别要求 `DEGRADED crown`、`DEGRADED mgmt-net`、
+`DEGRADED touch`。无头的网络栈仍为必需，须见 TCP 回显与监听回执；桌面须有键鼠输入订阅、
+首帧及与预装项数相同的目录回执。探针仅在输入回显间接受完整的已知诊断行，命令回复按字节对拍。
+
 硬件加速腿统一注入既有 `-fw_cfg name=opt/berry/accel,string=hvf`（或 `kvm`）键；
 TCG 有意不注该键，以保留来宾完整 FPSR 断言。回执的 `accel`、`accel_attempts`
 和 `accel_wall_seconds` 是判读加速器与回退的唯一来源；HVF/TCG 只比较现有 PASS/FAIL
@@ -601,9 +605,9 @@ just verify-product-image qemu-virt-rich
   --product qemu-virt-rich --reload-debug --keep
 
 # 另一个终端：生产者输出的 run 目录含 serial.sock、serial.log、
-# reload-fixture.bui 与 serial.sha256。
+# reload-fixture.bui、rootfs-reload-debug.cpio 与 serial.sha256。
 "cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
-  --assert status=applied --run "$RUN_DIR"
+  --source "$RUN_DIR/reload-fixture.bui" --assert status=applied --run "$RUN_DIR"
 "cargo-target/$(rustc --print host-tuple)/debug/berry" dev reload-assert APPDEMO \
   --assert generation=999 --run "$RUN_DIR"   # FAIL，rc=8，旧 ACK/代数保持
 ```
@@ -614,7 +618,8 @@ just verify-product-image qemu-virt-rich
 `/etc/APPDEMO.BUI` fixture，最后用 Rust `mkimage --gpt` 生成本次 run 的派生
 EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串口中的
 `bsh> ` 与 `dev-loop: profile armed transport=rootfs-reemit`。`reload-assert`
-优先使用 run 目录保存的同一 BUI1 fixture，ACK oracle 只消费既有
+仅在显式 `--source` 与本次 run 的 BUI1 fixture 和实际 INITRD 内唯一常规文件逐字节一致时发送；
+`--run` 单独使用只读已有回执。该路径不上传不同的候选，不将旧包 ACK 归于新源码。核验只消费
 `APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
 `berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
 
