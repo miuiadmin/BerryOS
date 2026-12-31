@@ -331,7 +331,10 @@ def self_test():
         # exact shell line mutations below are kept as a separate gate.
         swapped = assembler.product_files(p.form, p.name + '-swap', p.board, p.services,
                                           p.capabilities)[assembler.CONTRACT_ENTRY]
-        require(swapped != contract, f'product identity not bound: {name}')
+        require(swapped[:32] != contract[:32], f'product identity not bound: {name}')
+        for entry in (contract, swapped):
+            require(hashlib.sha256(p.form.encode() + b'\n' + entry[32:]).digest() == entry[:32],
+                    f'P2 form/body digest mismatch: {name}')
     product = dict(form='server-headless', board='qemu-virt', name='test', services=dict(optional=['mgmt-net']),
                    capabilities=dict(optional=['mgmt:net'], required=['mgmt:serial', 'net:stack']))
     line = (b'state=DEGRADED product=test board=qemu-virt reason=OPTIONAL_DEGRADED target=mgmt-net '

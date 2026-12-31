@@ -88,21 +88,14 @@ impl Observed {
         // process/presence bits remain independent so a wrong ACK is reported
         // as unproven rather than being mistaken for a missing process.
         let ok = self.ok;
-        let launcher = ok.launcher && self.launcher && self.appd;
-        let watch = ok.watch;
-        let launcher_form = form == b"desktop" || form == b"phone" || form == b"tablet";
-        let frame_ack = match form {
-            b"watch" => watch,
-            b"desktop" | b"phone" | b"tablet" => launcher,
-            _ => false,
-        };
-        let frame = frame_ack && self.screen && self.display && self.wm;
+        let launcher = matches!(form, b"desktop" | b"phone" | b"tablet")
+            && ok.launcher && self.launcher && self.appd;
+        let watch = form == b"watch" && ok.watch;
+        let frame = (watch || launcher) && self.screen && self.display && self.wm;
         let route = frame && self.input;
         [self.block, false, self.shell && ok.serial, self.net && ok.net, frame,
          self.fs && ok.fs, self.devmgr, frame, route, frame,
-         route && form == b"watch" && watch,
-         route && launcher_form && launcher,
-         launcher_form && launcher, ok.power, true, false,
+         route && watch, route && launcher, launcher, ok.power, true, false,
          ok.thermal]
             .into_iter().rev().fold(self.inputs() >> 17, |bits, on| bits << 1 | on as u32)
     }
