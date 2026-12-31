@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 from local_editions import inspect
 from imgledger import LedgerError
 from mkapp import Reject
-from release_assets import EDITIONS, RECORD, public_names
+from release_assets import EDITIONS, RECORD, public_names, read_tag_record
 
 TOOLS = Path(__file__).resolve().parent
 REPO = 'miuiadmin/BerryOS'
@@ -114,10 +114,7 @@ def download(edition, tag, output):
         folder = Path(tmp) / 'assets'
         folder.mkdir()
         fetch(folder, RECORD, assets[RECORD], tag)
-        record = json.loads((folder / RECORD).read_bytes())
-        if record['commit'] != commit or record['ref'] != 'refs/tags/' + tag:
-            raise ValueError('build record does not match tag')
-        run_id = record['run_id']
+        run_id = read_tag_record(folder / RECORD, tag, commit)['run_id']
         check_identity(tag, commit, run_id)
         for name in sorted(required - {RECORD}, key=lambda n: n == image):
             print('Downloading', name, file=sys.stderr, flush=True)

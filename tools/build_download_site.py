@@ -10,7 +10,7 @@ import tempfile
 import release_notes
 from download_center import build
 from download_edition import REPO, fetch
-from release_assets import RECORD, editions_for, public_names
+from release_assets import RECORD, editions_for, public_names, read_tag_record
 
 NOTES_DIR = Path(__file__).resolve().parent.parent / 'releases' / 'notes'
 
@@ -84,7 +84,7 @@ def render(output):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         fetch(folder, RECORD, assets[RECORD], tag)
-        record = json.loads((folder / RECORD).read_bytes())
+        record = read_tag_record(folder / RECORD, tag, commit)
         run_id = record['run_id']
         verify_run(tag, commit, run_id)
         for name in sorted(assets.keys() - {RECORD}):

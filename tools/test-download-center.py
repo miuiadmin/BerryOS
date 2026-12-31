@@ -114,8 +114,10 @@ class SiteTests(unittest.TestCase):
                 self.assertNotIn('@@', hidden)
 
     def test_only_static_files_published(self):
+        record = dict(schema=1, repository=site.REPO, version=self.tag[1:],
+                      ref='refs/tags/' + self.tag, commit=self.commit, event='push', run_id='42')
         def fixture(folder, name, *_):
-            (folder / name).write_text(json.dumps({'run_id': '42'}) if name == RECORD else 'never publish')
+            (folder / name).write_text(json.dumps(record) if name == RECORD else 'never publish')
         with tempfile.TemporaryDirectory() as tmp, patch.object(site, 'api', return_value={'sha': self.commit}), \
                 patch.object(site, 'releases', return_value=[self.release(self.tag)]), \
                 patch.object(site, 'verify_run'), patch.object(site, 'fetch', side_effect=fixture), \
@@ -124,6 +126,7 @@ class SiteTests(unittest.TestCase):
             output = Path(tmp) / 'site'
             site.render(output)
             self.assertEqual({p.name for p in output.iterdir()}, {'index.html', 'release.json'})
+            self.assertEqual(json.loads((output / 'release.json').read_bytes()), record)
             self.assertIn('notes_html', build.call_args.kwargs)
             self.assertEqual(build.call_args.kwargs['notes_html'],
                              '<div class="notes notes-en" lang="en">ok</div>')

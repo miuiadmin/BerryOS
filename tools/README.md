@@ -622,7 +622,10 @@ EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串�
 `--run` 单独使用只读已有回执。显式发送只认本次新增的 `APP_RELOAD ACK … status=applied`、
 `dev-loop: active` 和 `dev-loop: semantic-stable` 三条顺序匹配的回执。客机从已提交槽采样；
 `reload.active_snapshot.sha256` 必须等于 `reload.source_binding.packed_sha256`，同时核对请求、代、
-帧、BUI 记录数和长度。无活动槽证据或错配返回 7，谓词失败返回 8；不重发。`--run` 与离线三类
+帧、BUI 记录数和长度。`--run --source` 写入前检查**整组**断言：只认 `generation`、`frame`、
+`status` 及既有别名；一项需要 P0 记录（如 `label`、`focused`、`entries`）即返回 7，零等待预算
+返回 2，均不构建、不连接串口。只读观察保留原有断言回执。无活动槽证据或错配返回 7，
+已执行但断言不成立返回 8；二者都不重发，也不意味着客机已回滚。`--run` 与离线三类
 证据互斥，旧树或别的应用截图不能代替本次提交。`bui_nodes` 不等于 P0 可访问性记录数。
 
 同一 ARM64 调试会话还可预装两份不同的纯数据候选。`A`、`B` 是已有的 `.bui.toml`、
