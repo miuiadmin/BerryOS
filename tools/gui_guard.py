@@ -9,7 +9,7 @@ Berry Room 是每应用运行时的概念名，不是应用依赖。此工具检
 - 数据 RPC 只能经 `berry-fsclient`，且仅限 manifest 授予 fs 能力的 app；
 - app 源码不得直接调用 channel/vmar/vmo/process/handle 等 syscall 面，
   不得解析/编码 WM RPC，不得持 frame/字体固定映射、stride 或像素基元；
-- `berry-nshfont` 是迁移期临时件，F9 后仓库内不得存在；
+- `user/` 下不得恢复已退役的运行时原型和临时字体 crate，即使没有应用依赖它们；
 - 启动器的运行环（`user/bins/berry-launcher/src/frameloop.rs`）不许碰 fs：fs 服务的
   通道全系统共用、同一时刻只许一个读者（两个读者 = 应答互劫），只有桌面态系统页的
   设置落盘（`on_sys_click`、`on_widget_event`）是既有例外（`check_launcher_loop_fs`）；
@@ -625,8 +625,10 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
     for app in apps:
         errors.extend(check_app(app))
 
-    if (root / "user" / "berry-nshfont").exists():
-        errors.append("user/berry-nshfont 仍存在：F9 后迁移期临时件必须删除")
+    for retired in sorted(RETIRED_DEPENDENCIES):
+        path = root / "user" / retired
+        if path.is_symlink() or path.exists():
+            errors.append(f"user/{retired} 仍存在：已退役 crate 不得恢复")
     errors.extend(check_density_threshold(root))
     errors.extend(check_launcher_loop_fs(root))
     errors.extend(check_fs_reply_private(root))
@@ -767,9 +769,12 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-crate.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
-        (root / "user" / "berry-nshfont").mkdir(parents=True)
-        _, errors = scan_root(root)
-        expect_error("nshfont crate 残留", errors)
+        for retired in ("berry-room", "berry-nshfont"):
+            path = root / "user" / retired
+            path.mkdir()
+            _, errors = scan_root(root)
+            expect_error(f"{retired} 无依赖目录残留", [e for e in errors if f"user/{retired} " in e])
+            path.rmdir()
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-target.") as name:
         root = Path(name)

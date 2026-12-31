@@ -9,6 +9,9 @@
 # GUI-4 段① 起新增 bins/gui-inputd（virtio-input 输入服务，设计 =
 # docs/GUI-4实施设计草案-v1.0.md；host 单测 + musl 双面 crate）。
 members = ["berry-virtio", "bins/vprobe", "bins/vblk", "bins/vnet", "bins/gui-inputd"]
+# vgpud 是保留的旧显示驱动源码，非 build-user 构建项，也未进本区锁。
+# 恢复构建时须一并复核 members、锁与装配链，不能仅凭守护程序短名入组。
+exclude = ["bins/vgpud"]
 resolver = "2"
 
 # 驱动成员从本工作区继承包版本；系统 Beta 不要求独立工作区同号。

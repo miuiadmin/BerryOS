@@ -23,6 +23,9 @@ members = [
     "box",
     "dispatch",
 ]
+# uu_wc 仅经下方 [patch.crates-io] 供 uubox 依赖，不是家族成员。
+# 上游修复后随补丁与 vendored 目录一并撤销此项（见 vendor/uu_wc/PATCH.md）。
+exclude = ["vendor/uu_wc"]
 resolver = "2"
 
 # rustix 后端钉 libc（C-2a 实抓）：uucore 带 rustix(default-features=false,
