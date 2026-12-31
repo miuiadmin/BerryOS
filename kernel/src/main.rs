@@ -5555,20 +5555,42 @@ extern "C" fn task_fast_ponger(arg: usize) -> ! {
     berry_sched::exit_current()
 }
 
-/// fa_ping（prio 16，持 A 端）：每轮计 t0 → send PING（fastpath 检查链全过 →
-/// 直切到 pong）→ 被切回（pong 回件后 block）→ wait poll 即命中 PONG 在队
-///（deadline=0 纯 poll——断链 -EAGAIN 秒失败）→ recv 验回显 → 累计 RT。收尾
+/// A send enqueues PING; it does not promise that the other endpoint has
+/// already executed its reply. On a scheduling edge wait once on the original
+/// channel, with the same fail-loud bound as the responder. Never resend.
+#[cold]
+#[inline(never)]
+fn fast_wait_reply(ha: u32, observed: &mut u64, round: u64, deferred: u64) {
+    use crate::handle::SIGNAL_READABLE;
+    use crate::syscall::{NR_CLOCK_READ, NR_OBJECT_WAIT_ONE};
+    let (hits, misses, direct) = (telemetry::ipc_fast_hits(), telemetry::ipc_fast_misses(),
+                                  telemetry::ipc_direct_total());
+    // Preserve the N-2 edge budget independently of the global IPC counters.
+    assert!(deferred <= 2,
+            "fa_ping: poll budget round={round} deferred={deferred} hits={hits} miss={misses} direct={direct}");
+    let mut now = 0u64;
+    let pnow = core::ptr::addr_of_mut!(now) as u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "fa_ping: clock_read");
+    assert_eq!(svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE,
+                     now + 10_000_000_000, observed as *mut u64 as u64, 0, 0), 0,
+               "fa_ping: wait PONG round={round} deferred={deferred} hits={hits} miss={misses} direct={direct}");
+}
+
+/// fa_ping（prio 16，持 A 端）：每轮计 t0 → send PING → poll PONG。常态
+/// 已直切并有回件在队；仅 -EAGAIN 允许在原端点有界阻塞一次，仍计入 RT。
+/// 验 READABLE 后 recv 验回显；断链、超出边角预算或错误载荷立即失败。收尾
 /// 断言三计数器（hits/miss/direct，弹性 N-2 容 tick 边角）+ 打 `FAST ok`
 ///（smoke 第 20 标记）与 RT 数字（ticks 均值 + 1GHz 参考 cycle = ticks×1e9/
 /// CNTFRQ——TCG 先出量级，真机复测标注）。
 extern "C" fn task_fast_pinger(arg: usize) -> ! {
-    use crate::handle::SIGNAL_READABLE;
+    use crate::handle::{ERR_AGAIN, SIGNAL_READABLE};
     use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND, NR_OBJECT_WAIT_ONE};
     let ha = arg as u32;
     let freq = berry_hal_aarch64::timer::cntfrq();
     let mut buf = [0u8; 8];
     let mut rt_ticks: u64 = 0;
-    for _ in 0..FAST_ROUNDS {
+    let mut deferred = 0;
+    for round in 1..=FAST_ROUNDS {
         buf[..4].copy_from_slice(b"PING");
         let t0 = berry_hal_aarch64::timer::cntvct();
         assert_eq!(
@@ -5579,12 +5601,14 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
         let mut observed = 0u64;
         // SAFETY: 本任务内核栈局部变量，活过调用。
         let pobs = core::ptr::addr_of_mut!(observed) as u64;
-        // poll-first 命中：pong 回件先于切回 ping 落队（确定性时序），零阻塞。
-        assert_eq!(
-            svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE, 0, pobs, 0, 0),
-            0,
-            "fa_ping: wait poll 命中（PONG 已在队；断链 -EAGAIN 即 FAIL）"
-        );
+        let status = svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE, 0, pobs, 0, 0);
+        if status == ERR_AGAIN as i64 {
+            deferred += 1;
+            fast_wait_reply(ha, &mut observed, round, deferred);
+        } else {
+            assert_eq!(status, 0, "fa_ping: poll PONG round={round}");
+        }
+        assert!(observed & SIGNAL_READABLE != 0, "fa_ping: reply not readable round={round}");
         let (mut n, mut nh): (u64, u64) = (8, 0); // 容量 in-out（recv 前备好）
         assert_eq!(
             svc6(NR_CHANNEL_RECV as u64, ha as u64, buf.as_mut_ptr() as u64,
@@ -5593,7 +5617,7 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
             0,
             "fa_ping: recv PONG"
         );
-        assert!(buf[..4] == *b"PONG", "fa_ping: 载荷须 PONG");
+        assert!(n == 4 && nh == 0 && buf[..4] == *b"PONG", "fa_ping: 载荷须 PONG");
         rt_ticks += berry_hal_aarch64::timer::cntvct() - t0;
     }
     let (hits, miss, direct) = (
