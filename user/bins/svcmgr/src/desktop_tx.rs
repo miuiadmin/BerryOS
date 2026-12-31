@@ -36,6 +36,14 @@ pub enum Child {
 
 pub const START_ORDER: [Child; 4] = [Child::Guifbd, Child::Inputd, Child::Wmd, Child::Launcher];
 
+/// The managed WM client must be detached after the launcher is gone and
+/// before reaping wmd. Neither operation acknowledges the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedUndo {
+    Detach(u32),
+    Reap(Child),
+}
+
 impl Child {
     pub const fn idx(self) -> usize {
         self as usize
@@ -427,6 +435,35 @@ impl StartTxn {
         Ok(())
     }
 
+    /// Complete an in-progress rollback, returning the first protocol error.
+    /// A missing DETACH ACK denies a new generation but must not prevent
+    /// reaping the remaining children. A failed reap leaves its step pending
+    /// for init-exit revocation. An empty replay is not a new successful stop.
+    pub fn rollback_managed(
+        &mut self,
+        shell: &mut Option<u32>,
+        mut perform: impl FnMut(ManagedUndo) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if self.failed.is_none() || self.undo_next.is_none() {
+            return Err(-22);
+        }
+        let mut detached = Ok(());
+        while let Some(child) = self.peek_undo() {
+            if child == Child::Wmd {
+                if let Some(server_id) = shell.take() {
+                    detached = perform(ManagedUndo::Detach(server_id));
+                } else if self.started & (1 << Child::Launcher.idx()) != 0 {
+                    detached = Err(-22);
+                }
+            }
+            if let Err(rc) = perform(ManagedUndo::Reap(child)) {
+                return detached.and(Err(rc));
+            }
+            self.note_undone(child).map_err(|_| -22)?;
+        }
+        detached
+    }
+
     /// 撤销后应观测到的实槽（恒 0——事务回到已停止态）。
     pub const fn expected_mask_after_undo(&self) -> u8 {
         0
@@ -681,6 +718,47 @@ mod tests {
         early.note_started(Child::Guifbd).unwrap();
         let plan = early.note_live_failed(Child::Guifbd).unwrap();
         assert_eq!(children(&plan), vec![Child::Guifbd]);
+    }
+
+    #[test]
+    fn managed_detach_failure_drains_without_authorizing_restart() {
+        use ManagedUndo::{Detach, Reap};
+        for status in [Ok(()), Err(-110), Err(-9)] {
+            let mut tx = StartTxn::begin(7);
+            for child in START_ORDER {
+                tx.note_started(child).unwrap();
+            }
+            tx.note_live_failed(Child::Launcher).unwrap();
+            let mut steps = Vec::new();
+            let mut shell = Some(71);
+            let stop = tx.rollback_managed(&mut shell, |op| {
+                steps.push(op);
+                if matches!(op, Detach(_)) { status } else { Ok(()) }
+            });
+            assert_eq!(steps, [Reap(Child::Launcher), Detach(71), Reap(Child::Wmd),
+                               Reap(Child::Inputd), Reap(Child::Guifbd)]);
+            assert_eq!(stop, status);
+            assert_eq!(shell, None);
+            assert!(tx.undo_finished());
+            assert!(tx.rollback_managed(&mut shell, |_| panic!("reap twice")).is_err());
+        }
+    }
+
+    #[test]
+    fn managed_reap_failure_is_not_erased_or_marked_done() {
+        for ack in [Ok(()), Err(-110)] {
+            let mut tx = StartTxn::begin(7);
+            for child in START_ORDER { tx.note_started(child).unwrap(); }
+            tx.note_live_failed(Child::Launcher).unwrap();
+            let result = tx.rollback_managed(&mut Some(1), |op| match op {
+                ManagedUndo::Detach(_) => ack,
+                ManagedUndo::Reap(Child::Wmd) => Err(-9),
+                _ => Ok(()),
+            });
+            assert_eq!(result, ack.and(Err(-9)));
+            assert_eq!(tx.peek_undo(), Some(Child::Wmd));
+            assert!(!tx.undo_finished());
+        }
     }
 
     #[test]

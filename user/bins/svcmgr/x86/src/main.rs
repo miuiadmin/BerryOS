@@ -13,7 +13,7 @@ use berry_sys::{
     SIGNAL_READABLE,
 };
 use svcmgr::{
-    desktop_tx::{Child, GiftState, StartTxn, START_ORDER},
+    desktop_tx::{Child, GiftState, ManagedUndo, StartTxn, START_ORDER},
     gui_policy::gui_preload_allowed,
     product_ready::{desktop_required, snapshot, Observed},
 };
@@ -577,27 +577,24 @@ fn fallback(console: Handle, input: Handle, services: &mut [Service]) -> Result<
 /// Reverse undo shared by the bounded boot probe and the hotplug fixture:
 /// launcher first (DETACH while wmd lives), then wmd, inputd, guifbd.
 fn undo(tx: &mut StartTxn, services: &mut [Service], shell: &mut Option<u32>, ctl: Handle) -> Result<(), i32> {
-    while let Some(child) = tx.peek_undo() {
-        if child == Child::Wmd {
-            if let Some(server_id) = shell.take() {
-                match detach(ctl, server_id, services) {
-                    Ok(()) => println!("svcmgr: WM shell detached"),
-                    Err(rc) => println!("svcmgr: WM detach failed rc={rc}"),
-                }
+    tx.rollback_managed(shell, |op| match op {
+        ManagedUndo::Detach(id) => {
+            let ack = detach(ctl, id, services);
+            match ack {
+                Ok(()) => println!("svcmgr: WM shell detached"),
+                Err(rc) => println!("svcmgr: WM detach failed rc={rc}"),
             }
+            ack
         }
-        match services[child.idx()].stop() {
-            Ok(code) => println!("svcmgr: reap {} code={code}", program(child)),
-            Err(rc) => {
-                println!("svcmgr: rollback failed {} rc={rc}", program(child));
-                return Err(rc); // init exit revokes every remaining per-generation grant
+        ManagedUndo::Reap(child) => {
+            let reaped = services[child.idx()].stop();
+            match reaped {
+                Ok(code) => println!("svcmgr: reap {} code={code}", program(child)),
+                Err(rc) => println!("svcmgr: rollback failed {} rc={rc}", program(child)),
             }
+            reaped.map(|_| ())
         }
-        if tx.note_undone(child).is_err() {
-            return Err(-22);
-        }
-    }
-    Ok(())
+    })
 }
 
 /// Non-production 4.13 fixture switch. The kernel forwards this env only when
@@ -610,7 +607,7 @@ fn hotplug_debug() -> bool {
 /// Guest-time hold once a generation is live: a host screendump must land on
 /// the launcher frame before the hot stop begins.
 const HOLD_NS: u64 = 3_000_000_000;
-/// Channel and endpoint names one generation owns: 4 output channels + 7 control ends.
+/// 4 output channels + 7 control ends + both ends of the input relay.
 const GEN_ENDS: usize = 13;
 /// Every handle name one generation owns: 4 process + GEN_ENDS channel/endpoint names.
 const GEN_HANDLES: usize = 4 + GEN_ENDS;
@@ -813,15 +810,7 @@ impl Generation {
         if self.tx.note_live_failed(Child::Launcher).is_err() {
             return Err(-22);
         }
-        let ctl = self.ends[6];
-        undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
-        self.close_ends();
-        for end in self.launcher_input {
-            if end != 0 {
-                let _ = call(IPC_CLOSE, u64::from(end));
-            }
-        }
-        self.launcher_input = [0; 2];
+        self.rollback_and_close()?;
         for service in &mut self.services {
             service.process = 0;
             service.output = 0;
@@ -834,13 +823,13 @@ impl Generation {
 
     fn hot_stop(&mut self) -> Result<GenNames, i32> {
         let (names, residue, stale) = self.stop_generation()?;
+        if residue != 0 || stale != GEN_HANDLES {
+            return Err(-9);
+        }
         println!(
             "svcmgr: hotplug gen={} stop residue={residue} stale={stale}/{GEN_HANDLES}",
             self.tx.generation()
         );
-        if residue != 0 || stale != GEN_HANDLES {
-            return Err(-9);
-        }
         Ok(names)
     }
 
@@ -849,8 +838,17 @@ impl Generation {
         if self.tx.failed().is_none() && self.tx.note_live_failed(Child::Launcher).is_err() {
             return Err(-22);
         }
+        self.rollback_and_close()?;
+        if self.tx.undo_finished() {
+            println!("svcmgr: preload rolled back");
+        }
+        Ok(())
+    }
+
+    /// Release init-owned endpoints even on a failed DETACH or child reap.
+    fn rollback_and_close(&mut self) -> Result<(), i32> {
         let ctl = self.ends[6];
-        undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
+        let result = undo(&mut self.tx, &mut self.services, &mut self.shell, ctl);
         self.close_ends();
         for end in self.launcher_input {
             if end != 0 {
@@ -858,10 +856,7 @@ impl Generation {
             }
         }
         self.launcher_input = [0; 2];
-        if self.tx.undo_finished() {
-            println!("svcmgr: preload rolled back");
-        }
-        Ok(())
+        result
     }
 
     fn close_ends(&mut self) {
@@ -904,19 +899,16 @@ fn dead(names: &[u64], wait_stub: bool) -> usize {
 /// bounded probe's own rollback. Nothing here runs without the kernel env.
 fn supervise_hotplug(info: Handle) -> Result<(), i32> {
     let mut generation = Generation::start(info, 1)?;
-    let mut first = GenNames { process: [0; 4], ends: [0; GEN_ENDS] };
-    let stopped = generation.wait_live().and_then(|()| {
-        first = generation.names();
-        generation.hot_stop()
-    });
-    if let Err(rc) = stopped {
+    if let Err(rc) = generation.wait_live() {
         let _ = generation.teardown();
         return Err(rc);
     }
+    // Never replay a completed rollback to turn a failed stop into success.
+    let first = generation.hot_stop()?;
     let mut generation = Generation::start(info, 2)?;
     let live = generation.wait_live().and_then(|()| {
         // Generation 2 is live: every process name of generation 1 still
-        // names nothing. The eleven channel/endpoint names were proven dead
+        // names nothing. The thirteen channel/endpoint names were proven dead
         // at the stop; their slots now belong to generation 2.
         let stale = dead(&first.process, false);
         println!("svcmgr: hotplug gen=1 process-names-dead rejected={stale}/4");
@@ -1124,11 +1116,12 @@ fn supervise(info: Handle) -> Result<(), i32> {
             Err(rc) => println!("svcmgr: rollback failed berryctl rc={rc}"),
         }
     }
-    undo(&mut tx, &mut services, &mut shell, ctl)?;
+    let rollback = undo(&mut tx, &mut services, &mut shell, ctl);
     input_relay.teardown();
     for end in [launcher_input, launcher_input_srv] {
         let _ = berry_handle_close(end);
     }
+    rollback?;
     if tx.undo_finished() {
         println!("svcmgr: preload rolled back");
     }
