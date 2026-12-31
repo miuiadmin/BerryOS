@@ -32,6 +32,10 @@ python3 -B tools/smoke-product-ready.py --output out/logs/product-ready-tcg --ac
 命令回执吻合；产品状态以 `legs[产品].fields.state` 为准，不能用探针通过替代服务就绪。
 Watch 内核逐字包含专属 svcmgr flat，来宾内存为 192 MiB，独立于 1 MiB 的穿戴壳堆预算。
 
+固定探针不接表冠、远程管理服务或桌面触控板，分别要求 `DEGRADED crown`、`DEGRADED mgmt-net`、
+`DEGRADED touch`。无头的网络栈仍为必需，须见 TCP 回显与监听回执；桌面须有键鼠输入订阅、
+首帧及与预装项数相同的目录回执。探针仅在输入回显间接受完整的已知诊断行，命令回复按字节对拍。
+
 硬件加速腿统一注入既有 `-fw_cfg name=opt/berry/accel,string=hvf`（或 `kvm`）键；
 TCG 有意不注该键，以保留来宾完整 FPSR 断言。回执的 `accel`、`accel_attempts`
 和 `accel_wall_seconds` 是判读加速器与回退的唯一来源；HVF/TCG 只比较现有 PASS/FAIL
