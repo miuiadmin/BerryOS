@@ -149,7 +149,7 @@ python3 -B tools/smoke-x86-desktop.py --persistent-negative --output out/logs/x8
 python3 -B tools/smoke-x86-desktop.py --persistent-negative --verify out/logs/x86-desktop-persistent-negative
 ```
 
-`berry.x86-desktop.v8` 从实际 GPT 盘的 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
+`berry.x86-desktop.v9` 先校验 GPT、BOOTX64.EFI 和 KERNEL.ELF 的 x86_64 身份，再从 `ROOTFS.CPI` 读取 P1 和 ELF 清单（桌面六窗
 第七列均为各自的 IPC 桩，只有 `svcmgr` 可启动与回收）。`--verify` 按原盘、串口与
 PPM 重算；指定其他盘时两次均传 `--image PATH`。OVMF/q35/TCG 的 `tier_wm=PASS`
 要求三个同值分级回执、真实 `WM_ROLE_SHELL` 挂接、launcher GETINFO、三次建窗、
@@ -622,6 +622,21 @@ EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串�
 `--run` 单独使用只读已有回执。该路径不上传不同的候选，不将旧包 ACK 归于新源码。核验只消费
 `APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
 `berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
+
+同一 ARM64 调试会话还可预装两份不同的纯数据候选。`A`、`B` 是已有的 `.bui.toml`、
+应用目录或 `.bui` 文件；每份编译产物 ≤64 KiB。默认槽不变，第二槽必须显式指定。
+
+```sh
+berry run --product qemu-virt-rich --reload-debug --reload-source "$A" --reload-source "$B" --keep
+# 在另一终端指定上述会话的 RUN_DIR，复用同一来宾：
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$A" --assert generation=1 --assert frame=1
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$B" --from /etc/APPNEXT.BUI --assert generation=2 --assert frame=2
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$B" --from /etc/APPNEXT.BUI --assert generation=2 --assert frame=2
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$A" --assert generation=3 --assert frame=3
+```
+
+不带 `--reload-debug`、超过两槽、两份编译后相同均在构建镜像前终止。启动后改成未经装配的
+第三份源码会在发命令前失败，不会把已装入数据的 ACK 归给新源码。见[双候选实证](../docs/rounds/2026-12-31-reload-pair.md)。
 
 ### 声明式测试计划（5.5）
 

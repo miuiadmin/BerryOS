@@ -2360,15 +2360,19 @@ fn remount_walks_deep_and_wide_directories_without_touching_the_disk() {
 
 // ————————————————————— 分派层：根 overlay 全景（RAM + FAT + 暂存名）—————————————————————
 
+const DEFAULT_PRIVATE: (&[u8], &[u8]) = (b"DATA\0APP", b"SBX\0APP");
+
 fn root_view(fat: &mut Option<fat::Fat>, private: bool) -> dispatch::Root<'_> {
-    if private {
-        dispatch::Root::Private {
-            ram: b"DATA\0APP",
-            volume: b"SBX\0APP",
-            fat: fat.as_mut(),
-        }
-    } else {
-        dispatch::Root::Public(fat.as_ref())
+    root_view_at(fat, private.then_some(DEFAULT_PRIVATE))
+}
+
+fn root_view_at<'a>(
+    fat: &'a mut Option<fat::Fat>,
+    paths: Option<(&'a [u8], &'a [u8])>,
+) -> dispatch::Root<'a> {
+    match paths {
+        Some((ram, volume)) => dispatch::Root::Private { ram, volume, fat: fat.as_mut() },
+        None => dispatch::Root::Public(fat.as_ref()),
     }
 }
 
@@ -2395,8 +2399,17 @@ fn assert_root_view(
     private: bool,
     want: &[(&str, u8)],
 ) {
-    assert_eq!(root_count(tree, root_view(fat, private)) as usize, want.len());
-    let rep = root_reply(tree, root_view(fat, private), Req::List);
+    assert_root_at(tree, fat, private.then_some(DEFAULT_PRIVATE), want);
+}
+
+fn assert_root_at(
+    tree: &Tree,
+    fat: &mut Option<fat::Fat>,
+    paths: Option<(&[u8], &[u8])>,
+    want: &[(&str, u8)],
+) {
+    assert_eq!(root_count(tree, root_view_at(fat, paths)) as usize, want.len());
+    let rep = root_reply(tree, root_view_at(fat, paths), Req::List);
     let mut expected = String::new();
     for &(name, _) in want {
         let sep = if expected.is_empty() { "" } else { " " };
@@ -2409,7 +2422,7 @@ fn assert_root_view(
     assert_eq!(parse_reply_list(&rep), Some(Ok(expected.as_bytes())));
     for start in 0..=want.len() + 1 {
         let req = Req::Readdir { path: b"", start: start as u32 };
-        let rep = root_reply(tree, root_view(fat, private), req);
+        let rep = root_reply(tree, root_view_at(fat, paths), req);
         let page = parse_reply_dir(&rep).unwrap().unwrap();
         let got: Vec<_> = page.names
             .split(|&b| b == 0)
@@ -2660,6 +2673,58 @@ fn fat11_reserved_aliases_resolve_to_the_same_private_owner_tree() {
         get_all(&mut f, b"SBX\0APPQUIET\0NOTE.TXT").unwrap(),
         b"owner-a"
     );
+}
+
+#[test]
+fn dual_private_roots_keep_same_named_files_isolated_after_overlay_removal() {
+    let (mut f, _) = mount16();
+    for dir in [b"SBX".as_slice(), b"SBX\0CONTACTS", b"SBX\0MMS"] {
+        assert_eq!(f.mkdir(dir), Some(ST_OK));
+    }
+    // Distinct markers make a swapped directory view observable even though
+    // both owners have precisely the same primary filename and child count.
+    for (path, bytes) in [
+        (b"SBX\0CONTACTS\0NOTE.TXT".as_slice(), b"contacts-private".as_slice()),
+        (b"SBX\0MMS\0NOTE.TXT", b"messages-private"),
+        (b"SBX\0CONTACTS\0PHONE.TXT", b"c"),
+        (b"SBX\0MMS\0SMS.TXT", b"m"),
+    ] {
+        assert_eq!(put_file(&mut f, path, bytes), (ST_OK, 0));
+    }
+    let mut fat = Some(remount());
+    let mut tree = Tree::new();
+    tree.with_private(|private| {
+        for path in [b"DATA".as_slice(), b"DATA\0CONTACTS", b"DATA\0MMS"] {
+            assert_eq!(private.mkdir(path), ST_OK);
+        }
+        assert_eq!(private.put(b"DATA\0CONTACTS\0NOTE.TXT", 0, b"ram-contacts"), ST_OK);
+        assert_eq!(private.put(b"DATA\0MMS\0NOTE.TXT", 0, b"ram-messages"), ST_OK);
+        for (path, owner, other) in [
+            (b"SBX\0CONTACTS\0NOTE.TXT".as_slice(), b"CONTACTS".as_slice(), b"MMS".as_slice()),
+            (b"SBX\0MMS\0NOTE.TXT", b"MMS", b"CONTACTS"),
+        ] {
+            assert!(dispatch::cross_domain_write(path, other));
+            assert!(!dispatch::cross_domain_write(path, owner));
+        }
+        // Verify both the merged view and the fallbacks after each app exits.
+        for teardown in [None, Some((b"DATA\0CONTACTS\0NOTE.TXT".as_slice(), b"DATA\0CONTACTS".as_slice())),
+                         Some((b"DATA\0MMS\0NOTE.TXT", b"DATA\0MMS"))] {
+            if let Some((file, dir)) = teardown {
+                assert_eq!(private.unlink(file), ST_OK);
+                assert_eq!(private.unlink(dir), ST_OK);
+            }
+            assert_root_at(private, &mut fat, Some((b"DATA\0CONTACTS", b"SBX\0CONTACTS")),
+                           &[("NOTE.TXT", TYPE_FILE), ("PHONE.TXT", TYPE_FILE)]);
+            assert_root_at(private, &mut fat, Some((b"DATA\0MMS", b"SBX\0MMS")),
+                           &[("NOTE.TXT", TYPE_FILE), ("SMS.TXT", TYPE_FILE)]);
+            let volume = fat.as_mut().unwrap();
+            assert_eq!(get_all(volume, b"SBX\0CONTACTS\0NOTE.TXT").unwrap(), b"contacts-private");
+            assert_eq!(get_all(volume, b"SBX\0MMS\0NOTE.TXT").unwrap(), b"messages-private");
+        }
+    });
+    let public = root_readdir(&tree, &mut fat);
+    assert!(public.iter().any(|(name, ty)| name == "DATA" && *ty == TYPE_DIR));
+    assert!(!public.iter().any(|(name, _)| matches!(name.as_str(), "SBX" | "NOTE.TXT" | "PHONE.TXT" | "SMS.TXT")));
 }
 
 /// 客户端的根 READDIR 分页环——走分派层的 `readdir_reply`（服务循环里的同一段代码）。

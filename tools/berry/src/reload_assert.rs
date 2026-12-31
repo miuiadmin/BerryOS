@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use berry_guiproto::app_reload::APP_RELOAD_PAYLOAD_MAX;
 use berry_svcctl::validate_bui_tlv;
 use berry_ui::sem::{A11yRegion, A11Y_LABEL_MAX, A11Y_REGION_LEN, A11Y_STATE_FOCUSED};
 use clap::{ArgAction, Parser, Subcommand};
@@ -22,8 +23,10 @@ use serde_json::{json, Value};
 
 use crate::bounded_file::read as read_bounded;
 use crate::commands;
+#[cfg(test)]
+use crate::dev_loop::APP_RELOAD_FIXTURE_NAME;
 use crate::dev_loop::{
-    reload_fixture_member, APP_ID, APP_RELOAD_BINDING_SCHEMA, APP_RELOAD_FIXTURE_NAME,
+    reload_fixture_member, reload_slot, APP_ID, APP_RELOAD_BINDING_SCHEMA,
     APP_RELOAD_GUEST_PATH, APP_RELOAD_INITRD_NAME, APP_RELOAD_TRANSPORT,
 };
 use crate::error::{BerryError, Result};
@@ -64,8 +67,8 @@ pub struct ReloadAssertCmd {
     /// fixture/guest_path binding before sending `berryctl reload`.
     #[arg(long)]
     pub run: Option<String>,
-    /// Existing guest path passed to `berryctl reload --from`.
-    #[arg(long)]
+    /// Select a packed slot: /etc/APPDEMO.BUI (default) or /etc/APPNEXT.BUI.
+    #[arg(long, requires_all = ["run", "source"])]
     pub from: Option<String>,
     /// Raw P0 bytes or a numbered semantic frame (8-byte LE frame prefix).
     #[arg(long)]
@@ -457,12 +460,12 @@ fn source_file(path: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
+pub(crate) fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
     // Resolve relative paths before invoking mkbui with the repository cwd.
     let source = std::path::absolute(source_file(source)?)?;
     let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("bui") {
-        let bytes = std::fs::read(&source)?;
+        let bytes = read_bounded(&source, APP_RELOAD_PAYLOAD_MAX, "prebuilt BUI1")?;
         if !validate_bui_tlv(&bytes) {
             return Err(BerryError::protocol(format!(
                 "reload-assert: invalid BUI1 candidate {}",
@@ -487,7 +490,7 @@ fn build_candidate(source: &Path) -> Result<(Vec<u8>, String)> {
             "reload-assert: mkbui rejected candidate: {stderr}"
         )));
     }
-    let result = std::fs::read(&out);
+    let result = read_bounded(&out, APP_RELOAD_PAYLOAD_MAX, "compiled BUI1");
     let _ = std::fs::remove_file(&out);
     let bytes = result?;
     if !validate_bui_tlv(&bytes) {
@@ -565,11 +568,8 @@ fn prove_source_binding(
     if app.as_bytes() != APP_ID {
         return Err(source_binding_error("app identity mismatch"));
     }
-    if guest_path != APP_RELOAD_GUEST_PATH {
-        return Err(source_binding_error(format!(
-            "guest path {guest_path:?} is not the run fixture path {APP_RELOAD_GUEST_PATH:?}"
-        )));
-    }
+    let slot = reload_slot(guest_path)
+        .ok_or_else(|| source_binding_error(format!("unknown guest path {guest_path:?}")))?;
     let meta_path = run.join("run-desktop.json");
     let meta_bytes = read_bounded(&meta_path, 1024 * 1024, "reload-assert run metadata")
         .map_err(|e| source_binding_error(format!("run metadata unavailable: {e}")))?;
@@ -581,8 +581,8 @@ fn prove_source_binding(
         ));
     }
     let binding = meta
-        .get("reload_binding")
-        .ok_or_else(|| source_binding_error("run metadata has no reload_binding"))?;
+        .get(slot.binding)
+        .ok_or_else(|| source_binding_error(format!("run has no {}", slot.binding)))?;
     if binding_field(binding, "schema")? != APP_RELOAD_BINDING_SCHEMA {
         return Err(source_binding_error("unsupported reload binding schema"));
     }
@@ -592,7 +592,7 @@ fn prove_source_binding(
     if binding_field(binding, "guest_path")? != guest_path {
         return Err(source_binding_error("guest_path differs from run binding"));
     }
-    if binding_field(binding, "fixture_path")? != APP_RELOAD_FIXTURE_NAME
+    if binding_field(binding, "fixture_path")? != slot.fixture
         || binding_field(binding, "initrd_path")? != APP_RELOAD_INITRD_NAME
     {
         return Err(source_binding_error(
@@ -610,8 +610,8 @@ fn prove_source_binding(
         return Err(source_binding_error("run binding lacks packed fixture proof"));
     }
 
-    let fixture_path = run.join(APP_RELOAD_FIXTURE_NAME);
-    let fixture = read_bounded(&fixture_path, MAX_BINDING, "reload-assert packed fixture")
+    let fixture_path = run.join(slot.fixture);
+    let fixture = read_bounded(&fixture_path, APP_RELOAD_PAYLOAD_MAX, "reload-assert packed fixture")
         .map_err(|e| source_binding_error(format!("fixture unavailable: {e}")))?;
     let fixture_sha256 = mkapp::cpio::sha256_hex(&fixture);
     if binding_field(binding, "fixture_sha256")? != fixture_sha256 {
@@ -644,7 +644,7 @@ fn prove_source_binding(
         "app": app,
         "guest_path": guest_path,
         "transport": APP_RELOAD_TRANSPORT,
-        "fixture_path": APP_RELOAD_FIXTURE_NAME,
+        "fixture_path": slot.fixture,
         "fixture_sha256": fixture_sha256,
         "packed_sha256": packed_sha256,
         "adapter": "arm64-bsh-rootfs-cpio",
@@ -837,15 +837,12 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
     if let Some(run) = &run_path {
         let reload_requested = candidate_bytes.is_some();
         let (bytes, ack) = if reload_requested {
-            let guest_path = args
-                .from
-                .clone()
-                .unwrap_or_else(|| format!("/etc/{}.BUI", app.to_ascii_uppercase()));
+            let guest_path = args.from.as_deref().unwrap_or(APP_RELOAD_GUEST_PATH);
             reload["guest_path"] = json!(guest_path);
             let binding = prove_source_binding(
                 run,
                 &app,
-                reload["guest_path"].as_str().unwrap_or_default(),
+                guest_path,
                 candidate_bytes.as_deref().unwrap_or_default(),
             )?;
             reload["source_binding"] = binding;
@@ -857,10 +854,11 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
                     "reload-assert: run changed during build",
                 ));
             }
-            send_guest_reload(
-                run,
-                &format!("berryctl reload --app {app} --from {guest_path}"),
-            )?;
+            let expected = previous.as_ref().map_or(0, |ack| ack.generation);
+            reload["expected_generation"] = json!(expected);
+            send_guest_reload(run, &format!(
+                "berryctl reload --app {app} --from {guest_path} --expected-generation {expected}"
+            ))?;
             wait_live(
                 run,
                 &before,
@@ -1224,6 +1222,39 @@ mod tests {
         assert_eq!(proof["status"], "PROVEN");
         assert_eq!(proof["guest_path"], APP_RELOAD_GUEST_PATH);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_candidates_require_their_own_member_and_receipt() {
+        use crate::dev_loop::{golden_bui, RELOAD_SLOTS};
+        let first = golden_bui(b"before");
+        let second = golden_bui(b"after");
+        let dir = binding_run(&first);
+        let [a, b] = RELOAD_SLOTS;
+        let check = |path: &str, bytes: &[u8]| prove_source_binding(&dir, "APPDEMO", path, bytes);
+        assert!(check(b.guest, &second).is_err());
+        let archive = |left: &[u8], right: &[u8]| mkcpio::build_archive(&[
+            (a.guest.as_bytes()[1..].to_vec(), left.to_vec()),
+            (b.guest.as_bytes()[1..].to_vec(), right.to_vec()),
+        ]);
+        let initrd = dir.join(APP_RELOAD_INITRD_NAME);
+        std::fs::write(dir.join(b.fixture), &second).unwrap();
+        std::fs::write(&initrd, archive(&first, &second)).unwrap();
+        let mut meta = crate::run_desktop::make_reload_bindings(&dir, &RELOAD_SLOTS).unwrap();
+        meta["reload_debug"] = json!(true);
+        let save = |metadata: &Value| std::fs::write(dir.join("run-desktop.json"), metadata.to_string()).unwrap();
+        save(&meta);
+        assert_eq!(check(a.guest, &first).unwrap()["fixture_path"], a.fixture);
+        assert_eq!(check(b.guest, &second).unwrap()["fixture_path"], b.fixture);
+        assert!(check(a.guest, &second).is_err() && check(b.guest, &first).is_err());
+        let mut forged = meta.clone();
+        forged[b.binding] = forged[a.binding].clone();
+        save(&forged);
+        assert!(check(b.guest, &second).is_err());
+        save(&meta);
+        std::fs::write(&initrd, archive(&second, &first)).unwrap();
+        assert!(check(a.guest, &first).is_err() && check(b.guest, &second).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

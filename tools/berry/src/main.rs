@@ -428,6 +428,9 @@ struct RunCmd {
     /// Build the explicit non-production APP_RELOAD UserDebug fixture image.
     #[arg(long)]
     reload_debug: bool,
+    /// Pack one or two distinct BUI1 sources in order (APPDEMO.BUI, APPNEXT.BUI).
+    #[arg(long, requires = "reload_debug", conflicts_with = "self_test", value_name = "PATH")]
+    reload_source: Vec<PathBuf>,
     /// Run the host-only desktop producer self-test without QEMU.
     #[arg(long)]
     self_test: bool,
@@ -1068,6 +1071,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 return berry::run_desktop::command(
                     product,
                     c.reload_debug,
+                    &c.reload_source,
                     c.keep,
                     &c.accel,
                     c.memory,

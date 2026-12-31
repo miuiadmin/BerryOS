@@ -10,12 +10,11 @@
   的包名 == 目录名 = 仓内守护/测试/演示/POSIX/应用 bin 短名；`user/bins/uu/**` =
   uu/ POSIX 命令族；bootloader 的 BerryBoot/BerryDump 组件专名。包名与目录名不等
   （别名）即违规。
-- workspace 归属：root / member / excluded / own-workspace（自带 [workspace]）/
-  drift（在某个 workspace 目录下却既非成员、非 exclude、也非独立根）。drift 必须
-  登记 MEMBERSHIP_NOTES（路径 → 理由），未登记的漂移即违规。
+- workspace 归属按最近的 [workspace] 声明核对，不推断 Cargo 依赖图。既非成员、
+  非 exclude、也非独立根的清单一律违规；短名白名单不豁免归属检查。
 """
 from __future__ import annotations
-import argparse, fnmatch, json, subprocess, sys, tomllib
+import argparse, json, subprocess, sys, tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,12 +58,12 @@ BIN_LEGACY = {
     ("user/bins/berryctl/Cargo.toml", "berryctl"): "用户天天敲的 CLI 命令 berryctl",
     ("user/berry-tzdb/Cargo.toml", "tzdb-bake"): "berry-tzdb 包内宿主烘焙工具（包名合规）",
 }
-# 在某个 workspace 目录下却不属于该 workspace（非成员、非 exclude、非独立根）的已知漂移。
-# 每条须写理由；新出现的未登记漂移 = 违规。
-MEMBERSHIP_NOTES = {
-    "drivers/bins/vgpud/Cargo.toml": "vgpud 未列入 drivers/Cargo.toml members（独立 --manifest 构建；裁定：守护 bin 短名按路径规则白名单，membership 漂移登记待入 members 或显式 exclude）",
-    "user/bins/uu/vendor/uu_wc/Cargo.toml": "vendored uu_wc 源码树（uutils 上游 wc 的移植件，独立 --manifest 构建，不进 uu 工作区 members；第三方面按规范不改造）",
-}
+# 反向核对真实 exclude，不参与 membership 判定、不放行漂移。撤销保留驱动或
+# 上游补丁时须同步撤掉对应约束；具体原因随各自工作区清单维护。
+REQUIRED_EXCLUSIONS = (
+    ("drivers/Cargo.toml", "bins/vgpud", "vgpud"),
+    ("user/bins/uu/Cargo.toml", "vendor/uu_wc", "uu_wc"),
+)
 
 
 def files():
@@ -76,10 +75,10 @@ def parse(path: Path, text: str | None = None):
     lines = (text if text is not None else path.read_text()).splitlines()
     section = None; packages=[]; bins=[]
     for no, line in enumerate(lines, 1):
-        s=line.strip()
+        s=line.partition("#")[0].strip()
         if s.startswith("[") and s.endswith("]"):
             section=s; continue
-        if s.startswith("name") and "=" in s:
+        if "=" in s and s.split("=",1)[0].strip() == "name":
             val=s.split("=",1)[1].strip()
             if len(val)>=2 and val[0] in "\"'" and val[-1]==val[0]: val=val[1:-1]
             if section=="[package]": packages.append((no,val))
@@ -88,16 +87,20 @@ def parse(path: Path, text: str | None = None):
 
 
 def workspaces(paths):
-    """每个自带 [workspace] 的清单 → {members, exclude}（tomllib 读取；读不了即空）。"""
+    """读取显式成员与排除项；读坏的清单不能静默改归上层工作区。"""
     out = {}
     for p in paths:
         try:
             data = tomllib.loads((ROOT / p).read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            continue
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"{p}: {exc}") from exc
         if isinstance(data.get("workspace"), dict):
             w = data["workspace"]
-            out[p.as_posix()] = (list(w.get("members", [])), list(w.get("exclude", [])))
+            for key in ("members", "exclude"):
+                entries = w.get(key, [])
+                if not isinstance(entries, list) or not all(isinstance(x, str) and x for x in entries):
+                    raise ValueError(f"{p}: workspace.{key} 须为目录字符串数组")
+            out[p.as_posix()] = (w.get("members", []), w.get("exclude", []))
     return out
 
 
@@ -106,23 +109,18 @@ def membership(path: Path, roots: dict):
     key = path.as_posix()
     if key in roots:
         return ("root" if key in WORKSPACE_ROOTS else "own-workspace"), key
-    best = None
-    for r in roots:
-        base = Path(r).parent.as_posix()
-        if (base == "." or key.startswith(base + "/")) and (best is None or len(base) > len(Path(best).parent.as_posix())):
-            best = r
-    if best is None:
-        return "standalone", None
-    base = Path(best).parent.as_posix()
-    rel = key if base == "." else key[len(base) + 1:]
-    rel = str(Path(rel).parent)  # member 条目是目录
-    members, exclude = roots[best]
-    hit = lambda pats: any(fnmatch.fnmatchcase(rel, pat) or rel == pat or fnmatch.fnmatchcase(rel, pat.rstrip("/*")) for pat in pats)
-    if hit(members):
-        return "member", best
-    if hit(exclude):
-        return "excluded", best
-    return "drift", best
+    for parent in path.parents:
+        owner = (parent / "Cargo.toml").as_posix()
+        if owner not in roots:
+            continue
+        members, exclude = roots[owner]
+        # 锚定工作区根，* 只匹配一段；bins/* 不能吞掉 bins 或 bins/x/child。
+        directory = Path("/") / path.parent.relative_to(parent)
+        for status, patterns in (("member", members), ("excluded", exclude)):
+            if any(directory.match("/" + pattern) for pattern in patterns):
+                return status, owner
+        return "drift", owner
+    return "standalone", None
 
 
 def scope_of(path: Path, roots: dict):
@@ -135,13 +133,16 @@ def scope_of(path: Path, roots: dict):
     return "root"
 
 
-def collect(paths=None):
-    paths = paths or files()
-    roots = workspaces(paths)
+def collect(paths=None, *, roots=None):
+    paths = files() if paths is None else paths
+    if roots is None:
+        roots = workspaces(paths)
     pk=[]; bn=[]
     for p in paths:
         ps,bs=parse(ROOT / p)
         m, ws = membership(p, roots)
+        if not ps and p.as_posix() not in roots:
+            raise ValueError(f"{p}: 非工作区根却未读到 [package].name")
         meta = dict(scope=scope_of(p, roots), workspace=ws, membership=m)
         for line,name in ps[:1]: pk.append({"path":p.as_posix(),"line":line,"name":name,"kind":"package", **meta})
         for line,name in bs: bn.append({"path":p.as_posix(),"line":line,"name":name,"kind":"bin", **meta})
@@ -187,10 +188,10 @@ def stale(legacy, observed, kind):
     return sorted([{"kind":kind,"path":k[0],"name":k[1],"reason":"例外没有对应的 observed 行"} for k in legacy if k not in observed],key=lambda x:(x["path"],x["name"]))
 
 
-def result(pk=None, bn=None, paths=None):
+def result(pk=None, bn=None, paths=None, *, roots=None):
     if pk is None:
-        pk,bn,roots = collect(paths)
-    else:
+        pk,bn,roots = collect(paths, roots=roots)
+    elif roots is None:
         roots = {}
     packages,pv,po = classify(pk,PACKAGE_LEGACY)
     bins,bv,bo = classify(bn,BIN_LEGACY)
@@ -198,13 +199,21 @@ def result(pk=None, bn=None, paths=None):
     if not pk: pv.append({"kind":"package","path":"<inventory>","line":0,"name":"","reason":"package inventory empty","scope":"<inventory>","membership":""})
     if not bn: bv.append({"kind":"bin","path":"<inventory>","line":0,"name":"","reason":"bin inventory empty","scope":"<inventory>","membership":""})
     drift = sorted({(x["path"], x.get("workspace")) for x in pk + bn if x.get("membership") == "drift"})
-    drift_rows = [{"path": p, "workspace": ws, "note": MEMBERSHIP_NOTES.get(p)} for p, ws in drift]
-    for d in drift_rows:
-        if not d["note"]:
-            pv.append({"kind":"membership","path":d["path"],"line":0,"name":"","reason":"workspace membership 漂移未登记（非成员/非 exclude/非独立根）","scope":"<membership>","membership":"drift"})
-    noted_missing = sorted(p for p in MEMBERSHIP_NOTES if p not in {d["path"] for d in drift_rows})
-    for p in noted_missing:
-        pv.append({"kind":"membership","path":p,"line":0,"name":"","reason":"MEMBERSHIP_NOTES 登记的漂移已消失（陈旧注记）","scope":"<membership>","membership":""})
+    drift_rows = [{"path": p, "workspace": ws, "note": None} for p, ws in drift]
+    for p, ws in drift:
+        pv.append(dict(kind="membership", path=p, line=0, name="", scope="<membership>",
+                       membership="drift", reason=f"{ws}: 非成员、非 exclude、非独立根"))
+    observed = {x["path"]: x for x in pk}
+    for owner, directory, name in REQUIRED_EXCLUSIONS:
+        path = (Path(owner).parent / directory / "Cargo.toml").as_posix()
+        package = observed.get(path, {})
+        status = package.get("membership", "missing")
+        if status == "drift":  # 已按清单报错，不因同一清单同时声明 bin 而重复计数。
+            continue
+        if (status != "excluded" or package.get("workspace") != owner or package.get("name") != name
+                or (roots and roots[owner][1] != [directory])):
+            pv.append(dict(kind="membership", path=path, line=0, name=name, scope="<membership>",
+                           membership=status, reason=f"{owner}: exclude 必须精确对应 {directory} 的 {name}，检查陈旧或扩大排除项"))
     legacy_exceptions=sorted(
         [dict(kind="package",path=k[0],name=k[1],reason=v) for k,v in PACKAGE_LEGACY.items()]
         +[dict(kind="bin",path=k[0],name=k[1],reason=v) for k,v in BIN_LEGACY.items()],key=lambda x:(x["kind"],x["path"],x["name"]))
@@ -219,7 +228,7 @@ def result(pk=None, bn=None, paths=None):
             "workspaces":sorted(roots),"scopes":scopes,
             "packages":packages,"bins":bins,
             "legacy_exceptions":legacy_exceptions,
-            "membership":{"drift":drift_rows,"notes":dict(sorted(MEMBERSHIP_NOTES.items()))},
+            "membership":{"drift":drift_rows,"notes":{}},  # 保留 v2 字段，不再用注记放行
             "stale_exceptions":ps+bs,"violations":pv+bv+ps+bs,
             "counts":{"packages":len(packages),"bins":len(bins),
                       "compliant_packages":sum(x["status"]=="compliant" for x in packages),"compliant_bins":sum(x["status"]=="compliant" for x in bins),
@@ -229,8 +238,11 @@ def result(pk=None, bn=None, paths=None):
 
 
 def selftest():
-    pk,bn,roots = collect(); base = result(pk,bn)
+    paths = files()
+    pk,bn,roots = collect(paths)
+    base = result(pk,bn,roots=roots)
     assert base["counts"]["violations"] == 0 and base["counts"]["stale_exceptions"] == 0, base["counts"]
+    assert base["membership"] == {"drift": [], "notes": {}}
     assert all(e["status"] == "observed" for e in base["legacy_exceptions"])
     assert set(base["scopes"]) >= {"tools","user","drivers","bootloader","root"}
     checked=[]
@@ -264,11 +276,36 @@ def selftest():
     r=result(x,bn); expect("bins-dir-new-short-name-whitelisted", r, lambda r: by(r["packages"],"user/bins/rogue/Cargo.toml","rogue")["status"]=="whitelist" and any(v["kind"]=="membership" and v["path"]=="user/bins/rogue/Cargo.toml" for v in r["violations"]), "a new bin dir short name is whitelisted but its membership drift is reported")
     x=[dict(z) for z in pk]; x.append({"path":"user/lib/rogue/Cargo.toml","line":1,"name":"rogue","kind":"package","scope":"user","workspace":"user/Cargo.toml","membership":"member"})
     expect("library-short-name", result(x,bn), lambda r: by(r["packages"],"user/lib/rogue/Cargo.toml","rogue")["status"]=="violation", "non-bin short crate names are violations")
-    vgpud = row(pk, "drivers/bins/vgpud/Cargo.toml")
     expect("driver-daemon-whitelisted", base, lambda r: by(r["packages"],"drivers/bins/vgpud/Cargo.toml","vgpud")["status"]=="whitelist", "driver daemon short names are whitelisted by path rule")
-    expect("unregistered-drift", m_pk(vgpud, membership="drift", path="drivers/bins/vgpux/Cargo.toml", name="vgpux"), lambda r: any(v["kind"]=="membership" and v["path"]=="drivers/bins/vgpux/Cargo.toml" for v in r["violations"]), "unregistered membership drift is a violation")
-    expect("stale-drift-note", m_pk(vgpud, membership="member"), lambda r: any(v["kind"]=="membership" and "陈旧" in v["reason"] for v in r["violations"]), "a drift note without drift is stale")
     expect("uu-family", base, lambda r: by(r["packages"],"user/bins/uu/box/Cargo.toml","uubox")["status"]=="whitelist" and by(r["bins"],"user/bins/uu/vendor/uu_wc/Cargo.toml","wc")["status"]=="whitelist", "uu/ family is whitelisted")
+    # 5) 从实扫工作区变异，重新归属 package 和 bin，而不是手填 drift。
+    for owner, directory, name in REQUIRED_EXCLUSIONS:
+        path = (Path(owner).parent / directory / "Cargo.toml").as_posix()
+        members, _ = roots[owner]
+        def rejected(r, path=path):
+            return any(v["kind"] == "membership" and v["path"] == path for v in r["violations"])
+        missing = result(paths=paths, roots={**roots, owner: (members, [])})
+        expect(f"removed-exclude:{name}", missing, lambda r: rejected(r) and
+               r["membership"]["drift"] == [{"path": path, "workspace": owner, "note": None}]
+               and r["counts"]["violations"] == 1, "removing exclude must report the manifest exactly once")
+        broad = str(Path(directory).parent / "*")
+        expect(f"broad-exclude:{name}", result(paths=paths, roots={**roots, owner: (members, [broad])}),
+               rejected, "a glob cannot stand in for a precise exclusion")
+        expect(f"stale-exclude:{name}", result(paths=[p for p in paths if p.as_posix() != path]),
+               rejected, "an exclusion without a tracked package is stale")
+        expect(f"renamed-exclude:{name}", m_pk(row(pk,path), name="berry-replacement"),
+               rejected, "a compliant new package must not inherit the old exclusion")
+        expect(f"promoted-exclude:{name}", result(paths=paths, roots={**roots, owner: (members + [directory], [])}),
+               rejected, "moving to members requires retiring the exclusion contract")
+        sibling = Path(path).parent.with_name(name + "x") / "Cargo.toml"
+        status, ws = membership(sibling, roots)
+        extra = dict(by(pk,path,name), path=sibling.as_posix(), name=name + "x", membership=status, workspace=ws)
+        expect(f"new-drift:{name}", result(pk + [extra],bn), lambda r: r["membership"]["drift"] ==
+               [{"path": sibling.as_posix(), "workspace": owner, "note": None}] and r["counts"]["violations"] == 1,
+               "a whitelisted sibling must not inherit the exclusion")
+    for directory, status in (("bins", "drift"), ("bins/a", "member"), ("bins/a/nested", "drift")):
+        expect(f"anchored-glob:{directory}", membership(Path(directory) / "Cargo.toml", {"Cargo.toml": (["bins/*"], [])}),
+               lambda m: m == (status, "Cargo.toml"), "a wildcard must consume exactly one path segment")
     expect("bootloader-component", base, lambda r: by(r["packages"],"bootloader/berryboot/app/Cargo.toml","berryboot")["status"]=="legacy-exception", "bootloader component names are precise exceptions")
     rogue=[("rogue-package",m_pk(name="rogue-package")),("legacy-variant",m_pk(name="mkapp-new")),("legacy-suffix",m_pk(name="berryassemble-new")),("helper",m_pk(name="helper")),("underscore",m_pk(name="berry_x")),("empty-name",m_pk(name="")),
            ("rogue-bin",m_bn(name="rogue-bin")),("helper-bin",m_bn(name="helper-bin")),("legacy-variant-bin",m_bn(name="mkcpio-new")),("nonstandard-bin",m_bn(name="nonstandard"))]
@@ -276,7 +313,7 @@ def selftest():
     expect("bin-as-package",result(bn,bn),lambda r:any(x["status"]=="violation" for x in r["packages"]),"bin names must not pass as packages")
     for label,r in [("empty-packages",result([],bn)),("empty-bins",result(pk,[])),("empty-both",result([],[]))]:
         expect(label,r,lambda r:r["counts"]["violations"]>0,"empty inventory must fail closed")
-    print(f"berry naming self-test: {len(checked)} mutations rejected; baseline clean "
+    print(f"berry naming self-test: {len(checked)} checks passed; baseline clean "
           f"({base['counts']['packages']} packages, {base['counts']['bins']} bins, scopes={sorted(base['scopes'])}, drift={base['counts']['membership_drift']})")
 
 
@@ -291,8 +328,8 @@ def main():
     if r["violations"]:
         print(f"berry naming: FAIL ({len(r['violations'])} violations; stale exceptions={r['counts']['stale_exceptions']})",file=sys.stderr); return 1
     c=r["counts"]
-    print(f"berry naming: PASS ({c['packages']} packages, {c['bins']} bins across {len(r['scopes'])} scopes; legacy packages={c['legacy_packages']}, legacy bins={c['legacy_bins']}, whitelist packages={c['whitelist_packages']}, whitelist bins={c['whitelist_bins']}, membership drift noted={c['membership_drift']}, stale={c['stale_exceptions']})")
+    print(f"berry naming: PASS ({c['packages']} packages, {c['bins']} bins across {len(r['scopes'])} scopes; legacy packages={c['legacy_packages']}, legacy bins={c['legacy_bins']}, whitelist packages={c['whitelist_packages']}, whitelist bins={c['whitelist_bins']}, membership drift={c['membership_drift']}, stale={c['stale_exceptions']})")
     return 0
 if __name__=="__main__":
     try: raise SystemExit(main())
-    except (OSError,subprocess.CalledProcessError) as e: print(f"berry naming: ERROR: {e}",file=sys.stderr); raise SystemExit(2)
+    except (OSError,ValueError,subprocess.CalledProcessError) as e: print(f"berry naming: ERROR: {e}",file=sys.stderr); raise SystemExit(2)

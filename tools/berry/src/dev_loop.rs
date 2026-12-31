@@ -16,12 +16,32 @@ use berry_svcctl::{
 };
 
 pub const APP_ID: &[u8] = b"APPDEMO";
-/// The only guest path emitted by the ARM64 rootfs-reemit bsh adapter.  The
-/// x86 adapter consumes the same basename from its FAT16 view; keeping this
-/// path in the host contract prevents a host-only source from being mistaken
-/// for a payload that was never placed in either guest view.
+/// Fixed paths, never derived from user input or an untrusted run receipt.
 pub const APP_RELOAD_GUEST_PATH: &str = "/etc/APPDEMO.BUI";
 pub const APP_RELOAD_FIXTURE_NAME: &str = "reload-fixture.bui";
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReloadSlot {
+    pub guest: &'static str,
+    pub fixture: &'static str,
+    pub binding: &'static str,
+}
+
+pub(crate) const RELOAD_SLOTS: [ReloadSlot; 2] = [
+    ReloadSlot {
+        guest: APP_RELOAD_GUEST_PATH,
+        fixture: APP_RELOAD_FIXTURE_NAME,
+        binding: "reload_binding",
+    },
+    ReloadSlot {
+        guest: "/etc/APPNEXT.BUI",
+        fixture: "reload-next.bui",
+        binding: "reload_next_binding",
+    },
+];
+
+pub(crate) fn reload_slot(guest: &str) -> Option<ReloadSlot> {
+    RELOAD_SLOTS.into_iter().find(|slot| slot.guest == guest)
+}
 pub const APP_RELOAD_INITRD_NAME: &str = "rootfs-reload-debug.cpio";
 pub const APP_RELOAD_BINDING_SCHEMA: &str = "berry.reload-source-binding.v1";
 pub const APP_RELOAD_TRANSPORT: &str = "rootfs-reemit";
@@ -33,10 +53,7 @@ pub const SERVICE_TRANSPORT: &str = "rootfs-reemit";
 /// Do not stop at the first matching member: a duplicate is ambiguous.
 pub fn reload_fixture_member<'a>(archive: &'a [u8], guest_path: &str) -> Option<&'a [u8]> {
     use berry_loader::{cpio_step, StepOutcome, CPIO_MODE_REG, CPIO_MODE_TYPE_MASK};
-    if guest_path != APP_RELOAD_GUEST_PATH {
-        return None;
-    }
-    let target = guest_path.strip_prefix('/')?;
+    let target = reload_slot(guest_path)?.guest.strip_prefix('/')?;
     let mut found = None;
     let mut pos = 0u64;
     while pos < archive.len() as u64 {
