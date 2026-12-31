@@ -18,6 +18,7 @@ python3 -B tools/arm64_accel.py --resolve auto
 # 三条验收腿（默认 auto；CI 调用显式 --accel tcg 或 CI=true）
 python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt --accel auto
 python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady --accel auto
+just build-product-ready    # 通用 release 内核 + Watch 专用 release 内核、flat 及三份 rootfs
 python3 -B tools/smoke-product-ready.py --output out/logs/product-ready --accel auto
 
 # 强制 TCG 对照；每条腿的 receipt.json/JSON 需与 HVF 的 verdict 相同
@@ -25,6 +26,11 @@ python3 -B tools/smoke-desktop-rt.py --output out/logs/desktop-rt-tcg --accel tc
 python3 -B tools/smoke-desktop-steady.py --output out/logs/desktop-steady-tcg --accel tcg
 python3 -B tools/smoke-product-ready.py --output out/logs/product-ready-tcg --accel tcg
 ```
+
+`smoke-product-ready.py --product qemu-virt-watch --output OUT --accel hvf` 可单独诊断一款产品。
+不带 `--product` 才是三产品矩阵。快照检查 `PASS` 表示启动诊断、版本、身份和两条真实
+命令回执吻合；产品状态以 `legs[产品].fields.state` 为准，不能用探针通过替代服务就绪。
+Watch 内核逐字包含专属 svcmgr flat，来宾内存为 192 MiB，独立于 1 MiB 的穿戴壳堆预算。
 
 硬件加速腿统一注入既有 `-fw_cfg name=opt/berry/accel,string=hvf`（或 `kvm`）键；
 TCG 有意不注该键，以保留来宾完整 FPSR 断言。回执的 `accel`、`accel_attempts`
@@ -165,6 +171,10 @@ fw_cfg 对启动：`persistent_gate_negative=PASS` 要求零 `svcmgr: desktop`/�
 再用 `python3 -B tools/smoke-x86-pointer.py --verify OUT --image IMG` 对拍原盘和串口。
 `pointer_bridge=PASS` 只证明双轴位移送至 inputd；注入前或拆除后出现的动作不计，
 UI 按放/打开另看 `ui_action`。`--verify` 返回 0 只表示证据一致。
+
+在 4.17 变体上另跑 `python3 -B tools/smoke-x86-pointer.py --persistent --image IMG --output OUT`，
+再用 `--persistent --image IMG --verify OUT` 复核。此腿单独验 `pointer_frame`：真实 inputd
+位移与按放包、launcher 同点按放帧、控制页撤销和 bsh 随机回显；不宣称点击结果。
 
 `--usb-keyboard` 与 `--no-enter`、其他调试腿互斥。它用 `-machine pc -device piix3-usb-uhci -device usb-kbd`，在 `LAUNCH ok` 后经 QMP `human-monitor-command` 逐键 `sendkey`（按住 40 ms，间隔 125 ms），不用 `input-send-event`，回收后也不向 bsh 打字。USB 与 UserDebug 双门只控制 2 s 查询延后和签名快照焦点记录，真实键盘编辑不依赖调试门。该腿采集和 `--verify` 均要求 `input_bridge=PASS`，缺证退出非零：五组 HID 按下/释放、四次 `input verified`、错误签名拒绝、`5→5` 读回与同一焦点节点的 `SEMTREE` 标签 `berry` 必须吻合。`bounded_teardown` 的 PS/2 回显仍由默认腿验证；此处不宣称常驻桌面或 GUI8 全树。见[12.9m](../docs/rounds/2026-12-31-x86-usb-hid-launcher.md)。
 

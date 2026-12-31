@@ -5246,7 +5246,7 @@ fn it_h(i: usize) -> u32 {
 
 /// it_driver（declared INTERACTIVE 0x02，首手）：三发——CH1 借出 0x02 给
 /// mid、CH3 opt-out 通道照发（拒借在收方结算侧）、CH5 借出 0x02 给 slow。
-/// driver 先入队（spawn FIFO）→ 收方 recv 必不空。发完即退。
+/// 各收方按真实 READABLE 同步；不以 spawn 的顺序假设调度顺序。发完即退。
 extern "C" fn task_intent_driver(_arg: usize) -> ! {
     use crate::syscall::NR_CHANNEL_SEND;
     let msg = *b"ITK!\0\0\0\0";
@@ -5255,10 +5255,34 @@ extern "C" fn task_intent_driver(_arg: usize) -> ! {
             svc6(NR_CHANNEL_SEND as u64, it_h(slot) as u64,
                  msg.as_ptr() as u64, 8, 0, 0, 0),
             0,
-            "it_driver: send 槽 {} 须成功（driver 先于收方入队）", slot
+            "it_driver: send 槽 {} 须成功", slot
         );
     }
     berry_sched::exit_current()
+}
+
+/// One producer and one consumer per live edge (CH1/2/3/5). The run queue
+/// can choose a receiver first when the interactive band is out of budget.
+/// Wait on the actual channel; only recv settles the message's intent.
+fn intent_message(slot: usize) -> [u8; 8] {
+    use crate::handle::SIGNAL_READABLE;
+    use crate::syscall::{NR_CHANNEL_RECV, NR_CLOCK_READ, NR_OBJECT_WAIT_ONE};
+    let h = it_h(slot) as u64;
+    let mut now = 0u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, core::ptr::addr_of_mut!(now) as u64, 0),
+               0, "intent: clock slot={slot}");
+    let mut observed = 0u64;
+    assert_eq!(svc6(NR_OBJECT_WAIT_ONE as u64, h, SIGNAL_READABLE, now + 10_000_000_000,
+                     core::ptr::addr_of_mut!(observed) as u64, 0, 0),
+               0, "intent: wait READABLE slot={slot}");
+    assert!(observed & SIGNAL_READABLE != 0, "intent: missing READABLE slot={slot}");
+    let mut buf = [0u8; 8];
+    let (mut n, mut nh) = (8u64, 0u64);
+    assert_eq!(svc6(NR_CHANNEL_RECV as u64, h, buf.as_mut_ptr() as u64,
+                     core::ptr::addr_of_mut!(n) as u64, 0, core::ptr::addr_of_mut!(nh) as u64, 0),
+               0, "intent: recv slot={slot}");
+    assert!(n == 8 && nh == 0 && buf == *b"ITK!\0\0\0\0", "intent: payload slot={slot}");
+    buf
 }
 
 /// it_mid（declared BACKGROUND 0x04）：recv CH1 借入 0x02（hop=0 结算）→
@@ -5266,29 +5290,14 @@ extern "C" fn task_intent_driver(_arg: usize) -> ! {
 /// recv CH3（opt-out 通道：不结算，回落 declared 0x04，含清掉他途借入）。
 /// 此后纯睡不醒（deadline=MAX），留 SLEEPQ 供 probe 断言。
 extern "C" fn task_intent_mid(_arg: usize) -> ! {
-    use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND};
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(1) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_mid: recv CH1（借入 0x02）"
-    );
+    use crate::syscall::NR_CHANNEL_SEND;
+    let buf = intent_message(1); // CH1, borrow 0x02
     assert_eq!(
         svc6(NR_CHANNEL_SEND as u64, it_h(2) as u64, buf.as_ptr() as u64, 8, 0, 0, 0),
         0,
         "it_mid: 转发 CH2（借入快照 hop+1）"
     );
-    n = 8; // 容量 in-out 每次 recv 前重置
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(5) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_mid: recv CH3（opt-out 拒借回落）"
-    );
+    intent_message(5); // CH3, opt-out must clear the borrow
     // 契约包络（复盘雷 2 残留诊断）：block_current 须 IRQ 屏蔽窗内调用（SVC
     // 语境天然满足；内核任务显式 disable——sched.rs 契约）。裸调时入 SLEEPQ→
     // 摘环→置 Blocked→切走 各步间可被 tick 闯入（身份错乱/Blocked 覆写等窗口）。
@@ -5304,16 +5313,7 @@ extern "C" fn task_intent_mid(_arg: usize) -> ! {
 ///（intent 0x02 / hop 1 / acc>0）结算借入生效。此后纯睡，字段定格供 probe
 /// 断言（eff==0x02、hop==1）。
 extern "C" fn task_intent_sink_a(_arg: usize) -> ! {
-    use crate::syscall::NR_CHANNEL_RECV;
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(3) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_sinkA: recv CH2（两跳链尾）"
-    );
+    intent_message(3); // CH2, two-hop tail
     // 契约包络同 it_mid（block_current 屏蔽窗纪律；本睡永不醒；klock_enter
     // 同款——睡眠放锁由舞蹈自动）。
     berry_hal_aarch64::kern_lock::klock_enter();
@@ -5379,16 +5379,8 @@ extern "C" fn task_intent_sink_b(_arg: usize) -> ! {
 /// declared 0x04（budget_capped 计数 + trace 行）。**借入字段保持**（无回
 /// 落事件——转发降级不清自身借入，probe 断言 eff==0x02）。
 extern "C" fn task_intent_slow(_arg: usize) -> ! {
-    use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND, NR_CLOCK_READ, NR_THREAD_SLEEP};
-    let mut buf = [0u8; 8];
-    let (mut n, mut nh): (u64, u64) = (8, 0);
-    assert_eq!(
-        svc6(NR_CHANNEL_RECV as u64, it_h(10) as u64, buf.as_mut_ptr() as u64,
-             core::ptr::addr_of_mut!(n) as u64, 0,
-             core::ptr::addr_of_mut!(nh) as u64, 0),
-        0,
-        "it_slow: recv CH5（借入 0x02）"
-    );
+    use crate::syscall::{NR_CHANNEL_SEND, NR_CLOCK_READ, NR_THREAD_SLEEP};
+    let buf = intent_message(10); // CH5, borrow 0x02 before the 200 ms hold
     let mut now: u64 = 0;
     // SAFETY: 本任务内核栈局部变量，活过调用。
     let pnow = core::ptr::addr_of_mut!(now) as u64;
@@ -5443,6 +5435,9 @@ extern "C" fn task_intent_probe(_arg: usize) -> ! {
     // 口径，B16）；窗口内计数读（I50 原子化）窗外照旧安全。
     berry_hal_aarch64::kern_lock::klock_enter();
     berry_sched::for_each_sleeper(|t| {
+        // A receiver blocked on a channel or the 200 ms timer is not yet
+        // parked in the terminal state tested below.
+        if t.wait_obj != 0 || t.wait_deadline != u64::MAX { return; }
         match t.name {
             b"it_mid" => {
                 saw_mid = true;
@@ -5555,20 +5550,42 @@ extern "C" fn task_fast_ponger(arg: usize) -> ! {
     berry_sched::exit_current()
 }
 
-/// fa_ping（prio 16，持 A 端）：每轮计 t0 → send PING（fastpath 检查链全过 →
-/// 直切到 pong）→ 被切回（pong 回件后 block）→ wait poll 即命中 PONG 在队
-///（deadline=0 纯 poll——断链 -EAGAIN 秒失败）→ recv 验回显 → 累计 RT。收尾
+/// A send enqueues PING; it does not promise that the other endpoint has
+/// already executed its reply. On a scheduling edge wait once on the original
+/// channel, with the same fail-loud bound as the responder. Never resend.
+#[cold]
+#[inline(never)]
+fn fast_wait_reply(ha: u32, observed: &mut u64, round: u64, deferred: u64) {
+    use crate::handle::SIGNAL_READABLE;
+    use crate::syscall::{NR_CLOCK_READ, NR_OBJECT_WAIT_ONE};
+    let (hits, misses, direct) = (telemetry::ipc_fast_hits(), telemetry::ipc_fast_misses(),
+                                  telemetry::ipc_direct_total());
+    // Preserve the N-2 edge budget independently of the global IPC counters.
+    assert!(deferred <= 2,
+            "fa_ping: poll budget round={round} deferred={deferred} hits={hits} miss={misses} direct={direct}");
+    let mut now = 0u64;
+    let pnow = core::ptr::addr_of_mut!(now) as u64;
+    assert_eq!(svc4(NR_CLOCK_READ as u64, 0, pnow, 0), 0, "fa_ping: clock_read");
+    assert_eq!(svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE,
+                     now + 10_000_000_000, observed as *mut u64 as u64, 0, 0), 0,
+               "fa_ping: wait PONG round={round} deferred={deferred} hits={hits} miss={misses} direct={direct}");
+}
+
+/// fa_ping（prio 16，持 A 端）：每轮计 t0 → send PING → poll PONG。常态
+/// 已直切并有回件在队；仅 -EAGAIN 允许在原端点有界阻塞一次，仍计入 RT。
+/// 验 READABLE 后 recv 验回显；断链、超出边角预算或错误载荷立即失败。收尾
 /// 断言三计数器（hits/miss/direct，弹性 N-2 容 tick 边角）+ 打 `FAST ok`
 ///（smoke 第 20 标记）与 RT 数字（ticks 均值 + 1GHz 参考 cycle = ticks×1e9/
 /// CNTFRQ——TCG 先出量级，真机复测标注）。
 extern "C" fn task_fast_pinger(arg: usize) -> ! {
-    use crate::handle::SIGNAL_READABLE;
+    use crate::handle::{ERR_AGAIN, SIGNAL_READABLE};
     use crate::syscall::{NR_CHANNEL_RECV, NR_CHANNEL_SEND, NR_OBJECT_WAIT_ONE};
     let ha = arg as u32;
     let freq = berry_hal_aarch64::timer::cntfrq();
     let mut buf = [0u8; 8];
     let mut rt_ticks: u64 = 0;
-    for _ in 0..FAST_ROUNDS {
+    let mut deferred = 0;
+    for round in 1..=FAST_ROUNDS {
         buf[..4].copy_from_slice(b"PING");
         let t0 = berry_hal_aarch64::timer::cntvct();
         assert_eq!(
@@ -5579,12 +5596,14 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
         let mut observed = 0u64;
         // SAFETY: 本任务内核栈局部变量，活过调用。
         let pobs = core::ptr::addr_of_mut!(observed) as u64;
-        // poll-first 命中：pong 回件先于切回 ping 落队（确定性时序），零阻塞。
-        assert_eq!(
-            svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE, 0, pobs, 0, 0),
-            0,
-            "fa_ping: wait poll 命中（PONG 已在队；断链 -EAGAIN 即 FAIL）"
-        );
+        let status = svc6(NR_OBJECT_WAIT_ONE as u64, ha as u64, SIGNAL_READABLE, 0, pobs, 0, 0);
+        if status == ERR_AGAIN as i64 {
+            deferred += 1;
+            fast_wait_reply(ha, &mut observed, round, deferred);
+        } else {
+            assert_eq!(status, 0, "fa_ping: poll PONG round={round}");
+        }
+        assert!(observed & SIGNAL_READABLE != 0, "fa_ping: reply not readable round={round}");
         let (mut n, mut nh): (u64, u64) = (8, 0); // 容量 in-out（recv 前备好）
         assert_eq!(
             svc6(NR_CHANNEL_RECV as u64, ha as u64, buf.as_mut_ptr() as u64,
@@ -5593,7 +5612,7 @@ extern "C" fn task_fast_pinger(arg: usize) -> ! {
             0,
             "fa_ping: recv PONG"
         );
-        assert!(buf[..4] == *b"PONG", "fa_ping: 载荷须 PONG");
+        assert!(n == 4 && nh == 0 && buf[..4] == *b"PONG", "fa_ping: 载荷须 PONG");
         rt_ticks += berry_hal_aarch64::timer::cntvct() - t0;
     }
     let (hits, miss, direct) = (

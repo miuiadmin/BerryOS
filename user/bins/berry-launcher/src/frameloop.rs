@@ -341,6 +341,11 @@ struct LoopHost {
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
     usb_probe: bool,
+    /// 4.17 q35 PS/2 pointer probe. The kernel grants this env only to the
+    /// marker+UserDebug persistent session; default desktop and the existing
+    /// USB probe never print these frame receipts.
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    pointer_probe: bool,
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
     query_after: Option<u64>,
     #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
@@ -560,6 +565,8 @@ pub fn run(
         tree_query_pending: None,
         #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
         usb_probe: search_key.is_some() && hi != 0 && std::env::var("BERRY_X86_USB_PROBE").as_deref() == Ok("1"),
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        pointer_probe: hi != 0 && std::env::var("BERRY_X86_POINTER_PROBE").as_deref() == Ok("1"),
         #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
         query_after: None,
         #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
@@ -1730,6 +1737,12 @@ impl appshell::pump::HostHooks for LoopHost {
     fn on_pointer_frame(&mut self, ev: &gp::PointerEvent) -> bool {
         if boot_input_dropped(self.launched, ev.timestamp_ns, self.first_frame_ns) {
             return true;
+        }
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        if self.pointer_probe && matches!(ev.phase, gp::PHASE_DOWN | gp::PHASE_UP) {
+            let phase = if ev.phase == gp::PHASE_DOWN { "down" } else { "up" };
+            println!("launcher: on_pointer_frame phase={phase} x={} y={} buttons={}",
+                     ev.x, ev.y, ev.buttons);
         }
         if let Some(ref sw) = self.switcher {
             let to_engine = match ev.phase {
