@@ -5,7 +5,8 @@
 //! or a production marker. A live run may be poked through its existing serial
 //! chardev; the semantic oracle is either a raw TREE_QUERY P0 frame, a
 //! `launcher: SEMTREE` transcript, or an already projected semantic-tree JSON
-//! file. The run directory alone proves only APPDEMO ACK/steady metadata.
+//! file, never a substitute for a live transaction. With --source the guest
+//! must also attest the exact active BUI bytes between ACK and steady state.
 
 mod ack;
 pub use ack::{parse_latest_ack, AckView};
@@ -65,16 +66,16 @@ pub struct ReloadAssertCmd {
     /// Existing berry run directory or run id. Without `--source` this is a
     /// read-only APPDEMO ACK observation; with `--source` it requires a proven
     /// fixture/guest_path binding before sending `berryctl reload`.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["frame", "tree_log", "tree"])]
     pub run: Option<String>,
     /// Select a packed slot: /etc/APPDEMO.BUI (default) or /etc/APPNEXT.BUI.
     #[arg(long, requires_all = ["run", "source"])]
     pub from: Option<String>,
     /// Raw P0 bytes or a numbered semantic frame (8-byte LE frame prefix).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["tree_log", "tree"])]
     pub frame: Option<PathBuf>,
     /// Serial transcript containing `launcher: SEMTREE` records.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "tree")]
     pub tree_log: Option<PathBuf>,
     /// Existing `berry.semantic-tree.v1` JSON projection.
     #[arg(long)]
@@ -651,6 +652,36 @@ fn prove_source_binding(
     }))
 }
 
+/// Only the freshly appended, already sequence-checked ACK window may prove
+/// consumption. An older successful transaction with the same frame does not.
+fn prove_active(fresh: &[u8], ack: &AckView, candidate: &[u8]) -> Result<Value> {
+    if !ack.confirmed() || !validate_bui_tlv(candidate) {
+        return Err(source_binding_error("invalid active receipt or BUI1"));
+    }
+    let nodes = u16::from_le_bytes([candidate[6], candidate[7]]);
+    let sha256 = mkapp::cpio::sha256_hex(candidate);
+    let expected = format!(
+        "dev-loop: active request={} generation={} frame={} nodes={} bytes={} sha256={}",
+        ack.request, ack.generation, ack.frame, nodes, candidate.len(), sha256
+    );
+    let text = String::from_utf8_lossy(fresh);
+    let mut evidence = text.lines().map(str::trim_ascii).filter(|line| {
+        line.starts_with("APP_RELOAD ACK") || line.starts_with("dev-loop: active")
+            || line.starts_with("dev-loop: semantic-stable")
+    });
+    if !evidence.next().is_some_and(|l| l.starts_with("APP_RELOAD ACK "))
+        || evidence.next() != Some(expected.as_str())
+        || !evidence.next().is_some_and(|l| l.starts_with("dev-loop: semantic-stable "))
+        || evidence.next().is_some()
+    {
+        return Err(source_binding_error("missing, out-of-order or mismatched guest active BUI1"));
+    }
+    Ok(json!({
+        "status": "PROVEN", "request": ack.request, "generation": ack.generation,
+        "frame": ack.frame, "bui_nodes": nodes, "bytes": candidate.len(), "sha256": sha256,
+    }))
+}
+
 fn wait_live(
     run: &Path,
     before: &[u8],
@@ -836,15 +867,10 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
     let mut run_ack = None;
     if let Some(run) = &run_path {
         let reload_requested = candidate_bytes.is_some();
-        let (bytes, ack) = if reload_requested {
+        let (bytes, ack) = if let Some(candidate) = candidate_bytes.as_deref() {
             let guest_path = args.from.as_deref().unwrap_or(APP_RELOAD_GUEST_PATH);
             reload["guest_path"] = json!(guest_path);
-            let binding = prove_source_binding(
-                run,
-                &app,
-                guest_path,
-                candidate_bytes.as_deref().unwrap_or_default(),
-            )?;
+            let binding = prove_source_binding(run, &app, guest_path, candidate)?;
             reload["source_binding"] = binding;
             // The candidate build may have taken time. Never consume a
             // concurrent reload or auto-send a second fixture in its place.
@@ -859,12 +885,14 @@ pub fn command(cmd: DevCmd, json_mode: bool) -> Result<()> {
             send_guest_reload(run, &format!(
                 "berryctl reload --app {app} --from {guest_path} --expected-generation {expected}"
             ))?;
-            wait_live(
+            let (bytes, ack) = wait_live(
                 run,
                 &before,
                 previous.as_ref(),
                 Duration::from_millis(args.timeout_ms),
-            )?
+            )?;
+            reload["active_snapshot"] = prove_active(&bytes[before.len()..], &ack, candidate)?;
+            (bytes, ack)
         } else {
             let ack = previous.filter(AckView::confirmed).ok_or_else(|| {
                 BerryError::timeout("reload-assert: no existing applied ACK / semantic-stable pair")
@@ -1206,6 +1234,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(observed, [Ok(()), Err(8), Err(8), Err(7)]);
         assert_eq!(missing, Err(7));
+    }
+
+    #[test]
+    fn only_the_active_snapshot_inside_this_ack_can_confirm_the_source() {
+        let bytes = crate::dev_loop::golden_bui(b"first");
+        let hash = mkapp::cpio::sha256_hex(&bytes);
+        let ack = "APP_RELOAD ACK request=1 status=applied generation=1 committed_frame=1 diagnostic=committed\r\n";
+        let line = format!("dev-loop: active request=1 generation=1 frame=1 nodes=2 bytes=19 sha256={hash}\r\n");
+        let steady = "dev-loop: semantic-stable generation=1 frame=1 nodes=ok\r\n";
+        let good = format!("{ack}noise\n{line}{steady}");
+        let parsed = ack::scan(good.as_bytes(), ack::Window::Fresh(None)).unwrap().unwrap();
+        let check = |log: &str| prove_active(log.as_bytes(), &parsed, &bytes);
+        assert_eq!(check(&good).unwrap()["sha256"], hash);
+        for bad in [
+            format!("{ack}{steady}"), format!("{ack}{line}{line}{steady}"),
+            format!("{line}{ack}{steady}"), format!("{ack}{steady}{line}"),
+            good.replace("active request=1", "active request=2"),
+            good.replace("generation=1 frame=1 nodes=2", "generation=2 frame=1 nodes=2"),
+            good.replace("frame=1 nodes=2", "frame=2 nodes=2"),
+            good.replace("nodes=2", "nodes=3"), good.replace("bytes=19", "bytes=20"),
+            good.replace(&hash, &"0".repeat(64)),
+        ] {
+            assert_eq!(check(&bad).unwrap_err().code, 7);
+        }
+        assert!(prove_active(good.as_bytes(), &parsed, &crate::dev_loop::golden_bui(b"other")).is_err());
+    }
+
+    #[test]
+    fn live_and_offline_oracles_cannot_be_mixed() {
+        for other in ["--tree-log", "--frame", "--tree"] {
+            assert!(DevCmd::try_parse_from([
+                "dev", "reload-assert", "APPDEMO", "--run", "here", "--source", "a.bui",
+                "--assert", "label=Other", other, "unrelated",
+            ]).is_err());
+        }
     }
 
     #[test]

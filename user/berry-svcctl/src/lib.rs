@@ -1012,6 +1012,7 @@ impl AppReloadDebugGift {
     /// the gift makes the production-isolation rule visible to callers.
     pub const fn admits_route(&self) -> bool {
         matches!(self.build, BuildType::UserDebug | BuildType::Eng) && self.debuggable
+            && self.app_id_len != 0 && self.app_id_len as usize <= APP_RELOAD_APP_ID_MAX
     }
 }
 
@@ -1088,6 +1089,27 @@ impl<'a> GuestAppReloadSession<'a> {
         F: FnOnce(&[u8]) -> bool,
         G: FnOnce(&[u8]) -> bool,
     {
+        let request = berry_guiproto::app_reload::AppReloadRequest {
+            request_id, expected_generation, app_id: gift.app_id_bytes(), payload,
+        };
+        self.apply_request(gift, request, frame, render_check, semantic_check)
+    }
+
+    fn apply_request<F, G>(
+        &mut self,
+        gift: AppReloadDebugGift,
+        request: berry_guiproto::app_reload::AppReloadRequest<'_>,
+        frame: u64,
+        render_check: F,
+        semantic_check: G,
+    ) -> Result<GuestReloadReceipt, GuestReloadError>
+    where
+        F: FnOnce(&[u8]) -> bool,
+        G: FnOnce(&[u8]) -> bool,
+    {
+        let berry_guiproto::app_reload::AppReloadRequest {
+            request_id, expected_generation, app_id, payload,
+        } = request;
         if self.busy { return Err(GuestReloadError::Busy); }
         if request_id == 0 || request_id <= self.last_request_id {
             return if request_id == self.last_request_id && request_id != 0 {
@@ -1097,8 +1119,10 @@ impl<'a> GuestAppReloadSession<'a> {
             };
         }
         self.last_request_id = request_id;
-        if !gift.admits_route() { return Err(GuestReloadError::DebugGiftRequired); }
-        if gift.app_id_bytes() != &self.app_id[..usize::from(self.app_id_len)] {
+        if !gift.admits_route() || gift.capability_epoch != self.capability_epoch {
+            return Err(GuestReloadError::DebugGiftRequired);
+        }
+        if app_id != gift.app_id_bytes() || app_id != &self.app_id[..usize::from(self.app_id_len)] {
             return Err(GuestReloadError::AppIdentityMismatch);
         }
         let current = self.session.snapshot();
@@ -1109,8 +1133,6 @@ impl<'a> GuestAppReloadSession<'a> {
         if changed && frame != self.committed_frame.saturating_add(1) {
             return Err(GuestReloadError::FrameOutOfOrder { expected: self.committed_frame.saturating_add(1), got: frame });
         }
-        if !render_check(payload) { return Err(GuestReloadError::RenderRejected); }
-        if !semantic_check(payload) { return Err(GuestReloadError::SemanticRejected); }
         self.busy = true;
         let context = BuiReloadContext {
             build: gift.build,
@@ -1118,9 +1140,19 @@ impl<'a> GuestAppReloadSession<'a> {
             trusted: true,
             permission_granted: true,
         };
-        let result = self.session.apply(context, expected_generation, payload, |_| true);
+        // Use the inner transaction's single validation point, after parsing
+        // and capacity checks but before staging (also on identical data).
+        let mut rejected = GuestReloadError::RenderRejected;
+        let result = self.session.apply(context, expected_generation, payload, |bytes| {
+            if !render_check(bytes) { return false; }
+            rejected = GuestReloadError::SemanticRejected;
+            semantic_check(bytes)
+        });
         self.busy = false;
-        let receipt = result.map_err(GuestReloadError::Bui)?;
+        let receipt = result.map_err(|error| match error {
+            BuiReloadError::AppRejected => rejected,
+            other => GuestReloadError::Bui(other),
+        })?;
         if receipt.changed { self.committed_frame = frame; }
         Ok(GuestReloadReceipt {
             request_id,
@@ -1147,15 +1179,24 @@ impl<'a> GuestAppReloadSession<'a> {
         F: FnOnce(&[u8]) -> bool,
         G: FnOnce(&[u8]) -> bool,
     {
+        // Reserve every possible reply *before* consuming an id or publishing
+        // a snapshot. This is a local output failure, not a guest rejection.
+        const COMMIT: &[u8] = b"committed";
+        const BAD: &[u8] = b"bad frame";
+        const REJECT: &[u8] = b"rejected";
+        let longest = COMMIT.len().max(BAD.len()).max(REJECT.len());
+        if out.len() < berry_guiproto::app_reload::APP_RELOAD_ACK_HEADER_LEN + longest {
+            return None;
+        }
         let parsed = berry_guiproto::app_reload::parse_app_reload_request(frame);
         let request_id = frame.get(8..16)
             .and_then(|b| b.try_into().ok())
             .map(u64::from_le_bytes)
             .filter(|id| *id != 0)?;
         let (status, generation, diag) = match parsed {
-            None => (berry_guiproto::app_reload::AppReloadStatus::BadFrame, self.session.snapshot().generation, b"bad frame".as_slice()),
-            Some(req) => match self.apply(gift, req.request_id, req.expected_generation, req.payload, committed_frame, render_check, semantic_check) {
-                Ok(r) => (berry_guiproto::app_reload::AppReloadStatus::Applied, r.generation, b"committed".as_slice()),
+            None => (berry_guiproto::app_reload::AppReloadStatus::BadFrame, self.session.snapshot().generation, BAD),
+            Some(req) => match self.apply_request(gift, req, committed_frame, render_check, semantic_check) {
+                Ok(r) => (berry_guiproto::app_reload::AppReloadStatus::Applied, r.generation, COMMIT),
                 Err(e) => {
                     let st = match e {
                         GuestReloadError::DebugGiftRequired | GuestReloadError::AppIdentityMismatch => berry_guiproto::app_reload::AppReloadStatus::Unauthorized,
@@ -1164,7 +1205,7 @@ impl<'a> GuestAppReloadSession<'a> {
                         GuestReloadError::Busy => berry_guiproto::app_reload::AppReloadStatus::Busy,
                         _ => berry_guiproto::app_reload::AppReloadStatus::Rejected,
                     };
-                    (st, self.session.snapshot().generation, b"rejected".as_slice())
+                    (st, self.session.snapshot().generation, REJECT)
                 }
             },
         };
