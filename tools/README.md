@@ -623,6 +623,21 @@ EFI 盘。它不新增 wire type、syscall 或生产 sentinel；就绪只认串�
 `APP_RELOAD ACK … status=applied` 与 `dev-loop: semantic-stable`；谓词失败发
 `berry.reload-assert.v1` FAIL 并以 rc=8 结束，宿主不重发第二次 reload。
 
+同一 ARM64 调试会话还可预装两份不同的纯数据候选。`A`、`B` 是已有的 `.bui.toml`、
+应用目录或 `.bui` 文件；每份编译产物 ≤64 KiB。默认槽不变，第二槽必须显式指定。
+
+```sh
+berry run --product qemu-virt-rich --reload-debug --reload-source "$A" --reload-source "$B" --keep
+# 在另一终端指定上述会话的 RUN_DIR，复用同一来宾：
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$A" --assert generation=1 --assert frame=1
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$B" --from /etc/APPNEXT.BUI --assert generation=2 --assert frame=2
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$B" --from /etc/APPNEXT.BUI --assert generation=2 --assert frame=2
+berry dev reload-assert APPDEMO --run "$RUN_DIR" --source "$A" --assert generation=3 --assert frame=3
+```
+
+不带 `--reload-debug`、超过两槽、两份编译后相同均在构建镜像前终止。启动后改成未经装配的
+第三份源码会在发命令前失败，不会把已装入数据的 ACK 归给新源码。见[双候选实证](../docs/rounds/2026-12-31-reload-pair.md)。
+
 ### 声明式测试计划（5.5）
 
 `berry test plan <file> --console <run-dir>` 读取 [berry.test-plan.v1 YAML](../docs/AI工程面设计-v1.0.md) 并向 stdout 写一份 JSON。`run-dir` 是显式 Unix 会话目录：`serial.sock` / `serial.log` 为 QEMU duplex chardev，窗口步骤另需 `meta.json`（`display_mode`）、`qmp.sock` 和 `vnc.port` 或 `vnc.sock`。只在一次性测试靴运行；默认 bsh 不含测试探针。示例与验收：
