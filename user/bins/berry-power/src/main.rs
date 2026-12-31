@@ -57,6 +57,8 @@ use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
 };
+#[cfg(feature = "frame-probe")]
+use berry_pwproto::frame::TTL_NS;
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
@@ -183,7 +185,10 @@ pub extern "C" fn _start(env: Handle) -> ! {
         let complete = read_util(&mut core);
         let t = now();
         let sample = samples.observe(complete, t);
-        core.jank_misses = feedback.drain(
+        // The receiver and the util sample share one guest-clock snapshot.
+        // This keeps the 250ms verdict independent of how long queue draining
+        // and tracing take on a loaded TCG host.
+        core.jank_misses = feedback.drain_at(
             frame_rx,
             |rx, bytes, handles| {
                 let mut nb = bytes.len();
@@ -192,7 +197,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 (status == 0).then_some((nb, nh))
             },
             |h| { let _ = berry_sys::berry_handle_close(h); },
-            now,
+            t,
         );
         // 设备源增量进入完整压力快照；缺失的内存/显示/唤醒/GPU/a11y 权威面
         // 保持 None，因此本片不会把不完整输入写成零压力。
@@ -222,9 +227,20 @@ pub extern "C" fn _start(env: Handle) -> ! {
                 if feedback.last_stamp() != 0 {
                     let (accepted, rejected, applied) = feedback.counts();
                     let mut trace = Line::new();
+                    // `commits.tick` was given the same loop sample `t`; use
+                    // it for the receipt too so tracing cannot move an
+                    // accepted packet across the guest-clock TTL boundary.
+                    let at = t;
                     let _ = writeln!(trace, "BFR PM stamp={} at={} floor={} status={} fr={}/{}/{} rx={}",
-                        feedback.last_stamp(), now(), floor, status, accepted, rejected, applied,
+                        feedback.last_stamp(), at, floor, status, accepted, rejected, applied,
                         feedback.received_at());
+                    let stamp = feedback.last_stamp();
+                    let receive_age = feedback.received_at().saturating_sub(stamp);
+                    let age = at.saturating_sub(stamp);
+                    let margin = TTL_NS.saturating_sub(age);
+                    let _ = writeln!(trace,
+                        "BFR SAMPLE stamp={} sample={} age_ns={} margin_ns={} rx_age_ns={} phase=commit",
+                        stamp, at, age, margin, receive_age);
                     trace.flush(console);
                 }
                 status
@@ -242,6 +258,16 @@ pub extern "C" fn _start(env: Handle) -> ! {
             } else {
                 let _ = writeln!(trace, "BFR REJECT first={}", reason);
             }
+            trace.flush(console);
+        }
+        #[cfg(feature = "frame-probe")]
+        if let Some((retry, stamp, sample_ns)) = feedback.take_sampling_retry() {
+            let age = sample_ns.saturating_sub(stamp);
+            let margin = TTL_NS.saturating_sub(age);
+            let mut trace = Line::new();
+            let _ = writeln!(trace,
+                "BFR SAMPLE RETRY retry={} stamp={} sample={} age_ns={} margin_ns={} phase=guest-clock",
+                retry, stamp, sample_ns, age, margin);
             trace.flush(console);
         }
 

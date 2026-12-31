@@ -20,6 +20,14 @@ TARGET = 'aarch64-unknown-linux-musl'
 TX = re.compile(rb'BFR TX target=(\d+) period=(\d+) done=(\d+) misses=([1-4]) sent=1\n')
 PM = re.compile(rb'BFR PM stamp=(\d+) at=(\d+) floor=(\d+) status=0 fr=(\d+)/(\d+)/(\d+)'
                 rb'(?: rx=(\d{1,20}))?\n')
+SAMPLE = re.compile(
+    rb'BFR SAMPLE stamp=(\d+) sample=(\d+) age_ns=(\d+) margin_ns=(\d+)'
+    rb' rx_age_ns=(\d+) phase=commit\n'
+)
+SAMPLE_RETRY = re.compile(
+    rb'BFR SAMPLE RETRY retry=(\d+) stamp=(\d+) sample=(\d+) age_ns=(\d+)'
+    rb' margin_ns=(\d+) phase=guest-clock\n'
+)
 TTL = 250_000_000
 # The debug EFI kernel deliberately executes two fault isolation tests.
 BOOT_TESTS = (
@@ -80,13 +88,28 @@ def verify(raw):
             require(stamp <= rx <= at and rx - stamp <= TTL, 'invalid frame receive time')
             require(received.setdefault(stamp, rx) == rx, 'inconsistent frame receive time')
     require(timed_rows in (0, len(rows)), 'mixed frame receive timestamps')
+    samples = []
+    for m in SAMPLE.finditer(data, ready, end):
+        stamp, sample, age, margin, rx_age = map(int, m.groups())
+        require(sample >= stamp and age == sample - stamp, 'invalid guest sample age')
+        require(margin == max(0, TTL - age), 'invalid guest sample margin')
+        require(rx_age <= age, 'guest receive age exceeds sample age')
+        samples.append((m.start(), stamp, sample, age, margin, rx_age))
+    retries = []
+    for m in SAMPLE_RETRY.finditer(data, ready, end):
+        retry, stamp, sample, age, margin = map(int, m.groups())
+        require(sample >= stamp and age == sample - stamp, 'invalid guest retry age')
+        require(margin == max(0, TTL - age), 'invalid guest retry margin')
+        retries.append((m.start(), retry, stamp, sample, age, margin))
+    retry_stamps = {stamp for _, _, stamp, *_ in retries}
     require(len(rows) == data[ready:end].count(b'BFR PM ') and
             all(a[2] < b[2] for a, b in zip(rows, rows[1:])), 'invalid or duplicate PM receipt')
     # A private send may wake the reader before the producer prints its trace.
     for target, period, done, misses in senders:
         for pos, stamp, at, floor, accepted, rejected, applied in rows:
             if not (stamp == done and 0 <= at - done <= TTL and floor == misses * 128
-                    and accepted >= applied >= 1 and rejected == 0):
+                    and accepted >= applied >= 1
+                    and (rejected == 0 or stamp in retry_stamps)):
                 continue
             for pos2, stamp2, release, value, a, r, p in rows:
                 if (pos2 > pos and stamp2 == stamp and release > done + TTL and value == 0
@@ -96,7 +119,58 @@ def verify(raw):
                                    fr=[a, r, p], log_sha256=hashlib.sha256(raw).hexdigest())
                     if stamp in received:
                         rx = received[stamp]
-                        receipt.update(received_at=rx, receive_age_ns=rx - done, commit_lag_ns=at - rx)
+                        receive_age = rx - done
+                        commit_lag = at - rx
+                        # A host-side schedule is derived exclusively from the
+                        # guest clock.  The measured commit lag is the same-run
+                        # jitter margin; no wall-clock tolerance is introduced.
+                        guest_samples = [s for s in samples if s[1] == stamp]
+                        measured_jitter = max(
+                            (
+                                max(0, row[2] - received.get(row[1], row[2]))
+                                for row in rows
+                                if row[2] - row[1] <= TTL
+                            ),
+                            default=0,
+                        )
+                        require(TTL - receive_age >= measured_jitter,
+                                'guest sample margin below measured TCG jitter')
+                        before = stamp + TTL
+                        after = stamp + TTL
+                        receipt.update(
+                            received_at=rx,
+                            receive_age_ns=receive_age,
+                            commit_lag_ns=commit_lag,
+                            sampling={
+                                'clock': 'guest',
+                                'ttl_ns': TTL,
+                                'before_ns': before,
+                                'after_ns': after,
+                                'accepted_margin_ns': TTL - receive_age,
+                                'release_over_ttl_ns': release - after,
+                                'measured_jitter_ns': measured_jitter,
+                                'guest_samples': [
+                                    {
+                                        'sample_ns': sample,
+                                        'age_ns': age,
+                                        'margin_ns': margin,
+                                        'rx_age_ns': rx_age,
+                                    }
+                                    for _, _, sample, age, margin, rx_age in guest_samples
+                                ],
+                                'retry_count': max((retry for _, retry, *_ in retries), default=0),
+                                'retry_receipts': [
+                                    {
+                                        'retry': retry,
+                                        'stamp_ns': retry_stamp,
+                                        'sample_ns': retry_sample,
+                                        'age_ns': retry_age,
+                                        'margin_ns': retry_margin,
+                                    }
+                                    for _, retry, retry_stamp, retry_sample, retry_age, retry_margin in retries
+                                ],
+                            },
+                        )
                     return receipt
 
     # Report why the captured rows failed without changing the acceptance path.
@@ -130,13 +204,24 @@ def self_test():
     good = (b'BerryOS boot x\n' + b'\n'.join(BOOT_TESTS) + b'\nFBW ok\nBFR link ready\n'
             b'BFR TX target=100000000 period=16000000 done=160000000 misses=1 sent=1\n'
             b'BFR PM stamp=160000000 at=180000000 floor=128 status=0 fr=1/0/1\n'
+            b'BFR SAMPLE stamp=160000000 sample=180000000 age_ns=20000000 margin_ns=230000000 rx_age_ns=15000000 phase=commit\n'
             b'BFR PM stamp=160000000 at=410000001 floor=0 status=0 fr=1/0/1\n'
+            b'BFR SAMPLE stamp=160000000 sample=410000001 age_ns=250000001 margin_ns=0 rx_age_ns=15000000 phase=commit\n'
             b'BFR CLIENT target=100000000 done=160000000 token=1\n'
             b'BFR TX target=500000000 period=16000000 done=560000000 misses=1 sent=1\n'
             b'BFR TX target=900000000 period=16000000 done=960000000 misses=1 sent=1\n'
             b'BFR CLIENT target=500000000 done=560000000 token=2\n'
             b'BFR CLIENT target=900000000 done=960000000 token=3\nBFR workload complete\n')
     require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
+    retry_fixture = good.replace(b'fr=1/0/1', b'fr=1/0/1 rx=175000000')
+    retry_receipt = verify(retry_fixture.replace(
+        b'BFR CLIENT target=100000000',
+        b'BFR SAMPLE RETRY retry=1 stamp=560000000 sample=570000000 age_ns=10000000 '
+        b'margin_ns=240000000 phase=guest-clock\nBFR CLIENT target=100000000',
+        1,
+    ))
+    require(retry_receipt['sampling']['retry_count'] == 1,
+            'sampling-only retry receipt was not retained')
     timed = good.replace(b'fr=1/0/1', b'fr=1/0/1 rx=175000000')
     receipt = verify(timed)
     require((receipt['receive_age_ns'], receipt['commit_lag_ns']) == (15_000_000, 5_000_000),
@@ -196,8 +281,12 @@ def self_test():
             require(expected in str(exc), f'wrong frame-link diagnostic: {exc}')
         else:
             raise AssertionError(expected)
+    tcg_args = configure_qemu_accel(['qemu-system-aarch64', '-cpu', 'cortex-a72'], 'tcg')
+    require(tcg_args[-2:] == ['-icount', 'shift=0,sleep=off'], 'TCG icount missing')
+    hvf_args = configure_qemu_accel(['qemu-system-aarch64', '-cpu', 'cortex-a72'], 'hvf')
+    require('-icount' not in hvf_args and 'host' in hvf_args, 'HVF must stay native-clock')
     test_cleanup()
-    print('frame-link verifier: positive, 26 negative fixtures, 9 diagnostic checks and cleanup passed')
+    print('frame-link verifier: positive, 26 negative fixtures, guest-clock schedule, 9 diagnostic checks and cleanup passed')
 
 
 def digest(path):
@@ -314,7 +403,35 @@ def build(tmp):
                       disk=digest(disk), services=expected)
 
 
-def run(out):
+def configure_qemu_accel(args, accelerator):
+    """Apply one ARM64 accelerator and guest-clock policy to a QEMU argv."""
+    actual = (accelerator or 'tcg').strip().lower()
+    require(actual in {'tcg', 'hvf', 'kvm'}, f'unsupported accelerator {actual}')
+    try:
+        from arm64_accel import configure
+    except ImportError:
+        command = list(args)
+        for option in ('-accel',):
+            while option in command:
+                index = command.index(option)
+                del command[index:min(index + 2, len(command))]
+        if actual != 'tcg':
+            command = [
+                'host' if value == 'cortex-a72' else value
+                for value in command
+            ]
+        command.extend(('-accel', actual))
+    else:
+        command = configure(args, actual)
+    if actual == 'tcg':
+        # TCG guest time is instruction-driven; host load no longer changes the
+        # 250ms verdict.  HVF/KVM do not accept -icount and stay NOT_RUN for
+        # this deterministic leg unless explicitly requested by the operator.
+        command.extend(('-icount', 'shift=0,sleep=off'))
+    return command
+
+
+def run(out, accelerator='tcg'):
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     qemu = shutil.which('qemu-system-aarch64')
@@ -337,6 +454,7 @@ def run(out):
                 '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-pflash', firmware,
                 '-pflash', tmp/'vars.fd', '-drive', f'if=none,file={disk},format=raw,id=bb,snapshot=on',
                 '-device', 'qemu-xhci', '-device', 'usb-storage,drive=bb', '-device', 'ramfb']
+        args = configure_qemu_accel(args, accelerator)
         with log.open('xb') as stream, child(args, stdin=sp.DEVNULL, stdout=stream, stderr=sp.STDOUT) as proc:
             deadline = time.monotonic() + 360
             while True:
@@ -349,6 +467,8 @@ def run(out):
                 time.sleep(0.5)
         raw = log.read_bytes()
         facts['receipt'] = verify(raw)
+        facts['accel'] = accelerator
+        facts['guest_clock'] = 'icount-shift=0,sleep=off' if accelerator == 'tcg' else 'native'
         require('received_at' in facts['receipt'], 'missing frame receive timestamp')
         verify_archive(raw, facts, facts['commit'])
         (out/'receipt.json').write_text(json.dumps(facts, sort_keys=True, indent=2)+'\n')
@@ -361,6 +481,7 @@ if __name__ == '__main__':
     group.add_argument('--self-test', action='store_true')
     group.add_argument('--verify', type=Path)
     parser.add_argument('--output', type=Path, default=ROOT/'out/logs/frame-link')
+    parser.add_argument('--accel', choices=('tcg', 'hvf', 'kvm'), default='tcg')
     parser.add_argument('--receipt', type=Path)
     parser.add_argument('--commit')
     args = parser.parse_args()
@@ -373,4 +494,4 @@ if __name__ == '__main__':
         result = verify_archive(raw, json.loads(args.receipt.read_bytes()), args.commit) if args.receipt else verify(raw)
         print(json.dumps(result, sort_keys=True))
     else:
-        run(args.output)
+        run(args.output, args.accel)

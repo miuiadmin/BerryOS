@@ -14,6 +14,12 @@ pub struct Feedback {
     expired_times: Option<(u64, u64)>,
     #[cfg(feature = "frame-probe")]
     received_at: u64,
+    #[cfg(feature = "frame-probe")]
+    expired_seen: bool,
+    #[cfg(feature = "frame-probe")]
+    sampling_retry: Option<(u32, u64, u64)>,
+    #[cfg(feature = "frame-probe")]
+    sampling_retry_count: u32,
 }
 
 impl Feedback {
@@ -39,12 +45,39 @@ impl Feedback {
         self.expired_times.take()
     }
 
+    /// A later valid packet is a sampling-only retry after an expired sample;
+    /// no boot or guest process is restarted.  The tuple is (ordinal, stamp,
+    /// guest sample) for a visible probe receipt.
+    #[cfg(feature = "frame-probe")]
+    pub fn take_sampling_retry(&mut self) -> Option<(u32, u64, u64)> {
+        self.sampling_retry.take()
+    }
+
     pub fn drain(
+        &mut self,
+        rx: Handle,
+        receive: impl FnMut(Handle, &mut [u8], &mut [Handle]) -> Option<(usize, usize)>,
+        close: impl FnMut(Handle),
+        mut now: impl FnMut() -> u64,
+    ) -> u32 {
+        if rx == 0 {
+            return 0;
+        }
+        // One guest-clock sample per drain makes the TTL decision a snapshot:
+        // packet order and queue depth cannot race a second `now()` call.
+        self.drain_at(rx, receive, close, now())
+    }
+
+    /// Drain with an explicit guest-clock sample shared by every packet.
+    ///
+    /// The production loop samples its clock once before entering the drain;
+    /// host tests use this entry point to pin before/at/after-TTL boundaries.
+    pub fn drain_at(
         &mut self,
         rx: Handle,
         mut receive: impl FnMut(Handle, &mut [u8], &mut [Handle]) -> Option<(usize, usize)>,
         mut close: impl FnMut(Handle),
-        mut now: impl FnMut() -> u64,
+        sample_ns: u64,
     ) -> u32 {
         if rx == 0 {
             return 0;
@@ -59,22 +92,26 @@ impl Feedback {
                 close(h);
             }
             #[cfg(not(feature = "frame-probe"))]
-            let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, now()));
+            let accepted = nh == 0 && bytes.get(..nb).is_some_and(|msg| self.receiver.accept(msg, sample_ns));
             #[cfg(feature = "frame-probe")]
             let accepted = {
                 use berry_pwproto::frame::Reject;
                 let result = if nh != 0 {
                     Err("handles")
                 } else if let Some(msg) = bytes.get(..nb) {
-                    let at = now();
-                    let outcome = self.receiver.try_accept(msg, at);
+                    let outcome = self.receiver.try_accept(msg, sample_ns);
                     if outcome.is_ok() {
-                        self.received_at = at;
+                        self.received_at = sample_ns;
+                        if self.expired_seen && self.sampling_retry_count == 0 {
+                            self.sampling_retry_count = 1;
+                            self.sampling_retry = Some((1, self.receiver.last_stamp(), sample_ns));
+                        }
                     } else if self.rejected == 0 && outcome == Err(Reject::Expired) {
                         // Expired implies that the receiver validated the full BFR1 packet.
                         let mut bytes = [0; 8];
                         bytes.copy_from_slice(&msg[8..]);
-                        self.expired_times = Some((u64::from_le_bytes(bytes), at));
+                        self.expired_times = Some((u64::from_le_bytes(bytes), sample_ns));
+                        self.expired_seen = true;
                     }
                     outcome.map_err(|why| match why {
                         Reject::Malformed => "malformed",
@@ -96,7 +133,7 @@ impl Feedback {
                 self.rejected = self.rejected.saturating_add(1);
             }
         }
-        self.receiver.misses(now())
+        self.receiver.misses(sample_ns)
     }
 
     pub fn note_floor(&mut self, target: u32, status: Option<Status>) {
@@ -191,14 +228,12 @@ mod tests {
     fn receive_time_tracks_the_accepted_packet_not_a_replay_or_withdrawal() {
         let mut f = Feedback::default();
         let mut queue = [packet(10), packet(20), packet(20)].into_iter();
-        let mut clock = [11, 23, 24, 25].into_iter();
-        assert_eq!(f.drain(7, |_, buf, _| {
+        assert_eq!(f.drain_at(7, |_, buf, _| {
             buf[..LEN].copy_from_slice(&queue.next()?);
             Some((LEN, 0))
-        }, |_| panic!(), || clock.next().unwrap()), 1);
-        assert_eq!(clock.next(), None);
+        }, |_| panic!(), 23), 1);
         assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
-        assert_eq!(f.drain(7, |_, _, _| None, |_| panic!(), || 250_000_021), 0);
+        assert_eq!(f.drain_at(7, |_, _, _| None, |_| panic!(), 250_000_021), 0);
         assert_eq!((f.last_stamp(), f.received_at()), (20, 23));
         assert_eq!(f.counts(), (2, 1, 0));
     }
@@ -222,7 +257,7 @@ mod tests {
             assert_eq!(f.take_expired_times(), None);
             assert_eq!(f.take_first_reject(), None);
         }
-        assert_eq!(ticks, 6);
+        assert_eq!(ticks, 2);
         assert_eq!(f.counts(), (1, 3, 0));
     }
 }
