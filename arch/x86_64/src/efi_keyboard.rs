@@ -65,10 +65,14 @@ unsafe fn aux_command(byte: u8) -> bool {
     write(STATUS, 0xd4) && write(DATA, byte) && aux_reply() == Some(0xfa)
 }
 
-pub(super) fn start() -> bool { configure(false) }
+pub(super) fn start() -> bool { configure(false, false) }
 
 #[cfg(feature = "bsh-input")]
-pub(super) fn start_irq() -> bool { configure(true) }
+pub(super) fn start_irq() -> bool { configure(true, false) }
+
+/// Only the supervised GUI consumes AUX packets. In bsh an unhandled AUX
+/// packet must not sit in the 8042 output buffer while IRQ12 is masked.
+pub(super) fn start_desktop() -> bool { configure(cfg!(feature = "bsh-input"), true) }
 
 #[cfg(feature = "bsh-input")]
 pub(super) fn pending() -> bool {
@@ -79,16 +83,15 @@ pub(super) fn pending() -> bool {
 pub(super) fn disable() -> bool {
     let usb_was_active = super::usb_keyboard::active();
     let ps2 = unsafe { write(STATUS, 0xad) };
-    let aux = unsafe { write(STATUS, 0xa7) };
-    AUX_ACTIVE.store(0, Relaxed);
+    let aux_stopped = AUX_ACTIVE.swap(0, Relaxed) == 0 || unsafe { write(STATUS, 0xa7) };
     let usb = unsafe { super::usb_keyboard::stop() };
-    ps2 || aux || (usb_was_active && usb)
+    aux_stopped && (ps2 || (usb_was_active && usb))
 }
 
 #[cfg(feature = "bsh-input")]
 pub(super) fn usb_active() -> bool { super::usb_keyboard::active() }
 
-fn configure(irq: bool) -> bool {
+fn configure(irq: bool, enable_aux: bool) -> bool {
     let mut ps2 = true;
     let mut aux = false;
     // Boot services have exited. Interrupts stay masked; install a known
@@ -131,7 +134,7 @@ fn configure(irq: bool) -> bool {
                     }
                 }
             }
-            if ps2 {
+            if ps2 && enable_aux {
                 // Enable and initialize the AUX stream after the keyboard
                 // command stream is configured.  0xd4 routes the following
                 // byte to the mouse rather than the keyboard.
@@ -155,20 +158,21 @@ fn configure(irq: bool) -> bool {
 
 pub(super) fn poll() -> Option<u8> {
     match poll_event() {
-        Some(PollEvent::Key(byte)) => return Some(byte),
-        Some(PollEvent::Aux(_)) => return None,
-        None => {}
+        Some(PollEvent::Key(byte)) => Some(byte),
+        Some(PollEvent::Aux(_)) | None => None,
     }
-    #[cfg(feature = "bsh-input")]
-    { return super::usb_keyboard::poll(); }
-    #[cfg(not(feature = "bsh-input"))]
-    None
 }
 
-/// Poll one event from the controller without changing the existing keyboard
-/// byte API. The supervisor uses this richer face while gui-inputd owns the
-/// keyboard stdin Links pair; bsh and serial paths continue to call `poll()`.
+/// Both front ends use this single arbiter. Poll each source at most once;
+/// never consume a HID byte when an i8042 event already owns this turn.
 pub(super) fn poll_event() -> Option<PollEvent> {
+    let event = poll_i8042();
+    #[cfg(feature = "bsh-input")]
+    let event = event.or_else(|| super::usb_keyboard::poll().map(PollEvent::Key));
+    event
+}
+
+fn poll_i8042() -> Option<PollEvent> {
     unsafe {
         let status = inb(STATUS);
         if status & 1 == 0 {

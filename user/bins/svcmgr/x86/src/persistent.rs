@@ -38,7 +38,7 @@ pub(super) fn session_control() -> Option<Handle> {
 
 /// The kernel's stop latch, read through the existing read right on the
 /// control page lent to init.  No new syscall, wire op, tag or handle kind.
-fn stop_requested(control: Handle) -> bool {
+fn stop_requested(control: Handle) -> Result<bool, i32> {
     let mut word = [0u8; 8];
     let mut req = Request {
         op: IPC_VMO_READ,
@@ -48,7 +48,12 @@ fn stop_requested(control: Handle) -> bool {
         out: word.len() as u64,
         ..Request::default()
     };
-    x86_ipc(&mut req) == 0 && word == STOP_MAGIC
+    match x86_ipc(&mut req) {
+        0 if word == STOP_MAGIC => Ok(true),
+        0 if word == [0; 8] => Ok(false),
+        0 => Err(-22),
+        error => Err(error),
+    }
 }
 
 /// One generation staged like the production probe: the launcher's stdin is
@@ -107,7 +112,13 @@ impl Session {
                             // kernel records at spawn, then the input end.
                             let result = Service::start(
                                 child,
-                                &[tree_server, client, g.frame_lease[0], g.frame_lease[1], launcher_input],
+                                &[
+                                    tree_server,
+                                    client,
+                                    g.frame_lease[0],
+                                    g.frame_lease[1],
+                                    launcher_input,
+                                ],
                             );
                             if result.is_err() {
                                 let _ = berry_handle_close(client);
@@ -124,7 +135,11 @@ impl Session {
                         failed = Some(-22);
                         break;
                     }
-                    println!("svcmgr: spawn {} hp={}", program(child), g.services[child.idx()].process);
+                    println!(
+                        "svcmgr: spawn {} hp={}",
+                        program(child),
+                        g.services[child.idx()].process
+                    );
                 }
                 Err(rc) => {
                     println!("svcmgr: spawn failed {} rc={rc}", program(child));
@@ -143,20 +158,30 @@ impl Session {
             // the session holds; its exit never ends the session.
             match tree_query_signature_vmo() {
                 Ok(signature) => match Service::start_args(
-                        None,
-                        &[b"berryctl", b"tree-query", b"3", b"103"],
-                        &[0, tree_client, signature],
+                    None,
+                    &[b"berryctl", b"tree-query", b"3", b"103"],
+                    &[0, tree_client, signature],
                 ) {
                     Ok(service) => {
                         println!("svcmgr: spawn berryctl tree-query hp={}", service.process);
                         exporter = Some(service);
                     }
-                    Err(rc) => println!("svcmgr: spawn berryctl failed rc={rc}"),
+                    Err(rc) => {
+                        let _ = call(IPC_CLOSE, u64::from(signature));
+                        println!("svcmgr: spawn berryctl failed rc={rc}");
+                        failed = Some(rc);
+                    }
                 },
-                Err(rc) => println!("svcmgr: tree-query signature failed rc={rc}"),
+                Err(rc) => {
+                    println!("svcmgr: tree-query signature failed rc={rc}");
+                    failed = Some(rc);
+                }
             }
         }
         if let Some(rc) = failed {
+            if g.tx.complete() {
+                let _ = g.tx.note_live_failed(Child::Launcher);
+            }
             let _ = undo(&mut g.tx, &mut g.services, &mut g.shell, ctl);
             g.close_ends();
             for end in g.launcher_input {
@@ -171,7 +196,12 @@ impl Session {
             println!("svcmgr: desktop session start failed rc={rc}");
             return Err(rc);
         }
-        Ok(Self { generation: g, tree_client: exporter, relay: InputRelay::new(), control })
+        Ok(Self {
+            generation: g,
+            tree_client: exporter,
+            relay: InputRelay::new(),
+            control,
+        })
     }
 
     /// Hold until the explicit stop.  Until READY the probe cap still bounds
@@ -209,13 +239,7 @@ impl Session {
             }
             // A finished exporter is reaped at once; its EOF is not a stop.
             if self.tree_client.as_ref().is_some_and(|s| s.eof) {
-                let reaped = self.tree_client.as_mut().map(Service::stop);
-                match reaped {
-                    Some(Ok(code)) => println!("svcmgr: reap berryctl code={code}"),
-                    Some(Err(rc)) => println!("svcmgr: rollback failed berryctl rc={rc}"),
-                    None => {}
-                }
-                self.tree_client = None;
+                Self::reap_exporter(&mut self.tree_client)?;
             }
             let live = g.services[Child::Launcher.idx()].launch_seen
                 && g.services[Child::Guifbd.idx()].client_frame_seen;
@@ -223,17 +247,18 @@ impl Session {
                 println!("{READY_LINE}");
                 ready = true;
             }
-            if ready && stop_requested(self.control) {
+            if ready && stop_requested(self.control)? {
                 return Ok(());
             }
             if berry_clock_read(CLOCK_MONOTONIC, &mut now) != 0 {
                 return Err(-6);
             }
-            let until = if ready { now + HOLD_POLL_NS } else { ready_deadline };
-            if now >= until {
-                if ready {
-                    continue;
-                }
+            let until = if ready {
+                now + HOLD_POLL_NS
+            } else {
+                ready_deadline
+            };
+            if !ready && now >= until {
                 return Err(-110);
             }
             let mut ends = [0u32; 7];
@@ -252,12 +277,30 @@ impl Session {
             ends[n] = g.ends[4] as u32;
             n += 1;
             let (mut idx, mut observed) = (0usize, 0u64);
-            match berry_object_wait_many(ends.as_ptr(), masks.as_ptr(), n, until, &mut idx, &mut observed) {
+            match berry_object_wait_many(
+                ends.as_ptr(),
+                masks.as_ptr(),
+                n,
+                until,
+                &mut idx,
+                &mut observed,
+            ) {
                 0 | -11 => {}
                 -110 => {}
                 rc => return Err(rc),
             }
         }
+    }
+
+    /// The exporter is not one of the four GUI children. An immediate stop
+    /// after READY must also close its process and output before claiming zero.
+    fn reap_exporter(exporter: &mut Option<Service>) -> Result<(), i32> {
+        if let Some(service) = exporter.as_mut() {
+            let code = service.stop()?;
+            println!("svcmgr: reap berryctl code={code}");
+            *exporter = None;
+        }
+        Ok(())
     }
 
     /// Failure before the stop: the probe's own fallback face and rollback.
@@ -271,12 +314,8 @@ impl Session {
                 println!("svcmgr: fallback ended rc={rc}");
             }
         }
-        if let Some(service) = self.tree_client.as_mut() {
-            match service.stop() {
-                Ok(code) => println!("svcmgr: reap berryctl code={code}"),
-                Err(rc) => println!("svcmgr: rollback failed berryctl rc={rc}"),
-            }
-            self.tree_client = None;
+        if let Err(rc) = Self::reap_exporter(&mut self.tree_client) {
+            println!("svcmgr: rollback failed berryctl rc={rc}");
         }
         self.relay.teardown();
         self.generation.teardown()?;
@@ -286,50 +325,24 @@ impl Session {
     /// The explicit stop: the 4.13 hot-stop path with its residue receipts.
     fn stop(&mut self) -> Result<(), i32> {
         println!("svcmgr: desktop stop accepted");
-        self.generation.stop_session()?;
-        if self.generation.tx.undo_finished() {
-            println!("svcmgr: preload rolled back");
-        }
-        Ok(())
-    }
-}
-
-impl Generation {
-    /// Same ledger undo and dead-name proof as `hot_stop`, with the session's
-    /// own receipt label.  `residue` is the live-name count in init's tables;
-    /// `stale` is the kernel's answer for every process and endpoint name.
-    fn stop_session(&mut self) -> Result<(), i32> {
-        let names = self.names();
-        if self.tx.note_live_failed(Child::Launcher).is_err() {
-            return Err(-22);
-        }
-        let ctl = self.ends[6];
-        undo(&mut self.tx, &mut self.services, &mut self.shell, ctl)?;
-        self.close_ends();
-        for end in self.launcher_input {
-            if end != 0 {
-                let _ = call(IPC_CLOSE, u64::from(end));
-            }
-        }
-        self.launcher_input = [0; 2];
-        for service in &mut self.services {
-            service.process = 0;
-            service.output = 0;
-        }
-        self.frame_lease = [0; 2];
-        let residue = self.residue();
-        let stale = dead(&names.process, false) + dead(&names.ends, true);
-        println!("svcmgr: desktop stop residue={residue} stale={stale}/{GEN_HANDLES}");
+        self.relay.teardown();
+        let exporter = Self::reap_exporter(&mut self.tree_client);
+        let (_, residue, stale) = self.generation.stop_generation()?;
+        exporter?;
         if residue != 0 || stale != GEN_HANDLES {
             return Err(-9);
         }
+        println!("svcmgr: desktop stop residue={residue} stale={stale}/{GEN_HANDLES}");
+        println!("svcmgr: preload rolled back");
         Ok(())
     }
 }
 
-pub(super) fn supervise(info: Handle) -> Result<(), i32> {
-    // The kernel names the control page in the env it alone forwards.
-    let control = session_control().ok_or(-22)?;
+pub(super) fn supervise(info: Handle, control: Handle) -> Result<(), i32> {
+    // Do not enter an unbounded hold with an unreadable or stale control page.
+    if control == 0 || control == info || stop_requested(control)? {
+        return Err(-22);
+    }
     let mut session = Session::start(info, control)?;
     let held = session.hold();
     match held {

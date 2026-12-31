@@ -2154,6 +2154,8 @@ test-host: check-contributor-links
     target-cargo/efi_gop_test
     rustc --edition 2021 --test arch/x86_64/src/efi_aux.rs -o target-cargo/efi_aux_test
     target-cargo/efi_aux_test
+    rustc --edition 2021 --test arch/x86_64/src/bsh_control.rs -o target-cargo/bsh_control_test
+    target-cargo/bsh_control_test
     rustc --edition 2021 --test arch/x86_64/src/bsh_links.rs -o target-cargo/bsh_links_test
     target-cargo/bsh_links_test
     # 12.9f：launcher 帧租约名的撤销律（退出整对 + HANDLE_CLOSE 单槽，邻居不动）——

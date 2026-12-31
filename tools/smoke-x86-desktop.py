@@ -273,8 +273,8 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
             raise SmokeError("malformed x86 desktop hotplug debug marker")
         if crash_debug:
             raise SmokeError("crash and hotplug debug markers never share one disk")
-            if not allow_hotplug:
-                raise SmokeError("x86 desktop hotplug debug marker requires --hotplug-debug/--hotplug-negative")
+        if not allow_hotplug:
+            raise SmokeError("x86 desktop hotplug debug marker requires --hotplug-debug/--hotplug-negative")
     session_persistent = SESSION_MARKER in files
     if session_persistent:
         if files[SESSION_MARKER] != SESSION_MARKER_BYTES:
@@ -864,6 +864,8 @@ def _persistent_state(serial: str) -> dict[str, object]:
     requested = boot.index(STOP_REQUESTED) if STOP_REQUESTED in boot else -1
     accepted = boot.index(STOP_ACCEPTED) if STOP_ACCEPTED in boot else -1
     structure = (len(begins) == 1 and len(readies) == 1 and len(stops) == 1 and launch >= 0 and bool(faces)
+                 and boot.count(STOP_REQUESTED) == boot.count(STOP_ACCEPTED) == boot.count(TREE_REAPED) == 1
+                 and sum(line.startswith("svcmgr: desktop stop residue=") for line in boot) == 1
                  and faces[0] < launch and begins[0] < launch < readies[0] < requested < accepted < stops[0]
                  and base["usb_hid_sequence"])
     state: dict[str, object] = dict(structure=structure, gop_vmo=base["gop_vmo"], ready_lines=len(readies),
@@ -922,10 +924,12 @@ def _persistent_receipt(out: Path, artifact: dict, input_injection: dict | None)
                           and base["launcher_start"] and state["launch_nonblank"])
     state["client_present"] = client_present
     injection = input_injection or {}
-    stop_control = (injection.get("stop_command") == "desktop-stop"
+    stop_control = (artifact.get("session_persistent") is True and artifact.get("debug_selector") is True
+                    and injection.get("stop_command") == "desktop-stop"
                     and injection.get("stop_transport") == STOP_TRANSPORT
                     and injection.get("stop_sent") is True and bool(state.get("stop_requested")))
-    session = bool(state.get("structure")) and bool(
+    session = bool(artifact.get("session_persistent") and artifact.get("debug_selector")
+                   and state.get("structure")) and bool(
         base["negotiation"] and base["frame_lease"] and base["client_frame"] and base["launcher_start"]
         and state["boot_pixels"] and base["desktop_input_no_bsh"] and state.get("late_reaps")
         and base["debug_baseline"] and base["input_source"] and state["session_nonblank"])
@@ -1396,6 +1400,10 @@ def _self_test() -> int:
         assert receipt["bounded_teardown"].startswith("NOT_RUN") and receipt["not_proven"] == []
         assert receipt["evidence"]["stop"]["residue_line"] == "svcmgr: desktop stop residue=0 stale=17/17"
         assert _persistent_receipt(out, artifact, injected) == receipt
+        assert _persistent_receipt(out, dict(artifact, debug_selector=False), injected)["status"] == "NOT_PROVEN"
+        assert _persistent_receipt(out, dict(artifact, session_persistent=False), injected)["status"] == "NOT_PROVEN"
+        for marker in (STOP_REQUESTED, STOP_ACCEPTED, TREE_REAPED):
+            assert not _persistent_state(session_text.replace(marker, marker + "\n" + marker))["structure"]
         assert _persistent_receipt(out, artifact, dict(injected, stop_sent=False))["status"] == "NOT_PROVEN"
         assert _persistent_receipt(out, artifact, dict(injected, sent=False))["input_bridge"] == "NOT_PROVEN"
         assert _persistent_receipt(out, artifact, dict(injected, stop_transport="QMP sendkey"))["stop_control"] == "NOT_PROVEN"
@@ -1472,16 +1480,21 @@ def _self_test() -> int:
                  + f"IPC ok create/send/recv/wait\nbsh> echo {challenge}\n{challenge}\nbsh> ")
         (out / "serial.log").write_text(probe, encoding="utf-8")
         neg_artifact = dict(session_persistent=True, debug_selector=False, crash_debug=False, hotplug_debug=False)
-        negative = _receipt(out, neg_artifact, dict(stop_sent=True))
+        neg_injection = dict(stop_sent=True, stop_command="desktop-stop", stop_transport=STOP_TRANSPORT,
+                             stop_offset=probe.index("svcmgr: preload unready"))
+        negative = _receipt(out, neg_artifact, neg_injection)
         assert negative["persistent_gate_negative"] == "PASS" and negative["desktop_stop_ignored"] == "PASS"
         assert negative["bounded_teardown"] == "PASS" and negative["tier_wm"] == "PASS"
         assert negative["session_persistent"] is True and negative["persistent_session"] == "NOT_RUN"
         assert _receipt(out, neg_artifact, dict(stop_sent=False))["persistent_gate_negative"] == "FAIL"
+        for changes in (dict(stop_transport="PS/2"), dict(stop_command="stop"), dict(stop_offset=0),
+                        dict(stop_offset=len(probe)), dict(stop_offset=-1)):
+            assert _receipt(out, neg_artifact, dict(neg_injection, **changes))["persistent_gate_negative"] == "FAIL"
         assert _receipt(out, dict(neg_artifact, session_persistent=False), dict(stop_sent=True))["persistent_gate_negative"] == "NOT_RUN"
         for forged in (SESSION_BEGIN, SESSION_READY, STOP_REQUESTED, STOP_ACCEPTED,
                        "svcmgr: desktop stop residue=0 stale=17/17"):
             (out / "serial.log").write_text(probe.replace("LAUNCH ok\n", "LAUNCH ok\n" + forged + "\n"), encoding="utf-8")
-            assert _receipt(out, neg_artifact, dict(stop_sent=True))["persistent_gate_negative"] == "FAIL", forged
+            assert _receipt(out, neg_artifact, neg_injection)["persistent_gate_negative"] == "FAIL", forged
         (out / "serial.log").write_text(probe, encoding="utf-8")
         for flag in ("--no-enter", "--crash-debug", "--negative-debug", "--hotplug-debug", "--hotplug-negative",
                      "--usb-keyboard", "--persistent"):
@@ -1590,12 +1603,19 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
     # desktop-stop on COM1 must have no effect.  A forged session line without
     # the gate is a FAIL, never a session.
     session_lines = [line for line in text.splitlines()
-                     if line.startswith("svcmgr: desktop ") or line == STOP_REQUESTED]
+                     if line.startswith(("svcmgr: desktop ", "BERRY_X86_DESKTOP_PERSISTENT=")) or line == STOP_REQUESTED]
+    # Anchor the negative write to the captured live prefix, not to a prompt
+    # seen after the bounded probe has already returned the console to bsh.
+    offset = input_injection.get("stop_offset")
+    live_stop = (type(offset) is int and 0 < offset <= len(serial) and b"LAUNCH ok" in serial[:offset]
+                 and b"svcmgr: preload unready" not in serial[:offset] and b"X86 bsh pages ready" not in serial[:offset]
+                 and input_injection.get("stop_command") == "desktop-stop"
+                 and input_injection.get("stop_transport") == STOP_TRANSPORT)
     persistent_gate_negative = (
         "PASS" if artifact.get("session_persistent") and not artifact.get("debug_selector")
         and not session_lines and LEASES_REVOKED not in text and FRAMES_RELEASED not in text
         and not state["debug_lines"] and teardown_live and not crash_markers and not artifact.get("crash_debug")
-        and input_injection.get("stop_sent") is True
+        and input_injection.get("stop_sent") is True and live_stop
         else "NOT_RUN" if not artifact.get("session_persistent") or artifact.get("debug_selector") else "FAIL"
     )
     state["persistent_gate_negative"] = persistent_gate_negative
@@ -1679,11 +1699,15 @@ def _check_usb(receipt: dict) -> None:
     print(f"USB HID: input_bridge=PASS focused_search_text={receipt['evidence']['focused_search_text']}")
 
 
-def _verify(out: Path, image: Path, require_usb: bool = False) -> int:
+def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool | None = None) -> int:
     data = json.loads(_read(out / "receipt.json"))
     artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")),
                          bool(data.get("session_persistent")))
     artifact["debug_selector"] = bool(data.get("debug_selector"))
+    if persistent is not None and (not artifact["session_persistent"] or artifact["debug_selector"] != persistent):
+        raise SmokeError("receipt does not match the requested persistent session leg")
+    if require_usb and artifact["session_persistent"]:
+        raise SmokeError("--usb-keyboard requires its own bounded USB receipt")
     if data.get("runtime") == USB_RUNTIME:
         artifact["usb_keyboard"] = True
     if data != _receipt(out, artifact, data.get("input_injection")):
@@ -1723,6 +1747,8 @@ def _run(args: argparse.Namespace) -> int:
     hotplug = bool(args.hotplug_debug or args.hotplug_negative)
     session = bool(args.persistent or args.persistent_negative)
     artifact = _artifact(image, args.crash_debug, hotplug, session)
+    if session and not artifact["session_persistent"]:
+        raise SmokeError("persistent leg requires the persistent marker disk")
     # The negative leg boots the marker disk without the UserDebug pair.
     artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug
                                       or args.usb_keyboard or args.persistent)
@@ -1808,7 +1834,7 @@ def _run(args: argparse.Namespace) -> int:
             if (b"LAUNCH ok" in serial and not input_injection["sent"]
                     and not (args.usb_keyboard and "error" in input_injection)
                     and not args.no_enter and not args.crash_debug and not args.negative_debug
-                    and not args.hotplug_debug and not args.persistent):
+                    and not args.hotplug_debug and not session):
                 try:
                     if args.usb_keyboard:
                         _usb_keys(qmp_path, serial_path)
@@ -1823,6 +1849,7 @@ def _run(args: argparse.Namespace) -> int:
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
                     control.settimeout(5)
                     control.connect(str(serial_sock))
+                    input_injection["stop_offset"] = len(serial_path.read_bytes())
                     control.sendall(STOP_COMMAND)
                 input_injection["stop_sent"] = True
             # 4.17: keys are typed only once the session is READY (the desktop
@@ -1871,8 +1898,8 @@ def _run(args: argparse.Namespace) -> int:
                         if _prompt_seen(serial_path, mark):
                             break
                 else:
+                    mark = len(serial_path.read_bytes())
                     GOP["send_keyboard"](qmp_path, b"")
-                    mark = 0
                     while time.monotonic() < deadline and not _prompt_after(serial_path, mark, False):
                         time.sleep(0.05)
                 challenge = secrets.token_hex(6).encode()
@@ -1896,7 +1923,7 @@ def _run(args: argparse.Namespace) -> int:
                 break
             if proc.poll() is not None:
                 raise SmokeError(f"QEMU exited before evidence: {proc.communicate()[1]!r}")
-            time.sleep(0.01 if (args.usb_keyboard or args.persistent) else 0.2)
+            time.sleep(0.01 if (args.usb_keyboard or session) else 0.2)
         if qmp_path.exists():
             GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(frame_path)}))
     finally:
@@ -1970,7 +1997,8 @@ def main(argv: list[str] | None = None) -> int:
         args.timeout = 150.0 if (args.hotplug_debug or args.persistent) else 45.0
     args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     if args.verify:
-        return _verify(Path(args.verify), args.image, args.usb_keyboard)
+        expected = args.persistent if args.persistent or args.persistent_negative else None
+        return _verify(Path(args.verify), args.image, args.usb_keyboard, expected)
     return _run(args)
 
 
