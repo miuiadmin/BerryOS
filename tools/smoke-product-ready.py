@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Boot the three assembled ARM products and compare the supervisor and shell receipts.
 
-Prerequisites: just build-release build-user-server-headless build-user-watch build-boot.
+Prerequisite: just build-product-ready. The Watch kernel is built separately
+after staging the Watch-only svcmgr. --product selects a diagnostic subset.
 This is a boot-snapshot test, not proof of product READY, GUI usability or hardware.
 """
 from __future__ import annotations
@@ -44,7 +45,31 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify(data, product, stamp):
+def kernel_identity(kernel, form, watch_flat):
+    """Prove the actual ELF/flat pair, not merely a product stamp in INITRD."""
+    require(kernel.is_file(), f'missing {form} release kernel: just build-product-ready')
+    payload = kernel.read_bytes()
+    require(payload.startswith(b'\x7fELF'), 'expected an ELF kernel')
+    result = dict(kernel_sha256=hashlib.sha256(payload).hexdigest(), watch_flat_sha256=None)
+    if form == 'watch':
+        errors, sha = VERIFY['watch_svcmgr_mismatches'](kernel, watch_flat)
+        require(not errors and sha, 'Watch kernel mismatch: ' + '; '.join(errors))
+        result['watch_flat_sha256'] = sha
+    else:
+        require(VERIFY['WATCH_SVCMGR_MARKER'] not in payload, 'Watch svcmgr in a non-Watch kernel')
+    return result
+
+
+def boot_version(entries):
+    # Developer images can carry -dirty; this is not the clean-tree release gate.
+    versions = [v for k, v, mode in entries if k == b'.berryver' and mode == MODE_REG]
+    require(len(versions) == 1, 'expected one regular .berryver')
+    match = re.fullmatch(rb'(?:[0-9a-f]{12}(?:-dirty)?|nogit)\|level [1-9][0-9]*\|v([^\s|]+)', versions[0])
+    require(match, 'malformed .berryver')
+    return match[1]
+
+
+def verify(data, product, stamp, version):
     """Verify order and cardinality, including the complete reply after each real command."""
     data = data.replace(b'\r', b'')
     require(not any(bad in data for bad in FAIL), 'fault in boot log')
@@ -74,9 +99,12 @@ def verify(data, product, stamp):
     else:
         raise ValueError('unexpected form')
     rest = data[diag.end():]
-    identity = re.search(rb'os      BerryOS [^\s]+\nmachine aarch64\nboard   ([^\s]+)\nform    ([^\s]+)\n', rest)
-    require(identity and b'sysinfo\n' in rest[:identity.start()] and identity.groups() ==
-            (product['board'].encode(), stamp), 'bsh sysinfo differs from plan/stamp')
+    identities = list(re.finditer(rb'(?m)^os      BerryOS ([^\s]+)\nmachine aarch64\nboard   ([^\s]+)\nform    ([^\s]+)\n', rest))
+    require(len(identities) == 1, 'expected one complete bsh sysinfo block')
+    identity = identities[0]
+    require(rest[:identity.start()].count(b'sysinfo\n') == 1, 'missing or repeated sysinfo command echo')
+    require(identity.groups() == (version, product['board'].encode(), stamp),
+            f'bsh sysinfo differs from version/plan/stamp: observed {identity.groups()!r}')
     rest = rest[identity.end():]
     require(rest.count(b'berryctl ready\n') == 1 and len(re.findall(rb'(?m)^state=', rest)) == 1,
             'berryctl reply count')
@@ -141,7 +169,7 @@ def boot(cmd, log, timeout):
                     vm.wait()
 
 
-def run(args, gui, kernel, product_id, form, accelerator=None):
+def run(args, gui, kernel, product_id, form, identity, accelerator=None):
     out = args.output / product_id
     out.mkdir()
     plan = Path(assembler.do_product(product_id, str(out)))
@@ -152,9 +180,15 @@ def run(args, gui, kernel, product_id, form, accelerator=None):
     with tempfile.TemporaryDirectory(dir=out) as folder:
         tmp = Path(folder)
         initrd, _ = VERIFY['derive_initrd'](ROOT / 'products' / product_id / 'product.toml', rootfs, tmp, plan)
-        stamps = [value for name, value, mode in parse_entries_typed(initrd.read_bytes())
+        entries = list(parse_entries_typed(initrd.read_bytes()))
+        stamps = [value for name, value, mode in entries
                   if name == b'etc/product-form' and mode == MODE_REG]
         require(stamps == [form.encode()], 'expected one exact product stamp')
+        version = boot_version(entries)
+        require(version == (ROOT / 'user/berry-libc/uname-release.txt').read_bytes().strip(),
+                'INITRD .berryver differs from the uname release snapshot')
+        identity.update(form_stamp=stamps[0].decode(), version=version.decode('ascii'),
+                        rootfs_sha256=digest(rootfs), initrd_sha256=digest(initrd))
         args.image = tmp / 'system.img'
         subprocess.run([sys.executable, '-B', 'tools/mkimage.py', str(args.image), '--efi',
                         'bootloader/berryboot/out/BERRYBOOT.EFI', '--hello', 'bootloader/berryboot/hello.txt',
@@ -168,7 +202,8 @@ def run(args, gui, kernel, product_id, form, accelerator=None):
         require(manifest_sha256(text, '/INITRD.BIN') == digest(initrd), 'packed INITRD drift')
         assembler.finalize_packed_plan(plan, manifest)
         doc = json.loads(plan.read_text())
-        require(doc['kernel']['measured_sha'] == digest(kernel), 'plan/kernel drift')
+        require(doc['kernel']['measured_sha'] == identity['kernel_sha256'] == digest(kernel), 'plan/kernel drift')
+        identity.update(image_sha256=digest(args.image), plan_sha256=digest(plan))
         disk = tmp / 'data.img'
         gui['create_data_disk'](disk, with_smoke=False)
         if form == 'server-headless':
@@ -202,11 +237,9 @@ def run(args, gui, kernel, product_id, form, accelerator=None):
                 '-fw_cfg', 'name=opt/berry/demo-face,string=off']
         with network_fixture() if form == 'server-headless' else nullcontext():
             boot(cmd, log, args.timeout)
-        fields = verify(log.read_bytes(), doc['product'], stamps[0])
+        fields = verify(log.read_bytes(), doc['product'], stamps[0], version)
         print(f'PASS {product_id}: {fields}', flush=True)
-        return dict(fields=fields, kernel_sha256=digest(kernel), rootfs_sha256=digest(rootfs),
-                    image_sha256=digest(args.image), initrd_sha256=digest(initrd),
-                    plan_sha256=digest(plan), serial_sha256=digest(log),
+        return dict(fields=fields, **identity, serial_sha256=digest(log),
                     boot='fw_cfg' if form == 'server-headless' else 'AAVMF',
                     icount='shift=1,sleep=off' if '-icount' in cmd else None,
                     accelerator=accelerator or args.accel)
@@ -228,15 +261,17 @@ def self_test():
     log = (b'BerryOS boot fixture\nREADY_DIAG ' + line + b'bsh> sysinfo\nos      BerryOS 1\nmachine aarch64\n'
            b'board   qemu-virt\nform    server-headless\nbsh> berryctl ready\n' + line + b'bsh> ')
     stamp = b'server-headless'
-    verify(log, product, stamp)
+    verify(log, product, stamp, b'1')
     mutations = [(log, b'watch'), (log + b'READY_DIAG ' + line, stamp), (log[:-3], stamp)]
-    for key, bad in [(b'form    server-headless', b'form    desktop'), (b'form=server-headless', b'form=watch'),
+    for key, bad in [(b'os      BerryOS 1', b'os      BerryOS 2'), (b'sysinfo\n', b'sysinfo\nsysinfo\n'),
+                     (b'board   qemu-virt', b'board   unknown'),
+                     (b'form    server-headless', b'form    desktop'), (b'form=server-headless', b'form=watch'),
                      (b'screen=absent', b'screen=present'), (b'state=UNREADY', b'state=READY'),
                      (b'net=pending', b'net=ok'), (b'gpu=none', b'gpu=none gpu=none')]:
         mutations.append((log.replace(key, bad, 1), stamp))
     for data, marker in mutations:
         try:
-            verify(data, product, marker)
+            verify(data, product, marker, b'1')
         except ValueError:
             continue
         raise AssertionError('mutant accepted')
@@ -244,6 +279,27 @@ def self_test():
     from mkcpio import build_archive
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
+        elf, flat = tmp / 'kernel', tmp / 'svcmgr.bin'
+        flat.write_bytes(b'test' + VERIFY['WATCH_SVCMGR_MARKER'])
+        elf.write_bytes(b'\x7fELF' + flat.read_bytes())
+        assert kernel_identity(elf, 'watch', flat)['watch_flat_sha256'] == digest(flat)
+        for form, payload in [('desktop', elf.read_bytes()), ('watch', b'not ELF'),
+                              ('watch', b'\x7fELF' + VERIFY['WATCH_SVCMGR_MARKER']), ('watch', b'\x7fELFgeneric')]:
+            elf.write_bytes(payload)
+            try:
+                kernel_identity(elf, form, flat)
+            except ValueError:
+                continue
+            raise AssertionError('mismatched kernel accepted')
+        assert kernel_identity(elf, 'desktop', flat)['watch_flat_sha256'] is None
+        entry = (b'.berryver', b'abcdef012345-dirty|level 1|v0.2.1-beta.9', MODE_REG)
+        assert boot_version([entry]) == b'0.2.1-beta.9'
+        for entries in ([], [entry, entry], [(entry[0], b'bad', MODE_REG)]):
+            try:
+                boot_version(entries)
+            except ValueError:
+                continue
+            raise AssertionError('invalid build stamp accepted')
         plan = Path(assembler.do_product('qemu-virt-watch', str(tmp)))
         p = json.loads(plan.read_text())['product']
         (tmp / 'etc').mkdir()
@@ -257,12 +313,13 @@ def self_test():
             require('etc/product-form mismatch' in str(exc) and not (tmp / 'output').exists(), 'wrong rejection')
         else:
             raise AssertionError('bad stamp accepted')
-    print(f'product-ready self-test PASS: {len(mutations)} receipt mutations + assembly mismatch')
+    print(f'product-ready self-test PASS: {len(mutations)} receipt mutations + 4 kernel + 3 version + assembly mismatch')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--product', choices=tuple(PRODUCTS), help='diagnose one product; never claims the full matrix')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--timeout', type=float, default=240)
     parser.add_argument('--accel', choices=('auto', 'tcg', 'hvf'), default='auto')
@@ -276,17 +333,23 @@ def main():
         parser.error('--output is required outside --self-test')
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
-    kernel = Path(subprocess.check_output(['bash', 'tools/paths.sh', 'kernel-release'], cwd=ROOT, text=True).strip())
-    require(kernel.is_file(), 'missing release kernel: just build-release')
+    generic = Path(subprocess.check_output(['bash', 'tools/paths.sh', 'kernel-release'], cwd=ROOT, text=True).strip())
+    watch_dir = ROOT / 'cargo-target/ready-watch'
     gui = runpy.run_path(str(TOOLS / 'gui8-smoke.py'))
     legs = {}
     receipt = dict(schema='berry.product-ready.v1',
                    evidence='QEMU ARM64 accelerator boot snapshot (CI remains TCG)',
                    accelerator_policy='auto=HVF on Darwin arm64, TCG fallback; CI=TCG',
-                   legs=legs, product_ready='NOT_PROVEN', hardware='NOT_PROVEN')
+                   scope=args.product or 'matrix', legs=legs, product_ready='NOT_PROVEN', hardware='NOT_PROVEN')
     for key, value in PRODUCTS.items():
+        if args.product and key != args.product:
+            continue
         tried = []
+        identity = {}
         try:
+            kernel = watch_dir / 'aarch64-unknown-none/release/berry-kernel' if value == 'watch' else generic
+            identity = kernel_identity(kernel, value, watch_dir / 'svcmgr.bin')
+
             def attempt(accelerator):
                 out = args.output / key
                 if out.exists():
@@ -297,7 +360,7 @@ def main():
                 tried.append(accelerator)
                 attempt_args = argparse.Namespace(**vars(args))
                 attempt_args.accel = accelerator
-                return run(attempt_args, gui, kernel, key, value, accelerator)
+                return run(attempt_args, gui, kernel, key, value, identity, accelerator)
 
             result, accel_receipt = arm64_accel.with_fallback(
                 args.accel, attempt, needs_icount=(value == 'desktop'),
@@ -305,7 +368,7 @@ def main():
             legs[key] = dict(result='PASS', **result, **accel_receipt)
         except Exception as exc:
             log = args.output / key / 'serial.log'
-            legs[key] = dict(result='FAIL', reason=str(exc), attempted_accels=tried,
+            legs[key] = dict(result='FAIL', reason=str(exc), attempted_accels=tried, **identity,
                              serial_sha256=digest(log) if log.is_file() else None)
             raise
         finally:
