@@ -21,10 +21,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// 等待新鲜 `SEMDISPATCH` 回执行并区分客机分型。
-///
-/// 返回 (ok, classification)：ok=true 表示 `ok` 行新鲜到达；false 时
-/// classification 给红分型（客机拒绝面透传 / sent-only / replay）。
+/// Parse one canonical, newline-terminated guest ACK.
 fn parse_dispatch_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(u32, &'a [u8])> {
     if line.last() != Some(&b'\n') || !line.starts_with(prefix) {
         return None;
@@ -47,6 +44,46 @@ fn parse_dispatch_line<'a>(line: &'a [u8], prefix: &[u8]) -> Option<(u32, &'a [u
     Some((std::str::from_utf8(node).ok()?.parse().ok()?, verdict))
 }
 
+const ACK: &[u8] = b"launcher: SEMDISPATCH ";
+
+// A first ACK only allows the observer to take a frame. An overlapping second
+// ACK for the same node (including a late rejection) invalidates the action.
+fn dispatch_evidence(data: &[u8], offset: usize, node: u32) -> &'static str {
+    let mut matched = None;
+    let mut wrong = false;
+    let mut malformed = false;
+    for line in fresh_lines(data, offset).split_inclusive(|&b| b == b'\n') {
+        if !line.starts_with(ACK) {
+            continue;
+        }
+        match parse_dispatch_line(line, ACK) {
+            Some((got, _)) if got != node => wrong = true,
+            Some((_, verdict)) => {
+                if matched.replace(verdict).is_some() {
+                    return "guest-duplicate-receipt";
+                }
+            }
+            None => malformed = true,
+        }
+    }
+    if malformed {
+        return "guest-unknown-verdict";
+    }
+    match matched {
+        Some(b"ok") => "confirmed",
+        Some(b"node-absent") => "guest-node-absent",
+        Some(b"not-activate") => "guest-not-activate",
+        Some(b"not-visible") => "guest-not-visible",
+        Some(b"disabled") => "guest-disabled",
+        Some(b"geometry-mismatch") => "guest-geometry-mismatch",
+        Some(_) => "guest-unknown-verdict",
+        None if wrong => "guest-node-mismatch",
+        None if data[..offset.min(data.len())].split_inclusive(|&b| b == b'\n')
+            .any(|line| parse_dispatch_line(line, ACK).is_some_and(|(id, _)| id == node)) => "replay",
+        None => "sent-only",
+    }
+}
+
 fn wait_dispatch_receipt(
     serial: &Path,
     timeout_ms: u64,
@@ -55,74 +92,12 @@ fn wait_dispatch_receipt(
 ) -> (bool, &'static str) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
     let offset = offset as usize;
-    let mut stale_classification = None;
-    let mut wrong_node = false;
-    let mut duplicate_receipt = false;
-    let prefix = b"launcher: SEMDISPATCH ";
     loop {
-        if let Ok(data) = std::fs::read(serial) {
-            let tail = fresh_lines(&data, offset);
-            // Only complete records count, and the receipt node must match
-            // this request; another concurrent action cannot confirm it.
-            let mut expected_verdict = None;
-            for line in tail.split_inclusive(|&b| b == b'\n') {
-                if !line.starts_with(prefix) {
-                    continue;
-                }
-                let Some((node, verdict)) = parse_dispatch_line(line, prefix) else {
-                    stale_classification = Some("guest-unknown-verdict");
-                    continue;
-                };
-                if node != expected_node {
-                    wrong_node = true;
-                    continue;
-                }
-                if expected_verdict.replace(verdict).is_some() {
-                    duplicate_receipt = true;
-                }
-            }
-            if duplicate_receipt {
-                stale_classification = Some("guest-duplicate-receipt");
-            } else if let Some(verdict) = expected_verdict {
-                match verdict {
-                    b"ok" => return (true, "confirmed"),
-                    b"node-absent" | b"not-activate" | b"not-visible" | b"disabled"
-                    | b"geometry-mismatch" => {
-                        let name = match verdict {
-                            b"node-absent" => "guest-node-absent",
-                            b"not-activate" => "guest-not-activate",
-                            b"not-visible" => "guest-not-visible",
-                            b"disabled" => "guest-disabled",
-                            _ => "guest-geometry-mismatch",
-                        };
-                        return (false, name);
-                    }
-                    _ => stale_classification = Some("guest-unknown-verdict"),
-                }
-            }
-            if wrong_node && stale_classification.is_none() {
-                stale_classification = Some("guest-node-mismatch");
-            }
-            // A complete matching receipt before the action boundary is old
-            // evidence; partial lines are deliberately not receipts.
-            if stale_classification.is_none()
-                && data[..offset.min(data.len())]
-                    .split_inclusive(|&b| b == b'\n')
-                    .any(|line| {
-                        if line.last() != Some(&b'\n') || !line.starts_with(prefix) {
-                            return false;
-                        }
-                        parse_dispatch_line(line, prefix).is_some_and(|(node, _)| node == expected_node)
-                    })
-            {
-                stale_classification = Some("replay");
-            }
-        }
-        if Instant::now() >= deadline {
-            return (
-                false,
-                stale_classification.unwrap_or("sent-only"),
-            );
+        let kind = std::fs::read(serial).map(|data| dispatch_evidence(&data, offset, expected_node))
+            .unwrap_or("sent-only");
+        if Instant::now() >= deadline || !matches!(kind,
+            "sent-only" | "replay" | "guest-node-mismatch" | "guest-unknown-verdict") {
+            return (kind == "confirmed", kind);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -171,13 +146,20 @@ pub fn run(
             marker,
             timeout_ms.max(200),
             offset,
-            |line| !line.starts_with(b"launcher: SEMDISPATCH "),
+            |line| !line.starts_with(ACK),
         )
             == FreshMarker::Fresh
     } else {
         false
     };
 
+    let guest_classification = if receipt_ok {
+        let data = std::fs::read(&serial)?;
+        dispatch_evidence(&data, offset as usize, node_id)
+    } else {
+        guest_classification
+    };
+    let receipt_ok = guest_classification == "confirmed";
     let (verdict, classification, code) = if !receipt_ok {
         ("red", guest_classification, 8)
     } else {

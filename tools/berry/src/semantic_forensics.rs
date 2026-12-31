@@ -138,7 +138,9 @@ pub(crate) fn capture(
     std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| {
         let out = tmp.display().to_string();
-        let reply = control::request(run, "screenshot", json!({"out": out, "settle_ms": settle_ms}))?;
+        let reply = control::request(run, "screenshot", json!({
+            "out": out, "settle_ms": settle_ms, "semantic_pending": true
+        }))?;
         if reply["path"] != out || reply["source"] != "vnc"
             || reply["width"] != screen.0 || reply["height"] != screen.1
         {
@@ -147,7 +149,13 @@ pub(crate) fn capture(
         let data = crate::bounded_file::read(&tmp, 64 * 1024 * 1024, "VNC frame")?;
         let digest = crate::png::capture_digest(&data, screen)
             .ok_or_else(|| BerryError::protocol("invalid or missing VNC frame"))?;
-        std::fs::rename(&tmp, run.join(format!("{name}.png")))?;
+        let published = run.join(format!("{name}.png"));
+        std::fs::rename(&tmp, &published)?;
+        let decoded_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        control::append_event(run, json!({
+            "v":1, "t":"screenshot", "path":published, "source":"vnc",
+            "width":screen.0, "height":screen.1, "decoded_sha256":decoded_sha256,
+        }));
         Ok(digest)
     })();
     if result.is_err() {

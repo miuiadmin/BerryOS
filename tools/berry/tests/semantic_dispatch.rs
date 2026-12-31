@@ -55,7 +55,7 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
                     injected = true;
                     if !matches!(mode, "silent" | "pre-event") {
                         let (node, verdict) = match mode {
-                            "ok" | "duplicate" | "no-frame" | "same-pixels" | "no-marker"
+                            "ok" | "duplicate" | "late-reject" | "no-frame" | "same-pixels" | "no-marker"
                             | "no-write" | "malformed-png" | "wrong-geometry" | "cut-line" => ("7", "ok"),
                             "leading-zero" => ("07", "ok"),
                             "wrong-node" => ("8", "ok"),
@@ -81,6 +81,10 @@ fn serve(socket: PathBuf, serial: PathBuf, mode: &'static str, rx: mpsc::Receive
                                "message":"control screenshot: no VNC frame"})
                     } else {
                         let out = args.get("out").and_then(Value::as_str).unwrap_or("s.png");
+                        if mode == "late-reject" && shots > 1 {
+                            let mut log = fs::OpenOptions::new().append(true).open(&serial).unwrap();
+                            writeln!(log, "launcher: SEMDISPATCH 7 disabled").unwrap();
+                        }
                         if mode == "pre-event" && shots == 1 {
                             let mut log = fs::OpenOptions::new().append(true).open(&serial).unwrap();
                             writeln!(log, "launcher: SEMDISPATCH 7 ok\nCLICK node=7 window-open").unwrap();
@@ -266,6 +270,25 @@ fn dispatch_red_when_receipt_has_trailing_fields() {
 #[test]
 fn dispatch_red_when_receipt_is_duplicated() {
     case("duplicate", false, "CLICK node=7", 8, "guest-duplicate-receipt");
+    case("late-reject", false, "CLICK node=7", 8, "guest-duplicate-receipt");
+}
+
+#[test]
+fn dispatch_events_refer_to_the_published_frames() {
+    let f = fixture("ok", false);
+    assert!(dispatch(&f, "CLICK node=7").status.success());
+    let run = run_dir(&f.root);
+    let events = fs::read_to_string(run.join("events.jsonl")).unwrap();
+    let frames: Vec<Value> = events.lines().map(|line| serde_json::from_str(line).unwrap())
+        .filter(|v: &Value| v["t"] == "screenshot").collect();
+    assert_eq!(frames.len(), 2);
+    for (frame, suffix) in frames.iter().zip(["pre", "post"]) {
+        let path = Path::new(frame["path"].as_str().unwrap());
+        assert_eq!(path, run.join(format!("semdispatch-{suffix}.png")));
+        assert!(path.is_file());
+        assert_eq!(frame["decoded_sha256"].as_str().unwrap().len(), 64);
+    }
+    assert_ne!(frames[0]["decoded_sha256"], frames[1]["decoded_sha256"]);
 }
 
 #[test]

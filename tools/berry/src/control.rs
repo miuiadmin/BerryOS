@@ -500,10 +500,17 @@ pub(crate) fn dispatch(
             })?;
             crate::png::write_png(&out, frame.width, frame.height, &frame.to_rgb())?;
             let path_str = out.display().to_string();
-            append_event(run, json!({
-                "v":1,"t":"screenshot","path":path_str,
-                "width":frame.width,"height":frame.height,"source":"vnc",
-            }));
+            // The semantic client validates a private capture and atomically
+            // publishes its final path. Never log the disposable path as a
+            // retrievable screenshot. Keep a capture event even on rejection.
+            let event = if args.get("semantic_pending").and_then(Value::as_bool) == Some(true) {
+                json!({"v":1,"t":"screenshot_pending","width":frame.width,
+                       "height":frame.height,"source":"vnc"})
+            } else {
+                json!({"v":1,"t":"screenshot","path":path_str,
+                       "width":frame.width,"height":frame.height,"source":"vnc"})
+            };
+            append_event(run, event);
             Ok(json!({
                 "path": path_str,
                 "width": frame.width,
