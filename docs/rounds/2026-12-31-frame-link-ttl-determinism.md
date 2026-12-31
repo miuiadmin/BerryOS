@@ -1,10 +1,10 @@
-### 方向 34 测试加固：frame-link TTL 判据去竞争化（2026-12-31）
+### 方向 6.11 配套验证：frame-link TTL 取样及撤回（2026-12-31）
 
 本片保持 `250ms` TTL 与「受理前不过期、过期后撤回」不变量不变，只把判定时钟和取样顺序收成客机时钟快照。背景失败回执为 PR #452 的 TCG 竞态：`sends=3 pm=5 matched=5 timely=2 boosts=0 max_rejected=1 first_reject=expired stamp=25152993584 age_ns=250100352 over_ttl_ns=100352 to_sample_ns=250003392`；其中真正越界的比较是 receiver 的 `stamp` 与 `berry-power` drain 取到的 guest `now`，不是宿主 verifier 的 wall clock。该数字来自既有失败上下文，未冒充本轮观测。
 
 #### 实施
 
-- `berry-pwproto::frame::TTL_NS` 成为 TTL 单源；`Feedback::drain_at` 接收每轮唯一 guest-clock sample，所有 packet 的 `try_accept` 与 `misses` 都使用该 sample，生产循环与 util sample 共用 `t`。
+- `berry-pwproto::frame::TTL_NS` 规定 250 ms。`Feedback::drain` 在每次实际收包后取时，排空后再判 `misses`，`commit_floor` 在非零写前复核。初版共用 util 样本的做法已经移除，以下初版实测表只保留作对照。
 - probe 回执追加 `BFR SAMPLE ... age_ns=... margin_ns=...`；先遇到 expired、后续有效包时只记录 `BFR SAMPLE RETRY ... phase=guest-clock`，不重启 boot、不重试 display path。宿主 verifier 只按 guest timestamp 生成 before/after schedule，并以同轮 guest commit lag 计算实测 jitter；margin 小于实测 jitter 直接失败，不使用固定 100µs 宽容。
 - TCG QEMU 参数固定为 `-accel tcg -icount shift=0,sleep=off`；HVF/KVM 保持 native clock，不混入 `-icount`。
 

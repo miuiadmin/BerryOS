@@ -62,7 +62,7 @@ explicit HVF strict、candidate policy 和现有 fw_cfg tests）。这些结果�
 |---|---|---|---|---|
 | desktop-rt（修复后复跑） | PASS，`accel_wall_seconds=99.141`，raw SHA-256 `3e2af792436a47d355ba07b4be573509081a4edc516f4d023e0b2010c527dfd6` | PASS，`accel_wall_seconds=247.848`，raw SHA-256 `40a4229a356a19ed9e4a248e3e5411ed354c7fed5c5ffef4d3f600fb5ef50eb5` | PASS：两腿均 `rounds=2`、`terms=[4,4]`、序列同构 | HVF 99.141s / TCG 247.848s |
 | desktop-steady | PASS，`accel_wall_seconds=87.248`，raw SHA-256 `3e03e665c2b982a1e927108ecba57f5dfbeebabc8a539a3ef02c5cfb779c35b4` | PASS，`accel_wall_seconds=154.581`，raw SHA-256 `df0582afe105406f887feab69719f47517d85ff12ef5a2c7ac5281fb1870078d` | PASS：两腿 `steady_state=true`、`terms=5`、`normal_boot_drift=zero`；均如实带 `env_blocked=wmsub/handoff fresh-vars drift: CI self-report` | HVF 87.248s / TCG 154.581s |
-| product-ready headless（auto） | PASS，`accel=hvf`、`accel_wall_seconds=30.365`，serial SHA-256 `fc8b50c506f9c68e8f65a3191e0fe4666d95e424c7426913177b113e023ab6cf34` | —（未触发回退） | PASS（产品状态仍为预期 `UNREADY/PROBE_FAILED`，不是 READY 声称） | 30.365s |
+| product-ready headless（auto） | PASS，`accel=hvf`、`accel_wall_seconds=30.365`，原串口摘要抄录长度异常，已撤下 | —（未触发回退） | PASS（产品状态仍为预期 `UNREADY/PROBE_FAILED`，不是 READY 声称） | 30.365s |
 | product-ready watch（auto） | 首次 FAIL，`accel_wall_seconds=9.211`，reason=`bsh sysinfo differs from plan/stamp` | PASS，`accel_wall_seconds=9.961`，serial SHA-256 `6a606cd1b98d1370308ea0cd27567a05d3c2b873f6cf2e46abd02747b7f509f0` | PASS：清目录后回退；最终 `UNREADY/MISSING_REQUIRED_SVC`，`accel_attempts` 两项齐全 | HVF 9.211s + TCG 9.961s |
 | product-ready rich（auto，`-icount`） | 未尝试（策略直接选 TCG，`accel_reason=icount`） | FAIL：同 main 基线 `fa_ping/fa_pong` KERNEL PANIC（`EAGAIN -11` / `ETIMEDOUT -110`） | `NOT_PROVEN`；不是本片引入，见下方基线复核 | — |
 
@@ -107,7 +107,7 @@ qemu-virt-rich`；rich 盘 SHA-256 为
 回退触发面收紧；上表与上文为落地时的历史观察，不改写：
 
 - `arm64_accel.with_fallback` 不再 catch-all `Exception`。只有
-  `arm64_accel.BackendUnavailable` 与各腿自身的 `TimeoutError`（启动窗口到期）
+  `arm64_accel.BackendUnavailable` 与各腿自身的 `BootTimeout`（启动窗口到期）
   进入下一候选；guest PANIC、契约断言、`bsh sysinfo differs from plan/stamp`
   等 `ValueError`/`AssertionError` 在首次尝试即原样抛出。各 smoke 改用
   `arm64_accel.require_running` 按 QEMU 退出码分类：`-no-reboot` 下 rc=0 是来宾
@@ -127,8 +127,12 @@ qemu-virt-rich`；rich 盘 SHA-256 为
   `KERNEL PANIC`/`EXC panic` 或 QEMU 以 0 退出为来宾判定，严格失败；QEMU 非零
   退出/spawn 失败为后端不可用，窗口到期且无来宾判定，后两者才回退 TCG。
 - 自测：`arm64_accel --self-test` 覆盖 `CI`/`BERRY_ACCEL`/`ACCEL` 污染与还原、
-  显式 hvf 严格、`BackendUnavailable`/`TimeoutError` 回退、来宾错误不回退、
+  显式 hvf 严格、`BackendUnavailable`/`BootTimeout` 回退、来宾错误不回退、
   `require_running` 三分类，`wall_seconds` 不再钉 `0.0`；Rust
   `run_desktop::tests::only_host_side_failures_retry_tcg` 钉回退分类。本树只跑
   Python 静态/host 自测（`py_compile`、各 smoke `--help`、desktop-online 与
   product-ready `--self-test`）；Rust 编译与 QEMU 腿由集成侧重跑。
+
+#### 合批复核
+
+`daefdb89f` 对应 Berry CLI 宿主 `cargo nextest` 487/487，安装探针 5 项变异通过。`04726c25e` 补齐五个共用日志路径的 Python 探针：回退前保留 `.failed-hvf.log`，产品就绪探针保留首轮目录。`BootTimeout` 与普通 I/O 超时分开，已见 panic、`LAUNCH ok`、`READY_DIAG` 或 `bsh>` 的后续超时不重试；`arm64_accel.py --self-test` 覆盖五种串口前缀、首轮日志回读和普通 socket 超时。`smoke-product-ready.py --self-test`、`smoke-desktop-online.py --self-test` 及 steady-boundary 15 项变异通过。上表是隔离片的实测，不作为合批后 watch/rich 已通过的证据。

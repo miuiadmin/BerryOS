@@ -1,4 +1,4 @@
-### 方向 12.9n x86 指针输入桥（PS/2 AUX / USB boot mouse）（2026-12-31）
+### 方向 12.9n x86 指针输入桥（PS/2 AUX）（2026-12-31）
 
 本轮沿既有单一所有权链补齐 x86 PS/2 AUX 鼠标的最小桥：i8042 仍由
 `efi_keyboard` 唯一读取，AUX 三字节原包复用 `KEYBOARD_OWNER` 的 stdin Links
@@ -72,15 +72,15 @@ QMP `input-send-event` 的相对移动与左键批已送入 QEMU，`gui-inputd` 
 `dx=dy=0`、方向相反、仅单轴、QMP 报错、QEMU 提前退出、无 `LAUNCH ok`。现版
 （`berry.x86-pointer.v2`）把这些全部收敛为 `NOT_PROVEN`：
 
-- **注入边界**：只有首个 `LAUNCH ok` 之后、且 QMP `input-send-event` 返回无错、
-  `injected=True` 的 aux 行才是证据；边界前的行单独计 `aux_before_boundary`，
+- **注入边界**：唯一 `LAUNCH ok` 后、实际 QMP 写入前记录 `injection_offset`。只认偏移后、回滚前、
+  `injected=True` 且无错误的完整 aux 行；边界前的行单独计 `aux_before_boundary`，
   任一存在即 NOT_PROVEN。
-- **严格行形**：`^gui-inputd: ps2 aux dx=(-?\d+) dy=(-?\d+) buttons=(\d+)$` 全行匹配，
-  buttons 仅允许已定义位 `{0,1,2,4}`；畸形行计 `malformed_aux`，与好行并存也
+- **严格行形**：按有符号 9 位位移（Y 反号）和三键掩码 0–7 全行匹配，
+  本次左键计划只接受 0/1；畸形行计 `malformed_aux`，与好行并存也
   判 NOT_PROVEN（污染批不取子集）。
 - **有效方向运动**：按注入计划（x、y 均为负）要求客机回执在两轴各有同号位移；
   btn-only、反向、单轴均 NOT_PROVEN（`directional_motion=false`）。
-- **UI 仍保守**：`ui_action=PASS` 需边界后出现 `launcher: open cut|zoom app=..`
+- **UI 仍保守**：`ui_action=PASS` 需边界后依次出现双轴位移、左键按放、`launcher: open cut|zoom app=..`
   因果回执；`launcher: click ready`（smoke 专属标记）与非 launcher 行不算；
   `pointer_bridge=PASS` 而 UI 缺席时保留 `ui_action=NOT_PROVEN` 且
   `not_proven=["ui_action"]`，宿主不伪造 UI 动作。
@@ -96,7 +96,10 @@ smoke-x86-pointer: self-test PASS (boundary × direction × malformed × binding
 ```
 
 自测覆盖：正例（含 CRLF 串口、`open cut`/`open zoom`）、上述全部负例、回执
-往返与 14 项字段篡改（schema/runtime/events/verdict/digest/size 等）均被
+往返与字段篡改（schema/runtime/events/verdict/digest/size/offset 等）均被
 `--verify` 拒绝；另以不启动客机的桩二进制走真实 `_run` 循环，确认 QEMU 提前
 退出得到 `rc=1`、`error=qemu exited rc=3`、`injected=False` 且该回执可离线复核。
-本节未启动 QEMU；OVMF/TCG 下的 v2 回执与 `--verify` 由持盘方在同一镜像上补跑。
+合批 `daefdb89f` 实靴：OVMF/q35/TCG、默认盘 `c9de4e11d7cca721…`，串口 `854598c43a3314f9…`，
+`injection_offset=2836`、`aux_before_boundary=0`，第 58 行 `dx=-127 dy=-96 buttons=0`；
+第 71 行开始回滚，第 74 行的 `dx=-65` 未计入。`pointer_bridge=PASS`、`ui_action=NOT_PROVEN`，
+`--verify OUT --image IMG` 同盘重算通过。未实现 USB 鼠标。

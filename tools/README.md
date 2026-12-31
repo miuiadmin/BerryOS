@@ -2,12 +2,14 @@
 
 ### ARM64 本地 QEMU 加速策略（方向 6.11）
 
-所有本地 ARM64 QEMU 腿共用 `tools/arm64_accel.py`：Darwin arm64 的
+ARM64 桌面、服务重载及产品就绪探针共用 `tools/arm64_accel.py`：Darwin arm64 的
 `--accel auto` 首选 HVF，Linux arm64 有 `/dev/kvm` 时首选 KVM，其他主机回落
-TCG；`CI=true` 固定 TCG，保证 CI 的确定性口径不变。`--accel tcg`、
-`--accel hvf` 和 `BERRY_ACCEL`/`ACCEL` 仍可显式选择。显式 HVF 保持严格诊断，
-auto 的 HVF 启动失败或未到 boot-ready 会重建命令自动重试 TCG，并在 JSON 回执写入
-`accel_attempts`、`accel_fallback_reason` 与每腿 `wall_seconds`。
+TCG。未指定后端的 CI 默认 TCG，`--accel` 在 `BERRY_ACCEL` / `ACCEL` 之前解析。
+`--accel hvf` 单后端严格执行；需要 `-icount` 的产品探针直接使用 TCG。
+auto 的 HVF 只有在后端不可用或未见来宾判定的启动窗口到期时才重试一次 TCG，
+保留首次日志，成功回执含 `accel_attempts`、`accel_fallback_reason` 与各次 `wall_seconds`。
+已见 panic、启动后的命令超时、sysinfo 或契约偏差均按失败处理。`smoke-frame-link.py`
+另有确定性时钟要求，默认固定 TCG，不自动改用硬件加速。
 
 ```sh
 python3 -B tools/arm64_accel.py --self-test
@@ -154,9 +156,15 @@ guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bou
 `persistent_session`、`input_bridge`、`desktop_stop`、`stop_control`、`console_restored` 任一落
 `NOT_PROVEN` 即失败（无 `--no-enter`，不与其他夹具同腿）。`--persistent-negative` 用同一变体盘不带
 fw_cfg 对启动：`persistent_gate_negative=PASS` 要求零 `svcmgr: desktop`/锁存/DEBUG 行、零租约撤销/帧释放，
-普通探针四键 PASS，且宿主写入的 `desktop-stop` 被记录为 `stop_sent` 而无任何效力（`desktop_stop_ignored=PASS`）。
+普通有界探针正常拆除，且 `stop_offset` 位于 `LAUNCH ok` 与回滚之间，COM1 写入的
+`desktop-stop` 已记录为 `stop_sent` 而无任何效力（`desktop_stop_ignored=PASS`）。
 `frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
+
+默认盘的 PS/2 AUX 单独用 `python3 -B tools/smoke-x86-pointer.py --output OUT`，
+再用 `python3 -B tools/smoke-x86-pointer.py --verify OUT --image IMG` 对拍原盘和串口。
+`pointer_bridge=PASS` 只证明双轴位移送至 inputd；注入前或拆除后出现的动作不计，
+UI 按放/打开另看 `ui_action`。`--verify` 返回 0 只表示证据一致。
 
 `--usb-keyboard` 与 `--no-enter`、其他调试腿互斥。它用 `-machine pc -device piix3-usb-uhci -device usb-kbd`，在 `LAUNCH ok` 后经 QMP `human-monitor-command` 逐键 `sendkey`（按住 40 ms，间隔 125 ms），不用 `input-send-event`，回收后也不向 bsh 打字。USB 与 UserDebug 双门只控制 2 s 查询延后和签名快照焦点记录，真实键盘编辑不依赖调试门。该腿采集和 `--verify` 均要求 `input_bridge=PASS`，缺证退出非零：五组 HID 按下/释放、四次 `input verified`、错误签名拒绝、`5→5` 读回与同一焦点节点的 `SEMTREE` 标签 `berry` 必须吻合。`bounded_teardown` 的 PS/2 回显仍由默认腿验证；此处不宣称常驻桌面或 GUI8 全树。见[12.9m](../docs/rounds/2026-12-31-x86-usb-hid-launcher.md)。
 

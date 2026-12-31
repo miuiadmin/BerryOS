@@ -1,11 +1,19 @@
 ### 方向 4.17 x86 常驻桌面会话（门控变体首片）（2026-12-31）
 
-#### 裁决与范围
+#### 合批结论（以此节和活标准 §5.3 为准）
+
+- 初版仅隔离对拍 4.17 单片。合批增加 AUX、公共撤销逻辑、VMO 回填宽度修正及可读的多行配置钩子，**不再宣称合批默认镜像字节不变**。默认桌面仍为有界探针。`ipc` 写回 64 位 VMO 名后再收窄为 `Handle`，避免覆盖 32 位栈槽相邻字节。
+- marker 逐字节匹配；内核仅借出只读 8 B 窗口，不得复制、转交或提前关闭。每轮消费 COM1 至多 16 B，错误行一直丢弃至行尾；读页故障退出常驻。显式停止清除中继并先处理尚活的导出进程，再调用 4.13 共用 `stop_generation`；17/17 专指四件 GUI 的原名。提前停导出器和控制页权限按代码审查，不冒充已做故障注入。
+- `ecbb7b6fd` 的 `212fed3a538e9f3c…` 盘、OVMF/TCG 串行正负启动及原盘 `--verify`：正例串口 `7b40af1b9a138cd3…`，第 58 行 READY，117 行焦点 `berry`，121 行回收 berryctl，123/124 行锁存/接受，133 行 `residue=0 stale=17/17`，136 行撤权，bsh 随机回显。负例串口 `917383e095eed5c9…`，同盘不带 UserDebug，活跃期 COM1 写入无效，`persistent_gate_negative`、`desktop_stop_ignored`、`bounded_teardown` 均 PASS；不把负例的整体 `NOT_PROVEN` 报为稳态成功。
+- 同提交默认盘 `dca90801b8e719ec…`：默认、`--no-enter`、`--negative-debug` 均正常有界拆除；默认五键仍 `NOT_PROVEN`，根因未定。`--usb-keyboard` 输入 PASS，`--hotplug-debug` 热停热启、`--hotplug-negative` 关门、`--crash-debug` 崩溃回滚各自判据 PASS，七腿均原盘复核。常驻正例复核器对默认盘退出非零。
+- `daefdb89f` 重建无头产品盘 `8555a3536959fb43…`，结构校验与产品冒烟 PASS；mini `--storage` 和 `--large` 均 PASS（窗口 token `a77792db2c` / `fe9f33fb55`）。bsh 输入及执行离线 12+4 项、`check-bsh-x86.sh --interactive` 与 `--exec` 实靴 PASS。AUX 的实际注入偏移与拆除截断见 [12.9n](2026-12-31-x86-pointer-bridge.md)。
+
+#### 初版设计与证据（以下为合批前记录）
 
 - 常驻桌面会话是产品行为，按产品设计（状态机、键盘/控制台所有权、显式停止语义、电源/空闲钩子、4.18 边界），不做 debug-only 产品路径；本片以**显式镜像变体**落最小真实步。生产授权与控制面归 4.18。
 - 停止触发按 lead 裁决：复用 4.13 的门控控制路径与 hot_stop 账本，不在 relay 里识别键序列（`desktop-stop\n` 与 launcher 搜索框冲突，ESC 和弦与导航冲突）；键盘 live 期归 launcher；svcmgr 在 hold 中等待控制 → 执行 4.13 reverse-stop + residue 回执 → 退出到 bsh → `bsh> echo <token>` 证控制台收回。lead 批准 COM1 独立控制通道（不串进 launcher 键盘语义；控制页只向 init 授只读能力，受 persistent + UserDebug 双门），并要求关门负例：同一张变体盘不带 UserDebug 门启动必须走默认有界探针、无 READY、`desktop-stop` 无控制效力、无控制页授出，host 自测明确拒绝门外控制页句柄/伪造 env（见证据与 self-test）。
 - QMP 没有 fw_cfg 运行期写入口（`-fw_cfg string=/file=` 只在启动期读入），宿主无法在运行期改 fw_cfg 选择子。本片取最接近裁决意图且可行的显式停止通道：COM1 socket chardev 承载 `desktop-stop\n`，内核在持久门内锁存后经一页借给 init 的控制页唤醒 svcmgr；COM1 不进键盘所有者对，与搜索框、ESC 翻页无交集。同一 UserDebug fw_cfg 双门 + 盘上 marker 三者缺一即走原有界探针。
-- 硬线落实：默认 headless 与默认 bounded-probe x86-desktop 镜像字节不变（持久代码只在 `X86_DESKTOP_SESSION=persistent` 的 cargo feature 下编译）；无新 syscall/wire op/tag/句柄种类；无生产 sentinel；复用 4.13 stop/ledger。
+- 默认 headless 与默认 bounded-probe x86-desktop 不编入持久控制面（只在 `X86_DESKTOP_SESSION=persistent` 的 cargo feature 下编译）；无新 syscall/wire op/tag/句柄种类；无生产 sentinel；复用 4.13 stop/ledger。
 
 #### 设计（现行口径见 [x86桌面运行链与可插拔桌面-v1.0.md §5.3](x86桌面运行链与可插拔桌面-v1.0.md)）
 
