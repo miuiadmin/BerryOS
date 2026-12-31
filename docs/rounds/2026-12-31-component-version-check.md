@@ -6,7 +6,7 @@
 
 **门**：
 
-1. `python3 -B tools/check-version-sources.py --self-test`：11 个突变拒绝（系统三源 6 个、工具包名/包版本/锁名/锁版本/回显 5 个），并先验证系统 `0.2.1-beta.13` 与工具 `0.1.0` 可同时通过，钉住“独立 SemVer 不跟随系统刷号”。
+1. `python3 -B tools/check-version-sources.py --self-test`：19 个突变拒绝，覆盖三系统源一致但偏离公开开发期 `0.MINOR.PATCH-beta.N`、纯数值预发布字段前导零、过期锁和仅注释/测试函数出现回显等。系统轨复用 `beta_release.BETA_RE`，组件轨允许普通 SemVer 和 build metadata。工具 `0.1.0` 不跟随系统刷号。
 2. `python3 -B tools/check-version-sources.py`：当前三系统源均为 `0.2.1-beta.22`；`independent_tool.name=berry`、`version=0.1.0`、`lock_match=true`、`host_version_echo=CARGO_PKG_VERSION`。
 3. `git diff --check`：通过。
 

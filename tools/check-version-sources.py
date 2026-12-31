@@ -19,24 +19,25 @@ import tomllib
 from pathlib import Path
 from typing import Iterable
 
+from beta_release import BETA_RE
+from unsafe_audit import mask_rust
+
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_CARGO = ROOT / "Cargo.toml"
 USER_CARGO = ROOT / "user" / "Cargo.toml"
 UNAME_RELEASE = ROOT / "user" / "berry-libc" / "uname-release.txt"
-HOST_TOOL_CARGO = ROOT / "tools" / "berry" / "Cargo.toml"
-HOST_TOOL_LOCK = ROOT / "tools" / "berry" / "Cargo.lock"
-HOST_TOOL_ECHO = ROOT / "tools" / "berry" / "src" / "doctor.rs"
 HOST_TOOL_NAME = "berry"
 HOST_TOOL_ECHO_MARKER = 'version: env!("CARGO_PKG_VERSION").to_string()'
 
 # SemVer 2.0 with optional prerelease/build metadata.  BerryOS beta versions
 # (for example 0.2.1-beta.13) are intentionally accepted; arbitrary prose is
 # rejected so comments cannot masquerade as a source value.
+PRERELEASE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 SEMVER_RE = re.compile(
     r"^(0|[1-9][0-9]*)\."
     r"(0|[1-9][0-9]*)\."
     r"(0|[1-9][0-9]*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    rf"(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 
@@ -102,10 +103,25 @@ def _package_from_lock(path: Path, expected_name: str, label: str) -> tuple[str,
         raise AssertionError(
             f"{label} lock must contain exactly one package named {expected_name!r}"
         )
+    if 'source' in matches[0] or 'checksum' in matches[0]:
+        raise AssertionError(f'{label} lock entry is not the local tool')
     version = matches[0].get("version")
     if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
         raise AssertionError(f"{label} lock version is not strict SemVer: {version!r}")
     return expected_name, version
+
+
+def has_tool_echo(source: str) -> bool:
+    """Check the real field in collect(), not a comment, string or test report."""
+    masked = mask_rust(source)
+    body = re.search(r'(?ms)^pub fn collect\(\) -> Report \{(.*?)^\}', masked)
+    if not body:
+        return False
+    fields = list(re.finditer(r'(?m)^[ \t]*(version\s*:)\s*', body[1]))
+    if len(fields) != 1:
+        return False
+    start = body.start(1) + fields[0].start(1)
+    return re.match(r'version\s*:\s*env!\("CARGO_PKG_VERSION"\)\.to_string\(\)\s*,', source[start:]) is not None
 
 
 def validate_independent_tool(
@@ -134,7 +150,7 @@ def validate_independent_tool(
         raise AssertionError(
             f"host tool lock version drift: source={package_version!r} lock={lock_version!r}"
         )
-    if not isinstance(echo_source, str) or HOST_TOOL_ECHO_MARKER not in echo_source:
+    if not isinstance(echo_source, str) or not has_tool_echo(echo_source):
         raise AssertionError(
             "host tool version echo is not sourced from CARGO_PKG_VERSION"
         )
@@ -169,6 +185,9 @@ def validate_values(
             "version sources differ: "
             f"root={root_version!r} user={user_version!r} uname={uname_version!r}"
         )
+    # The current public development track is narrower than component SemVer.
+    if not BETA_RE.fullmatch(root_version):
+        raise AssertionError('system version must match the current 0.MINOR.PATCH-beta.N release policy')
     return {
         "schema": "berry.version-sources.v1",
         "root": root_version,
@@ -231,7 +250,7 @@ def self_test() -> int:
         "0.1.0",
         HOST_TOOL_NAME,
         "0.1.0",
-        HOST_TOOL_ECHO_MARKER,
+        'pub fn collect() -> Report {\n    Report {\n        ' + HOST_TOOL_ECHO_MARKER + ',\n    }\n}',
     )
     tool_mutations = [
         ("tool name drift", ("berry-cli", *tool_baseline[1:])),
@@ -245,7 +264,12 @@ def self_test() -> int:
             (HOST_TOOL_NAME, tool_baseline[1], HOST_TOOL_NAME, "0.1.1", tool_baseline[4]),
         ),
         ("tool echo drift", (*tool_baseline[:4], "println!(\"berry 0.1.0\");")),
+        ("comment-only echo", (*tool_baseline[:4], tool_baseline[4].replace('version:', '// version:'))),
+        ("dead echo", (*tool_baseline[:4], tool_baseline[4].replace('collect()', 'fixture()'))),
+        ("numeric prerelease with leading zero", ('berry', '0.1.0-rc.01', 'berry', '0.1.0-rc.01', tool_baseline[4])),
     ]
+    for invalid in ('1.0.0', '0.2.1', '0.2.1-beta.0', '0.2.1-beta.02', '0.2.1-beta.2+test'):
+        mutations.append((f'system track {invalid}', (invalid,) * 3, ('root', 'user', 'uname')))
     rejected = 0
     for name, values, present in mutations:
         try:
@@ -256,6 +280,7 @@ def self_test() -> int:
             raise AssertionError(f"mutation was accepted: {name}")
     validate_values(*baseline)
     validate_independent_tool(*tool_baseline)
+    validate_independent_tool('berry', '1.2.3-00alpha+01', 'berry', '1.2.3-00alpha+01', tool_baseline[4])
     if tool_baseline[1] == baseline[0]:
         raise AssertionError("self-test must keep independent tool SemVer independent")
     for name, values in tool_mutations:
