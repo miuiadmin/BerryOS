@@ -69,11 +69,18 @@ def boot_version(entries):
     return match[1]
 
 
+# sched/src/stats.rs emits the full intent vector and optional per-band counters
+# under the print lock. Only a complete line may interrupt a typed command.
+SCHED_LINE = re.compile(
+    rb'SCHED picks i:UNSPEC=\d+ LATCRIT=\d+ INTERACTIVE=\d+ UTILITY=\d+ BACKGROUND=\d+ MAINT=\d+'
+    rb'(?: \|(?: band\d+ picks=\d+ rt=\d+cy(?: ovr=\d+)?)+)?\n')
+
+
 def command_reply(window, command):
     """Consume one exact, prompted command. Never edit its reply or the raw log.
 
     The kernel writes bounded intent diagnostics to the same UART while bsh
-    echoes input a byte at a time. Only those three full literals can intervene.
+    echoes input a byte at a time. Only known, complete diagnostics can intervene.
     """
     prompt = b'bsh> '
     require(window.count(prompt) == 1, f'expected one prompt for {command!r}')
@@ -81,7 +88,7 @@ def command_reply(window, command):
     diagnostics = (b'intent: hop budget cap (send)\n', b'intent: hop cap (recv)\n',
                    b'intent: chain budget cap (recv)\n')
     for byte in command + b'\n':
-        while tail.startswith(diagnostics):
+        while tail.startswith(diagnostics) or SCHED_LINE.match(tail):
             tail = tail.partition(b'\n')[2]
         require(tail[:1] == bytes([byte]), f'broken echo for {command!r}')
         tail = tail[1:]
@@ -258,8 +265,8 @@ def run(args, gui, kernel, product_id, form, identity, accelerator=None):
                 at = cmd.index('virtio-tablet-device,id=tab0')
                 cmd[at:at + 1] = ['virtio-mouse-device,id=mouse0', '-device', 'virtio-keyboard-device,id=kbd0']
                 # Preserve the product's interactive intent and FAST assertions.
-                # Host scheduling jitter must not consume the guest's 25 ms band
-                # in the middle of the pre-svcmgr ping/pong benchmark.
+                # Keep the guest clock instruction-driven through the
+                # pre-svcmgr ping/pong benchmark, independent of host load.
                 cmd += ['-icount', 'shift=1,sleep=off']
         # Keep the product's existing noktest/demo gates, while the shared
         # helper owns CPU, accelerator, and opt/berry/accel injection.
@@ -293,7 +300,15 @@ def self_test():
            b'board   qemu-virt\nform    server-headless\nbsh> berryctl ready\n' + line + b'bsh> ')
     stamp = b'server-headless'
     verify(log, product, stamp, b'1')
+    sched = (b'SCHED picks i:UNSPEC=0 LATCRIT=0 INTERACTIVE=2 UTILITY=3 BACKGROUND=5160 MAINT=0'
+             b' | band2 picks=2 rt=9471cy band3 picks=3 rt=14185cy band4 picks=5160 rt=2642141cy\n')
+    split = log.replace(b'berryctl ready', b'berryctl r' + sched + b'eady')
+    verify(split, product, stamp, b'1')
     mutations = [(log, b'watch'), (log + b'READY_DIAG ' + line, stamp), (log[:-3], stamp)]
+    mutations.extend((data, stamp) for data in (
+        split.replace(b'9471cy', b'9471junk'), split.replace(b'eady\n', b'edy\n'),
+        log.replace(b'machine aarch64', b'mach' + sched + b'ine aarch64'),
+        log.replace(b'berryctl ready\nstate=', b'berryctl ready\nsta' + sched + b'te=')))
     for key, bad in [(b'os      BerryOS 1', b'os      BerryOS 2'), (b'sysinfo\n', b'sysinfo\nsysinfo\n'),
                      (b'board   qemu-virt', b'board   unknown'),
                      (b'form    server-headless', b'form    desktop'), (b'form=server-headless', b'form=watch'),
