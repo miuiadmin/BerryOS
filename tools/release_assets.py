@@ -132,7 +132,7 @@ def _validate_build_record(record, *, allow_main=False):
     if not isinstance(record, dict):
         raise ValueError('invalid build record fields')
     version = record.get('version')
-    if not isinstance(version, str):
+    if not isinstance(version, str) or version.startswith('v'):
         raise ValueError('invalid build record version')
     try:
         version_key(version)
@@ -146,7 +146,8 @@ def _validate_build_record(record, *, allow_main=False):
     allowed_refs = {'refs/tags/v' + version}
     if allow_main:
         allowed_refs.add('refs/heads/main')
-    if record['event'] != 'push' or record['ref'] not in allowed_refs:
+    if (record['event'] != 'push' or not isinstance(record['ref'], str)
+            or record['ref'] not in allowed_refs):
         raise ValueError('invalid build record ref/event')
     if record['repository'] != REPOSITORY:
         raise ValueError('invalid build record repository')
