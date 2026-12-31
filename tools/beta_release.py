@@ -141,8 +141,9 @@ def _reject_conversions(root: Path) -> None:
             raise ValueError(f"hypervisor conversion is not a release variant: {path}")
 
 
-def _x86_archive(image: Path):
-    from image_arch import ARCHITECTURES, efi_machine, elf_machine
+def _verify_x86_product(image: Path, variant: str, ident: str, level: int, version: str) -> None:
+    """Read the raw product once. Neither names nor external hashes identify its boot role."""
+    from image_arch import ARCHITECTURES, efi_machine, elf_machine, verify_build_identity
     from imgledger import X86_BOOT_ENTRIES, fat_files
     from mkapp import _cpio_entries_typed
 
@@ -150,96 +151,64 @@ def _x86_archive(image: Path):
     efi, coff, elf = ARCHITECTURES["x86_64"]
     efi_machine(files[efi], coff, efi)
     elf_machine(files["/KERNEL.ELF"], elf, "/KERNEL.ELF")
-    entries = _cpio_entries_typed(files["/ROOTFS.CPI"])
+    entries = list(_cpio_entries_typed(files["/ROOTFS.CPI"]))
+    verify_build_identity(entries, ident, level, version)
     archive: dict[bytes, tuple[int, bytes]] = {}
     for name, mode, body in entries:
         if name in archive:
             raise ValueError(f"duplicate rootfs entry: {name!r}")
         archive[name] = (mode, body)
-    return archive, elf_machine
+    headless = variant == "x86-headless"
+    children = X86_HEADLESS_CHILDREN if headless else X86_DESKTOP_CHILDREN
+    columns = 6 if headless else 7  # GUI programs carry the extra IPC stub.
+    if headless:
+        expected = {b".berryver", b"bin/bsh", b"etc/motd", b"etc/profile.bsh", b"etc/x86-exec.manifest"}
+        expected.update(b"bin/" + name.encode("ascii") for name in children)
+        if archive.keys() != expected:
+            raise ValueError("pure Shell requires the exact eleven-entry base archive")
+    elif any(key in archive for key in (b"etc/x86-desktop-persistent", b"etc/dev-loop-debug")):
+        raise ValueError("desktop test marker in release product")
 
+    def executable(name: str) -> bytes:
+        mode, data = archive.get(f"bin/{name}".encode("ascii"), (0, b""))
+        if mode & 0o170000 != 0o100000 or not mode & 0o111:
+            raise ValueError(f"{variant}: missing regular executable bin/{name}")
+        elf_machine(data, elf, name)
+        return data
 
-def _verify_x86_headless(image: Path, version: str) -> None:
-    """Reject desktop content under the x86 pure-Shell product metadata."""
-    from local_editions import inspect
-
-    inspect(image, "x86-headless", version)
-    archive, elf_machine = _x86_archive(image)
+    executable("bsh")
     manifest = archive.get(b"etc/x86-exec.manifest")
-    if manifest is None:
-        raise ValueError("x86 headless product manifest is missing")
+    if manifest is None or manifest[0] & 0o170000 != 0o100000:
+        raise ValueError(f"{variant}: no regular exec manifest")
     try:
-        rows = [line.split() for line in manifest[1].decode("ascii").splitlines() if line.strip()]
+        rows = [line.split(" ") for line in manifest[1].decode("ascii").splitlines()]
     except UnicodeDecodeError as exc:
-        raise ValueError("x86 headless product manifest is not ASCII") from exc
-    if ([row[0] for row in rows if row] != list(X86_HEADLESS_CHILDREN)
-            or any(len(row) != 6 or not row[1].isdigit() or int(row[1]) <= 0 for row in rows)):
-        raise ValueError("x86 headless product manifest has the wrong component set")
-    if any(name in archive for name in (b"bin/guifbd", b"bin/gui-inputd", b"bin/gui-wmd",
-                                        b"bin/berry-launcher")):
-        raise ValueError("x86 headless product contains desktop components")
+        raise ValueError(f"{variant}: non-ASCII exec manifest") from exc
+    if tuple(row[0] for row in rows) != children:
+        raise ValueError(f"{variant}: unexpected child list")
     for row in rows:
-        name, size = row[0], int(row[1])
-        body = archive.get(f"bin/{name}".encode("ascii"))
-        if body is None:
-            raise ValueError(f"x86 headless product is missing bin/{name}")
-        elf_machine(body[1], 62, name)
-        if len(body[1]) != size:
-            raise ValueError(f"x86 headless product manifest size mismatch: {name}")
+        data = executable(row[0])
+        if (len(row) != columns or row[1] != str(len(data))
+                or any(not re.fullmatch(r"[0-9a-f]{1,16}", field) for field in row[2:])
+                or int(row[2], 16) != int.from_bytes(data[24:32], "little")):
+            raise ValueError(f"{variant}: manifest differs from {row[0]}")
 
 
-def _verify_x86_desktop(image: Path) -> None:
-    """Check the x86 desktop boot chain and its product-specific rootfs list."""
-    archive, elf_machine = _x86_archive(image)
-    from image_arch import ARCHITECTURES, efi_machine, elf_machine
-    from imgledger import X86_BOOT_ENTRIES, fat_files
-    from mkapp import _cpio_entries_typed
-
-    files = fat_files(image, X86_BOOT_ENTRIES)
-    efi, coff, elf = ARCHITECTURES["x86_64"]
-    efi_machine(files[efi], coff, efi)
-    elf_machine(files["/KERNEL.ELF"], elf, "/KERNEL.ELF")
-    entries = _cpio_entries_typed(files["/ROOTFS.CPI"])
-    archive: dict[bytes, tuple[int, bytes]] = {}
-    for name, mode, body in entries:
-        if name in archive:
-            raise ValueError(f"duplicate rootfs entry: {name!r}")
-        archive[name] = (mode, body)
-    manifest = archive.get(b"etc/x86-exec.manifest")
-    if manifest is None:
-        raise ValueError("x86 desktop product manifest is missing")
-    try:
-        rows = [line.split() for line in manifest[1].decode("ascii").splitlines() if line.strip()]
-    except UnicodeDecodeError as exc:
-        raise ValueError("x86 desktop product manifest is not ASCII") from exc
-    expected = list(X86_DESKTOP_CHILDREN)
-    if ([row[0] for row in rows if row] != expected
-            or any(len(row) != 7 or not row[1].isdigit() or int(row[1]) <= 0 for row in rows)):
-        raise ValueError("x86 desktop product manifest has the wrong component set")
-    for row in rows:
-        name, size = row[0], int(row[1])
-        body = archive.get(f"bin/{name}".encode("ascii"))
-        if body is None:
-            raise ValueError(f"x86 desktop product is missing bin/{name}")
-        elf_machine(body[1], elf, name)
-        if len(body[1]) != size:
-            raise ValueError(f"x86 desktop product manifest size mismatch: {name}")
-
-
-def _verify_image(image: Path, spec: dict[str, str], version: str) -> None:
+def _verify_image(image: Path, spec: dict[str, str], version: str, commit: str) -> None:
     """Bind receipt metadata to the actual raw IMG structure and product."""
     variant = spec["variant"]
+    from mkimage import platform_level
+    _regular(image)
     try:
         if variant in ("full", "shell"):
             from image_arch import verify_image_arch
-            verify_image_arch(image, spec["arch"], variant)
+            verify_image_arch(image, spec["arch"], variant, expected_ident=commit[:12],
+                              expected_level=platform_level(), expected_version=version)
         elif variant == "preview":
             from local_editions import inspect
             inspect(image, variant, version)
-        elif variant == "x86-headless":
-            _verify_x86_headless(image, version)
-        elif variant == "x86-desktop":
-            _verify_x86_desktop(image)
+        elif variant in ("x86-headless", "x86-desktop"):
+            _verify_x86_product(image, variant, commit[:12], platform_level(), version)
         else:
             raise ValueError(f"unknown raw IMG variant: {variant}")
     except Exception as exc:
@@ -269,7 +238,7 @@ def _mainline(evidence_path: Path, commit: str) -> dict[str, Any]:
         if not isinstance(job, dict):
             raise ValueError("mainline evidence job must be an object")
         pair = (job.get("workflow"), job.get("job"))
-        if pair in observed or pair not in required:
+        if not all(isinstance(value, str) for value in pair) or pair in observed or pair not in required:
             raise ValueError("mainline evidence job set mismatch")
         if type(job.get("run_id")) is not int or job["run_id"] <= 0:
             raise ValueError("mainline evidence run id must be positive")
@@ -315,7 +284,7 @@ def build_manifest(
             raise ValueError(f"missing artifact bundle: {spec['artifact']}")
         image = bundle / spec["image"]
         record = _record(bundle / "build-record.json", commit=commit, tag=tag, run_id=run_id)
-        _verify_image(image, spec, version)
+        _verify_image(image, spec, version, commit)
         digest = _digest(image)
         records.append({"artifact": spec["artifact"], "record": record})
         images.append(
@@ -365,7 +334,7 @@ def write_manifest(path: Path, receipt: dict[str, Any]) -> None:
 
 def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
     from mkcpio import build_archive
-    from mkimage import build_image
+    from mkimage import build_image, platform_level
 
     root.mkdir(parents=True, exist_ok=True)
     version = _version(tag)
@@ -397,8 +366,9 @@ def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
         return bytes(data)
 
     def image_for(variant: str) -> bytes:
+        stamp = (b".berryver", f"{commit[:12]}|level {platform_level()}|v{version}".encode())
         if variant in ("full", "shell"):
-            items = [(b"bin/bsh", elf(183))]
+            items = [stamp, (b"bin/bsh", elf(183))]
             if variant == "shell":
                 items.insert(0, (b"etc/berry-variant", b"shell\n"))
             rootfs = build_archive(items)
@@ -413,7 +383,7 @@ def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
         elif variant == "x86-headless":
             names = X86_HEADLESS_CHILDREN
             rootfs = build_archive([
-                (b".berryver", f"{commit[:12]}|level 1|v{version}".encode()),
+                stamp, (b"etc/motd", b"Shell\n"), (b"etc/profile.bsh", b"\n"),
                 (b"bin/bsh", elf(62)),
                 (b"etc/x86-exec.manifest",
                  b"".join(f"{name} 64 0 0 0 0\n".encode() for name in names)),
@@ -423,6 +393,7 @@ def _fixture(root: Path, *, commit: str, tag: str, run_id: str) -> Path:
             names = X86_DESKTOP_CHILDREN
             manifest = b"".join(f"{name} 64 0 0 0 0 0\n".encode() for name in names)
             rootfs = build_archive([
+                stamp, (b"bin/bsh", elf(62)),
                 (b"etc/x86-exec.manifest", manifest),
                 *((f"bin/{name}".encode(), elf(62)) for name in names),
             ])
@@ -523,6 +494,19 @@ def _self_test() -> int:
         preview = root / "bundle-x86-shell" / "berryos-x86_64-shell-preview.img"
         headless = root / "bundle-x86-headless" / "berryos-x86-headless.img"
         preview_bytes, headless_bytes = preview.read_bytes(), headless.read_bytes()
+        for source, raw in [(arm, arm_bytes), (x86, x86_bytes), (headless, headless_bytes)]:
+            stamp = f"{commit[:12]}|level ".encode()
+            assert raw.count(stamp) == 1
+            source.write_bytes(raw.replace(stamp, b"f" * 12 + b"|level "))
+            try:
+                fails("wrong on-disk commit", lambda: None)
+            finally:
+                source.write_bytes(raw)
+        headless.write_bytes(x86_bytes)
+        try:
+            fails("desktop under headless metadata", lambda: None)
+        finally:
+            headless.write_bytes(headless_bytes)
         preview.write_bytes(headless_bytes)
         try:
             fails("wrong x86 product content", lambda: None)
