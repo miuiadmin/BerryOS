@@ -718,7 +718,8 @@ def _stop_receipt(seg: list[str]) -> dict[str, object]:
     order, each exactly once.
     """
     reaps = [(m[1], int(m[2])) for line in seg if (m := RE_REAP.fullmatch(line))]
-    detached = DETACHED in seg
+    detached = seg.count(DETACHED) == 1 and not any(
+        line.startswith('svcmgr: WM detach failed') for line in seg)
     leases = seg.count(LEASES_REVOKED)
     released = seg.count(FRAMES_RELEASED)
 
@@ -727,11 +728,10 @@ def _stop_receipt(seg: list[str]) -> dict[str, object]:
 
     i_detach, i_lease, i_release = at(DETACHED), at(LEASES_REVOKED), at(FRAMES_RELEASED)
     i_launcher, i_wmd = at("svcmgr: reap berry-launcher code=-9"), at("svcmgr: reap gui-wmd code=-9")
-    i_guifbd = at("svcmgr: reap guifbd code=-9")
+    i_inputd, i_guifbd = at("svcmgr: reap gui-inputd code=-9"), at("svcmgr: reap guifbd code=-9")
     ordered = (detached and reaps == [(n, -9) for n in reversed(GUI_CHILDREN)]
                and leases == released == 1
-               and 0 <= i_lease < i_launcher < i_detach < i_wmd
-               and i_launcher < i_release < i_guifbd)
+               and 0 <= i_lease < i_launcher < i_detach < i_wmd < i_inputd < i_release < i_guifbd)
     return dict(detached=detached, reaps=[f"{n} code={c}" for n, c in reaps], ordered=ordered,
                 lease_revocations=leases, frame_releases=released)
 
@@ -1369,6 +1369,14 @@ def _self_test() -> int:
     assert not broken("svcmgr: reap gui-wmd code=-9\nsvcmgr: reap gui-inputd code=-9",
                       "svcmgr: reap gui-inputd code=-9\nsvcmgr: reap gui-wmd code=-9")["stop1"]["ordered"]
     assert not broken(FRAMES_RELEASED, "")["stop1"]["ordered"]
+    for value in (DETACHED, 'svcmgr: WM detach failed rc=-110'):
+        assert not broken(DETACHED, value + '\n' + DETACHED)['stop1']['ordered']
+    # Keep all four reaps in reverse order. An early release alone must be
+    # enough to invalidate either generation, even with a valid final count.
+    for before in (DETACHED, 'svcmgr: reap gui-wmd code=-9', 'svcmgr: reap gui-inputd code=-9'):
+        moved = hot_text.replace(FRAMES_RELEASED + '\n', '').replace(before, FRAMES_RELEASED + '\n' + before)
+        changed = _hotplug_state(moved)
+        assert not changed['stop1']['ordered'] and not changed['stop2']['ordered']
     assert not broken(FRAMES_RELEASED + "\nsvcmgr: reap guifbd code=-9\n" + ROLLED_BACK,
                       "svcmgr: reap guifbd code=-9\n" + ROLLED_BACK)["stop2"]["ordered"]
     assert not broken(LEASES_REVOKED, LEASES_REVOKED.replace("gifts[5]=0", "gifts[5]=90113"))["stop1"]["ordered"]

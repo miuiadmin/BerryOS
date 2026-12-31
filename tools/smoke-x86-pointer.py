@@ -281,7 +281,7 @@ def _persistent_marker(image: Path) -> dict:
     """Bind the persistent leg to the exact 4.17 marker+desktop product disk."""
     try:
         artifact = DESKTOP["_artifact"](image, False, False, True)
-    except (KeyError, OSError, ValueError, RuntimeError) as exc:
+    except (KeyError, OSError, ValueError, RuntimeError, DESKTOP['FilterError'], DESKTOP['LedgerError']) as exc:
         raise ValueError(f"persistent image inspection failed: {exc}") from None
     if not artifact.get("session_persistent"):
         raise ValueError(f"persistent marker missing: {PERSISTENT_MARKER}")
@@ -556,14 +556,26 @@ def verify(out: Path, image: Path | None) -> dict:
             "image_bound": image is not None}
 
 
+def _unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('duplicate persistent receipt field')
+    return data
+
+
+def _identical(left, right):
+    # Python considers 1 == True. These are not interchangeable on the wire.
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
 def verify_persistent(out: Path, image: Path | None) -> dict:
     """Strict offline verification for the 4.17 split-phase receipt."""
     if out.is_symlink() or not out.is_dir():
         raise ValueError(f"bad evidence dir: {out}")
-    if not {LOG, RECORD} <= {p.name for p in out.iterdir()}:
+    if any((out / name).is_symlink() or not (out / name).is_file() for name in (LOG, RECORD)):
         raise ValueError("bad evidence set")
     try:
-        r = json.loads((out / RECORD).read_text(encoding="utf-8"))
+        r = json.loads((out / RECORD).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except json.JSONDecodeError as exc:
         raise ValueError(f"bad receipt json: {exc}") from None
     if not isinstance(r, dict) or set(r) != PERSISTENT_KEYS:
@@ -583,7 +595,7 @@ def verify_persistent(out: Path, image: Path | None) -> dict:
             or not isinstance(r["reasons"], list)
             or not all(isinstance(x, str) for x in r["reasons"])):
         raise ValueError("bad persistent receipt scalars")
-    if r["events"] != persistent_events():
+    if not _identical(r['events'], persistent_events()):
         raise ValueError("persistent event plan drift")
     offsets = r["injection_offsets"]
     if not isinstance(offsets, dict) or set(offsets) != {"motion", "down", "up", "stop"}:
@@ -599,15 +611,15 @@ def verify_persistent(out: Path, image: Path | None) -> dict:
                 "stop_control", "reverse_teardown", "console_restored", "aux_packets",
                 "pointer_frames", "malformed_aux", "aux_before_boundary", "frame_before_boundary",
                 "directional_motion", "reasons", "control_page"):
-        if r[key] != fresh[key]:
+        if not _identical(r[key], fresh[key]):
             raise ValueError(f"persistent verdict drift: {key}")
     if r["not_proven"] != fresh["not_proven"]:
         raise ValueError("persistent not_proven drift")
     if image is not None:
         if not image.is_file():
             raise ValueError(f"image missing: {image}")
-        data = image.read_bytes()
-        if _sha256(data) != r["image_sha256"] or len(data) != r["image_size"]:
+        artifact = _persistent_marker(image)
+        if artifact['image_sha256'] != r['image_sha256'] or image.stat().st_size != r['image_size']:
             raise ValueError("image digest drift")
     return {"status": r["status"], "pointer_bridge": r["pointer_bridge"], "pointer_frame": r["pointer_frame"],
             "desktop_ready": r["desktop_ready"], "stop_control": r["stop_control"],
@@ -797,8 +809,8 @@ def _self_test() -> int:
                           "svcmgr: reap berry-launcher code=-9\n"
                           "svcmgr: WM shell detached\n"
                           "svcmgr: reap gui-wmd code=-9\n"
-                          "X86 guifbd frames released created=0\n"
                           "svcmgr: reap gui-inputd code=-9\n"
+                          "X86 guifbd frames released created=0\n"
                           "svcmgr: reap guifbd code=-9\n"
                           "svcmgr: desktop stop residue=0 stale=17/17\n"
                           "svcmgr: preload rolled back\nREADY_DIAG state=UNREADY target=vblk\n"
@@ -835,7 +847,35 @@ def _self_test() -> int:
         assert set(receipt) == PERSISTENT_KEYS
         (out / LOG).write_bytes(persistent_serial.encode())
         (out / RECORD).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        assert verify_persistent(out, img)["pointer_frame"] == "PASS"
+        assert verify_persistent(out, None)["pointer_frame"] == "PASS"
+        # A blob with a matching digest is not a matching product image.
+        try:
+            verify_persistent(out, img)
+        except ValueError as exc:
+            assert 'persistent image inspection' in str(exc), exc
+        else:
+            raise AssertionError('ordinary data blob accepted as a persistent disk')
+
+        def reject_persistent(raw, record):
+            (out / LOG).write_bytes(raw)
+            (out / RECORD).write_text(record, encoding='utf-8')
+            try:
+                verify_persistent(out, None)
+            except ValueError:
+                return
+            raise AssertionError('altered persistent evidence accepted')
+
+        release = DESKTOP['FRAMES_RELEASED'] + '\n'
+        early = persistent_serial.replace(release, '').replace(DESKTOP['DETACHED'], release + DESKTOP['DETACHED'])
+        early_result = persistent_judge(early, True, None, persistent_offsets, True, True, token)
+        assert early_result['reverse_teardown'] == early_result['status'] == 'NOT_PROVEN'
+        reject_persistent(early.encode(), json.dumps(dict(receipt, serial_sha256=_sha256(early.encode()))))
+        raw = persistent_serial.encode()
+        text = json.dumps(receipt)
+        for before, after in [('"down": true', '"down": 1'), ('"granted": true', '"granted": 1'),
+                              ('"buttons": 0', '"buttons": false'), ('"erased": true', '"erased": false, "erased": true')]:
+            assert before in text
+            reject_persistent(raw, text.replace(before, after, 1))
         saved = receipt["injection_offsets"]
         receipt["injection_offsets"] = {"motion": saved["down"], "down": saved["motion"],
                                         "up": saved["up"], "stop": saved["stop"]}
