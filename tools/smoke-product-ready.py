@@ -95,7 +95,7 @@ def command_reply(window, command):
     return tail
 
 
-def verify(data, product, stamp, version):
+def verify(data, product, stamp, version, *, preset=()):
     """Verify order and cardinality, including the complete reply after each real command."""
     data = data.replace(b'\r', b'')
     require(not any(bad in data for bad in FAIL), 'fault in boot log')
@@ -109,30 +109,52 @@ def verify(data, product, stamp, version):
     form = product['form']
     require(stamp == form.encode() and fields['form'] == form and fields['product'] == product['name']
             and fields['board'] == product['board'], 'plan/stamp/kernel identity mismatch')
-    if form != 'watch':
-        require(fields['state'] == 'UNREADY' and fields['policy'] == 'required', 'premature readiness')
-        require(fields['reason'] in ('MISSING_REQUIRED_SVC', 'MISSING_REQUIRED_DEV', 'MISSING_MGMT_NET',
-                'MISSING_MGMT_SERIAL', 'PROBE_FAILED') and fields['detail'] in ('absent', 'pending'), 'wrong reason')
+    def one_before(pattern):
+        matches = list(re.finditer(pattern, data, flags=re.M))
+        require(len(matches) == 1 and matches[0].end() <= diag.start(), f'missing, repeated or late: {pattern!r}')
+        return matches[0]
+
+    def optional(target, cap):
+        caps = product['capabilities']
+        require(cap in caps['optional'] and cap not in caps['required'], 'not an optional capability')
+        require((fields['state'], fields['reason'], fields['policy'], fields['detail'], fields['target'], fields['cap']) ==
+                ('DEGRADED', 'OPTIONAL_DEGRADED', 'optional', 'unavailable', target, cap),
+                f'expected only {cap} to be degraded; got {fields["state"]} {fields["target"]}')
+
     if form == 'server-headless':
+        optional('mgmt-net', 'mgmt:net')
+        require({'mgmt:serial', 'net:stack'} <= set(product['capabilities']['required'])
+                and 'mgmt-net' in product['services']['optional'], 'wrong headless contract')
+        tcp = one_before(rb'^TCP ok echo=64$')
+        listener = one_before(rb'^LSN ok n=7$')
+        require(tcp.start() < listener.start(), 'listener proof before TCP')
         require([fields[k] for k in ('screen', 'gpu', 'appd', 'launcher')] == ['absent', 'none', 'absent', 'absent']
-                and fields['net'] in ('pending', 'ok'), 'headless topology')
+                and fields['net'] == 'ok', 'headless topology')
     elif form == 'watch':
         # The Watch consumer must present a real frame before reporting the
         # product contract's one optional missing capability. A generic kernel
         # that reports a missing watch-shell is not a successful Watch boot.
-        require('watch-shell' in product['services']['required']
-                and 'input:crown' in product['capabilities']['optional']
-                and 'input:crown' not in product['capabilities']['required'], 'wrong Watch contract')
-        presented = re.findall(rb'(?m)^watch-shell: presented seq=[1-9][0-9]* split=0$', data)
-        require(len(presented) == 1 and data.find(presented[0]) < diag.start(), 'Watch presentation missing or late')
-        require((fields['state'], fields['reason'], fields['policy'], fields['detail'], fields['target'], fields['cap']) ==
-                ('DEGRADED', 'OPTIONAL_DEGRADED', 'optional', 'unavailable', 'crown', 'input:crown'),
-                'expected only the optional crown to be degraded')
+        optional('crown', 'input:crown')
+        require('watch-shell' in product['services']['required'], 'wrong Watch contract')
+        one_before(rb'^watch-shell: presented seq=[1-9][0-9]* split=0$')
         require(fields['screen'] == 'present' and fields['gpu'] == 'ok'
                 and fields['appd'] == fields['launcher'] == fields['net'] == 'absent', 'wrong Watch topology')
     elif form == 'desktop':
+        optional('touch', 'input:touch')
+        require({'input:keyboard', 'input:pointer', 'display:primary'} <= set(product['capabilities']['required'])
+                and {'desktop-shell', 'berry-launcher'} <= set(product['services']['required']), 'wrong desktop contract')
+        require(preset and len(set(preset)) == len(preset), 'empty or duplicated app preset')
+        devices = one_before(rb'^gui-inputd: up slot=\d+ q=\d+x\d+B rel kb=slot \d+$')
+        launch = one_before(rb'^LAUNCH v=1 wmax=\d+ \d+x\d+ input=([1-9]\d*)$')
+        armed = one_before(rb'^launcher: input poll armed h=([1-9]\d*)$')
+        shown = one_before(rb'^LAUNCH ok$')
+        frame = one_before(rb'^launcher: shell=([^ ]+) presented=([0-9]+) apps=([0-9]+) ack=(true|false)$')
+        require(devices.start() < launch.start() < armed.start() < shown.start() < frame.start()
+                and launch[1] == armed[1], 'desktop input subscription or presentation order')
+        require(frame.groups() == (b'desktop-shell', b'1', str(len(preset)).encode(), b'true'),
+                'desktop shell did not acknowledge the complete catalog and first frame')
         require(fields['screen'] == fields['appd'] == fields['launcher'] == 'present'
-                and fields['gpu'] != 'none', 'desktop GUI chain missing')
+                and fields['gpu'] == 'ok' and fields['net'] == 'pending', 'desktop GUI chain missing')
     else:
         raise ValueError('unexpected form')
     rest = data[diag.end():]
@@ -277,7 +299,7 @@ def run(args, gui, kernel, product_id, form, identity, accelerator=None):
                 '-fw_cfg', 'name=opt/berry/demo-face,string=off']
         with network_fixture() if form == 'server-headless' else nullcontext():
             boot(cmd, log, args.timeout)
-        fields = verify(log.read_bytes(), doc['product'], stamps[0], version)
+        fields = verify(log.read_bytes(), doc['product'], stamps[0], version, preset=doc['apps']['preset'])
         print(f'PASS {product_id}: {fields}', flush=True)
         return dict(fields=fields, **identity, serial_sha256=digest(log),
                     boot='fw_cfg' if form == 'server-headless' else 'AAVMF',
@@ -294,11 +316,13 @@ def self_test():
         contract = assembler.product_files(p.form, p.name, p.board, p.services, p.capabilities)[assembler.CONTRACT_ENTRY]
         require(contract[32:34] == b'P2' and tuple(int.from_bytes(contract[i:i+4], 'little') for i in (34, 38)) == want,
                 f'probe mask drift: {name}')
-    product = dict(form='server-headless', board='qemu-virt', name='test')
-    line = (b'state=UNREADY product=test board=qemu-virt reason=MISSING_REQUIRED_SVC target=devmgr '
-            b'cap=svc:devmgr policy=required detail=absent form=server-headless screen=absent gpu=none '
-            b'appd=absent launcher=absent net=pending\n')
-    log = (b'BerryOS boot fixture\nREADY_DIAG ' + line + b'bsh> sysinfo\nos      BerryOS 1\nmachine aarch64\n'
+    product = dict(form='server-headless', board='qemu-virt', name='test', services=dict(optional=['mgmt-net']),
+                   capabilities=dict(optional=['mgmt:net'], required=['mgmt:serial', 'net:stack']))
+    line = (b'state=DEGRADED product=test board=qemu-virt reason=OPTIONAL_DEGRADED target=mgmt-net '
+            b'cap=mgmt:net policy=optional detail=unavailable form=server-headless screen=absent gpu=none '
+            b'appd=absent launcher=absent net=ok\n')
+    network = b'TCP ok echo=64\nLSN ok n=7\n'
+    log = (b'BerryOS boot fixture\n' + network + b'READY_DIAG ' + line + b'bsh> sysinfo\nos      BerryOS 1\nmachine aarch64\n'
            b'board   qemu-virt\nform    server-headless\nbsh> berryctl ready\n' + line + b'bsh> ')
     stamp = b'server-headless'
     verify(log, product, stamp, b'1')
@@ -314,8 +338,9 @@ def self_test():
     for key, bad in [(b'os      BerryOS 1', b'os      BerryOS 2'), (b'sysinfo\n', b'sysinfo\nsysinfo\n'),
                      (b'board   qemu-virt', b'board   unknown'),
                      (b'form    server-headless', b'form    desktop'), (b'form=server-headless', b'form=watch'),
-                     (b'screen=absent', b'screen=present'), (b'state=UNREADY', b'state=READY'),
-                     (b'net=pending', b'net=ok'), (b'gpu=none', b'gpu=none gpu=none')]:
+                     (b'screen=absent', b'screen=present'), (b'state=DEGRADED', b'state=READY'),
+                     (b'net=ok', b'net=pending'), (b'gpu=none', b'gpu=none gpu=none'),
+                     (network, b''), (network, network * 2), (network, b'LSN ok n=7\nTCP ok echo=64\n')]:
         mutations.append((log.replace(key, bad, 1), stamp))
     for data, marker in mutations:
         try:
@@ -323,6 +348,29 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('mutant accepted')
+    desktop = dict(form='desktop', board='qemu-virt', name='test',
+                   services=dict(required=['desktop-shell', 'berry-launcher']),
+                   capabilities=dict(optional=['input:touch'], required=['input:keyboard', 'input:pointer', 'display:primary']))
+    gui = (b'gui-inputd: up slot=30 q=64x8B rel kb=slot 29\nLAUNCH v=1 wmax=15 800x600 input=65545\n'
+           b'launcher: input poll armed h=65545\nLAUNCH ok\nlauncher: shell=desktop-shell presented=1 apps=2 ack=true\n')
+    desktop_line = (b'state=DEGRADED product=test board=qemu-virt reason=OPTIONAL_DEGRADED target=touch '
+                    b'cap=input:touch policy=optional detail=unavailable form=desktop screen=present gpu=ok '
+                    b'appd=present launcher=present net=pending\n')
+    screen = log.replace(network, gui).replace(line, desktop_line).replace(b'form    server-headless', b'form    desktop')
+    def check_screen(data):
+        return verify(data, desktop, b'desktop', b'1', preset=['app/A.bap', 'app/B.bap'])
+    check_screen(screen)
+    desktop_mutants = [(b'ack=true', b'ack=false'), (b'input=65545', b'input=0'), (b'h=65545', b'h=65546'),
+                       (b'apps=2', b'apps=1'), (b'presented=1', b'presented=0'), (gui, gui * 2),
+                       (b'desktop-shell', b'phone-shell'), (b'LAUNCH ok\n', b''), (b'gpu=ok', b'gpu=pending'),
+                       (b'input:touch', b'input:pointer'), (b'state=DEGRADED', b'state=UNREADY'),
+                       (b'rel kb=slot 29', b'abs'), (b'target=touch', b'target=screen')]
+    for old, new in desktop_mutants:
+        try:
+            check_screen(screen.replace(old, new))
+        except ValueError:
+            continue
+        raise AssertionError(f'desktop mutation accepted: {old!r}')
     # Real UART interleaving: the first echo byte can precede both messages.
     watch = dict(form='watch', board='qemu-virt', name='test', services=dict(required=['watch-shell']),
                  capabilities=dict(optional=['input:crown'], required=['input:touch']))
@@ -330,7 +378,7 @@ def self_test():
                b'cap=input:crown policy=optional detail=unavailable form=watch screen=present gpu=ok '
                b'appd=absent launcher=absent net=absent\n')
     frame = b'watch-shell: presented seq=34 split=0\n'
-    trace = (log.replace(line, verdict).replace(b'READY_DIAG ', frame + b'READY_DIAG ')
+    trace = (log.replace(network, b'').replace(line, verdict).replace(b'READY_DIAG ', frame + b'READY_DIAG ')
              .replace(b'form    server-headless', b'form    watch')
              .replace(b'sysinfo\n', b'sintent: hop budget cap (send)\nintent: chain budget cap (recv)\nysinfo\n'))
     verify(trace, watch, b'watch', b'1')
@@ -383,7 +431,7 @@ def self_test():
             require('etc/product-form mismatch' in str(exc) and not (tmp / 'output').exists(), 'wrong rejection')
         else:
             raise AssertionError('bad stamp accepted')
-    print(f'product-ready self-test PASS: {len(mutations)} receipt + {len(watch_mutations)} Watch + 4 kernel + 4 version + assembly mismatch')
+    print(f'product-ready self-test PASS: {len(mutations)} receipt + {len(desktop_mutants)} desktop + {len(watch_mutations)} Watch + 4 kernel + 4 version + assembly mismatch')
 
 
 def main():
