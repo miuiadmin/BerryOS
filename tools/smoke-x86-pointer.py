@@ -2,19 +2,35 @@
 """OVMF/TCG smoke for the x86 PS/2 AUX pointer bridge.
 
 The default x86 desktop topology keeps QEMU's i8042 mouse and injects QMP
-relative motion/button events.  The bridge receipt is the guest-side
-``gui-inputd: ps2 aux ...`` line; a launcher ``open cut`` line is an optional
-UI action receipt and is reported separately rather than being inferred from
-the QMP command itself.
+relative motion/button events.  Two receipts are kept apart:
+
+* ``pointer_bridge`` — kernel→inputd proof only.  PASS requires *well-formed*
+  ``gui-inputd: ps2 aux dx=.. dy=.. buttons=..`` lines that all appear after
+  the host-observed injection boundary (``LAUNCH ok`` followed by a QMP
+  ``input-send-event`` that returned without error) and a batch that carries
+  motion in the injected direction on both axes.  It never needs a UI action.
+* ``ui_action`` — a launcher click receipt (``launcher: open cut|zoom app=..``)
+  after the same boundary.  Without such a causal receipt it stays
+  ``NOT_PROVEN``; the QMP command itself is not UI evidence and no UI action is
+  forged on the host.
+
+Negative controls: an un-injected boot, a QMP failure, a guest that exits
+early, malformed aux lines and pre-boundary aux lines all yield
+``pointer_bridge=NOT_PROVEN``.  ``--verify`` recomputes the verdict offline
+from ``serial.log`` + ``receipt.json`` (no QEMU) and optionally re-hashes the
+image the receipt is bound to.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +40,25 @@ DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
 CODE_NAMES = ("edk2-x86_64-code.fd", "OVMF_CODE.fd", "OVMF_CODE_4M.fd")
 VARS_NAMES = ("edk2-i386-vars.fd", "OVMF_VARS.fd", "OVMF_VARS_4M.fd")
 GOP = runpy.run_path(str(ROOT / "tools/smoke-berrydump-x86.py"))
+
+SCHEMA = "berry.x86-pointer.v2"
+RUNTIME = "OVMF/q35/TCG"
+TOPOLOGY = ("qemu-system-x86_64 q35 tcg 256M pflash(OVMF code+vars copy) "
+            "virtio-blk-pci(image, readonly) -vga none -serial file -qmp unix")
+TRANSPORT = "QMP input-send-event rel + btn (i8042 PS2 mouse)"
+EVIDENCE = "qmp-injection+serial"
+LOG, RECORD = "serial.log", "receipt.json"
+BOOT_MARK = "LAUNCH ok"
+AUX_PREFIX = "gui-inputd: ps2 aux "
+AUX_RE = re.compile(r"^gui-inputd: ps2 aux dx=(-?\d+) dy=(-?\d+) buttons=(\d+)$")
+ACTION_RE = re.compile(r"^launcher: open (?:cut|zoom) app=[A-Za-z0-9._-]+ ")
+EXPECTED_BUTTONS = frozenset({0, 1, 2, 4})  # BUTTON_L/R/M masks; undefined bits are malformed
+SETTLE_S = 3.0  # post-injection drain window before the guest is asked to quit
+RECEIPT_KEYS = frozenset({
+    "schema", "runtime", "topology", "transport", "qemu", "injected", "error", "image_sha256",
+    "image_size", "serial_sha256", "events", "evidence", "not_proven", "pointer_bridge", "ui_action",
+    "aux_packets", "malformed_aux", "aux_before_boundary", "ui_actions", "directional_motion", "reasons",
+})
 
 
 def _firmware(value: str | None, names: tuple[str, ...]) -> Path | None:
@@ -37,6 +72,14 @@ def _firmware(value: str | None, names: tuple[str, ...]) -> Path | None:
             if p.is_file():
                 return p
     return None
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _normalise(serial: str) -> list[str]:
+    return serial.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def pointer_events() -> list[dict]:
@@ -53,6 +96,15 @@ def pointer_events() -> list[dict]:
     return events
 
 
+def injected_axes(events: list[dict]) -> tuple[set[str], set[str]]:
+    """(axes with negative rel motion, axes with positive rel motion) in the batch."""
+    neg, pos = set(), set()
+    for e in events:
+        if e["type"] == "rel":
+            (neg if e["data"]["value"] < 0 else pos).add(e["data"]["axis"])
+    return neg, pos
+
+
 def inject(qmp: Path) -> None:
     # One QMP command keeps the short boot-probe window from being consumed by
     # per-event monitor handshakes; QEMU still emits individual i8042 reports.
@@ -62,6 +114,148 @@ def inject(qmp: Path) -> None:
     )
 
 
+def parse_aux(line: str) -> tuple[int, int, int] | None:
+    """Strict aux receipt: full-line match, integer fields, defined button bits only."""
+    m = AUX_RE.match(line)
+    if not m:
+        return None
+    buttons = int(m.group(3))
+    if buttons not in EXPECTED_BUTTONS:
+        return None
+    return int(m.group(1)), int(m.group(2)), buttons
+
+
+def judge(serial: str, injected: bool, error: str | None, events: list[dict]) -> dict:
+    """Pure verdict from the serial text + injection state (shared by --verify).
+
+    Boundary rule: the first ``LAUNCH ok`` is the only injection point (the
+    run injects at most once).  Aux/UI lines before it, or in a serial that
+    never reached it, are not evidence.
+    """
+    lines = _normalise(serial)
+    launch_idx = next((i for i, l in enumerate(lines) if l == BOOT_MARK), None)
+    pre_aux = sum(1 for l in lines[:launch_idx] if l.startswith(AUX_PREFIX)) if launch_idx is not None else 0
+    aux_packets: list[dict] = []
+    malformed: list[str] = []
+    action_lines: list[str] = []
+    if launch_idx is not None:
+        for l in lines[launch_idx + 1:]:
+            if l.startswith(AUX_PREFIX):
+                parsed = parse_aux(l)
+                if parsed is None:
+                    malformed.append(l)
+                else:
+                    aux_packets.append({"dx": parsed[0], "dy": parsed[1], "buttons": parsed[2]})
+            elif ACTION_RE.match(l):
+                action_lines.append(l)
+    reasons: list[str] = []
+    if error:
+        reasons.append(f"error: {error}")
+    if not injected:
+        reasons.append("no injection: " + ("boot never reached LAUNCH ok" if launch_idx is None else "injection not sent"))
+    if launch_idx is None:
+        reasons.append("no LAUNCH ok in serial")
+    else:
+        if pre_aux:
+            reasons.append(f"{pre_aux} aux line(s) before LAUNCH ok boundary are not evidence")
+        if malformed:
+            reasons.append(f"{len(malformed)} malformed aux line(s)")
+        if injected and not error and not aux_packets:
+            reasons.append("no gui-inputd PS2 AUX receipt after injection before timeout")
+    # Directional motion: the guest must report the injected sign on each axis
+    # the batch moved.  A btn-only packet (dx=dy=0) does not satisfy this.
+    neg, pos = injected_axes(events)
+    motion_ok = bool(aux_packets)
+    for axis in ("x", "y"):
+        sign = -1 if axis in neg else 1 if axis in pos else 0
+        if sign and not any(sign * p[f"d{axis}"] > 0 for p in aux_packets):
+            motion_ok = False
+    if aux_packets and not motion_ok:
+        reasons.append("aux receipts carry no motion in the injected direction on both axes")
+    bridge = "PASS" if (injected and not error and launch_idx is not None and aux_packets
+                        and motion_ok and not pre_aux and not malformed) else "NOT_PROVEN"
+    ui = "PASS" if (bridge == "PASS" and action_lines) else "NOT_PROVEN"
+    if bridge == "PASS" and not action_lines:
+        reasons.append("ui_action: no launcher click receipt after injection (kernel→inputd only)")
+    return {
+        "pointer_bridge": bridge,
+        "ui_action": ui,
+        "aux_packets": aux_packets,
+        "malformed_aux": malformed,
+        "aux_before_boundary": pre_aux,
+        "ui_actions": action_lines,
+        "directional_motion": motion_ok if aux_packets else None,
+        "reasons": reasons,
+    }
+
+
+def build_receipt(serial: bytes, injected: bool, error: str | None, image_sha: str,
+                  image_size: int, qemu: str) -> dict:
+    verdict = judge(serial.decode("utf-8", "replace"), injected, error, pointer_events())
+    return {
+        "schema": SCHEMA,
+        "runtime": RUNTIME,
+        "topology": TOPOLOGY,
+        "transport": TRANSPORT,
+        "qemu": qemu,
+        "injected": injected,
+        "error": error,
+        "image_sha256": image_sha,
+        "image_size": image_size,
+        "serial_sha256": _sha256(serial),
+        "events": pointer_events(),
+        "evidence": EVIDENCE,
+        "not_proven": ["ui_action"] if verdict["ui_action"] != "PASS" else [],
+        **verdict,
+    }
+
+
+def verify(out: Path, image: Path | None) -> dict:
+    """Offline recomputation: every verdict field must equal a fresh judge() of
+    serial.log with the recorded injection/error inputs."""
+    if out.is_symlink() or not out.is_dir():
+        raise ValueError(f"bad evidence dir: {out}")
+    if not {LOG, RECORD} <= {p.name for p in out.iterdir()}:
+        raise ValueError("bad evidence set")
+    try:
+        r = json.loads((out / RECORD).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"bad receipt json: {exc}") from None
+    if not isinstance(r, dict) or set(r) != RECEIPT_KEYS:
+        raise ValueError("receipt field set drift")
+    if (r["schema"] != SCHEMA or r["runtime"] != RUNTIME or r["topology"] != TOPOLOGY
+            or r["transport"] != TRANSPORT or r["evidence"] != EVIDENCE):
+        raise ValueError("receipt identity drift")
+    if (not isinstance(r["injected"], bool) or not isinstance(r["qemu"], str) or not r["qemu"]
+            or not isinstance(r["error"], (str, type(None)))
+            or not isinstance(r["image_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", r["image_sha256"])
+            or not isinstance(r["image_size"], int) or isinstance(r["image_size"], bool) or r["image_size"] <= 0
+            or not isinstance(r["reasons"], list) or not all(isinstance(x, str) for x in r["reasons"])):
+        raise ValueError("bad receipt scalars")
+    serial = (out / LOG).read_bytes()
+    if r["serial_sha256"] != _sha256(serial):
+        raise ValueError("serial digest drift")
+    if r["events"] != pointer_events():
+        raise ValueError("event plan drift")
+    # The QMP/exit error text is a run-time input the serial log cannot
+    # recover; it is recorded verbatim and fed back into judge().
+    fresh = judge(serial.decode("utf-8", "replace"), r["injected"], r["error"], r["events"])
+    for key in ("pointer_bridge", "ui_action", "aux_packets", "malformed_aux", "aux_before_boundary",
+                "ui_actions", "directional_motion", "reasons"):
+        if r[key] != fresh[key]:
+            raise ValueError(f"verdict drift: {key}")
+    if r["not_proven"] != (["ui_action"] if r["ui_action"] != "PASS" else []):
+        raise ValueError("not_proven drift")
+    if image is not None:
+        if not image.is_file():
+            raise ValueError(f"image missing: {image}")
+        data = image.read_bytes()
+        if _sha256(data) != r["image_sha256"] or len(data) != r["image_size"]:
+            raise ValueError("image digest drift")
+    return {"pointer_bridge": r["pointer_bridge"], "ui_action": r["ui_action"],
+            "image_bound": image is not None}
+
+
 def _self_test() -> int:
     events = pointer_events()
     assert len(events) == 8
@@ -69,33 +263,186 @@ def _self_test() -> int:
     assert [e["data"]["axis"] for e in events[:6]] == ["x", "y"] * 3
     assert events[-2]["data"] == {"down": True, "button": "left"}
     assert events[-1]["data"] == {"down": False, "button": "left"}
-    print("smoke-x86-pointer: self-test PASS (PS2 rel ×6 + left down/up)")
+    assert injected_axes(events) == ({"x", "y"}, set())
+    boot = "X86 bsh console=ps2+gop\nsvcmgr: spawn gui-inputd hp=3\ngui-inputd: up ps2-window-console keyboard\n"
+    live = boot + "launcher: telem f=1 w=1 i=1 d=1 s=0 j=1\nLAUNCH ok\n"
+    # Guest-side decode of the batch: three negative reports, then left down/up.
+    # inputd inverts PS/2 Y, so an upward (negative PS/2) report prints dy<0
+    # here for the recorded shape; the judge only needs the injected sign.
+    good = live + ("gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0\n"
+                   "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0\n"
+                   "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=1\n"
+                   "gui-inputd: ps2 aux dx=0 dy=0 buttons=0\n")
+    v = judge(good, True, None, events)
+    assert v["pointer_bridge"] == "PASS" and v["ui_action"] == "NOT_PROVEN" and v["directional_motion"] is True, v
+    assert len(v["aux_packets"]) == 4 and v["aux_packets"][2]["buttons"] == 1
+    assert v["aux_packets"][3] == {"dx": 0, "dy": 0, "buttons": 0} and v["aux_before_boundary"] == 0
+    assert any("kernel→inputd only" in r for r in v["reasons"]) and not v["malformed_aux"]
+    with_ui = judge(good + "launcher: open zoom app=notes warm=0 from=1,2 3x4\n", True, None, events)
+    assert with_ui["ui_action"] == "PASS" and len(with_ui["ui_actions"]) == 1
+    cut = judge(live + "launcher: open cut app=camera instant=1 from=0,0 1x1\n" + good[len(live):], True, None, events)
+    assert cut["ui_action"] == "PASS" and cut["pointer_bridge"] == "PASS"
+    # Negative: no injection / no LAUNCH ok / QMP error / early exit → NOT_PROVEN.
+    assert judge(good, False, None, events)["pointer_bridge"] == "NOT_PROVEN"
+    assert "no injection" in judge(good, False, None, events)["reasons"][0]
+    assert judge(boot, False, None, events)["pointer_bridge"] == "NOT_PROVEN"
+    assert judge(good, True, "QMP input-send-event: {'error': ...}", events)["pointer_bridge"] == "NOT_PROVEN"
+    assert judge(good, True, "qemu exited rc=1", events)["pointer_bridge"] == "NOT_PROVEN"
+    assert judge(good, True, "image changed during the run", events)["pointer_bridge"] == "NOT_PROVEN"
+    nolaunch = judge(live.replace("LAUNCH ok\n", "") + good[len(live):], True, None, events)
+    assert nolaunch["pointer_bridge"] == "NOT_PROVEN" and nolaunch["aux_packets"] == [] and "no LAUNCH ok in serial" in nolaunch["reasons"]
+    # Negative: aux receipts before the boundary are not evidence.
+    stale = judge(live.replace("LAUNCH ok\n", "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0\nLAUNCH ok\n")
+                  + "gui-inputd: ps2 aux dx=0 dy=0 buttons=0\n", True, None, events)
+    assert stale["pointer_bridge"] == "NOT_PROVEN" and stale["aux_before_boundary"] == 1 and stale["directional_motion"] is False
+    # The same directional line *after* the boundary is accepted — the boundary,
+    # not the content, decides.
+    fresh_dir = judge(live + "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0\n", True, None, events)
+    assert fresh_dir["pointer_bridge"] == "PASS" and fresh_dir["aux_before_boundary"] == 0
+    # Negative: wrong direction / only one axis moved.
+    wrong = judge(live + "gui-inputd: ps2 aux dx=127 dy=96 buttons=0\n", True, None, events)
+    assert wrong["pointer_bridge"] == "NOT_PROVEN" and wrong["directional_motion"] is False
+    one_axis = judge(live + "gui-inputd: ps2 aux dx=-127 dy=0 buttons=0\n", True, None, events)
+    assert one_axis["pointer_bridge"] == "NOT_PROVEN" and one_axis["directional_motion"] is False
+    btn_only = judge(live + "gui-inputd: ps2 aux dx=0 dy=0 buttons=1\ngui-inputd: ps2 aux dx=0 dy=0 buttons=0\n",
+                     True, None, events)
+    assert btn_only["pointer_bridge"] == "NOT_PROVEN" and btn_only["directional_motion"] is False
+    # Negative: malformed aux lines (non-integer, undefined button bits, trailing junk,
+    # short frame, doubled space) poison the batch even beside a good line.
+    good_after = good[len(live):]
+    for bad in ("gui-inputd: ps2 aux dx=abc dy=-96 buttons=0", "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=8",
+                "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0 extra", "gui-inputd: ps2 aux dx=-127 dy=",
+                "gui-inputd: ps2 aux dx=--127 dy=-96 buttons=0", "gui-inputd: ps2 aux  dx=-127 dy=-96 buttons=0",
+                "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0x1", "gui-inputd: ps2 aux dx=+127 dy=-96 buttons=0"):
+        mv = judge(live + bad + "\n" + good_after, True, None, events)
+        assert mv["pointer_bridge"] == "NOT_PROVEN" and len(mv["malformed_aux"]) == 1, bad
+    assert parse_aux("gui-inputd: ps2 aux dx=-128 dy=-255 buttons=4") == (-128, -255, 4)
+    assert parse_aux("gui-inputd: ps2 aux dx=-127 dy=-96 buttons=3") is None
+    assert parse_aux("gui-inputd: ps2 aux dx=-127 dy=-96 buttons=7") is None
+    # UI line before the boundary, a smoke-only marker, or a non-launcher line is not UI evidence.
+    assert judge("launcher: open cut app=camera instant=1 from=0,0 1x1\n" + good, True, None, events)["ui_action"] == "NOT_PROVEN"
+    assert judge(good + "launcher: click ready\n", True, None, events)["ui_action"] == "NOT_PROVEN"
+    assert judge(good + "gui-wmd: open cut app=camera instant=1 from=0,0 1x1\n", True, None, events)["ui_action"] == "NOT_PROVEN"
+    # CRLF serial is normalised before judging.
+    crlf = judge(good.replace("\n", "\r\n"), True, None, events)
+    assert crlf["pointer_bridge"] == "PASS" and len(crlf["aux_packets"]) == 4
+    # Receipt round trip: serial/image binding + offline verify identity + mutations.
+    with tempfile.TemporaryDirectory(prefix="berry-x86-pointer-selftest-") as td:
+        out = Path(td) / "ev"
+        out.mkdir()
+        img = Path(td) / "img.bin"
+        img.write_bytes(b"\x00" * 1024 + b"BERRY")
+        data = img.read_bytes()
+        receipt = build_receipt(good.encode(), True, None, _sha256(data), len(data), "qemu-system-x86_64")
+        assert receipt["pointer_bridge"] == "PASS" and receipt["ui_action"] == "NOT_PROVEN"
+        assert receipt["not_proven"] == ["ui_action"] and set(receipt) == RECEIPT_KEYS
+        (out / LOG).write_bytes(good.encode())
+        (out / RECORD).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        assert verify(out, img) == {"pointer_bridge": "PASS", "ui_action": "NOT_PROVEN", "image_bound": True}
+        assert verify(out, None)["image_bound"] is False
+        # A run that failed at QMP verifies too (error is a recorded input), but
+        # the verdict stays NOT_PROVEN.
+        failed = build_receipt(live.encode(), True, "QMP input-send-event: {'error': ...}", _sha256(data), len(data), "q")
+        (out / LOG).write_bytes(live.encode())
+        (out / RECORD).write_text(json.dumps(failed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        assert verify(out, None)["pointer_bridge"] == "NOT_PROVEN"
+        (out / LOG).write_bytes(good.encode())
+        (out / RECORD).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Mutations that must fail offline verification.
+        (out / LOG).write_bytes((good + "gui-inputd: ps2 aux dx=-127 dy=-96 buttons=0\n").encode())
+        try:
+            verify(out, img)
+        except ValueError as exc:
+            assert "serial digest drift" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted a rewritten serial log")
+        (out / LOG).write_bytes(good.encode())
+        img2 = Path(td) / "img2.bin"
+        img2.write_bytes(b"\x00" * 1024 + b"BERRX")
+        try:
+            verify(out, img2)
+        except ValueError as exc:
+            assert "image digest drift" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted a different image")
+        same_bytes_other_size = dict(receipt, image_size=receipt["image_size"] + 1)
+        (out / RECORD).write_text(json.dumps(same_bytes_other_size, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            verify(out, img)
+        except ValueError as exc:
+            assert "image digest drift" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted a size drift")
+        for key, val in (("pointer_bridge", "NOT_PROVEN"), ("injected", False), ("directional_motion", False),
+                         ("ui_action", "PASS"), ("aux_before_boundary", 2), ("events", []),
+                         ("schema", "berry.x86-pointer.v1"), ("not_proven", []), ("error", "x"),
+                         ("reasons", []), ("aux_packets", []), ("image_sha256", "zz"), ("image_size", True),
+                         ("runtime", "OVMF/q35/KVM"), ("qemu", "")):
+            saved = receipt[key]
+            receipt[key] = val
+            (out / RECORD).write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            try:
+                verify(out, None)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"verify accepted tampered {key}={val!r}")
+            receipt[key] = saved
+        (out / RECORD).write_text(json.dumps(dict(receipt, extra=1), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            verify(out, None)
+        except ValueError as exc:
+            assert "field set" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted an extra field")
+        (out / RECORD).write_text("{not json", encoding="utf-8")
+        try:
+            verify(out, None)
+        except ValueError as exc:
+            assert "bad receipt json" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted invalid json")
+        (out / RECORD).unlink()
+        try:
+            verify(out, None)
+        except ValueError as exc:
+            assert "bad evidence set" in str(exc), exc
+        else:
+            raise AssertionError("verify accepted a missing receipt")
+    print("smoke-x86-pointer: self-test PASS (boundary × direction × malformed × binding × verify)")
     return 0
 
 
 def _run(args: argparse.Namespace) -> int:
-    image = Path(args.image).resolve()
+    image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), CODE_NAMES)
     vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), VARS_NAMES)
+    out = Path(args.output).resolve()
+    serial_path, receipt_path = out / LOG, out / RECORD
+    # Retire any earlier evidence in this output dir before anything can return
+    # NOT_RUN, so a skipped run never leaves a stale receipt for --verify.
+    for stale in (serial_path, receipt_path):
+        stale.unlink(missing_ok=True)
     if not image.is_file():
         print(f"smoke-x86-pointer: NOT_RUN image missing: {image}")
         return 2
     if code is None or vars_src is None:
         print("smoke-x86-pointer: NOT_RUN OVMF firmware missing")
         return 2
+    qemu = os.environ.get("QEMU", "qemu-system-x86_64")
+    if shutil.which(qemu) is None:
+        print(f"smoke-x86-pointer: NOT_RUN {qemu} missing")
+        return 2
+    image_bytes = image.read_bytes()
+    image_sha, image_size = _sha256(image_bytes), len(image_bytes)
+    del image_bytes
 
-    out = Path(args.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    serial_path = out / "serial.log"
-    receipt_path = out / "receipt.json"
-    serial_path.unlink(missing_ok=True)
-    receipt_path.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="berry-x86-pointer-") as td:
         tmp = Path(td)
         qmp = tmp / "q.sock"
         vars_copy = tmp / "vars.fd"
         shutil.copyfile(vars_src, vars_copy)
-        qemu = os.environ.get("QEMU", "qemu-system-x86_64")
         cmd = [
             qemu, "-machine", "q35", "-accel", "tcg", "-m", "256M", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
@@ -112,23 +459,24 @@ def _run(args: argparse.Namespace) -> int:
         try:
             while time.monotonic() < deadline:
                 serial = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.is_file() else ""
-                if "LAUNCH ok" in serial and not injected:
+                lines = _normalise(serial)
+                if BOOT_MARK in lines and not injected:
                     try:
                         inject(qmp)
-                        injected = True
-                        injected_at = time.monotonic()
                     except (OSError, ValueError) as exc:
                         error = repr(exc)
                         break
+                    injected = True
+                    injected_at = time.monotonic()
                 if injected:
-                    aux_count = serial.count("gui-inputd: ps2 aux ")
-                    action = "launcher: open cut app=" in serial
-                    # Let the i8042 drain the complete QMP sequence.  A
-                    # single packet is enough for kernel→inputd proof, but a
-                    # short settle window gives the UI path a chance to emit
-                    # its own navigation receipt.
-                    if action or aux_count >= 3 or (
-                        injected_at is not None and time.monotonic() - injected_at >= 2.0
+                    # Let the i8042 drain the complete QMP sequence.  A single
+                    # packet is enough for kernel→inputd proof, but a short
+                    # settle window gives the UI path a chance to emit its
+                    # own navigation receipt.
+                    action = any(ACTION_RE.match(l) for l in lines)
+                    aux_count = sum(1 for l in lines if parse_aux(l))
+                    if action or aux_count >= 4 or (
+                        injected_at is not None and time.monotonic() - injected_at >= SETTLE_S
                     ):
                         break
                 if proc.poll() is not None:
@@ -146,36 +494,51 @@ def _run(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+    if error is None and _sha256(image.read_bytes()) != image_sha:
+        error = "image changed during the run"
 
-    serial = serial_path.read_text(encoding="utf-8", errors="replace") if serial_path.is_file() else ""
-    aux_lines = [line for line in serial.splitlines() if line.startswith("gui-inputd: ps2 aux ")]
-    action_lines = [line for line in serial.splitlines() if line.startswith("launcher: open cut app=")]
-    receipt = {
-        "schema": "berry.x86-pointer.v1",
-        "runtime": "OVMF/q35/TCG",
-        "transport": "QMP input-send-event rel + btn (i8042 PS2 mouse)",
-        "injected": injected,
-        "aux_packets": aux_lines,
-        "ui_actions": action_lines,
-        "pointer_bridge": "PASS" if aux_lines else "NOT_PROVEN",
-        "ui_action": "PASS" if action_lines else "NOT_PROVEN",
-        "reason": error if error else (None if aux_lines else "no gui-inputd PS2 AUX receipt before timeout"),
-    }
+    serial = serial_path.read_bytes() if serial_path.is_file() else b""
+    receipt = build_receipt(serial, injected, error, image_sha, image_size, qemu)
     receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"smoke-x86-pointer: pointer_bridge={receipt['pointer_bridge']} ui_action={receipt['ui_action']} ({out})")
-    return 0 if aux_lines else 1
+    print(f"smoke-x86-pointer: pointer_bridge={receipt['pointer_bridge']} ui_action={receipt['ui_action']} "
+          f"aux={len(receipt['aux_packets'])} malformed={len(receipt['malformed_aux'])} "
+          f"image={image_sha[:12]} ({out})")
+    return 0 if receipt["pointer_bridge"] == "PASS" else 1
 
 
-def main() -> int:
+def _verify(out: Path, image: Path | None) -> int:
+    try:
+        result = verify(out, image)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"smoke-x86-pointer: FAIL: {exc}", file=sys.stderr)
+        return 1
+    print(f"smoke-x86-pointer: verify ok pointer_bridge={result['pointer_bridge']} "
+          f"ui_action={result['ui_action']} image_bound={result['image_bound']} ({out})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--image", default=os.environ.get("X86_DESKTOP_IMAGE", str(DEFAULT_IMAGE)))
+    parser.add_argument("--verify", metavar="OUT", help="offline recomputation from OUT/serial.log + receipt.json")
+    parser.add_argument("--image", help="product image (default: $X86_DESKTOP_IMAGE or out/products/x86-desktop)")
     parser.add_argument("--output", default="out/logs/x86-pointer")
     parser.add_argument("--ovmf-code")
     parser.add_argument("--ovmf-vars")
     parser.add_argument("--timeout", type=float, default=45.0)
-    args = parser.parse_args()
-    return _self_test() if args.self_test else _run(args)
+    args = parser.parse_args(argv)
+    if args.self_test:
+        if args.verify:
+            parser.error("--self-test and --verify are mutually exclusive")
+        return _self_test()
+    if args.verify:
+        if args.timeout != 45.0:
+            parser.error("--timeout is a run-time flag")
+        # An explicitly given --image must exist and re-hash to the receipt's
+        # digest; without it the verdict is recomputed from the evidence set only.
+        image = Path(args.image).resolve() if args.image else None
+        return _verify(Path(args.verify).resolve(), image)
+    return _run(args)
 
 
 if __name__ == "__main__":

@@ -62,3 +62,41 @@ QMP `input-send-event` 的相对移动与左键批已送入 QEMU，`gui-inputd` 
   `NOT_PROVEN`/`NOT_RUN`，不以 ARM64 pointer 或现有 USB keyboard 回执替代。
 - 既有 q35/PS2 键盘、USB keyboard、无头产品与 relay/Links 单槽负例保持原验收
   形态；fallback 的 DEV_KEYBOARD Enter 合同未改写。
+
+## 2026-12-31 集成修正：`smoke-x86-pointer.py` 证据约束（批 #21 独立复核）
+
+上文 QEMU 观察为历史证据，不重写；本节只收紧判据并补离线复核。首版脚本把
+`serial.count("gui-inputd: ps2 aux ")` 当作 PASS 依据，复核以变异矩阵证实它在
+以下 11 种输入上全部判 `pointer_bridge=PASS`：未注入（`injected=False` 不进终判）、
+`LAUNCH ok` 之前的旧行、`dx=abc`/`buttons=8`/尾随垃圾等畸形行、btn-only
+`dx=dy=0`、方向相反、仅单轴、QMP 报错、QEMU 提前退出、无 `LAUNCH ok`。现版
+（`berry.x86-pointer.v2`）把这些全部收敛为 `NOT_PROVEN`：
+
+- **注入边界**：只有首个 `LAUNCH ok` 之后、且 QMP `input-send-event` 返回无错、
+  `injected=True` 的 aux 行才是证据；边界前的行单独计 `aux_before_boundary`，
+  任一存在即 NOT_PROVEN。
+- **严格行形**：`^gui-inputd: ps2 aux dx=(-?\d+) dy=(-?\d+) buttons=(\d+)$` 全行匹配，
+  buttons 仅允许已定义位 `{0,1,2,4}`；畸形行计 `malformed_aux`，与好行并存也
+  判 NOT_PROVEN（污染批不取子集）。
+- **有效方向运动**：按注入计划（x、y 均为负）要求客机回执在两轴各有同号位移；
+  btn-only、反向、单轴均 NOT_PROVEN（`directional_motion=false`）。
+- **UI 仍保守**：`ui_action=PASS` 需边界后出现 `launcher: open cut|zoom app=..`
+  因果回执；`launcher: click ready`（smoke 专属标记）与非 launcher 行不算；
+  `pointer_bridge=PASS` 而 UI 缺席时保留 `ui_action=NOT_PROVEN` 且
+  `not_proven=["ui_action"]`，宿主不伪造 UI 动作。
+- **绑定与离线复核**：回执记录 `image_sha256`/`image_size`、原始 `serial_sha256`、
+  事件计划、运行期 `error`（原文）；`--verify OUT [--image IMG]` 以同一 `judge()`
+  重算并逐字段比对，串口/镜像摘要或字段集合漂移即 rc=1；显式 `--image` 缺席为
+  FAIL 而非静默降级；NOT_RUN 先清掉输出目录内旧 `serial.log`/`receipt.json`，
+  不留可供误核的陈旧回执。
+
+```text
+python3 -B tools/smoke-x86-pointer.py --self-test
+smoke-x86-pointer: self-test PASS (boundary × direction × malformed × binding × verify)
+```
+
+自测覆盖：正例（含 CRLF 串口、`open cut`/`open zoom`）、上述全部负例、回执
+往返与 14 项字段篡改（schema/runtime/events/verdict/digest/size 等）均被
+`--verify` 拒绝；另以不启动客机的桩二进制走真实 `_run` 循环，确认 QEMU 提前
+退出得到 `rc=1`、`error=qemu exited rc=3`、`injected=False` 且该回执可离线复核。
+本节未启动 QEMU；OVMF/TCG 下的 v2 回执与 `--verify` 由持盘方在同一镜像上补跑。
