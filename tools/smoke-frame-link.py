@@ -13,6 +13,9 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from typing import NamedTuple
+
+import arm64_accel
 
 ROOT = Path(__file__).resolve().parents[1]
 USER = ROOT / 'user'
@@ -28,6 +31,8 @@ SAMPLE_RETRY = re.compile(
     rb'BFR SAMPLE RETRY retry=(\d+) stamp=(\d+) sample=(\d+) age_ns=(\d+)'
     rb' margin_ns=(\d+) phase=guest-clock\n'
 )
+REJECT = re.compile(rb'BFR REJECT first=(handles|oversize|malformed|replay|future|expired)'
+                    rb'(?: stamp=(\d{1,20}) at=(\d{1,20})(?: sample=(\d{1,20}))?)?\n')
 TTL = 250_000_000
 # The debug EFI kernel deliberately executes two fault isolation tests.
 BOOT_TESTS = (
@@ -45,7 +50,22 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def verify(raw):
+class Commit(NamedTuple):
+    pos: int
+    stamp: int
+    at: int
+    floor: int
+    accepted: int
+    rejected: int
+    applied: int
+    rx: int | None
+
+    @property
+    def fr(self):
+        return [self.accepted, self.rejected, self.applied]
+
+
+def verify(raw, *, live=False, legacy_rx=False):
     data = raw.replace(b'\r', b'')
     require(data.count(b'BerryOS boot ') == 1 and data.count(b'BFR link ready') == 1,
             'expected one boot and one private link')
@@ -75,116 +95,118 @@ def verify(raw):
     for (target, period, done, misses), client in zip(senders, clients, strict=True):
         require((target, done) == client[:2] and period > 0 and done - target >= 60_000_000
                 and done - target > period // 2 and misses == 1, 'unmatched or unbudgeted frame')
-    rows = []
-    received = {}
-    timed_rows = 0
-    for m in PM.finditer(data, ready, end):
-        rows.append((m.start(), *map(int, m.groups()[:6])))
-        # Older archives have no receiver timestamp. A withdrawal retains the
-        # original receive time, not the clock at the later policy commit.
-        if m[7] is not None:
-            timed_rows += 1
-            stamp, at, rx = int(m[1]), int(m[2]), int(m[7])
-            require(stamp <= rx <= at and rx - stamp <= TTL, 'invalid frame receive time')
-            require(received.setdefault(stamp, rx) == rx, 'inconsistent frame receive time')
-    require(timed_rows in (0, len(rows)), 'mixed frame receive timestamps')
-    samples = []
-    for m in SAMPLE.finditer(data, ready, end):
-        stamp, sample, age, margin, rx_age = map(int, m.groups())
-        require(sample >= stamp and age == sample - stamp, 'invalid guest sample age')
-        require(margin == max(0, TTL - age), 'invalid guest sample margin')
-        require(rx_age <= age, 'guest receive age exceeds sample age')
-        samples.append((m.start(), stamp, sample, age, margin, rx_age))
-    retries = []
-    for m in SAMPLE_RETRY.finditer(data, ready, end):
-        retry, stamp, sample, age, margin = map(int, m.groups())
-        require(sample >= stamp and age == sample - stamp, 'invalid guest retry age')
-        require(margin == max(0, TTL - age), 'invalid guest retry margin')
-        retries.append((m.start(), retry, stamp, sample, age, margin))
-    retry_stamps = {stamp for _, _, stamp, *_ in retries}
-    require(len(rows) == data[ready:end].count(b'BFR PM ') and
-            all(a[2] < b[2] for a, b in zip(rows, rows[1:])), 'invalid or duplicate PM receipt')
-    # A private send may wake the reader before the producer prints its trace.
-    for target, period, done, misses in senders:
-        for pos, stamp, at, floor, accepted, rejected, applied in rows:
-            if not (stamp == done and 0 <= at - done <= TTL and floor == misses * 128
-                    and accepted >= applied >= 1
-                    and (rejected == 0 or stamp in retry_stamps)):
-                continue
-            for pos2, stamp2, release, value, a, r, p in rows:
-                if (pos2 > pos and stamp2 == stamp and release > done + TTL and value == 0
-                        and (a, r, p) == (accepted, rejected, applied)):
-                    receipt = dict(target=target, period=period, done=done, misses=misses,
-                                   applied_at=at, floor=floor, released_at=release,
-                                   fr=[a, r, p], log_sha256=hashlib.sha256(raw).hexdigest())
-                    if stamp in received:
-                        rx = received[stamp]
-                        receive_age = rx - done
-                        commit_lag = at - rx
-                        # A host-side schedule is derived exclusively from the
-                        # guest clock.  The measured commit lag is the same-run
-                        # jitter margin; no wall-clock tolerance is introduced.
-                        guest_samples = [s for s in samples if s[1] == stamp]
-                        measured_jitter = max(
-                            (
-                                max(0, row[2] - received.get(row[1], row[2]))
-                                for row in rows
-                                if row[2] - row[1] <= TTL
-                            ),
-                            default=0,
-                        )
-                        require(TTL - receive_age >= measured_jitter,
-                                'guest sample margin below measured TCG jitter')
-                        before = stamp + TTL
-                        after = stamp + TTL
-                        receipt.update(
-                            received_at=rx,
-                            receive_age_ns=receive_age,
-                            commit_lag_ns=commit_lag,
-                            sampling={
-                                'clock': 'guest',
-                                'ttl_ns': TTL,
-                                'before_ns': before,
-                                'after_ns': after,
-                                'accepted_margin_ns': TTL - receive_age,
-                                'release_over_ttl_ns': release - after,
-                                'measured_jitter_ns': measured_jitter,
-                                'guest_samples': [
-                                    {
-                                        'sample_ns': sample,
-                                        'age_ns': age,
-                                        'margin_ns': margin,
-                                        'rx_age_ns': rx_age,
-                                    }
-                                    for _, _, sample, age, margin, rx_age in guest_samples
-                                ],
-                                'retry_count': max((retry for _, retry, *_ in retries), default=0),
-                                'retry_receipts': [
-                                    {
-                                        'retry': retry,
-                                        'stamp_ns': retry_stamp,
-                                        'sample_ns': retry_sample,
-                                        'age_ns': retry_age,
-                                        'margin_ns': retry_margin,
-                                    }
-                                    for _, retry, retry_stamp, retry_sample, retry_age, retry_margin in retries
-                                ],
-                            },
-                        )
-                    return receipt
+    rows = [Commit(m.start(), *map(int, m.groups()[:6]), int(m[7]) if m[7] else None)
+            for m in PM.finditer(data, ready, end)]
+    window = data[ready:end]
+    require(len(rows) == window.count(b'BFR PM') and
+            all(a.at < b.at and a.stamp <= b.stamp for a, b in zip(rows, rows[1:])),
+            'invalid or duplicate PM receipt')
+    timed = sum(row.rx is not None for row in rows)
+    require(timed in (0, len(rows)), 'mixed frame receive timestamps')
+    samples = list(SAMPLE.finditer(data, ready, end))
+    retries = list(SAMPLE_RETRY.finditer(data, ready, end))
+    rejects = list(REJECT.finditer(data, ready, end))
+    require(len(samples) + len(retries) == window.count(b'BFR SAMPLE'), 'malformed guest sample')
+    require(len(rejects) == window.count(b'BFR REJECT'), 'malformed or additional rejection')
 
-    # Report why the captured rows failed without changing the acceptance path.
+    # A private send may wake PM before TX is printed. Correlate by completion
+    # time and FIFO order, not by the interleaving of different writers.
+    order = {done: i for i, (_, _, done, _) in enumerate(senders, 1)}
+    rejected = max((row.rejected for row in rows), default=0)
+    if not rows or rejected > 1 or len(retries) != rejected or len(rejects) != rejected:
+        correlation_error(senders, rows, rejects)
+    retry_receipts = []
+    expired = rejected_at = retry_stamp = retry_rx = None
+    if rejected:
+        reject, retry = rejects[0], retries[0]
+        require(reject[1] == b'expired' and reject[4] and reject.start() < retry.start(),
+                'retry without a timed first expiry')
+        expired, rejected_at, util = map(int, reject.groups()[1:])
+        ordinal, retry_stamp, retry_rx, age, margin = map(int, retry.groups())
+        require(ordinal == 1 and expired in order and order.get(retry_stamp) == order[expired] + 1
+                and rejected_at > expired + TTL and 0 < util <= rejected_at <= retry_rx
+                and 0 <= age == retry_rx - retry_stamp <= TTL and margin == TTL - age,
+                'unrelated or invalid sampling retry')
+        retry_receipts.append(dict(retry=ordinal, stamp_ns=retry_stamp, sample_ns=retry_rx,
+                                   age_ns=age, margin_ns=margin))
+
+    # Validate *every* PM write before selecting a pair. The counters are
+    # cumulative; one expired packet cannot excuse an unrelated rejection.
+    received = {}
+    applied = 0
+    boosts = []
+    for row in rows:
+        applied += int(row.floor != 0)
+        if (row.stamp not in order or row.stamp == expired
+                or row.accepted != order[row.stamp] - int(expired is not None and row.stamp > expired)
+                or row.rejected != int(rejected_at is not None and row.at >= rejected_at)
+                or row.applied != applied or row.applied > row.accepted):
+            correlation_error(senders, rows, rejects)
+        if row.rx is not None:
+            require(row.stamp <= row.rx <= min(row.at, row.stamp + TTL), 'invalid frame receive time')
+            require(received.setdefault(row.stamp, row.rx) == row.rx, 'inconsistent frame receive time')
+        if row.floor:
+            if not (0 <= row.at - row.stamp <= TTL and row.floor == senders[order[row.stamp] - 1][3] * 128):
+                correlation_error(senders, rows, rejects)
+            boosts.append(row)
+
+    # A later zero reassertion must not replace the actual withdrawal.
+    pair = next(((b, w) for b, w in zip(rows, rows[1:])
+                 if b.floor and not w.floor and w.stamp == b.stamp and w.fr == b.fr
+                 and w.at > b.stamp + TTL
+                 and (not rejected or (b.stamp == retry_stamp and b.rejected == 1
+                                       and b.rx == retry_rx and retries[0].start() < w.pos))), None)
+    if not pair:
+        correlation_error(senders, rows, rejects)
+    boost, withdrawal = pair
+    target, period, done, misses = senders[order[boost.stamp] - 1]
+    receipt = dict(target=target, period=period, done=done, misses=misses,
+                   applied_at=boost.at, floor=boost.floor, released_at=withdrawal.at,
+                   fr=boost.fr, log_sha256=hashlib.sha256(raw).hexdigest())
+    if timed:
+        receipt.update(received_at=boost.rx, receive_age_ns=boost.rx - done,
+                       commit_lag_ns=boost.at - boost.rx)
+    if not live and not samples and not rejected and (not timed or legacy_rx):
+        return receipt  # Pre-SAMPLE archives only; never the live smoke gate.
+
+    require(timed and len(samples) == len(rows), 'missing or extra PM sample')
+    guest_samples = []
+    for i, (row, match) in enumerate(zip(rows, samples, strict=True)):
+        stamp, sample, age, margin, rx_age = map(int, match.groups())
+        next_pm = rows[i + 1].pos if i + 1 < len(rows) else end
+        require(row.pos < match.start() < next_pm and (stamp, sample) == (row.stamp, row.at)
+                and age == sample - stamp and margin == max(0, TTL - age)
+                and rx_age == row.rx - stamp, 'guest sample does not match PM receipt')
+        if stamp == done:
+            guest_samples.append(dict(sample_ns=sample, age_ns=age, margin_ns=margin, rx_age_ns=rx_age))
+
+    # Only successful, timely boosts measure rx -> ACK lag. A withdrawal
+    # intentionally retains the old rx and is not another jitter observation.
+    jitter = max(b.at - b.rx for b in boosts)
+    require(not live or jitter > 0, 'no measurable guest receive-to-commit interval')
+    require(all(b.stamp + TTL - b.rx >= jitter for b in boosts),
+            'guest sample margin below measured jitter')
+    deadline = done + TTL
+    receipt['sampling'] = dict(
+        clock='guest', ttl_ns=TTL, deadline_ns=deadline,
+        before_ns=boost.at, after_ns=withdrawal.at,
+        accepted_margin_ns=deadline - boost.rx, release_over_ttl_ns=withdrawal.at - deadline,
+        measured_jitter_ns=jitter, guest_samples=guest_samples,
+        retry_count=len(retry_receipts), retry_receipts=retry_receipts,
+    )
+    return receipt
+
+
+def correlation_error(senders, rows, rejects):
     stamps = {done: misses for _, _, done, misses in senders}
-    matched = [row for row in rows if row[1] in stamps]
-    timely = [row for row in matched if 0 <= row[2] - row[1] <= TTL]
-    boosts = [row for row in timely if row[3] == stamps[row[1]] * 128
-              and row[4] >= row[6] >= 1 and row[5] == 0]
-    rejected = max((row[5] for row in matched), default=0)
+    matched = [row for row in rows if row.stamp in stamps]
+    timely = [row for row in matched if 0 <= row.at - row.stamp <= TTL]
+    boosts = [row for row in timely if row.floor == stamps[row.stamp] * 128
+              and row.accepted >= row.applied >= 1 and row.rejected == 0]
+    rejected = max((row.rejected for row in matched), default=0)
     detail = ''
-    rejection = re.search(rb'BFR REJECT first=(handles|oversize|malformed|replay|future|expired)'
-                          rb'(?: stamp=(\d{1,20}) at=(\d{1,20})(?: sample=(\d{1,20}))?)?\n', data[ready:end])
-    if rejection:
-        reason, stamp, at, sample = rejection.groups()
+    if rejects:
+        reason, stamp, at, sample = rejects[0].groups()
         detail = f' first_reject={reason.decode()}'
         if reason == b'expired' and stamp is not None and int(stamp) in stamps:
             age = int(at) - int(stamp)
@@ -201,40 +223,146 @@ def verify(raw):
 
 
 def self_test():
-    good = (b'BerryOS boot x\n' + b'\n'.join(BOOT_TESTS) + b'\nFBW ok\nBFR link ready\n'
+    commit = '0123456789' * 4
+    good = (b'BerryOS boot x (012345678901 test)\n' + b'\n'.join(BOOT_TESTS) + b'\nFBW ok\nBFR link ready\n'
             b'BFR TX target=100000000 period=16000000 done=160000000 misses=1 sent=1\n'
             b'BFR PM stamp=160000000 at=180000000 floor=128 status=0 fr=1/0/1\n'
-            b'BFR SAMPLE stamp=160000000 sample=180000000 age_ns=20000000 margin_ns=230000000 rx_age_ns=15000000 phase=commit\n'
             b'BFR PM stamp=160000000 at=410000001 floor=0 status=0 fr=1/0/1\n'
-            b'BFR SAMPLE stamp=160000000 sample=410000001 age_ns=250000001 margin_ns=0 rx_age_ns=15000000 phase=commit\n'
             b'BFR CLIENT target=100000000 done=160000000 token=1\n'
             b'BFR TX target=500000000 period=16000000 done=560000000 misses=1 sent=1\n'
             b'BFR TX target=900000000 period=16000000 done=960000000 misses=1 sent=1\n'
             b'BFR CLIENT target=500000000 done=560000000 token=2\n'
             b'BFR CLIENT target=900000000 done=960000000 token=3\nBFR workload complete\n')
-    require(verify(good.replace(b'\n', b'\r\n'))['floor'] == 128, 'valid receipt rejected')
-    retry_fixture = good.replace(b'fr=1/0/1', b'fr=1/0/1 rx=175000000')
-    retry_receipt = verify(retry_fixture.replace(
-        b'BFR CLIENT target=100000000',
-        b'BFR SAMPLE RETRY retry=1 stamp=560000000 sample=570000000 age_ns=10000000 '
-        b'margin_ns=240000000 phase=guest-clock\nBFR CLIENT target=100000000',
-        1,
-    ))
-    require(retry_receipt['sampling']['retry_count'] == 1,
-            'sampling-only retry receipt was not retained')
-    timed = good.replace(b'fr=1/0/1', b'fr=1/0/1 rx=175000000')
-    receipt = verify(timed)
-    require((receipt['receive_age_ns'], receipt['commit_lag_ns']) == (15_000_000, 5_000_000),
-            'wrong receive/commit split')
-    require('received_at' not in verify(good), 'legacy receipt changed')
-    edge = timed.replace(b'rx=175000000', b'rx=410000000').replace(b'at=180000000', b'at=410000000')
-    require(verify(edge)['receive_age_ns'] == TTL, 'exact TTL must remain valid')
-    for rx in (b'159999999', b'180000001', b'175000001'):
+    def pair(stamp, rx, ack, release, fr, marker=b''):
+        def write(at, floor):
+            age = at - stamp
+            return (f'BFR PM stamp={stamp} at={at} floor={floor} status=0 fr={fr} rx={rx}\n'
+                    f'BFR SAMPLE stamp={stamp} sample={at} age_ns={age} margin_ns={max(0, TTL-age)} '
+                    f'rx_age_ns={rx-stamp} phase=commit\n').encode()
+        return write(ack, 128) + marker + write(release, 0)
+
+    negative = 0
+
+    def deny(raw, message='', *, facts=None):
+        nonlocal negative
         try:
-            verify(timed.replace(b'rx=175000000', b'rx=' + rx, 1))
-        except ValueError:
-            continue
-        raise AssertionError(rx)
+            if facts is None:
+                verify(raw, live=True)
+            else:
+                verify_archive(raw, facts, commit)
+        except ValueError as exc:
+            require(message in str(exc), f'wrong frame-link diagnostic: {exc}')
+            negative += 1
+        else:
+            raise AssertionError(f'accepted mutation: {raw!r}')
+
+    legacy_pair = b''.join(m[0] for m in PM.finditer(good))
+    first = pair(160000000, 175000000, 180000000, 410000001, '1/0/1')
+    timed = good.replace(legacy_pair, first)
+    receipt = verify(timed, live=True)
+    sampling = receipt['sampling']
+    require((receipt['receive_age_ns'], receipt['commit_lag_ns'], sampling['measured_jitter_ns'])
+            == (15_000_000, 5_000_000, 5_000_000), 'wrong receive/commit split')
+    require((sampling['before_ns'], sampling['deadline_ns'], sampling['after_ns'])
+            == (180000000, 410000000, 410000001) and sampling['retry_count'] == 0,
+            'expected observed samples on either side of the TTL boundary')
+    require(verify(timed.replace(b'\n', b'\r\n'), live=True)['floor'] == 128, 'valid receipt rejected')
+    edge = pair(160000000, 409999999, 410000000, 410000001, '1/0/1')
+    require(verify(timed.replace(first, edge), live=True)['applied_at'] == 410000000,
+            'an ACK exactly at TTL must remain valid')
+
+    # Validate pre-rx, rx-only and original same-deadline archives, including
+    # the digest. Missing all samples must not downgrade a live invocation.
+    require('received_at' not in verify_archive(good, dict(commit=commit, receipt=verify(good)), commit),
+            'legacy receipt changed')
+    rx_only = SAMPLE.sub(b'', timed)
+    old = receipt.copy()
+    del old['sampling']
+    old['log_sha256'] = hashlib.sha256(rx_only).hexdigest()
+    require(verify_archive(rx_only, dict(commit=commit, receipt=old), commit) == old, 'rx-only archive')
+    zero_lag = timed.replace(first, pair(160000000, 410000000, 410000000, 410000001, '1/0/1'))
+    old = verify(zero_lag)
+    require(old['receive_age_ns'] == TTL, 'exact TTL must remain valid')
+    del old['sampling']['deadline_ns']
+    old['sampling'].update(before_ns=410000000, after_ns=410000000)
+    archive = dict(commit=commit, receipt=old, guest_clock='icount-shift=0,sleep=off')
+    require(verify_archive(zero_lag, archive, commit)['sampling']['after_ns'] == 410000001,
+            'historical deadline fields lost the actual ACK times')
+    deny(zero_lag + b'\n', 'digest', facts=archive)
+    deny(zero_lag, 'no measurable')
+    deny(good)
+    deny(rx_only)
+    require(verify_archive(timed, dict(commit=commit, receipt=receipt), commit) == receipt,
+            'current archive recheck failed')
+
+    tx3 = b'BFR TX target=900000000'
+    second = pair(560000000, 570000000, 586000000, 810000001, '2/0/2')
+    two = timed.replace(tx3, second + tx3)
+    require(verify(two, live=True)['sampling']['measured_jitter_ns'] == 16000000,
+            'guest jitter must include other boosts but not withdrawals')
+    deny(two.replace(first, edge), 'below measured jitter')
+    deny(two.replace(b'fr=2/0/2', b'fr=2/1/2'))  # an earlier clean pair cannot mask this
+    deny(two.replace(b'at=586000000 floor=128 status=0', b'at=586000000 floor=128 status=-1'))
+    deny(two.replace(tx3, b'BFR PM skipped=stale stamp=960000000\n' + tx3))
+    early = pair(160000000, 175000000, 180000000, 410000000, '1/0/1')
+    deny(timed.replace(first, early + first[first.index(b'BFR PM', 1):]))
+
+    reject = b'BFR REJECT first=expired stamp=160000000 at=410000001 sample=410000000\n'
+    retry = (b'BFR SAMPLE RETRY retry=1 stamp=560000000 sample=570000000 age_ns=10000000 '
+             b'margin_ns=240000000 phase=guest-clock\n')
+    retried = pair(560000000, 570000000, 586000000, 810000001, '1/1/1', retry)
+    recovered = timed.replace(first, reject).replace(tx3, retried + tx3)
+    result = verify(recovered, live=True)
+    require(result['done'] == 560000000 and result['fr'] == [1, 1, 1]
+            and result['sampling']['retry_count'] == 1
+            and result['sampling']['retry_receipts'][0]['sample_ns'] == result['received_at'],
+            'retry must name the next actual receive and successful pair')
+    third = pair(960000000, 970000000, 979000000, 1210000001, '2/1/2')
+    require(verify(recovered.replace(b'BFR workload', third + b'BFR workload'), live=True)['done']
+            == 560000000, 'later cumulative counters lost the actual retry')
+    # The rejection can be logged before TX, or after PM if in the same drain.
+    require(verify(recovered.replace(reject, b'').replace(retry, reject + retry), live=True)['fr']
+            == [1, 1, 1], 'same-drain retry was lost')
+    deny(timed.replace(tx3, retry + tx3))  # previous orphan-retry fixture
+    for bad in [
+        recovered.replace(reject, b''), recovered.replace(retry, b''),
+        recovered.replace(retry, retry * 2), recovered.replace(reject, reject * 2),
+        recovered.replace(tx3, b'BFR REJECT total=2\n' + tx3),
+        recovered.replace(b'first=expired', b'first=replay'),
+        recovered.replace(b'first=expired stamp=160000000', b'first=expired stamp=159999999'),
+        recovered.replace(b'at=410000001', b'at=410000000'),
+        recovered.replace(b'at=410000001', b'at=570000001'),
+        recovered.replace(b' sample=410000000', b''),
+        recovered.replace(b' sample=410000000', b' sample=410000002'),
+        recovered.replace(b'retry=1', b'retry=2'),
+        recovered.replace(b'phase=guest-clock', b'phase=wrong'),
+        recovered.replace(b'retry=1 stamp=560000000', b'retry=1 stamp=960000000'),
+        recovered.replace(b'sample=570000000 age_ns=10000000 margin_ns=240000000',
+                          b'sample=571000000 age_ns=11000000 margin_ns=239000000'),
+        recovered.replace(b'fr=1/1/1', b'fr=1/2/1'),
+        recovered.replace(b'fr=1/1/1', b'fr=1/0/1'),
+        recovered.replace(b'fr=1/1/1', b'fr=2/1/1'),
+        recovered.replace(retry, b'').replace(tx3, retry + tx3),
+        recovered.replace(reject, b'').replace(retry, retry + reject),
+    ]:
+        deny(bad)
+
+    sample = SAMPLE.search(timed)[0]
+    for bad in [
+        timed.replace(sample, b''), timed.replace(sample, sample * 2),
+        timed.replace(b'phase=commit', b'phase=bad', 1),
+        timed.replace(b'rx_age_ns=15000000', b'rx_age_ns=14000000'),
+        timed.replace(b'age_ns=20000000', b'age_ns=19999999'),
+        timed.replace(b'margin_ns=230000000', b'margin_ns=230000001'),
+        timed.replace(b'sample=180000000 age_ns=20000000 margin_ns=230000000',
+                      b'sample=181000000 age_ns=21000000 margin_ns=229000000'),
+        timed.replace(b'SAMPLE stamp=160000000', b'SAMPLE stamp=560000000', 1),
+        timed.replace(sample, b'').replace(first.splitlines()[0], sample + first.splitlines()[0]),
+        timed.replace(b' rx=175000000', b''),
+    ]:
+        deny(bad)
+    for rx in (b'159999999', b'180000001', b'175000001'):
+        deny(timed.replace(b'rx=175000000', b'rx=' + rx, 1))
     for old, new in [(b'brk recovered', b'brk failed'), (b'user_rogue_ptr', b'guifbd'),
                      (b'FBW ok', b'FBW ok\n=== EXCEPTION'), (b'FBW ok', b'FBW ok\nKERNEL PANIC'),
                      (b'BerryOS boot ', b'BerryOS boot x\nBerryOS boot '), (b'BFR link ready', b''),
@@ -243,18 +371,10 @@ def self_test():
                      (b'stamp=160000000', b'stamp=160000001'), (b'BFR workload', b'kernel panic'), (b'token=3', b'token=1'),
                      (b'CLIENT target=100000000', b'CLIENT target=100000001'),
                      (b'180000000', b'420000000'), (b'target=100000000', b'target=159999999')]:
-        try:
-            verify(good.replace(old, new, 1))
-        except ValueError:
-            continue
-        raise AssertionError(old)
+        deny(timed.replace(old, new, 1))
     for prefix in (b'BFR TX ', b'BFR PM ', b'BFR workload', b'[exc] brk recovered', b'BFR CLIENT '):
-        line = next(row for row in good.splitlines(keepends=True) if row.startswith(prefix))
-        try:
-            verify(good.replace(line, line * 2))
-        except ValueError:
-            continue
-        raise AssertionError(prefix)
+        line = next(row for row in timed.splitlines(keepends=True) if row.startswith(prefix))
+        deny(timed.replace(line, line * 2))
     no_pm = b''.join(line for line in good.splitlines(keepends=True) if not line.startswith(b'BFR PM '))
     # A rejection can be traced before the producer prints TX. Old archives
     # have no timestamps and must still produce a useful failure message.
@@ -275,18 +395,20 @@ def self_test():
             b'at=410000001 floor=0', b'at=410000002 floor=0'), 'matched=2 timely=0 boosts=0'),
         (good.replace(b'floor=0', b'floor=128'), 'timely=1 boosts=1 max_rejected=0'),
     ]:
-        try:
-            verify(sample)
-        except ValueError as exc:
-            require(expected in str(exc), f'wrong frame-link diagnostic: {exc}')
-        else:
-            raise AssertionError(expected)
-    tcg_args = configure_qemu_accel(['qemu-system-aarch64', '-cpu', 'cortex-a72'], 'tcg')
-    require(tcg_args[-2:] == ['-icount', 'shift=0,sleep=off'], 'TCG icount missing')
-    hvf_args = configure_qemu_accel(['qemu-system-aarch64', '-cpu', 'cortex-a72'], 'hvf')
-    require('-icount' not in hvf_args and 'host' in hvf_args, 'HVF must stay native-clock')
+        deny(sample, expected)
+    stale = ['qemu-system-aarch64', '-cpu', 'host', '-accel', 'hvf', '-icount', 'shift=1',
+             '-fw_cfg', 'name=opt/berry/accel,string=hvf']
+    tcg_args = configure_qemu_accel(stale, 'tcg')
+    require(tcg_args == ['qemu-system-aarch64', '-cpu', 'cortex-a72', '-accel', 'tcg',
+                         '-icount', 'shift=0,sleep=off'], 'invalid TCG clock or fw_cfg')
+    for hardware in ('hvf', 'kvm'):
+        require(configure_qemu_accel(tcg_args, hardware) == [
+            'qemu-system-aarch64', '-cpu', 'host', '-accel', hardware,
+            '-fw_cfg', f'name=opt/berry/accel,string={hardware}',
+        ], f'invalid {hardware} native-clock or fw_cfg')
     test_cleanup()
-    print('frame-link verifier: positive, 26 negative fixtures, guest-clock schedule, 9 diagnostic checks and cleanup passed')
+    print(f'frame-link verifier: positive, {negative} negative fixtures (including 9 diagnostics), '
+          'guest-clock schedule, retry correlation, archives, TCG/HVF/KVM and cleanup passed')
 
 
 def digest(path):
@@ -299,8 +421,19 @@ def verify_archive(raw, facts, commit):
             'checkout differs from receipt')
     banner = re.search(rb'BerryOS boot [^\r\n]*?\(([0-9a-f]{12}) ', raw)
     require(banner and banner[1] == commit[:12].encode(), 'wrong guest banner')
-    result = verify(raw)
-    require(result == facts['receipt'], 'log digest or receipt mismatch')
+    expected = facts['receipt']
+    # Older signed-off logs either predate SAMPLE or used the TTL deadline
+    # twice. Compare the exact historical shape, never skip raw verification.
+    legacy_rx = 'sampling' not in expected and 'guest_clock' not in facts
+    legacy_bounds = 'sampling' in expected and 'deadline_ns' not in expected['sampling']
+    result = verify(raw, live=not (legacy_rx or legacy_bounds), legacy_rx=legacy_rx)
+    comparable = result
+    if legacy_bounds and 'sampling' in result:
+        sampling = result['sampling'].copy()
+        deadline = sampling.pop('deadline_ns')
+        sampling.update(before_ns=deadline, after_ns=deadline)
+        comparable = dict(result, sampling=sampling)
+    require(comparable == expected, 'log digest or receipt mismatch')
     return result
 
 
@@ -407,22 +540,10 @@ def configure_qemu_accel(args, accelerator):
     """Apply one ARM64 accelerator and guest-clock policy to a QEMU argv."""
     actual = (accelerator or 'tcg').strip().lower()
     require(actual in {'tcg', 'hvf', 'kvm'}, f'unsupported accelerator {actual}')
-    try:
-        from arm64_accel import configure
-    except ImportError:
-        command = list(args)
-        for option in ('-accel',):
-            while option in command:
-                index = command.index(option)
-                del command[index:min(index + 2, len(command))]
-        if actual != 'tcg':
-            command = [
-                'host' if value == 'cortex-a72' else value
-                for value in command
-            ]
-        command.extend(('-accel', actual))
-    else:
-        command = configure(args, actual)
+    command = arm64_accel.configure(args, actual)
+    while '-icount' in command:
+        index = command.index('-icount')
+        del command[index:index + 2]
     if actual == 'tcg':
         # TCG guest time is instruction-driven; host load no longer changes the
         # 250ms verdict.  HVF/KVM do not accept -icount and stay NOT_RUN for
@@ -466,7 +587,7 @@ def run(out, accelerator='tcg'):
                     break
                 time.sleep(0.5)
         raw = log.read_bytes()
-        facts['receipt'] = verify(raw)
+        facts['receipt'] = verify(raw, live=True)
         facts['accel'] = accelerator
         facts['guest_clock'] = 'icount-shift=0,sleep=off' if accelerator == 'tcg' else 'native'
         require('received_at' in facts['receipt'], 'missing frame receive timestamp')

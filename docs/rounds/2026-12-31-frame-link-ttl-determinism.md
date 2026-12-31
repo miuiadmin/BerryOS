@@ -29,3 +29,11 @@
 - 本片不改变 frame protocol wire、TTL 数值、boost/withdraw 策略或 invariant；只固定 guest-clock sampling，并把 sampling-only retry 变成可见证据。
 - TCG 证据来自本机 QEMU 11.2.0/`-icount shift=0,sleep=off`；HVF、KVM、真机、CI runner 及未列出的负载环境均未被本片证明。
 - `out/logs/frame-link-tcg-{1,2,3}/` 是本轮观测证据；其它生成物在收尾前清理，不能把旧日志或预烘镜像当成本轮 PASS。
+
+#### 批 #21 集成复核补记
+
+上表是原提交的历史回执。原实现把收包前的 util 时刻同时用作 `rx` 和写回时刻，故表中 `0ns` 不能证明真实提交延迟为零。集成修正恢复逐包 `recv` 成功后的单调钟取样，排空后再判有效性；非零写回前再验一次，若已失效则不发写口、不记受理，探针明确报错。`0x66` 返回后、打印前另读 `at`。仍为 `250ms`（等号有效），未改 wire、发送次数、每拍最多 8 包或退避策略。
+
+新靴逐项对拍 `PM` 与 `SAMPLE` 的 stamp、时刻、年龄、余量及原接收年龄；`before_ns` / `after_ns` 取实际非零 ACK 和紧随其后的零值撤回 ACK，满足 `before_ns <= deadline_ns < after_ns`。`measured_jitter_ns` 取同靴非零写的最大 `at - rx`，不计撤回；全零无可测间隔或接收余量不足均失败。仅一次有时间证据的 `expired` 可关联下一次真实发送：`RETRY` 必须指向新包的 `rx`，该包须有对应的非零受理和过期撤回，`fr` 累计计数逐行核对。没有重启、重发或宽限。旧回执复验仍核对原日志摘要、提交与历史字段，不代替新靴。
+
+默认 TCG `-icount shift=0,sleep=off`；显式 HVF/KVM 走 `arm64_accel.configure` 设置 `opt/berry/accel`，不用 `-icount`。本次独立复核限宿主 verifier、加速器自测、`berry-power` 双配置与帧协议单测及二进制类型检查；未造盘、未启动 guest，合批实靴另验。
