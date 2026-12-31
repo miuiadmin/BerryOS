@@ -936,6 +936,7 @@ test-host: check-contributor-links
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
+    python3 -B tools/smoke-app-grants.py --self-test
     python3 -B tools/test-mkapp-syscall-gate.py --self-test
     python3 -B tools/test-locked-policy.py --self-test
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
