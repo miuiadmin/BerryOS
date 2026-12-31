@@ -63,7 +63,9 @@ def self_test():
                         conn.sendall(probe + b'bsh: berry.test-plan.v1 debug ' + ack + b'\n')
                         if mode != 'stale-gate':
                             sent = uart.readline()
-                            start, end = re.fullmatch(rb'echo (start-[\w-]+);uname *;echo (end-[\w-]+)\$\?\n', sent).groups()
+                            matched = re.fullmatch(rb'echo (start-[\w-]+);uname *;echo (end-[\w-]+)\$\?\n', sent)
+                            assert matched, (mode, 'unexpected console command', sent)
+                            start, end = matched.groups()
                             conn.sendall(sent + start + b'\nBerryOS aarch64 0.2.1\n')
                             if mode != 'missing-exit':
                                 conn.sendall(end + b'0\n')
