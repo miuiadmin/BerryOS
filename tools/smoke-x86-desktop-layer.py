@@ -26,7 +26,8 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 layer = runpy.run_path(str(TOOLS / "berry-x86-desktop-layer.py"))
 mkfat = layer["mkfat"]
-SCHEMA = "berry.x86-desktop-layer-smoke.v1"
+SCHEMA = "berry.x86-desktop-layer-smoke.v2"
+STATUS_SCHEMA = "berry.x86-desktop-status.v1"
 GUI_MARKERS = (b"X86 bootstrap guifbd", b"gui-inputd: up", b"gui-wmd: up", b"LAUNCH ok")
 CHALLENGE = "X86LAYER"
 PROMPT = b"bsh> "
@@ -37,6 +38,23 @@ BAD_HASH = "desktop layer package SHA-256 differs from manifest"
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def status_record(state: str, gate: bool, digest: str | None = None) -> dict:
+    if state not in {"clean", "staged", "installed", "unknown"} or type(gate) is not bool:
+        raise ValueError("bad status expectation")
+    if state in {"staged", "installed"}:
+        if not isinstance(digest, str) or len(digest) != 64 or set(digest) - set("0123456789abcdef"):
+            raise ValueError("missing signed layer digest")
+    elif digest is not None:
+        raise ValueError("unverified state cannot have a digest")
+    return dict(schema=STATUS_SCHEMA, state=state, package_sha256=digest, tx_gate=gate,
+                runtime="NOT_PROVEN")
+
+
+def status_query(state: str, gate: bool, digest: str | None = None) -> tuple[str, str]:
+    # Compare the actual guest response including field types and boundaries.
+    return ("desktop status --json", json.dumps(status_record(state, gate, digest), separators=(",", ":")))
 
 
 def dialogue_ok(blob: bytes, exchanges: list[tuple[str, str]], debug: bool) -> bool:
@@ -61,6 +79,13 @@ def self_test() -> int:
     assert not dialogue_ok(sample.replace(b"\nTOKEN\n", b"\n"), exchanges, False)
     assert not dialogue_ok(sample.replace(b"HOSTPAT.TXT", b"INSTALL.JSN"), exchanges, False)
     assert not dialogue_ok(b"LAUNCH ok\n" + sample, exchanges, False)
+    query = status_query("installed", False, "a" * 64)
+    receipt = b"X86 bsh ELF pinned\nbsh> " + ("\n".join(query) + "\nbsh> ").encode()
+    assert dialogue_ok(receipt, [query], False)
+    for old, new in [(b'"installed"', b'"staged"'), (b'false', b'true'), (b'false', b'0'),
+                     (b'"NOT_PROVEN"', b'"RUNNING"'), (b'a' * 64, b'b' * 64),
+                     (b'"state":', b'"state":"installed","state":')]:
+        assert not dialogue_ok(receipt.replace(old, new), [query], False)
     print(json.dumps({"schema": SCHEMA, "host": "PASS", "qemu": "NOT_RUN",
                       "runtime_start": "NOT_STARTED", "negative": "PASS"}, sort_keys=True))
     print("smoke-x86-desktop-layer: self-test PASS")
@@ -134,6 +159,8 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
     # the boot grant. Neither command is allowed to write in this boot.
     closed = boot_headless(args, disk, "console-gate.log", [
         ("BERRY_X86_LAYER_TX=1", ""),
+        status_query("staged", False, digest), ("echo $?", "0"),
+        ("desktop install", "desktop-install: status=REJECTED reason=UserDebug gate closed"),
         ("desktop-install", "desktop-install: status=REJECTED reason=UserDebug gate closed"),
         ("desktop-uninstall", "desktop-uninstall: status=REJECTED reason=UserDebug gate closed"),
         ("echo $?", "1")], "X86GATE")
@@ -142,26 +169,42 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
 
     install = boot_headless(args, disk, "console-install.log", [
         ("fatls", "BMAN.JSN\nBUNDLE.BAP\nBUNDLE.SIG\nHOSTPAT.TXT"),
+        status_query("staged", True, digest),
+        ('desktop install ""', 'usage: desktop status [--json] | install [BUNDLE.BAP] | uninstall'),
+        ("echo $?", "2"),
         ("berry-verify BUNDLE.BAP", verified),
-        ("desktop-install BUNDLE.BAP", f"desktop-install: status=PASS files=3 started=false sha256={digest}"),
+        ("desktop install BUNDLE.BAP", f"desktop-install: status=PASS files=3 started=false sha256={digest}"),
         ("echo $?", "0"), ("fatls", PUBLISHED + "\nINSTALL.JSN"),
+        status_query("installed", True, digest),
         ("fatread INSTALL.JSN", ledger.decode().rstrip())], "X86INSTALL", debug=True)
     committed = disk.read_bytes()
     if committed != layer["data_disk"]({**source, layer["LEDGER"]: ledger}):
         raise SystemExit("guest install differs from expected disk bytes")
     layer["inspect"](disk, "guest")
     (args.output / "guest-installed.img").write_bytes(committed)
-    # No host operation below changes guest.img: the next two boots see the
-    # same writable disk, first installed, then fully scrubbed.
+    # No host operation below changes guest.img. A fresh no-gift boot must
+    # recognize the installed media without acquiring write authorization.
+    locked = boot_headless(args, disk, "console-installed-locked.log", [
+        ("BERRY_X86_LAYER_TX=1", ""), status_query("installed", False, digest),
+        ("echo $?", "0"),
+        ("desktop uninstall", "desktop-uninstall: status=REJECTED reason=UserDebug gate closed"),
+        ("echo $?", "1"),
+        ("desktop status", f"desktop: status layer=installed sha256={digest} tx_gate=false runtime=NOT_PROVEN"),
+    ], "X86LOCKED")
+    if disk.read_bytes() != committed:
+        raise SystemExit("read-only boot changed the committed layer")
     uninstall = boot_headless(args, disk, "console-uninstall.log", [
+        status_query("installed", True, digest),
         ("fatread INSTALL.JSN", ledger.decode().rstrip()), ("berry-verify DESKTOP.BAP", verified),
-        ("desktop-uninstall", "desktop-uninstall: status=PASS residue_zero=true files=0 handles=0 "
+        ("desktop uninstall", "desktop-uninstall: status=PASS residue_zero=true files=0 handles=0 "
          f"processes=0 started=false sha256={digest}"), ("echo $?", "0"),
+        status_query("clean", True),
         ("fatls", "HOSTPAT.TXT")], "X86UNINSTALL", debug=True)
     restored = disk.read_bytes()
     if restored != base:
         raise SystemExit("guest uninstall left non-baseline bytes")
     reboot = boot_headless(args, disk, "console-clean.log", [
+        status_query("clean", False), ("echo $?", "0"),
         ("fatls", "HOSTPAT.TXT"), ("fatread HOSTPAT.TXT", mkfat.DATA_HOST_PATTERN.decode().rstrip()),
         ("fatread INSTALL.JSN", "bsh: fatread: INSTALL.JSN: not found"),
         ("berry-verify DESKTOP.BAP", "berry-verify: desktop layer REJECTED reason=" + MISSING)], "X86CLEAN")
@@ -184,7 +227,8 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
         cmd = "desktop-uninstall" if name == "ledger" else "desktop-install"
         steps = [] if name == "ledger" else [
             ("berry-verify BUNDLE.BAP", "berry-verify: desktop layer REJECTED reason=" + reason)]
-        steps += [(cmd, f"{cmd}: status=REJECTED reason={reason}"), ("echo $?", "1")]
+        steps += [status_query("unknown", True), ("echo $?", "1"),
+                  (cmd, f"{cmd}: status=REJECTED reason={reason}"), ("echo $?", "1")]
         serial = boot_headless(args, negative_disk, f"console-guest-{name}.log", steps,
                                "X86" + name.upper(), debug=True)
         after = negative_disk.read_bytes()
@@ -194,7 +238,22 @@ def guest_transactions(args: argparse.Namespace, inbox: bytes, info: dict, base:
                            "partial_uninstall" if name == "ledger" else "partial_install": False,
                            "disk_before_sha256": sha(before), "disk_after_sha256": sha(after),
                            "serial_sha256": sha(serial)}
+    # A clean directory does not imply clean media: model a lost final scrub.
+    dirty = args.output / "guest-residue.img"
+    dirty_bytes = base[:-1] + b"!"
+    dirty.write_bytes(dirty_bytes)
+    refused = boot_headless(args, dirty, "console-guest-residue.log", [
+        ("fatls", "HOSTPAT.TXT"), status_query("unknown", False), ("echo $?", "1"),
+    ], "X86RESIDUE")
+    if dirty.read_bytes() != dirty_bytes:
+        raise SystemExit("status modified dirty free space")
     return {
+        "status_probe": {
+            "schema": STATUS_SCHEMA, "states": ["staged", "installed", "clean"],
+            "locked_install": status_record("installed", False, digest),
+            "locked_serial_sha256": sha(locked), "locked_disk_unchanged": True,
+            "dirty_free_space": "REJECTED", "dirty_serial_sha256": sha(refused),
+        },
         "gate_closed": {"status": "REJECTED", "serial_sha256": sha(closed), "unchanged": True},
         "install": {**json.loads(ledger), "serial_sha256": sha(install),
                     "disk_before_sha256": sha(inbox), "disk_after_sha256": sha(committed)},
@@ -231,7 +290,9 @@ def run(args: argparse.Namespace) -> int:
     layer["inspect"](installed)
     serial = boot_headless(args, installed, "console.log", [
         ("fatls", PUBLISHED), ("berry-verify DESKTOP.BAP",
-        f"berry-verify: desktop layer PASS id=desktop-env assets=6 sha256={info['package_sha256']}")], CHALLENGE)
+        f"berry-verify: desktop layer PASS id=desktop-env assets=6 sha256={info['package_sha256']}"),
+        # The legacy host control has no guest transaction ledger.
+        status_query("unknown", False), ("echo $?", "1")], CHALLENGE)
     if sha(installed.read_bytes()) != install_receipt["disk_after_sha256"]:
         raise SystemExit("guest verification changed the host control disk")
     # Tamper negative on a clean base copy: one flipped byte, no partial install.

@@ -938,13 +938,29 @@ fn berry_verify_output(rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) 
 }
 
 #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
-fn desktop_tx_output(cmd: &str, rest: &str, out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
-    let install = cmd == "desktop-install";
-    if !rest.trim().is_empty() && !(install && rest.trim() == x86_guest::INBOX[1]) {
-        writeln!(out, "usage: desktop-install [BUNDLE.BAP] | desktop-uninstall").unwrap();
-        return (Vec::new(), 2);
-    }
-    match bsh::x86fat16::layer::run(install, x86_guest::INBOX, x86_guest::verified_digest) {
+fn desktop_tx_output(name: &str, args: &[String], out: &mut std::io::Stdout) -> (Vec<u8>, i32) {
+    use bsh::x86fat16::layer;
+    // Match parsed fields: an empty argument or a quoted string containing
+    // whitespace must not collapse into a valid state-changing command.
+    let (verb, tail) = match (name, args) {
+        ("desktop-install", args) => ("install", args),
+        ("desktop-uninstall", args) => ("uninstall", args),
+        ("desktop", [action, rest @ ..]) => (action.as_str(), rest),
+        _ => ("", args),
+    };
+    let (cmd, install) = match verb {
+        "status" if tail.is_empty() || matches!(tail, [arg] if arg == "--json") => {
+            let (line, rc) = layer::status(!tail.is_empty(), x86_guest::INBOX, x86_guest::verified_digest);
+            return (line.into_bytes(), rc);
+        }
+        "install" if tail.is_empty() || matches!(tail, [arg] if arg == x86_guest::INBOX[1]) => ("desktop-install", true),
+        "uninstall" if tail.is_empty() => ("desktop-uninstall", false),
+        _ => {
+            writeln!(out, "usage: desktop status [--json] | install [BUNDLE.BAP] | uninstall").unwrap();
+            return (Vec::new(), 2);
+        }
+    };
+    match layer::run(install, x86_guest::INBOX, x86_guest::verified_digest) {
         Ok(line) => (line.into_bytes(), 0),
         Err(reason) => {
             writeln!(out, "{cmd}: status=REJECTED reason={reason}").unwrap();
@@ -5228,7 +5244,7 @@ fn render_cmd_items(
         #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
         "berry-verify" => berry_verify_output(rest, out),
         #[cfg(all(feature = "x86-guest-blk", feature = "x86-guest-verify", target_arch = "x86_64", target_env = "musl"))]
-        cmd @ ("desktop-install" | "desktop-uninstall") => desktop_tx_output(cmd, rest, out),
+        cmd @ ("desktop" | "desktop-install" | "desktop-uninstall") => desktop_tx_output(cmd, args, out),
         "dmesg" if !has => {
             // 阶段五第 17 步：内核日志尾部（0x84 telemetry_open op=0 klog 快照
             // ——berry_sys 薄包装；数据面字节走返回值，`dmesg > file` 天然可重定向）。
