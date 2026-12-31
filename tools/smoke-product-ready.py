@@ -114,7 +114,11 @@ def boot(cmd, log, timeout):
             for command in (b'sysinfo\n', b'berryctl ready\n', None):
                 while True:
                     data = log.read_bytes()
-                    require(vm.poll() is None and not any(bad in data for bad in FAIL), f'boot failed: {log}')
+                    require(not any(bad in data for bad in FAIL), f'boot failed: {log}')
+                    # QEMU's exit status classifies the failure: only a
+                    # host-side exit may retry TCG; a guest reset/off (rc=0)
+                    # is this leg's own verdict.
+                    arm64_accel.require_running(vm, log)
                     if b'bsh> ' in data[start:]:
                         break
                     if time.monotonic() >= deadline:
@@ -280,12 +284,16 @@ def main():
                    accelerator_policy='auto=HVF on Darwin arm64, TCG fallback; CI=TCG',
                    legs=legs, product_ready='NOT_PROVEN', hardware='NOT_PROVEN')
     for key, value in PRODUCTS.items():
+        tried = []
         try:
             def attempt(accelerator):
-                # A failed HVF attempt may leave its serial/image directory in
-                # place.  Remove that attempt before the TCG retry so the
-                # output contract remains one fresh directory per product.
-                shutil.rmtree(args.output / key, ignore_errors=True)
+                out = args.output / key
+                if out.exists():
+                    # Keep the failed attempt's serial.log under its accelerator
+                    # instead of deleting it; only this run's fresh --output
+                    # tree is ever renamed, never anything outside it.
+                    out.rename(args.output / f'{key}.failed-{tried[-1]}')
+                tried.append(accelerator)
                 attempt_args = argparse.Namespace(**vars(args))
                 attempt_args.accel = accelerator
                 return run(attempt_args, gui, kernel, key, value, accelerator)

@@ -8,9 +8,12 @@ the just recipes:
   present, and TCG everywhere else.
 * CI keeps its existing deterministic TCG leg (``CI=true`` makes ``auto`` pick
   TCG).  ``--accel tcg`` and ``BERRY_ACCEL=tcg`` always remain explicit.
-* A default HVF attempt may retry once with TCG.  The retry reason and per-leg
-  wall time are returned as receipt fields; an explicit ``--accel hvf`` stays
-  strict and surfaces its failure.
+* A default HVF attempt may retry once with TCG, and only when QEMU itself
+  could not run it (``BackendUnavailable``, see ``require_running``) or the
+  leg's own boot window expired (``TimeoutError``).  A guest verdict — PANIC,
+  contract/sysinfo mismatch, any other exception — propagates unchanged so the
+  fallback can never hide it.  The retry reason and per-leg wall time are
+  returned as receipt fields; an explicit ``--accel hvf`` stays strict.
 * The existing ``opt/berry/accel`` fw_cfg key is injected for hardware
   accelerators.  TCG intentionally keeps the key absent: the guest uses key
   presence to distinguish hardware acceleration and runs the full FPSR test.
@@ -149,6 +152,33 @@ def accel_fwcfg(accelerator: str) -> list[str]:
     return [] if actual == "tcg" else ["-fw_cfg", f"name={ACCEL_KEY},string={actual}"]
 
 
+class BackendUnavailable(RuntimeError):
+    """QEMU itself could not run the VM on the selected accelerator.
+
+    Raised by ``require_running`` when QEMU exits with a non-zero status; this
+    and the leg's ``TimeoutError`` are the only failures ``with_fallback`` may
+    retry with the next candidate.
+    """
+
+
+def require_running(vm, log) -> None:
+    """Fail unless ``vm`` (a ``Popen``) is still running.
+
+    The legs boot QEMU with ``-no-reboot``, so a guest reset or power-off ends
+    the process with status 0: that is the guest's own verdict (``ValueError``,
+    never retried).  Any other exit status is QEMU failing on its own — the
+    selected backend missing, firmware or image unreadable — and is the one
+    explicit ``BackendUnavailable`` signal for an auto HVF→TCG retry.
+    """
+
+    code = vm.poll()
+    if code is None:
+        return
+    if code == 0:
+        raise ValueError(f"QEMU exited by guest request (rc=0): {log}")
+    raise BackendUnavailable(f"QEMU exited rc={code} on its own (no guest shutdown): {log}")
+
+
 @dataclass
 class Attempt:
     accelerator: str
@@ -183,9 +213,12 @@ def with_fallback(
     """Run an ARM64 leg, retrying the default HVF attempt with TCG once.
 
     ``attempt`` owns process cleanup and log capture.  It receives the actual
-    accelerator, so a retry rebuilds the full command and can clear a failed
-    serial log before booting.  The returned receipt is suitable for merging
-    into an existing JSON receipt.
+    accelerator, so a retry rebuilds the full command and keeps the failed
+    attempt's log beside its own.  Only ``BackendUnavailable`` (QEMU could not
+    run the VM) and ``TimeoutError`` (the leg's boot window expired with no
+    guest verdict on serial) move on to the next candidate; every other
+    exception is re-raised from the first attempt.  The returned receipt is
+    suitable for merging into an existing JSON receipt.
     """
 
     selected = plan(requested, needs_icount=needs_icount)
@@ -195,7 +228,7 @@ def with_fallback(
         started = time.monotonic()
         try:
             value = attempt(accelerator)
-        except Exception as exc:
+        except (BackendUnavailable, TimeoutError) as exc:
             elapsed = time.monotonic() - started
             reason = _reason(exc)
             attempts.append(Attempt(accelerator, "FAIL", elapsed, reason))
@@ -223,7 +256,51 @@ def with_fallback(
     raise AssertionError("accelerator candidate list was empty")
 
 
+class _FakeVm:
+    """Minimal ``Popen`` stand-in for ``require_running``."""
+
+    def __init__(self, returncode):
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+class _Env:
+    """Temporarily set environment variables (``None`` removes them)."""
+
+    def __init__(self, **values):
+        self.values = values
+        self.saved = {}
+
+    def __enter__(self):
+        for name, value in self.values.items():
+            self.saved[name] = os.environ.get(name)
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        return self
+
+    def __exit__(self, *_exc):
+        for name, value in self.saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _raises(exc_type, thunk):
+    try:
+        thunk()
+    except exc_type as exc:
+        return exc
+    raise AssertionError(f"{exc_type.__name__} not raised")
+
+
 def _self_test() -> None:
+    keys = ("CI", "BERRY_ACCEL", "ACCEL")
+    environ_before = {name: os.environ.get(name) for name in keys}
     assert configure(["qemu-system-aarch64", "-cpu", "cortex-a72", "-accel", "tcg"], "hvf")[-6:] == [
         "-cpu", "host", "-accel", "hvf", "-fw_cfg", "name=opt/berry/accel,string=hvf"
     ]
@@ -233,40 +310,77 @@ def _self_test() -> None:
     )[-4:] == ["-cpu", "cortex-a72", "-accel", "tcg"]
     assert accel_fwcfg("tcg") == []
     assert accel_fwcfg("hvf") == ["-fw_cfg", "name=opt/berry/accel,string=hvf"]
-    original = os.environ.get("CI")
-    os.environ["CI"] = "true"
-    try:
-        assert plan("auto").selected == "tcg"
-    finally:
-        if original is None:
-            os.environ.pop("CI", None)
-        else:
-            os.environ["CI"] = original
     result, receipt = with_fallback("tcg", lambda actual: actual)
     assert result == "tcg" and receipt["accel"] == "tcg"
-    previous = os.environ.get("BERRY_ACCEL")
-    os.environ["BERRY_ACCEL"] = "hvf"
-    try:
-        def synthetic_boot(actual: str) -> str:
-            if actual == "hvf":
-                raise RuntimeError("synthetic HVF unavailable")
-            return actual
 
-        result, receipt = with_fallback("auto", synthetic_boot)
-        assert result == "tcg"
-        assert receipt["accel_fallback"] is True
-        assert receipt["accel"] == "tcg"
-        assert len(receipt["accel_attempts"]) == 2
-    finally:
-        if previous is None:
-            os.environ.pop("BERRY_ACCEL", None)
-        else:
-            os.environ["BERRY_ACCEL"] = previous
-    result, receipt = with_fallback("auto", lambda actual: actual, needs_icount=True)
+    # An early QEMU exit: status 0 (-no-reboot guest reset/off) is the guest's
+    # own verdict; any other status is the one backend-unavailable signal.
+    require_running(_FakeVm(None), "serial.log")
+    assert "serial.log" in str(_raises(ValueError, lambda: require_running(_FakeVm(0), "serial.log")))
+    for code in (1, -9):
+        error = _raises(BackendUnavailable, lambda code=code: require_running(_FakeVm(code), "serial.log"))
+        assert f"rc={code}" in str(error) and "serial.log" in str(error)
+
+    # Only the backend or the boot window retries TCG.  A guest verdict, a
+    # contract/sysinfo mismatch or any other error propagates from attempt one.
+    seen = []
+
+    def unavailable(actual):
+        seen.append(actual)
+        if actual == "hvf":
+            raise BackendUnavailable("QEMU exited rc=1 on its own")
+        return actual
+
+    def slow(actual):
+        seen.append(actual)
+        if actual == "hvf":
+            raise TimeoutError("missing bsh prompt before 'sysinfo'")
+        return actual
+
+    def guest_verdict(actual):
+        seen.append(actual)
+        raise ValueError("KERNEL PANIC / bsh sysinfo differs from plan/stamp")
+
+    def contract(actual):
+        seen.append(actual)
+        raise AssertionError("sequence mismatch")
+
+    with _Env(BERRY_ACCEL="hvf"):
+        result, receipt = with_fallback("auto", unavailable)
+        assert result == "tcg" and receipt["accel"] == "tcg"
+        assert receipt["accel_fallback"] is True and receipt["accel_source"] == "BERRY_ACCEL=hvf"
+        assert receipt["accel_fallback_reason"].startswith("BackendUnavailable: ")
+        assert [(a["accelerator"], a["status"]) for a in receipt["accel_attempts"]] == [("hvf", "FAIL"), ("tcg", "PASS")]
+        seen.clear()
+        result, receipt = with_fallback("auto", slow)
+        assert result == "tcg" and receipt["accel_fallback_reason"].startswith("TimeoutError: ")
+        for thunk in (guest_verdict, contract):
+            seen.clear()
+            _raises((ValueError, AssertionError), lambda: with_fallback("auto", thunk))
+            assert seen == ["hvf"], "a guest verdict must not start a TCG attempt"
+        seen.clear()
+        _raises(BackendUnavailable, lambda: with_fallback("hvf", unavailable))
+        _raises(TimeoutError, lambda: with_fallback("hvf", slow))
+        assert seen == ["hvf", "hvf"], "explicit --accel hvf must stay strict"
+
+    # Environment: CI pins a pure auto to TCG with nothing to fall back from;
+    # an explicit BERRY_ACCEL/ACCEL request still wins; -icount always boots TCG.
+    with _Env(CI="true", BERRY_ACCEL=None, ACCEL=None):
+        pinned = plan("auto")
+        assert (pinned.selected, pinned.candidates, pinned.fallback_allowed) == ("tcg", ("tcg",), False)
+        with _Env(BERRY_ACCEL="hvf"):
+            explicit = plan("auto")
+            assert (explicit.selected, explicit.source, explicit.candidates) == ("hvf", "BERRY_ACCEL=hvf", ("hvf", "tcg"))
+            assert plan("hvf").fallback_allowed is False
+        with _Env(ACCEL="tcg"):
+            assert plan("auto").receipt()["accel_source"] == "ACCEL=tcg"
+        result, receipt = with_fallback("hvf", lambda actual: actual, needs_icount=True)
     assert result == "tcg"
-    assert receipt["accel"] == "tcg"
-    assert receipt["accel_reason"] == "icount"
-    assert receipt["accel_attempts"] == [{"accelerator": "tcg", "status": "PASS", "wall_seconds": 0.0}]
+    assert receipt["accel"] == "tcg" and receipt["accel_reason"] == "icount"
+    assert [a["accelerator"] for a in receipt["accel_attempts"]] == ["tcg"]
+    wall = receipt["accel_attempts"][0]["wall_seconds"]
+    assert isinstance(wall, float) and wall >= 0.0, "wall_seconds is a measured value, not a pinned 0.0"
+    assert {name: os.environ.get(name) for name in keys} == environ_before, "self-test leaked environment"
     print("arm64_accel self-test PASS")
 
 

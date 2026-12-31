@@ -202,7 +202,9 @@ def boot(args, tmp: Path, log: Path, accelerator: str | None = None) -> None:
             data = log.read_bytes()
             if DONE + b"\n" in data or any(x in data for x in FAIL):
                 break
-            require(vm.poll() is None, f"QEMU exited early: {log}")
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
             raise TimeoutError(f"online smoke timeout: {log}")

@@ -245,9 +245,16 @@ def boot_one(args, tmp: Path, scenario: str, log: Path, accelerator: str | None 
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
             data = log.read_bytes()
+            # A guest failure line is this leg's verdict (verify_boot reports
+            # it); it must surface now instead of expiring the boot window,
+            # which would otherwise be retried on TCG.
+            if any(bad in data for bad in FAIL):
+                break
             if b"LAUNCH ok" in data and b"READY_DIAG" in data:
                 break
-            require(vm.poll() is None, f"QEMU exited early: {log}")
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(0.25)
         else:
             raise TimeoutError(f"production boot timeout: {log}")

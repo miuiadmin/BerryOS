@@ -505,7 +505,9 @@ def boot(args, tmp, log, accelerator=None):
                       else any(x != DETACH_RECONCILED for ln in data.splitlines() for x in fail_hits(ln)))
             if failed:
                 break
-            require(vm.poll() is None, f'QEMU 提前退出: {log}')
+            # QEMU's exit status classifies the failure: only a host-side exit
+            # may retry TCG; a guest reset/off (rc=0) is this leg's own verdict.
+            arm64_accel.require_running(vm, log)
             time.sleep(.25)
         else:
             missing = 'steady done' if FLOW_DONE + b'\n' not in data else 'self-heal completion'
