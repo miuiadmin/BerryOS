@@ -98,9 +98,15 @@ def check_manifest(raw: bytes, root: Path, lock=None):
             expected['bcts'] = ver['bcts_report_sha256']
             if ver.get('form_factor') == 'watch':
                 expected['budget'] = ver['power_budget_report_sha256']
-            required_slots = {b['slot'] for b in lock.get('blobs', [])}
-            required_slots.update(f['subsystem'] for f in lock.get('firmware', []))
-            require(set(slots) == required_slots, 'Stage 5 槽位与 blobs/firmware 不符')
+            # Keep the inventory cardinality, not only its set identity.  A
+            # duplicate blob slot in a malformed lock used to collapse here,
+            # letting one slot report stand in for two locked artifacts.
+            required_slots = [b['slot'] for b in lock.get('blobs', [])]
+            # A PIL subsystem may legitimately have multiple locked segments
+            # (for example .mdt plus .bNN); those files still share one Stage 5
+            # business slot and therefore contribute one evidence record.
+            required_slots.extend({f['subsystem'] for f in lock.get('firmware', [])})
+            require(sorted(slots) == sorted(required_slots), 'Stage 5 槽位与 blobs/firmware 不符')
 
     rows = doc['stages']
     require(isinstance(rows, list) and len(rows) == stage + 1, '阶段缺失或越级')
