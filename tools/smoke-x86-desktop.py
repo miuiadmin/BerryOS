@@ -67,12 +67,13 @@ from pathlib import Path
 
 from berry_assemble import product_files
 from cpio_filter import FilterError, parse_entries_typed
-from imgledger import LedgerError, fat_files
+from image_arch import ARCHITECTURES, efi_machine, elf_machine
+from imgledger import LedgerError, X86_BOOT_ENTRIES, fat_files
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = ROOT / "products/x86-desktop"
 DEFAULT_IMAGE = ROOT / "out/products/x86-desktop/berryos-x86-desktop.img"
-SCHEMA = "berry.x86-desktop.v8"
+SCHEMA = "berry.x86-desktop.v9"
 GUI_CHILDREN = ("guifbd", "gui-inputd", "gui-wmd", "berry-launcher")
 # 12.9h: the signed TREE_QUERY exporter is the sixth window. init reaps it
 # first (it is stopped before the GUI undo), so every cohort-wide ordering
@@ -306,11 +307,16 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
     image_size = image.stat().st_size
     if image_size != expected_bytes:
         raise SmokeError(f"原盘几何不符: {image_size} != {expected_bytes}")
-    boot_files = fat_files(image, ("/EFI/BOOT/BOOTX64.EFI", "/KERNEL.ELF", "/ROOTFS.CPI"))
-    if not boot_files["/EFI/BOOT/BOOTX64.EFI"].startswith(b"MZ"):
-        raise SmokeError("BOOTX64.EFI 不是 PE 引导件")
-    if not boot_files["/KERNEL.ELF"].startswith(b"\x7fELF"):
-        raise SmokeError("KERNEL.ELF 不是 ELF 引导件")
+    # fat_files also supports MBR-only ARM media. Require the protective MBR
+    # before asking it to verify the two GPT copies and walk the EFI volume.
+    with image.open('rb') as stream:
+        stream.seek(450)
+        if stream.read(1) != b'\xee':
+            raise SmokeError('expected protective MBR for x86 desktop GPT')
+    boot_files = fat_files(image, X86_BOOT_ENTRIES)
+    efi, coff, machine = ARCHITECTURES['x86_64']
+    efi_machine(boot_files[efi], coff, efi)
+    elf_machine(boot_files['/KERNEL.ELF'], machine, '/KERNEL.ELF')
     rootfs = boot_files["/ROOTFS.CPI"]
     entries = parse_entries_typed(rootfs)
     files = {name.decode("ascii"): data for name, data, _mode in entries}
@@ -346,7 +352,8 @@ def _artifact(image: Path, allow_crash_debug: bool = False, allow_hotplug: bool 
         raise SmokeError(f"wrong desktop windows: {names}")
     for name, line in zip(names, text.splitlines()):
         elf = files.get(f"bin/{name}", b"")
-        if not elf.startswith(b"\x7fELF") or len(elf) != int(line.split()[1]):
+        elf_machine(elf, machine, name)
+        if len(elf) != int(line.split()[1]):
             raise SmokeError(f"manifest ELF mismatch: {name}")
     p = product_doc["product"]
     expected = product_files(p["form"], p["name"], p["board"], p["services"], p["capabilities"],
@@ -1856,8 +1863,7 @@ def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool 
             expected_leg: str | None = None) -> int:
     if out.is_symlink() or not out.is_dir():
         raise SmokeError(f"证据目录不是普通目录: {out}")
-    for name in ("serial.log", "receipt.json"):
-        path = out / name
+    for path in (out / "serial.log", out / "receipt.json", *out.glob("*.ppm")):
         if path.is_symlink() or not path.is_file():
             raise SmokeError(f"证据件不是普通文件: {path}")
     data = json.loads(_read(out / "receipt.json"), object_pairs_hook=_unique_object)
@@ -1881,7 +1887,9 @@ def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool 
         raise SmokeError("回执启动腿与原盘标记/串口拓扑不匹配")
     if expected_leg is not None and data["leg"] != expected_leg:
         raise SmokeError(f"回执启动腿不是请求的 {expected_leg}: {data['leg']}")
-    if data != _receipt(out, artifact, data.get("input_injection")):
+    # Python object equality conflates 1 with true, including nested values.
+    actual = _receipt(out, artifact, data.get("input_injection"))
+    if json.dumps(data, sort_keys=True, allow_nan=False) != json.dumps(actual, sort_keys=True, allow_nan=False):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
     if artifact.get("session_persistent") and artifact.get("debug_selector"):
         if data["status"] != "PASS":
@@ -1900,7 +1908,8 @@ def _verify(out: Path, image: Path, require_usb: bool = False, persistent: bool 
         return 0
     if artifact.get("hotplug_debug"):
         if artifact.get("debug_selector"):
-            if not all(data.get(key) == "PASS" for key in ("hot_stop", "hot_restart", "bounded_teardown")):
+            if not all(data.get(key) == "PASS" for key in (
+                    "tier_wm", "frame_present", "client_frame", "hot_stop", "hot_restart", "bounded_teardown")):
                 raise SmokeError("hotplug receipt missing ordered stop/restart/residue proof")
         elif data.get("hot_gate_negative") != "PASS":
             raise SmokeError("hotplug gate negative FAIL: UserDebug closed leg was not inert")
@@ -2170,7 +2179,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SmokeError("--persistent/--persistent-negative require their own leg, without --no-enter")
     if args.timeout is None:
         args.timeout = 150.0 if (args.hotplug_debug or args.persistent) else 45.0
-    args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
+    args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).absolute()
     if args.verify:
         expected = args.persistent if args.persistent or args.persistent_negative else None
         expected_leg = (
