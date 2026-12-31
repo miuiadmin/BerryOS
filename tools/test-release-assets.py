@@ -108,6 +108,19 @@ class EditionTest(unittest.TestCase):
         self.assertEqual(names['berryos-x86-headless.img'], f'berryos-{self.version}-core-x86_64.img')
         self.assertEqual(sums, f'berryos-{self.version}-core-x86_64.sha256')
         self.assertEqual(ASSET_COUNT, 21)
+    def test_main_push_build_record_is_valid_only_for_sealed_bundles(self):
+        from release_assets import _validate_build_record
+        record = dict(schema=1, commit='a' * 40, version=self.version,
+                      ref='refs/heads/main', event='push',
+                      repository='miuiadmin/BerryOS', run_id='42')
+        self.assertEqual(_validate_build_record(record, allow_main=True)['ref'], 'refs/heads/main')
+        with self.assertRaisesRegex(ValueError, 'invalid build record ref/event'):
+            _validate_build_record(record)  # publication paths stay tag-only
+        with self.assertRaisesRegex(ValueError, 'invalid build record ref/event'):
+            _validate_build_record(dict(record, ref='refs/heads/feature'), allow_main=True)
+        with self.assertRaisesRegex(ValueError, 'invalid build record ref/event'):
+            _validate_build_record(dict(record, event='pull_request'), allow_main=True)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
