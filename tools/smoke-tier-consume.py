@@ -198,7 +198,11 @@ def host_self_test() -> int:
     guifbd = (ROOT / "user/bins/guifbd/src/guest.rs").read_text(encoding="utf-8")
     wmd = (ROOT / "user/bins/gui-wmd/src/main.rs").read_text(encoding="utf-8")
     check("guifbd consumes refresh cap", "clamp_refresh_hz" in guifbd)
-    check("wmd consumes strict freeze", "surface_is_background" in wmd and "freeze_bg_strict" in wmd)
+    table = (ROOT / "user/bins/gui-wmd/src/table.rs").read_text(encoding="utf-8")
+    check("new and queued submissions share the tier gate",
+          wmd.count("present_gate(table, tier,") == 2 and "table.submit_frozen(" in wmd
+          and "self.surface_is_background(" in table and "current.freeze_bg_strict" in table
+          and "current.accept_newer_for_gfx(" in table and "self.tier.accept_newer_for_gfx(" in guifbd)
     svcmgr = (ROOT / "user/bins/svcmgr/src/main.rs").read_text(encoding="utf-8")
     check("svcmgr has preload gate", GATE in svcmgr)
 

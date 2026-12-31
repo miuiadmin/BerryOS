@@ -483,10 +483,12 @@ mod tests {
             effects_tier: 4,
             max_refresh_hz: 240,
             target_fps_cap: 240,
+            freeze_bg_strict: 0,
             ..accepted_down.receipt
         });
         let accepted_restore = accepted_down.accept_newer_for_gfx(restored).expect("recovery generation");
         assert_eq!(accepted_restore.receipt.gen, 3);
+        assert!(!accepted_restore.freeze_bg_strict);
         assert_eq!((accepted_restore.max_refresh_hz, accepted_restore.target_fps_cap), (120, 120));
 
         let headless = TierProjection::from_receipt(TierReceipt {
