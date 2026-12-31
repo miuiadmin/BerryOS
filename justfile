@@ -3818,6 +3818,9 @@ image-product product:
           layer_pk="$plan_dir/layer-keys/dev.pk"
         fi
         test -f "$layer_sk" && test -f "$layer_pk" || { echo 'image-product: expected a desktop signing/trust key pair' >&2; exit 1; }
+        if [ "$layer_sk" -ef "$layer_pk" ]; then
+          echo 'image-product: the signing and public key must be separate files' >&2; exit 1
+        fi
         cp "$layer_pk" "$plan_dir/desktop-env.pk"
         layer_pk="$plan_dir/desktop-env.pk"
         BERRY_X86_LAYER_VERIFY_PK=$(python3 -B -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(2) if len(b)!=32 else print(b.hex())' "$layer_pk")
@@ -4217,9 +4220,11 @@ verify-product-image product:
         if [ "$product" = x86-headless ] && [ -f tools/mkfat.py ]; then
           if [ -f "out/products/$product/desktop-layer-stage.json" ]; then
             python3 -B tools/berry-x86-desktop-layer.py inspect --state inbox \
+              --trusted-key "out/products/$product/desktop-env.pk" \
               --disk "out/$product-data.img"
           elif [ -f "out/products/$product/desktop-layer-install.json" ]; then
             python3 -B tools/berry-x86-desktop-layer.py inspect \
+              --trusted-key "out/products/$product/desktop-env.pk" \
               --disk "out/$product-data.img"
           else
             python3 tools/mkfat.py --check-data-disk "out/$product-data.img"
