@@ -143,7 +143,8 @@ def _validate_build_record(record):
         raise ValueError('invalid build record fields')
     if type(record['schema']) is not int or record['schema'] != 1:
         raise ValueError('invalid build record schema')
-    if record['ref'] != 'refs/tags/v' + version or record['event'] != 'push':
+    if record['event'] != 'push' or record['ref'] not in (
+            'refs/tags/v' + version, 'refs/heads/main'):
         raise ValueError('invalid build record ref/event')
     if record['repository'] != REPOSITORY:
         raise ValueError('invalid build record repository')
