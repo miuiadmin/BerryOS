@@ -970,12 +970,20 @@ impl Cohort<'_> {
             }
             #[cfg(feature = "bsh-env")]
             if task.session.raw() == bsh_channel::DELIVERED_WITH_ENV {
-                // The kernel forwards a fixture env only after the existing
-                // fw_cfg debug gate and the matching rootfs marker passed.
+                // Init fixtures require their own rootfs marker. Only the
+                // launcher can opt into a delayed diagnostic readback, and
+                // only with both the UserDebug gate and a live USB keyboard.
+                #[cfg(all(feature = "bsh-input", feature = "bsh-trace"))]
+                let usb_probe = spec.name() == b"berry-launcher" && efi_keyboard::usb_active()
+                    && crate::x86_trace::armed() && !crash_debug_armed() && !hotplug_armed();
+                #[cfg(not(all(feature = "bsh-input", feature = "bsh-trace")))]
+                let usb_probe = false;
                 let env: &[u8] = if index == self.init && crash_debug_armed() {
                     b"BERRY_X86_CRASH_ROLLBACK=1\0"
                 } else if index == self.init && hotplug_armed() {
                     b"BERRY_X86_DESKTOP_HOTPLUG=1\0"
+                } else if usb_probe {
+                    b"BERRY_PROD_FORM=1\0BERRY_X86_USB_PROBE=1\0"
                 } else {
                     b"BERRY_PROD_FORM=1\0"
                 };
@@ -1133,7 +1141,7 @@ impl Cohort<'_> {
             }
             if let Some(tx) = self
                 .keyboard
-                // The kernel keyboard backend is the sole PS/2 reader while
+                // The kernel keyboard backend is the sole PS/2 + HID reader while
                 // the composition is live; bytes only ever flow to gui-inputd's
                 // stdin, and bsh re-initializes the controller in IRQ mode after
                 // teardown.  Delivery cannot depend on `waiting`: init may keep

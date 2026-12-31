@@ -26,6 +26,7 @@ Usage::
     tools/smoke-x86-desktop.py --self-test
     tools/smoke-x86-desktop.py --output out/logs/x86-desktop
     tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+    tools/smoke-x86-desktop.py --usb-keyboard --output out/logs/x86-desktop-usb
     tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
     tools/smoke-x86-desktop.py --hotplug-negative --output out/logs/x86-desktop-hotplug-negative
 
@@ -67,6 +68,10 @@ BOOTSTRAPS = ["svcmgr", *GUI_CHILDREN, TREE_CLIENT]
 REAP_ORDER = [TREE_CLIENT, *reversed(GUI_CHILDREN)]
 KEYBOARD = "gui-inputd: up ps2-window-console keyboard"
 KEY_SEQUENCE = b"berry"
+USB_RUNTIME = "OVMF/pc/TCG"
+USB_TRANSPORT = "QMP human-monitor-command sendkey"
+USB_PREFIX = "X86 USB HID UHCI "
+USB_READY = USB_PREFIX + "ready"
 INPUT_VERIFIED = re.compile(r"launcher: input verified node=([1-9]\d*) bytes=([1-9]\d*) focused=1")
 AWAIT_INPUT = "svcmgr: awaiting INPUT_POLL"
 VMO_FAILURE = "launcher: vmo create"
@@ -121,6 +126,22 @@ def _paced_keys(qmp: Path, sequence: bytes, serial_path: Path) -> None:
             if re.search(rb"launcher: input verified node=\d+ bytes=[1-9]", live):
                 break
             time.sleep(0.1)
+
+
+def _usb_keys(qmp: Path, serial_path: Path) -> None:
+    """HMP targets the active usb-kbd. Never fall back to PS/2 or type into bsh."""
+    def send(request):
+        for key in KEY_SEQUENCE:
+            live = serial_path.read_bytes()
+            if (USB_READY.encode() not in live or b"LAUNCH ok" not in live
+                    or b"svcmgr: preload unready" in live or b"X86 bsh pages ready" in live):
+                raise ValueError("USB keyboard is not live in the launcher window")
+            reply = request("human-monitor-command", {"command-line": f"sendkey {chr(key)} 40"})
+            if reply != "":
+                raise ValueError(f"HMP sendkey: {reply!r}")
+            time.sleep(0.125)  # Include a release between the two r reports.
+
+    GOP["qmp_session"](qmp, send)
 
 
 class SmokeError(RuntimeError):
@@ -228,6 +249,45 @@ def _focused_semtree_text(lines: list[str]) -> str | None:
     return None
 
 
+def _usb_input(boot: list[str]) -> tuple[bool, bool]:
+    """Match guest HID presses/releases and the signed search slot, not the injected string alone."""
+    found = USB_PREFIX + "controller found"
+    closed = "svcmgr: preload unready closed=0"
+    if any(boot.count(line) != 1 for line in (found, USB_READY, "LAUNCH ok", closed)):
+        return False, False
+    launch = boot.index("LAUNCH ok")
+    decoded = [(i, line) for i, line in enumerate(boot) if line.startswith(USB_PREFIX + "decoded=")]
+    expected = [USB_PREFIX + suffix for key in KEY_SEQUENCE
+                for suffix in (f"decoded=1 first={key:x}", "decoded=0")]
+    hid = (boot.index(found) < boot.index(USB_READY) < launch and [line for _, line in decoded] == expected
+           and launch < decoded[0][0] < decoded[-1][0] < boot.index(closed))
+    # The four presentations (1, small 2, 3, 5) are all measured. Require a
+    # stable node and length on both sides of the refused TextEdit. Only the
+    # final successful readback emits its actual focused record, not GUI8.
+    checks = [i for i, line in enumerate(boot) if line.startswith("launcher: input verified ")]
+    queries = [i for i, line in enumerate(boot) if line.startswith("eco: tq seq=")]
+    records = [i for i, line in enumerate(boot) if line.startswith("launcher: SEMTREE ")]
+    if not hid or len(checks) != 4 or len(queries) != 4 or len(records) != 1:
+        return hid, False
+    if not (decoded[-1][0] < checks[0] < queries[0] < checks[1] < queries[1]
+            < checks[2] < queries[2] < checks[3] < records[0] < queries[3] < boot.index(closed)):
+        return hid, False
+    record = re.fullmatch(r"launcher: SEMTREE (\d+) ([0-9a-f]{104})", boot[records[0]])
+    last = RE_TQ_TREE.fullmatch(boot[queries[3]])
+    if not record or not last or int(record[1]) >= int(last[4]):
+        return hid, False
+    wire = bytes.fromhex(record[2])
+    node = int.from_bytes(wire[:4], "little")
+    n = len(KEY_SEQUENCE)
+    # P0 Text, Focus|TextEdit, Visible|Focused, non-empty bounds.
+    focused = (node != 0 and wire[12:14] != b"\0\0" and wire[14:16] != b"\0\0"
+               and wire[16:19] == bytes((2, 9, 3)) and wire[19] == n
+               and all(boot[i] == f"launcher: input verified node={node} bytes={n} focused=1" for i in checks)
+               and f"eco: tte input={node} p0=unchanged bytes={n}->{n}" in boot
+               and _focused_semtree_text(boot) == KEY_SEQUENCE.decode("ascii"))
+    return hid, focused
+
+
 RE_TQ_TREE = re.compile(r"eco: tq seq=(\d+) tree=(\d+) frame=(\d+) entries=(\d+)")
 RE_TQ_SMALL = re.compile(r"eco: tq seq=2 small required=(\d+) unchanged")
 RE_TTE_NODE = re.compile(r"launcher: tte mode=2 node=(\d+) SignatureRequired")
@@ -325,7 +385,7 @@ def _boot_face(boot: list[str], fb: str | None) -> dict:
                 input_poll=keyboard, ps2_input_poll=bridge)
 
 
-def _marker_state(serial: str) -> dict[str, object]:
+def _marker_state(serial: str, *, usb: bool = False) -> dict[str, object]:
     # Ignore inventory, profile echo, shell prompts and any previous boot.
     lines = serial.rsplit("BERRY x86 EFI kernel ok\n", 1)[-1].splitlines()
     boot = lines[:lines.index("X86 bsh pages ready")] if "X86 bsh pages ready" in lines else lines
@@ -371,8 +431,13 @@ def _marker_state(serial: str) -> dict[str, object]:
     input_verified = [m for line in boot if (m := INPUT_VERIFIED.fullmatch(line))]
     input_tree_observed = (len(input_verified) == 1
                            and int(input_verified[0][2]) == len(KEY_SEQUENCE))
+    usb_state = {}
+    if usb:
+        hid, focused = _usb_input(boot)
+        usb_state["usb_hid_sequence"] = hid
+        input_tree_observed = focused and tree["tree_export"] and tree["signature_refused"]
     focused_search_text = _focused_semtree_text(boot)
-    # During the launcher-live interval the PS/2 byte stream belongs solely to
+    # During the launcher-live interval the keyboard stream belongs solely to
     # gui-inputd.  A line such as the historical ``bsh> erry`` is direct proof
     # that the kernel console consumed part of the QMP sequence and fails the
     # bridge receipt even if SEMTREE later reports the complete text.
@@ -399,6 +464,7 @@ def _marker_state(serial: str) -> dict[str, object]:
     debug_lines = [line for line in boot if line.startswith("DEBUG ")]
     return {
         **_boot_face(boot, fb),
+        **usb_state,
         "frame_source": fb is not None, "gop_vmo": fb,
         "input_source": "X86 bsh console=ps2+gop" in boot,
         "input_service": any(line.startswith("gui-inputd: up ") for line in boot),
@@ -854,12 +920,57 @@ def _self_test() -> int:
     assert not _marker_state("\n".join(undo.splitlines()[1:]))["rollback"], "exporter reap leads the undo"
     assert not _marker_state(undo.replace("gui-inputd", "gui-wmd"))["rollback"]
     assert not _marker_state(undo.replace("grants revoked", ""))["rollback"]
+    # USB: four actual presentations, not four injected keys. Only the final
+    # signed snapshot supplies a record; a length-only or PS/2 proof must fail.
+    focused[16:18] = bytes((2, 9))
+    record = f"launcher: SEMTREE 9 {focused.hex()}\n"
+    debug = ("DEBUG gate on build=userdebug\nDEBUG target entry=0x1 addr=0x2 cr3=0x3 tid=0x4\n"
+             "DEBUG stop kind=swbreak vec=3 rax=0x0\nDEBUG target exited\n")
+    usb = debug + "X86 bsh console=ps2+gop\n" + USB_PREFIX + "controller found\n" + USB_READY + "\n" + live
+    usb += "".join(f"{USB_PREFIX}decoded=1 first={key}\n{USB_PREFIX}decoded=0\n"
+                   for key in ("62", "65", "72", "72", "79"))
+    for line in (reads.removeprefix("LAUNCH ok\n") + refused.replace("0->0", "5->5")).splitlines():
+        if line.startswith("eco: tq seq="):
+            usb += "launcher: input verified node=214 bytes=5 focused=1\n"
+        if line.startswith("eco: tq seq=5 "):
+            usb += record
+        usb += line + "\n"
+    usb += TREE_DONE + "\nsvcmgr: preload unready closed=0\n" + undo.replace(
+        "svcmgr: reap gui-wmd", "svcmgr: WM shell detached\nsvcmgr: reap gui-wmd")
+    usb += "X86 bsh pages ready\nVMO ok create/map/read/write\n" + "VMO ok create/map/read/write\nIPC ok create/send/recv/wait\nbsh> "
+    assert not _marker_state(usb)["input_tree_observed"], "a USB trace cannot relax the default parser"
+    for old, new in ((USB_READY, ""), ("LAUNCH ok", ""), ("first=72", "first=79"),
+                     (USB_PREFIX + "decoded=0\n", ""), ("bytes=5 focused=1", "bytes=0 focused=1"),
+                     ("6265727279", "626c756572"), ("02090305", "02090105"), ("02090305", "02010305"),
+                     ("SEMTREE 9 d6", "SEMTREE 9 d7"), ("SEMTREE 9 ", "SEMTREE 18 "),
+                     (record, ""), (record, record * 2), ("5->5", "5->4"), ("SignatureRequired", "Ok")):
+        assert old in usb and not _marker_state(usb.replace(old, new, 1), usb=True)["input_tree_observed"], old
+    for flag in ("--no-enter", "--crash-debug", "--negative-debug", "--hotplug-debug", "--hotplug-negative"):
+        try:
+            main(["--usb-keyboard", flag])
+        except SmokeError as exc:
+            assert "--usb-keyboard" in str(exc)
+        else:
+            raise AssertionError(f"accepted USB combined with {flag}")
     with tempfile.TemporaryDirectory(prefix="berry-x86-desktop-smoke-") as td:
         frame = Path(td) / "frame.ppm"
         frame.write_bytes(b"P6\n2 2\n255\n" + b"\x01\x02\x03" * 4)
         assert not _frame_nonblank(frame)
         frame.write_bytes(_read(frame)[:-1] + b"\x04")
         assert _frame_nonblank(frame)
+        out = Path(td)
+        (out / "launch.ppm").write_bytes(_read(frame))
+        (out / "serial.log").write_text(usb)
+        artifact = dict(usb_keyboard=True, debug_selector=True, crash_debug=False, hotplug_debug=False)
+        injected = dict(transport=USB_TRANSPORT, sequence="berry", sent=True)
+        receipt = _receipt(out, artifact, injected)
+        assert receipt["runtime"] == USB_RUNTIME and receipt["input_bridge"] == "PASS"
+        assert receipt["status"] == "NOT_PROVEN" and receipt["evidence"]["focused_search_text"] == "berry"
+        assert _receipt(out, artifact, dict(injected, sent=False))["input_bridge"] == "NOT_PROVEN"
+        assert _receipt(out, artifact, dict(injected, transport="QMP input-send-event"))["input_bridge"] == "NOT_PROVEN"
+        assert _receipt(out, dict(artifact, debug_selector=False), injected)["input_bridge"] == "NOT_PROVEN"
+        (out / "serial.log").write_text(usb.replace("LAUNCH ok\n", "LAUNCH ok\nbsh> erry\n"))
+        assert _receipt(out, artifact, injected)["input_bridge"] == "NOT_PROVEN"
         assert _boot_rgb(frame, "svcmgr: GOP fbinfo 2x2 stride=8 fmt=1")
         assert not _boot_rgb(frame, "svcmgr: GOP fbinfo 3x2 stride=12 fmt=1")
         frame.write_bytes(_read(frame)[:-1])
@@ -1000,6 +1111,7 @@ def _self_test() -> int:
 def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> dict:
     if artifact.get("hotplug_debug") and artifact.get("debug_selector"):
         return _hotplug_receipt(out, artifact)
+    usb = bool(artifact.get("usb_keyboard"))
     if input_injection is None:
         input_injection = {
             "sequence": KEY_SEQUENCE.decode("ascii"),
@@ -1008,7 +1120,7 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
         }
     serial = _read(out / "serial.log")
     text = serial.decode("utf-8", "replace").replace("\r\n", "\n")
-    state = _marker_state(text)
+    state = _marker_state(text, usb=usb)
     # 4.13 negative: the marker alone (no fw_cfg pair) must leave the fixture
     # inert — no hotplug line, no kernel release receipt, ordinary probe.
     hot_lines = [line for line in text.splitlines() if line.startswith("svcmgr: hotplug ")]
@@ -1035,16 +1147,17 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
     state["launch_nonblank"] = _frame_nonblank(launch)
     state["ps2_shell_roundtrip"] = bool(re.search(r"bsh> echo ([0-9a-f]{12})\n\1\nbsh> ", text))
     state["input_tree_match"] = bool(
-        input_injection.get("sent")
+        input_injection.get("sent") is True
         and input_injection.get("sequence") == KEY_SEQUENCE.decode("ascii")
+        and (not usb or input_injection.get("transport") == USB_TRANSPORT)
         and state["input_tree_observed"]
     )
     state.update(artifact)
     crash_markers = (state["crash_trigger"] or state["terminated"] or state["lease_revoked"])
     state["debug_gate_negative"] = (
-        "PASS" if state["debug_selector"] and not state["crash_debug"] and not crash_markers
+        "PASS" if not usb and state["debug_selector"] and not state["crash_debug"] and not crash_markers
         and state["debug_baseline"]
-        else "NOT_RUN" if not state["debug_selector"] or state["crash_debug"] else "FAIL"
+        else "NOT_RUN" if usb or not state["debug_selector"] or state["crash_debug"] else "FAIL"
     )
     # A nonblank post-rollback console is not a launcher frame. The supervisor
     # leg independently proves the bounded failure path whenever the launcher
@@ -1085,7 +1198,9 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
     state["client_present"] = bool(state["negotiation"] and state["frame_lease"] and state["client_frame"]
                                    and state["launcher_start"] and state["launch_nonblank"])
     reasons = []
-    if not state["ps2_input_poll"]:
+    if usb and not state["usb_hid_sequence"]:
+        reasons.append("No ordered USB HID presses and releases after LAUNCH ok")
+    if not usb and not state["ps2_input_poll"]:
         reasons.append("No PS/2 DEV_KEYBOARD response to init INPUT_POLL")
     if not state["boot_pixels"]:
         reasons.append("No matched pre-rollback GOP boot frame")
@@ -1114,7 +1229,14 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
         (state["input_tree_match"] and state["focused_search_text"] == KEY_SEQUENCE.decode("ascii"))
         or (state["crash_debug"] and state["ps2_input_poll"])
     )
-    return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN", runtime="OVMF/q35/TCG",
+    if usb:
+        input_bridge = (input_bridge and state["debug_selector"] and state["debug_baseline"]
+                        and not state["crash_debug"] and not state["hotplug_debug"] and not crash_markers
+                        and state["client_present"] and state["input_service"] and state["rollback"]
+                        and state["wm_detached"] and state["shell_restored"] and state["shell_ipc"])
+        reasons.append("USB leg stops at the restored shell; no PS/2 echo or steady desktop claim")
+    return dict(schema=SCHEMA, status="PASS" if proven else "NOT_PROVEN",
+                runtime=USB_RUNTIME if usb else "OVMF/q35/TCG",
                 crash_debug=bool(state["crash_debug"]), debug_selector=bool(state["debug_selector"]),
                 debug_gate_negative=state["debug_gate_negative"],
                 hotplug=bool(state.get("hotplug_debug")), hotplug_debug=bool(state.get("hotplug_debug")),
@@ -1140,12 +1262,23 @@ def _receipt(out: Path, artifact: dict, input_injection: dict | None = None) -> 
                               if not state[key]])
 
 
-def _verify(out: Path, image: Path) -> int:
+def _check_usb(receipt: dict) -> None:
+    # Unlike the historical capture legs, this explicit input test fails closed.
+    if receipt["runtime"] != USB_RUNTIME or receipt["input_bridge"] != "PASS":
+        raise SmokeError("USB HID → focused launcher search NOT_PROVEN")
+    print(f"USB HID: input_bridge=PASS focused_search_text={receipt['evidence']['focused_search_text']}")
+
+
+def _verify(out: Path, image: Path, require_usb: bool = False) -> int:
     data = json.loads(_read(out / "receipt.json"))
     artifact = _artifact(image, bool(data.get("crash_debug")), bool(data.get("hotplug_debug")))
     artifact["debug_selector"] = bool(data.get("debug_selector"))
+    if data.get("runtime") == USB_RUNTIME:
+        artifact["usb_keyboard"] = True
     if data != _receipt(out, artifact, data.get("input_injection")):
         raise SmokeError("回执与盘内清单、串口或截屏不匹配")
+    if require_usb or artifact.get("usb_keyboard"):
+        _check_usb(data)
     hot = (f" hot_stop={data['hot_stop']} hot_restart={data['hot_restart']}" if data.get("hotplug")
            and data.get("debug_selector") else "")
     if data.get("hot_gate_negative", "NOT_RUN") != "NOT_RUN":
@@ -1165,7 +1298,9 @@ def _run(args: argparse.Namespace) -> int:
     hotplug = bool(args.hotplug_debug or args.hotplug_negative)
     artifact = _artifact(image, args.crash_debug, hotplug)
     # The negative leg boots the marker disk without the UserDebug pair.
-    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug)
+    artifact["debug_selector"] = bool(args.crash_debug or args.negative_debug or args.hotplug_debug or args.usb_keyboard)
+    if args.usb_keyboard:
+        artifact["usb_keyboard"] = True
     code = _firmware(args.ovmf_code or os.environ.get("OVMF_CODE"), FIRMWARE_CODE_NAMES)
     vars_src = _firmware(args.ovmf_vars or os.environ.get("OVMF_VARS"), FIRMWARE_VARS_NAMES)
     if code is None or vars_src is None:
@@ -1185,13 +1320,15 @@ def _run(args: argparse.Namespace) -> int:
     qemu = os.environ.get("QEMU", "qemu-system-x86_64")
     if shutil.which(qemu) is None:
         raise SmokeError("QEMU 缺席（NOT_RUN: qemu-system-x86_64 missing）")
-    cmd = [qemu, "-machine", "q35", "-accel", "tcg", "-m", "256M", "-no-reboot",
+    cmd = [qemu, "-machine", "pc" if args.usb_keyboard else "q35", "-accel", "tcg", "-m", "256M", "-no-reboot",
            "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
            "-drive", f"if=pflash,format=raw,file={var_copy}",
            "-drive", f"format=raw,file={image},if=virtio,readonly=on",
            "-display", "none", "-device", "VGA,vgamem_mb=16",
            "-serial", f"file:{serial_path}",
            "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+    if args.usb_keyboard:
+        cmd += ["-device", "piix3-usb-uhci", "-device", "usb-kbd"]
     if artifact["debug_selector"]:
         cmd += ["-fw_cfg", "name=opt/berry/debug-gift,string=1",
                 "-fw_cfg", "name=opt/berry/build-type,string=userdebug"]
@@ -1200,7 +1337,7 @@ def _run(args: argparse.Namespace) -> int:
     await_captured = False
     input_injection = {
         "sequence": KEY_SEQUENCE.decode("ascii"),
-        "transport": "QMP input-send-event",
+        "transport": USB_TRANSPORT if args.usb_keyboard else "QMP input-send-event",
         "sent": False,
     }
     try:
@@ -1211,7 +1348,7 @@ def _run(args: argparse.Namespace) -> int:
                     and b"svcmgr: reap " not in serial and b"X86 bsh pages ready" not in serial):
                 await_captured = True  # the fallback face supersedes the splash capture
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(boot_path)}))
-                if not args.no_enter and b"svcmgr: reap " not in serial_path.read_bytes():
+                if not args.usb_keyboard and not args.no_enter and b"svcmgr: reap " not in serial_path.read_bytes():
                     GOP["send_keyboard"](qmp_path, b"")  # one real Return, no sentinel
             # 12.9f: first client FRAME_CALLBACK reached the launcher — capture
             # the frame while it is the only writer (no sentinel involved).
@@ -1225,10 +1362,14 @@ def _run(args: argparse.Namespace) -> int:
             # screendump and signed TREE_QUERY rounds consume the guest probe
             # window.  The search field is already focused by this point.
             if (b"LAUNCH ok" in serial and not input_injection["sent"]
+                    and not (args.usb_keyboard and "error" in input_injection)
                     and not args.no_enter and not args.crash_debug and not args.negative_debug
                     and not args.hotplug_debug):
                 try:
-                    _paced_keys(qmp_path, KEY_SEQUENCE, serial_path)
+                    if args.usb_keyboard:
+                        _usb_keys(qmp_path, serial_path)
+                    else:
+                        _paced_keys(qmp_path, KEY_SEQUENCE, serial_path)
                     input_injection["sent"] = True
                 except (OSError, ValueError) as exc:
                     input_injection["error"] = str(exc)
@@ -1241,6 +1382,8 @@ def _run(args: argparse.Namespace) -> int:
             if launches >= 2 and not launch2_path.exists():
                 GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(launch2_path)}))
             if b"bsh> " in serial:
+                if args.usb_keyboard:
+                    break  # no PS/2 typing, even after rollback
                 # 12.9j/i8042: a stray typed byte can survive the desktop window in the
                 # controller and flush into bsh only now; press Enter first so the shell
                 # roundtrip measures a clean line instead of "becho <token>".
@@ -1256,7 +1399,7 @@ def _run(args: argparse.Namespace) -> int:
                 break
             if proc.poll() is not None:
                 raise SmokeError(f"QEMU exited before evidence: {proc.communicate()[1]!r}")
-            time.sleep(0.2)
+            time.sleep(0.01 if args.usb_keyboard else 0.2)
         if qmp_path.exists():
             GOP["qmp_session"](qmp_path, lambda req: req("screendump", {"filename": str(frame_path)}))
     finally:
@@ -1272,6 +1415,8 @@ def _run(args: argparse.Namespace) -> int:
             proc.wait()
     receipt = _receipt(out, artifact, input_injection)
     (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.usb_keyboard:
+        _check_usb(receipt)
     print(f"smoke-x86-desktop: {receipt['status']} tier_wm={receipt['tier_wm']} "
           f"supervisor_rollback={receipt['supervisor_rollback']} frame_present={receipt['frame_present']} "
           f"input_bridge={receipt['input_bridge']} client_frame={receipt['client_frame']} "
@@ -1293,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=None,
                         help="host seconds before the boot is abandoned (default 45; hotplug 150)")
     parser.add_argument("--no-enter", action="store_true", help="negative control: let the fallback time out")
+    parser.add_argument("--usb-keyboard", action="store_true",
+                        help="opt-in: pc + UHCI + usb-kbd, UserDebug signed focus readback, no PS/2 typing")
     parser.add_argument("--crash-debug", action="store_true",
                         help="non-production fixture: trigger launcher termination after LAUNCH ok")
     parser.add_argument("--negative-debug", action="store_true",
@@ -1307,11 +1454,13 @@ def main(argv: list[str] | None = None) -> int:
     legs = sum(bool(v) for v in (args.crash_debug, args.negative_debug, args.hotplug_debug, args.hotplug_negative))
     if legs > 1:
         raise SmokeError("--crash-debug/--negative-debug/--hotplug-debug/--hotplug-negative are mutually exclusive")
+    if args.usb_keyboard and (legs or args.no_enter):
+        raise SmokeError("--usb-keyboard requires its own leg, without --no-enter or other debug selectors")
     if args.timeout is None:
         args.timeout = 150.0 if args.hotplug_debug else 45.0
     args.image = Path(args.image or os.environ.get("X86_DESKTOP_IMAGE", DEFAULT_IMAGE)).resolve()
     if args.verify:
-        return _verify(Path(args.verify), args.image)
+        return _verify(Path(args.verify), args.image, args.usb_keyboard)
     return _run(args)
 
 

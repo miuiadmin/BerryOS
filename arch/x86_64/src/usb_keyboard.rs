@@ -500,7 +500,10 @@ pub(super) fn poll() -> Option<u8> {
         for (i, byte) in report.iter_mut().enumerate() {
             *byte = core::ptr::addr_of!(DMA.report).cast::<u8>().add(i).read_volatile();
         }
-        let report_log = REPORT_LOGS.fetch_add(1, Ordering::Relaxed);
+        // Never reopen the boot trace after the 8-bit counter wraps. In
+        // UserDebug only, retain five press/release pairs for the HID probe.
+        let report_log = REPORT_LOGS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |n| n.checked_add(1)).unwrap_or(u8::MAX);
         if report_log < 4 {
             serial_puts(b"X86 USB HID UHCI report status=");
             super::put_hex32(status);
@@ -513,7 +516,10 @@ pub(super) fn poll() -> Option<u8> {
         }
         let mut decoded = [0u8; 16];
         let n = hid::Keys::decode(&mut *HID_KEYS.as_mut_ptr(), report, &mut decoded);
-        if report_log < 4 {
+        let log_decoded = report_log < 4;
+        #[cfg(feature = "bsh-trace")]
+        let log_decoded = log_decoded || (report_log < 10 && crate::x86_trace::armed());
+        if log_decoded {
             serial_puts(b"X86 USB HID UHCI decoded=");
             super::put_hex32(n as u32);
             if n != 0 {

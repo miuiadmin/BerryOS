@@ -339,6 +339,12 @@ struct LoopHost {
     tree_last_seq: u32,
     tree_query: gp::tree_query::Session,
     tree_query_pending: Option<(Handle, [u8; gp::tree_query::REQUEST_LEN])>,
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    usb_probe: bool,
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    query_after: Option<u64>,
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    search_readback: appshell::launchgate::SearchReadback,
     tablet_down: bool,
     /// wm/present 客户端端柄（back 键查表/收窗 RPC 面）。
     hw: Handle,
@@ -552,6 +558,12 @@ pub fn run(
             else if signed { 5 } else { 3 },
         tree_query: gp::tree_query::Session::default(),
         tree_query_pending: None,
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        usb_probe: search_key.is_some() && hi != 0 && std::env::var("BERRY_X86_USB_PROBE").as_deref() == Ok("1"),
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        query_after: None,
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        search_readback: Default::default(),
         hw,
         desktop,
         smoke,
@@ -720,18 +732,22 @@ impl SemSnapshot {
 /// 互非子串。
 #[inline(never)]
 fn smoke_semantic_tree(snap: &SemSnapshot, presented: u64) {
-    let alphabet = b"0123456789abcdef";
     for (i, record) in snap.wire[..snap.bytes].chunks_exact(A11Y_REGION_LEN).enumerate() {
-        let mut hex = [0; 2 * A11Y_REGION_LEN];
-        for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
-            pair[0] = alphabet[(byte >> 4) as usize];
-            pair[1] = alphabet[(byte & 15) as usize];
-        }
-        if let Ok(text) = core::str::from_utf8(&hex) {
-            elog!("launcher: SEMTREE {i} {text}");
-        }
+        log_semantic_record(i, record);
     }
     elog!("launcher: SEMTREE end n={} p={presented}", snap.entries());
+}
+
+fn log_semantic_record(i: usize, record: &[u8]) {
+    let alphabet = b"0123456789abcdef";
+    let mut hex = [0; 2 * A11Y_REGION_LEN];
+    for (pair, byte) in hex.chunks_exact_mut(2).zip(record) {
+        pair[0] = alphabet[(byte >> 4) as usize];
+        pair[1] = alphabet[(byte & 15) as usize];
+    }
+    if let Ok(text) = core::str::from_utf8(&hex) {
+        elog!("launcher: SEMTREE {i} {text}");
+    }
 }
 
 #[inline(never)]
@@ -864,13 +880,17 @@ impl LoopHost {
             && ui.kind_of(clock).ok()? == berry_ui::ViewKind::Text).then_some(i)
     }
 
-    // P0 v1 无独立 Input 角色。用真实 Input 句柄反查同一次 dump，
-    // 仅在签名会话中投影 Focus|TextEdit；标签不作为授权依据。
-    fn search_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
+    fn focused_search(&self, ui: &UiMain) -> Option<NodeId> {
         if self.desktop.tabs.cur != 1 || self.fgst.fg || self.switcher.is_some()
             || self.opening.is_some() || self.pending_spawn.is_some() { return None; }
         let node = self.desktop.sys.apps.as_ref()?.search;
-        if ui.kind_of(node).ok()? != berry_ui::ViewKind::Input || ui.focus() != Some(node) { return None; }
+        (ui.kind_of(node).ok()? == berry_ui::ViewKind::Input && ui.focus() == Some(node)).then_some(node)
+    }
+
+    // P0 v1 无独立 Input 角色。用真实 Input 句柄反查同一次 dump，
+    // 仅在签名会话中投影 Focus|TextEdit；标签不作为授权依据。
+    fn search_index(&self, ui: &UiMain, snap: &SemSnapshot) -> Option<usize> {
+        let node = self.focused_search(ui)?;
         let i = ui.a11y_iter().position(|e| e.node == node)?;
         if i >= snap.entries() { return None; }
         let r = &snap.scratch[i];
@@ -986,6 +1006,11 @@ impl LoopHost {
 
     fn tree_query_recv(&mut self, ui: &mut UiMain, now: u64) {
         if self.tree_query_h == 0 || !self.launched || self.tree_query_pending.is_some() { return; }
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        if let Some(deadline) = self.query_after {
+            if now < deadline { return; }
+            self.query_after = None;
+        }
         let mut raw = [0u8; 256];
         let mut hs = [0 as Handle; 8];
         let mut n = raw.len();
@@ -1126,9 +1151,30 @@ impl LoopHost {
                 };
                 rep = bad;
             }
+            // Only the post-refusal readback, from the exact wire bytes written
+            // to the client's VMO. This is one record, not a GUI8 tree dump.
+            #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+            if self.usb_probe && rep[8] == gp::ST_OK
+                && gp::tree_query::Request::parse(&raw).is_some_and(|r| r.seq == 5)
+            {
+                if let Some(i) = snap.as_ref().and_then(|s| self.search_index(ui, s)) {
+                    if let Some(record) = out[..bytes].chunks_exact(A11Y_REGION_LEN).nth(i) {
+                        log_semantic_record(i, record);
+                    }
+                }
+            }
         }
         let _ = berry_handle_close(vmo);
-        if berry_channel_send(self.tree_query_h, rep.as_ptr(), rep.len(), core::ptr::null(), 0) == 0 {
+        let sent = berry_channel_send(self.tree_query_h, rep.as_ptr(), rep.len(), core::ptr::null(), 0) == 0;
+        // Real keyboard edits must not race the signed client's P0 comparison.
+        // This protects the search session on both PS/2 and USB, not just debug.
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        if self.search_key.is_some() {
+            if let Some(req) = gp::tree_query::Request::parse(&raw) {
+                self.search_readback.snapshot(req.seq, sent && rep[8] == gp::ST_OK);
+            }
+        }
+        if sent {
             if self.swipe_key.is_some() && rep[8] == gp::ST_OK
                 && gp::tree_query::Request::parse(&raw).is_some_and(|r| r.seq == 3) {
                 let n = u16::from_le_bytes([rep[12], rep[13]]) as usize;
@@ -1145,6 +1191,9 @@ impl LoopHost {
 
 impl appshell::pump::HostHooks for LoopHost {
     fn on_input_armed(&mut self) { self.input_armed = true; }
+
+    #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+    fn defer_input(&self) -> bool { self.search_readback.defer_input() }
 
     /// 字形存储区：整个启动器只有这一个界面树，帧循环独占这一块。
     fn text_arena(&mut self) -> &'static mut [u8] {
@@ -1534,6 +1583,13 @@ impl appshell::pump::HostHooks for LoopHost {
             let _ = berry_boot_event(0, STAGE_DESKTOP, 0);
             self.launched = true;
             self.first_frame_ns = Some(appshell::rpc::now());
+            // The x86 boot probe ends at berryctl EOF. Give physical input a
+            // bounded window before the first query, not between the tampered
+            // edit and its readback. Keep pumping input and presenting frames.
+            #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+            if self.usb_probe {
+                self.query_after = self.first_frame_ns.map(|t| t.saturating_add(2_000_000_000));
+            }
         }
         self.tree_query_present(ui, presented);
         if self.fgst.fg && self.fg_e2e {
@@ -1650,6 +1706,8 @@ impl appshell::pump::HostHooks for LoopHost {
         let pending_sp = self.pending_spawn.is_some().then_some(now_ns.saturating_add(1_000_000));
         [
             self.power_armed,
+            #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+            self.query_after,
             sw_anim,
             self.sw_close_dl,
             open_anim,
@@ -1780,6 +1838,9 @@ impl appshell::pump::HostHooks for LoopHost {
             out[used] = self.native_keys;
             used += 1;
         }
+        // A queued query is already readable: don't spin on it during the hold.
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        if self.query_after.is_some() { return used; }
         if self.tree_query_h != 0 && used < out.len() {
             out[used] = self.tree_query_h;
             used += 1;
@@ -1860,6 +1921,26 @@ impl LoopHost {
                 SemDispatchScan::Partial => return,
                 SemDispatchScan::Inactive => {}
             }
+        }
+        // On the apps page the focused editor owns the entire keyboard stream
+        // (including ESC sequences). The desktop pager keeps its own decoder.
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        if let Some(node) = self.focused_search(ui) {
+            self.kseq = keynav::KSEQ_BASE;
+            if self.table_get().is_ok_and(|table| !foreground(&table))
+                && ui.key_input(code, ts_ns) == berry_ui::text_edit::KeyAct::Changed
+            {
+                // Copy the inline value before updating the same UI tree.
+                let term = ui.input_text(node).and_then(|s| berry_ui::desc::TextBuf::new(s).ok())
+                    .unwrap_or_else(|| fail("search input readback"));
+                let page = self.desktop.sys.apps.as_mut().unwrap(); // focused_search checked it
+                if syspages::apply_search(ui, page, term.as_bytes(), self.desktop.sys.filter).is_err()
+                    || desktop::rehang_view(ui, &mut self.desktop).is_err()
+                {
+                    fail("search refresh");
+                }
+            }
+            return;
         }
         let Some(nav) = keynav::seq_step(&mut self.kseq, code) else {
             return; // 吞/续态（keynav 吞面纪律——表外/失序/基态字节全静默）

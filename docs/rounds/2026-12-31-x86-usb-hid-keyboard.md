@@ -1,5 +1,7 @@
 ### 方向 12.9l x86 USB HID 键盘（2026-12-31）
 
+> 后续边界：[12.9m](2026-12-31-x86-usb-hid-launcher.md) 单独取证 UserDebug / UHCI 下的焦点搜索文本；本条保留 12.9l 原始结果。
+
 本片把 x86 的 USB boot-protocol 键盘接入现有内核键盘 backend，保持单一 reader：`efi_keyboard::poll()` 仍是唯一向 `bsh_uart` / `gui-inputd` 提供字节的入口，PS/2 Set-1 与 USB HID 只是两个来源。USB 路限定为 x86、PCI UHCI、单根口、boot keyboard descriptor、控制传输枚举和无 USB IRQ 的轮询 interrupt TD；没有 hubs、alternate setting、LED、报告描述符解析或新 syscall/ABI/wire。
 
 #### 实现

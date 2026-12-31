@@ -343,6 +343,10 @@ pub trait HostHooks {
     /// not evidence of an armed input route.
     fn on_input_armed(&mut self) {}
 
+    /// Leave the pending reply in its inbox while an independent, bounded
+    /// readback is in progress. The host must have a non-input wake source.
+    fn defer_input(&self) -> bool { false }
+
     /// 循环头（每迭代首拍——时钟续摆/armed 过期复位类「读钟改树」面）。
     fn on_head(&mut self, ui: &mut UiMain, t_now: u64);
 
@@ -628,7 +632,8 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         //    以 inputd tally 行佐证。age 取 wrapping 减：时钟回拨折大值
         //    → 复位一次重挂自愈，不 panic。
         let input_age_ns = t_now.wrapping_sub(input_arm_ns);
-        if hi != 0 && input_pending && input_age_ns > INPUT_STALE_CAP_NS {
+        let deferred = hooks.defer_input();
+        if hi != 0 && input_pending && !deferred && input_age_ns > INPUT_STALE_CAP_NS {
             let mut drained = 0usize;
             loop {
                 let mut nb = input_buf.len();
@@ -666,7 +671,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         // —— 真实输入：先收上一轮 INPUT_POLL 应答，再挂下一轮 poll。
         //    非阻塞排空（-EAGAIN = 事件尚未到，poll 仍在服务端阻塞）；事件
         //    逐条 push 进引擎，与合成注入共用 push_pointer 口。
-        if hi != 0 && input_pending {
+        if hi != 0 && input_pending && !deferred {
             let mut nb = input_buf.len();
             let mut nh = input_hs.len();
             let s = berry_channel_recv(
@@ -1190,6 +1195,11 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
 
         hooks.on_frame(ui, presented, t_now);
 
+        // on_presented can open/close the readback pair. Don't spin on a
+        // held READABLE reply; on release consume it at the very next turn.
+        let hold = hooks.defer_input();
+        if deferred && !hold { continue; }
+
         // —— 稳态等待：wait_many [wm READABLE (+input READABLE)] +
         //    deadline = min(next_wakeup, now+IDLE 帽, extra)；TIMEDOUT =
         //    期限到正常醒——渲染下一拍 / Idle 空转睡回。
@@ -1218,7 +1228,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         hs[0] = cfg.hw;
         let ss = [SIGNAL_READABLE; 3 + EXTRA_WAKE_MAX];
         let mut n = 1usize;
-        if hi != 0 && input_pending {
+        if hi != 0 && input_pending && !hold {
             hs[n] = hi;
             n += 1;
         }
@@ -1548,6 +1558,7 @@ mod tests {
         };
         assert!(!h.on_pointer_frame(&ev));
         assert!(!h.on_key_frame(&ev));
+        assert!(!h.defer_input());
         assert!(!h.drop_frame_on_busy(), "缺省不丢帧：步进重试到帽的旧口径");
         assert!(!h.ink_surface(), "default hook submits opaque surface");
         assert_eq!(submit_surface_id(0xFFFF, false), 0xFFFF);

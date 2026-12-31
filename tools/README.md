@@ -79,7 +79,7 @@ python3 -B tools/parallels-boot.py \
 `status=NOT_RUN` 并保留精确 `reason`；Apple Silicon 上若 VM 信息显示 `BIOS type: efi-arm64`，工具会在启动前写 `reason=Parallels VM is ARM64, x86_64 image cannot boot (...)`，不把串口空文件超时当作启动失败；该结果不替代 VMware/VirtualBox 实靴，二者仍
 `NOT_PROVEN`。
 
-### x86 desktop OVMF/GOP/PS2 窗口证据（方向 12.8、12.9b–d、4.13）
+### x86 desktop OVMF/GOP/PS2 与 USB 键盘证据（方向 12.8、12.9、4.13）
 
 ```sh
 just image-product x86-desktop
@@ -87,6 +87,9 @@ just verify-product-image x86-desktop
 python3 -B tools/smoke-x86-desktop.py --self-test
 python3 -B tools/smoke-x86-desktop.py --output out/logs/x86-desktop
 python3 -B tools/smoke-x86-desktop.py --verify out/logs/x86-desktop
+# 12.9m：同盘，单独的 pc / USB HID + UserDebug 腿
+python3 -B tools/smoke-x86-desktop.py --usb-keyboard --output out/logs/x86-desktop-usb
+python3 -B tools/smoke-x86-desktop.py --usb-keyboard --verify out/logs/x86-desktop-usb
 # 4.13 非生产热停/热起夹具（marker 盘 + UserDebug fw_cfg 对）与其负例
 X86_DESKTOP_HOTPLUG_DEBUG=1 just image-product x86-desktop
 python3 -B tools/smoke-x86-desktop.py --hotplug-debug --output out/logs/x86-desktop-hotplug
@@ -107,6 +110,8 @@ guifbd 的 `sid=ffff` 帧轨迹先于 `LAUNCH ok` 且 `launch.ppm` 非空，`bou
 记有界开机探针对活体四件的逆序拆除（closed=0），该腿不是失败回滚也不是稳态。
 `frame_nonblank` 只检查 QMP P6 像素有变化；控制台非空不是 `launcher_frame`。
 `status=NOT_PROVEN` 表示整条桌面链未证；脚本退出 0 表示采集或复核成功，不是桌面通过。
+
+`--usb-keyboard` 与 `--no-enter`、其他调试腿互斥。它用 `-machine pc -device piix3-usb-uhci -device usb-kbd`，在 `LAUNCH ok` 后经 QMP `human-monitor-command` 逐键 `sendkey`（按住 40 ms，间隔 125 ms），不用 `input-send-event`，回收后也不向 bsh 打字。USB 与 UserDebug 双门只控制 2 s 查询延后和签名快照焦点记录，真实键盘编辑不依赖调试门。该腿采集和 `--verify` 均要求 `input_bridge=PASS`，缺证退出非零：五组 HID 按下/释放、四次 `input verified`、错误签名拒绝、`5→5` 读回与同一焦点节点的 `SEMTREE` 标签 `berry` 必须吻合。`bounded_teardown` 的 PS/2 回显仍由默认腿验证；此处不宣称常驻桌面或 GUI8 全树。见[12.9m](../docs/rounds/2026-12-31-x86-usb-hid-launcher.md)。
 
 4.13 热停/热起夹具：盘上 `etc/x86-desktop-hotplug-debug` 与 12.9g 的 UserDebug
 fw_cfg 双门同时成立时，内核才向 `svcmgr` 递送 `BERRY_X86_DESKTOP_HOTPLUG=1`；同一
