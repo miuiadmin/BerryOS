@@ -25,6 +25,7 @@ struct Mock {
     zero: Option<Call>,
     partial: bool,
     txid: Option<u32>,
+    fork_handle: Option<Handle>,
 }
 
 impl Mock {
@@ -67,7 +68,7 @@ impl Ops for Mock {
         (self.record(call) == 0).then_some(if self.zero == Some(call) {
             (0, self.txid.unwrap_or(1))
         } else {
-            (PRIVATE, self.txid.unwrap_or(1))
+            (self.fork_handle.unwrap_or(PRIVATE), self.txid.unwrap_or(1))
         })
     }
 }
@@ -177,8 +178,35 @@ fn zero_fork_generation_is_rejected_and_closes_vmo() {
     assert_eq!(m.run(Sandbox), Err(&b"fs sb"[..]));
     assert_eq!(
         m.calls,
-        [NEW, ZERO_PAGE, REDUCE, Close(SOURCE), Fork(FS), Close(VMO)]
+        [
+            NEW,
+            ZERO_PAGE,
+            REDUCE,
+            Close(SOURCE),
+            Fork(FS),
+            Close(PRIVATE),
+            Close(VMO)
+        ]
     );
+}
+
+#[test]
+fn malformed_fork_results_close_only_a_nonzero_endpoint() {
+    for (endpoint, txid, expected_close) in [
+        (PRIVATE, 0, true),
+        (0, 1, false),
+        (0, 0, false),
+    ] {
+        let mut m = Mock {
+            txid: Some(txid),
+            fork_handle: Some(endpoint),
+            ..Mock::default()
+        };
+        let result = m.run(Sandbox);
+        assert!(result.is_err());
+        let close_endpoint = m.calls.iter().any(|call| *call == Close(endpoint));
+        assert_eq!(close_endpoint, expected_close, "endpoint={endpoint}, txid={txid}");
+    }
 }
 
 #[test]
