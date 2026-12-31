@@ -1,6 +1,6 @@
 ### 方向 7/8/9/10（2027-01-01）
 
-本轮只修 SDK 应用入口的正式 host 判据。`tools/gui_guard.py` 的退役依赖检查原先对 `alias`/`package` 只做精确连字符比较；Cargo 的包名还接受连字符与下划线等价拼写，因此 `old = { package = "berry_room" }`、`old = { package = "berry_nshfont" }` 会漏过退役依赖门。相同的精确比较也会让 `berry_sdk`、`berry_appwin`、`berry_ui` 变体无法进入实际 surface 判定。
+`tools/gui_guard.py` 的退役依赖检查原先对 `alias`/`package` 只做精确连字符比较，`old = { package = "berry_room" }`、`old = { package = "berry_nshfont" }` 会漏过退役依赖门。`berry_sdk`、`berry_appwin`、`berry_ui` 变体也会漏过界面识别。Rust 导入名可能相同，不代表 Cargo 包身份相同；因此只在发现违规或决定是否纳入检查时折叠拼写，不据此授予白名单资格。
 
 修正：增加 Cargo 包身份归一函数，仅在退役依赖、退役 `guest-font-vmo` 特性与 SDK/legacy surface 识别时把 `_` 归一为 `-`；依赖键必须使用规范包名的原有精确检查、直接依赖 allowlist 与其余应用门保持不变。守卫 self-test 增加显式 `package="berry_room"`、`berry_room = "0.1"` 和 `berry_ui = { features = ["guest-font-vmo"] }` 下划线突变，缺陷回归会判红。
 

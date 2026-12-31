@@ -210,12 +210,10 @@ def read_toml(path: Path) -> dict:
 
 
 def cargo_package_name(value: object) -> str:
-    """Return Cargo's canonical package spelling for identity comparisons.
+    """Reserve both Rust spellings for detection only, never for grants.
 
-    Cargo accepts hyphen and underscore spellings interchangeably when naming a
-    package.  The guard must apply the retired/allowlisted package rules to
-    both spellings; otherwise ``berry_room`` (or ``berry_sdk``) can hide behind
-    an otherwise ordinary dependency key.
+    Cargo package identities need not be equal just because both names would
+    expose the same Rust crate identifier. Keep the allowlist check exact.
     """
     return value.replace("_", "-") if isinstance(value, str) else ""
 
@@ -899,8 +897,7 @@ def self_test() -> int:
         cargo = extra / "Cargo.toml"
         for table, dep, message in [
             ("dependencies", 'old = {package="berry-room",version="0.1"}', "已退役依赖"),
-            # Cargo treats '-' and '_' as equivalent package spellings; the
-            # retired-name gate must not let the underscore form through.
+            # Rust crate identifiers collapse the two spellings.
             ("dependencies", 'old = {package="berry_room",version="0.1"}', "已退役依赖"),
             ("dependencies", 'berry_room = "0.1"', "已退役依赖"),
             ("target.'cfg(unix)'.build-dependencies", 'berry-ui = {package="berry-room",version="0.1"}', "已退役依赖"),

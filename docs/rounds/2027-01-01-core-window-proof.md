@@ -6,14 +6,11 @@
 
 在 `X86WindowTest` 的完整正例材料中，把 `vmware/receipt.json` 的 `controller` 和
 `firmware` 改成 `VirtualBox SATA Controller` / `VirtualBox UEFI`，原验证器仍返回
-`state=review-required, frames=10`。目录名虽然是 `vmware`，回执没有独立的虚拟化平台
-字段，因此另一家平台的材料可能被误读为 VMware 材料。
+`state=review-required, frames=10`。原有 `platform` 字段已绑定到目录，问题是控制器、固件字段与平台相互矛盾时仍能通过。
 
 ## 修正
 
-- x86 Core 回执模板新增必填 `hypervisor` 字段。
-- `verify` 要求 `vmware/` 目录的回执写 `hypervisor=vmware`，`virtualbox/` 目录的回执写
-  `hypervisor=virtualbox`；跨平台值直接报错，不会降级到其它证据。
+- 沿用原回执格式。`verify` 直接检查控制器和固件字段，VMware 槽出现 VirtualBox/VBox 或 VirtualBox 槽出现 VMware 都报错。无需再填一份同义的平台字段。
 - 对应宿主测试覆盖跨平台回执负例，并保留原有原盘、转录、GOP 字形、挑战帧和人工复核
   边界。
 
@@ -28,7 +25,7 @@ OK
 同一反例在修正后返回：
 
 ```text
-vmware: receipt hypervisor does not match evidence slot
+vmware: conflicting hypervisor in topology
 ```
 
 ## 证据边界

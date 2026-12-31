@@ -156,9 +156,15 @@ def _find_fw_dirs(root: Path, errors: list[str]) -> list[Path]:
     all_fw: list[Path] = []
     for base_rel in PACKAGE_BASES:
         base = root / base_rel
+        if _uses_symlink(root, base):
+            errors.append(f"固件命名空间不得穿过符号链接：{base_rel}")
+            continue
         if not base.is_dir():
             continue
-        for path in sorted(p for p in base.rglob("fw") if p.is_dir()):
+        for package in sorted(base.iterdir()):
+            if package.is_symlink():
+                errors.append(f"固件包入口不得为符号链接：{package.relative_to(root)}")
+        for path in sorted(p for p in base.rglob("fw") if p.is_symlink() or p.is_dir()):
             if not _valid_fw_dir(root, path):
                 # A firmware-looking directory under a supported namespace is an
                 # explicit layout error rather than an invisible empty inventory.
@@ -208,7 +214,8 @@ def _inventory(root: Path, errors: list[str]) -> list[tuple[Path, Path, Path]]:
                 continue
             entries.append((path, package, fw))
             try:
-                magic = path.read_bytes()[:4]
+                with path.open('rb') as stream:
+                    magic = stream.read(4)
             except OSError as exc:
                 errors.append(f"固件读取失败 {path.relative_to(root)}：{exc}")
                 continue
@@ -514,6 +521,12 @@ def _selftest() -> int:
             shutil.rmtree(source)
             source.symlink_to(external, target_is_directory=True)
 
+        def linked_entry(case: Path, name: str) -> None:
+            original = case / name
+            saved = case.parent / ('external-' + original.name)
+            original.rename(saved)
+            original.symlink_to(saved, target_is_directory=True)
+
         def reserved_range(case: Path) -> None:
             source = case / "kernel/src/reserved.rs"
             source.parent.mkdir(parents=True)
@@ -529,6 +542,8 @@ def _selftest() -> int:
         mutation("firmware outside fw package directory", outside_fw, "必须位于 SoC/Board/Vendor package")
         mutation("ELF masquerading as firmware", elf_payload, "ELF 伪装")
         mutation("symlinked fw directory escapes package", symlinked_fw_directory, "符号链接")
+        for name in ('soc/fixture-soc/fw', 'soc/fixture-soc', 'soc'):
+            mutation("symlink at " + name, lambda case: linked_entry(case, name), "符号链接")
         mutation("reserved-memory hard-coded kernel range", reserved_range, "硬编码 reserved-memory")
 
     if failures:
