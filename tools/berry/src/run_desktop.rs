@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::dev_loop::{
-    reload_fixture_member, APP_ID, APP_RELOAD_BINDING_SCHEMA, APP_RELOAD_FIXTURE_NAME,
-    APP_RELOAD_GUEST_PATH, APP_RELOAD_INITRD_NAME, APP_RELOAD_TRANSPORT,
+    reload_fixture_member, ReloadSlot, APP_ID, APP_RELOAD_BINDING_SCHEMA, APP_RELOAD_FIXTURE_NAME,
+    APP_RELOAD_GUEST_PATH, APP_RELOAD_INITRD_NAME, APP_RELOAD_TRANSPORT, RELOAD_SLOTS,
 };
+use crate::reload_assert::build_candidate;
 use crate::error::{BerryError, Result};
 use crate::net::Endpoint;
 use crate::qemu;
@@ -124,35 +125,34 @@ fn ensure_product(root: &Path, product: &str, force_rebuild: bool) -> Result<Pat
     Ok(image)
 }
 
-fn make_fixture(root: &Path, run: &Path) -> Result<PathBuf> {
-    let source = run.join("reload-fixture.bui.toml");
-    let output = run.join(APP_RELOAD_FIXTURE_NAME);
-    // This is the same tiny BUI1 fixture shape used by the existing ARM64
-    // dev-loop smoke.  The resulting bytes are copied into the image and kept
-    // in the run directory so `reload-assert` can reuse the exact candidate.
-    fs::write(
-        &source,
-        "[[node]]\nkind=\"root\"\nlabel=\"Berry Run\"\n[[node]]\nkind=\"text\"\nlabel=\"Reload Fixture\"\n",
-    )?;
-    let output_status = Command::new("python3")
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .args([
-            "-B",
-            "tools/mkbui.py",
-            "pack",
-            &source.display().to_string(),
-            "-o",
-            &output.display().to_string(),
-        ])
-        .status()
-        .map_err(|e| BerryError::device(format!("run-desktop: spawn mkbui: {e}")))?;
-    if !output_status.success() || !output.is_file() {
-        return Err(BerryError::protocol(
-            "run-desktop: mkbui rejected the APP_RELOAD fixture",
-        ));
+fn prepare_sources(debug: bool, sources: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+    if sources.len() > RELOAD_SLOTS.len() || (!debug && !sources.is_empty()) {
+        return Err(BerryError::new(2, "run: --reload-source requires --reload-debug and at most two candidates"));
     }
-    Ok(output)
+    // Freeze caller bytes before an expensive build; never reread the source
+    // after packing and silently attribute the ACK to a later edit.
+    let mut candidates = Vec::new();
+    for path in sources {
+        let (bytes, _) = build_candidate(path)?;
+        if candidates.contains(&bytes) {
+            return Err(BerryError::protocol("run: reload sources produce identical BUI1 bytes"));
+        }
+        candidates.push(bytes);
+    }
+    Ok(candidates)
+}
+
+fn stage_sources(run: &Path, candidates: &[Vec<u8>]) -> Result<()> {
+    if candidates.is_empty() {
+        let source = run.join("reload-fixture.bui.toml");
+        fs::write(&source,
+            "[[node]]\nkind=\"root\"\nlabel=\"Berry Run\"\n[[node]]\nkind=\"text\"\nlabel=\"Reload Fixture\"\n")?;
+        fs::write(run.join(APP_RELOAD_FIXTURE_NAME), build_candidate(&source)?.0)?;
+    }
+    for (slot, bytes) in RELOAD_SLOTS.iter().zip(candidates) {
+        fs::write(run.join(slot.fixture), bytes)?;
+    }
+    Ok(())
 }
 
 fn mkimage_binary(root: &Path) -> Result<PathBuf> {
@@ -186,7 +186,7 @@ fn mkimage_binary(root: &Path) -> Result<PathBuf> {
     }
 }
 
-fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathBuf)> {
+fn debug_image(root: &Path, run: &Path, product: &str, slots: &[ReloadSlot]) -> Result<(PathBuf, PathBuf)> {
     // Build the signed product first.  The debug image is a derived
     // non-production fixture, while the signed product remains the immutable
     // base artifact recorded in run metadata.
@@ -198,13 +198,13 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
             rootfs.display()
         )));
     }
-    let fixture = make_fixture(root, run)?;
     let marker = run.join("dev-loop-debug");
     let profile = run.join("dev-loop-profile");
     fs::write(&marker, b"BerryOS APP_RELOAD UserDebug fixture v1\n")?;
     fs::write(&profile, RELOAD_PROFILE.as_bytes())?;
     let initrd = run.join(APP_RELOAD_INITRD_NAME);
-    let filter = Command::new("python3")
+    let mut filter = Command::new("python3");
+    filter
         .current_dir(root)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .args([
@@ -218,10 +218,11 @@ fn debug_image(root: &Path, run: &Path, product: &str) -> Result<(PathBuf, PathB
             &format!("etc/dev-loop-debug={}", marker.display()),
             "--add",
             &format!("etc/dev-loop-profile={}", profile.display()),
-            "--add",
-            &format!("{}={}", &APP_RELOAD_GUEST_PATH[1..], fixture.display()),
-        ])
-        .status()
+        ]);
+    for slot in slots {
+        filter.arg("--add").arg(format!("{}={}", &slot.guest[1..], run.join(slot.fixture).display()));
+    }
+    let filter = filter.status()
         .map_err(|e| BerryError::device(format!("run-desktop: spawn cpio_filter: {e}")))?;
     if !filter.success() || !initrd.is_file() {
         return Err(BerryError::protocol(
@@ -347,46 +348,38 @@ fn write_meta(run: &Path, value: Value) -> Result<()> {
 /// packed at the guest path consumed by the ARM64 bsh rootfs adapter.  The
 /// returned object is persisted in `run-desktop.json` and later checked again
 /// by `reload-assert`; it is not a transfer mechanism or a permission grant.
-fn make_reload_binding(run: &Path) -> Result<Value> {
-    let fixture_path = run.join(APP_RELOAD_FIXTURE_NAME);
+pub(crate) fn make_reload_bindings(run: &Path, slots: &[ReloadSlot]) -> Result<Value> {
     let initrd_path = run.join(APP_RELOAD_INITRD_NAME);
-    let fixture = fs::read(&fixture_path).map_err(|e| {
-        BerryError::env(format!(
-            "run-desktop: reload fixture missing before binding: {} ({e})",
-            fixture_path.display()
-        ))
-    })?;
     let initrd = fs::read(&initrd_path).map_err(|e| {
         BerryError::env(format!(
             "run-desktop: reload initrd missing before binding: {} ({e})",
             initrd_path.display()
         ))
     })?;
-    let packed = reload_fixture_member(&initrd, APP_RELOAD_GUEST_PATH).ok_or_else(|| {
-        BerryError::protocol(format!(
-            "run-desktop: reload binding missing {} in {}",
-            APP_RELOAD_GUEST_PATH,
-            initrd_path.display()
-        ))
-    })?;
-    if packed != fixture.as_slice() {
-        return Err(BerryError::protocol(
-            "run-desktop: reload binding fixture bytes differ from packed rootfs member",
-        ));
+    let mut bindings = json!({});
+    for slot in slots {
+        let packed = reload_fixture_member(&initrd, slot.guest)
+            .ok_or_else(|| BerryError::protocol(format!("run-desktop: missing or ambiguous {}", slot.guest)))?;
+        let fixture = crate::bounded_file::read(&run.join(slot.fixture),
+            berry_guiproto::app_reload::APP_RELOAD_PAYLOAD_MAX, "reload fixture")?;
+        if packed != fixture.as_slice() || !berry_svcctl::validate_bui_tlv(packed) {
+            return Err(BerryError::protocol("run-desktop: invalid or changed BUI1 member"));
+        }
+        let digest = mkapp::cpio::sha256_hex(packed);
+        bindings[slot.binding] = json!({
+            "schema": APP_RELOAD_BINDING_SCHEMA,
+            "app": String::from_utf8_lossy(APP_ID),
+            "guest_path": slot.guest,
+            "fixture_path": slot.fixture,
+            "initrd_path": APP_RELOAD_INITRD_NAME,
+            "transport": APP_RELOAD_TRANSPORT,
+            "adapter": "arm64-bsh-rootfs-cpio",
+            "fixture_sha256": digest,
+            "packed_sha256": digest,
+            "packed": true,
+        });
     }
-    let digest = mkapp::cpio::sha256_hex(&fixture);
-    Ok(json!({
-        "schema": APP_RELOAD_BINDING_SCHEMA,
-        "app": String::from_utf8_lossy(APP_ID),
-        "guest_path": APP_RELOAD_GUEST_PATH,
-        "fixture_path": APP_RELOAD_FIXTURE_NAME,
-        "initrd_path": APP_RELOAD_INITRD_NAME,
-        "transport": APP_RELOAD_TRANSPORT,
-        "adapter": "arm64-bsh-rootfs-cpio",
-        "fixture_sha256": digest,
-        "packed_sha256": mkapp::cpio::sha256_hex(packed),
-        "packed": true,
-    }))
+    Ok(bindings)
 }
 
 /// Record the per-attempt outcome beside the kept logs even on a strict
@@ -410,6 +403,7 @@ fn fail_run(run: &mut RunDir, accel_name: &str, attempts: &[Value], error: Berry
 pub fn command(
     product: String,
     reload_debug: bool,
+    reload_sources: &[PathBuf],
     keep: bool,
     accel_name: &str,
     memory: Option<u32>,
@@ -421,10 +415,13 @@ pub fn command(
             "run-desktop: --reload-debug requires --product {RICH_PRODUCT}"
         )));
     }
+    let candidates = prepare_sources(reload_debug, reload_sources)?;
+    let slots = &RELOAD_SLOTS[..candidates.len().max(1)];
     let root = repo_root();
     let mut run = RunDir::create("run-desktop", keep)?;
     let (image, base_image) = if reload_debug {
-        match debug_image(&root, run.path(), &product) {
+        stage_sources(run.path(), &candidates)?;
+        match debug_image(&root, run.path(), &product, slots) {
             Ok(v) => v,
             Err(e) => {
                 run.keep_fail();
@@ -440,8 +437,8 @@ pub fn command(
             }
         }
     };
-    let reload_binding = if reload_debug {
-        match make_reload_binding(run.path()) {
+    let bindings = if reload_debug {
+        match make_reload_bindings(run.path(), slots) {
             Ok(binding) => binding,
             Err(e) => {
                 run.keep_fail();
@@ -575,7 +572,8 @@ pub fn command(
         "reload_debug": reload_debug,
         "image": image,
         "base_signed_image": base_image,
-        "reload_binding": reload_binding,
+        "reload_binding": bindings["reload_binding"],
+        "reload_next_binding": bindings["reload_next_binding"],
         "kernel_from_tree": true,
         "accel_requested": accel_name,
         "accel": accel.as_arg(),
@@ -599,6 +597,7 @@ pub fn command(
         "product": product,
         "reload_debug": reload_debug,
         "reload_binding": meta["reload_binding"].clone(),
+        "reload_next_binding": meta["reload_next_binding"].clone(),
         "run": run.path(),
         "serial_sock": serial_sock,
         "serial_sha256": mkapp::cpio::sha256_hex(&serial_bytes),
@@ -674,6 +673,36 @@ pub fn self_test(json_mode: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_extra_or_production_sources_before_io() {
+        let path = PathBuf::from("nonexistent.bui");
+        assert_eq!(prepare_sources(false, &[path.clone()]).unwrap_err().code, 2);
+        assert_eq!(prepare_sources(true, &[path.clone(), path.clone(), path]).unwrap_err().code, 2);
+        assert!(prepare_sources(false, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_distinct_bounded_bui_sources_are_frozen() {
+        let dir = std::env::temp_dir().join(format!("berry-run-slots-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let files = [dir.join("a.bui"), dir.join("b.bui")];
+        let a = crate::dev_loop::golden_bui(b"first");
+        let b = crate::dev_loop::golden_bui(b"second");
+        fs::write(&files[0], &a).unwrap();
+        fs::write(&files[1], &a).unwrap();
+        assert!(prepare_sources(true, &files).unwrap_err().to_string().contains("identical"));
+        fs::write(&files[1], &b).unwrap();
+        let frozen = prepare_sources(true, &files).unwrap();
+        fs::write(&files[1], b"not BUI1").unwrap();
+        assert!(prepare_sources(true, &files).is_err());
+        fs::write(&files[1], vec![0u8; berry_guiproto::app_reload::APP_RELOAD_PAYLOAD_MAX + 1]).unwrap();
+        assert!(prepare_sources(true, &files).unwrap_err().to_string().contains("exceeds"));
+        stage_sources(&dir, &frozen).unwrap();
+        assert_eq!(fs::read(dir.join(RELOAD_SLOTS[0].fixture)).unwrap(), a);
+        assert_eq!(fs::read(dir.join(RELOAD_SLOTS[1].fixture)).unwrap(), b);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn profile_uses_existing_reload_marker_and_no_wire() {
