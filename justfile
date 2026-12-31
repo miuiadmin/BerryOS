@@ -917,6 +917,7 @@ test-host: check-contributor-links
     # 12.8 x86 desktop: deterministic manifest/GOP/PS2 evidence parser gate;
     # the OVMF/QMP leg is explicit and never hidden in host tests.
     python3 -B tools/smoke-x86-desktop.py --self-test
+    python3 -B tools/smoke-x86-pointer.py --self-test
     # 方向 9.1：APP_SPAWN 与 boot batch 共用 admission-path 静态顺序门。
     python3 -B tools/test-admission-path.py --self-test
     python3 -B tools/test-admission-path.py
@@ -2149,6 +2150,8 @@ test-host: check-contributor-links
     # 方向 12.7：GOP 几何、只读设备映射与角块差分；实靴另走 --output。
     rustc --edition 2021 --test arch/x86_64/src/efi_gop.rs -o target-cargo/efi_gop_test
     target-cargo/efi_gop_test
+    rustc --edition 2021 --test arch/x86_64/src/efi_aux.rs -o target-cargo/efi_aux_test
+    target-cargo/efi_aux_test
     rustc --edition 2021 --test arch/x86_64/src/bsh_links.rs -o target-cargo/bsh_links_test
     target-cargo/bsh_links_test
     # 12.9f：launcher 帧租约名的撤销律（退出整对 + HANDLE_CLOSE 单槽，邻居不动）——

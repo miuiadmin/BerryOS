@@ -77,6 +77,44 @@ pub struct RawInputEvent {
     pub value: i32,
 }
 
+/// Decoded three-byte PS/2 AUX packet carried by the x86 keyboard Links pair.
+///
+/// The kernel owns the i8042 reader and packet framing; inputd owns the
+/// pointer normalization and therefore decodes the packet into the existing
+/// EV_REL/EV_KEY vocabulary here.  PS/2 Y grows upward, so `dy` is inverted to
+/// the GUI convention (positive Y downward).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ps2AuxPacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u8,
+}
+
+/// Parse one raw PS/2 AUX packet. Header synchronization and overflow are
+/// fail-closed; each movement axis is a 9-bit signed value whose sign lives in
+/// the header and whose low eight bits occupy the data byte. Malformed packets
+/// never reach PointerPump.
+pub fn parse_ps2_aux_packet(bytes: &[u8]) -> Option<Ps2AuxPacket> {
+    if bytes.len() != 3 {
+        return None;
+    }
+    let header = bytes[0];
+    if header & (1 << 3) == 0 || header & 0xc0 != 0 {
+        return None;
+    }
+    let sign_x = header & 0x10 != 0;
+    let sign_y = header & 0x20 != 0;
+    let mut buttons = 0;
+    if header & 0x01 != 0 { buttons |= BUTTON_L; }
+    if header & 0x02 != 0 { buttons |= BUTTON_R; }
+    if header & 0x04 != 0 { buttons |= BUTTON_M; }
+    Some(Ps2AuxPacket {
+        dx: bytes[1] as i32 - if sign_x { 256 } else { 0 },
+        dy: -(bytes[2] as i32 - if sign_y { 256 } else { 0 }),
+        buttons,
+    })
+}
+
 /// wire → 驱动侧事件（value u32→i32 转换点；ts_ns 由调用方打点）。
 pub fn raw_from_wire(ts_ns: u64, ev: VirtioInputEvent) -> RawInputEvent {
     RawInputEvent { ts_ns, ev_type: ev.ev_type, code: ev.code, value: ev.value as i32 }
@@ -1474,6 +1512,68 @@ mod tests {
         assert_eq!(r.value, i32::MAX);
         let r = raw_from_wire(0, VirtioInputEvent { ev_type: 0, code: 0, value: 0x8000_0000 });
         assert_eq!(r.value, i32::MIN);
+    }
+
+    #[test]
+    fn ps2_aux_packet_decodes_signed_motion_and_buttons() {
+        // PS/2 Y is upward; the GUI convention is downward, so -5 becomes
+        // +5.  Header 0x29 = sync + left button + Y sign.
+        let p = parse_ps2_aux_packet(&[0x29, 0x05, 0xfb]).unwrap();
+        assert_eq!(p, Ps2AuxPacket { dx: 5, dy: 5, buttons: BUTTON_L });
+        let p = parse_ps2_aux_packet(&[0x1e, 0xfe, 0x03]).unwrap();
+        assert_eq!(p.dx, -2);
+        assert_eq!(p.dy, -3);
+        assert_eq!(p.buttons, BUTTON_R | BUTTON_M);
+    }
+
+    #[test]
+    fn ps2_aux_packet_rejects_bad_shape_and_overflow() {
+        assert!(parse_ps2_aux_packet(&[0x08, 0, 0]).is_some());
+        assert!(parse_ps2_aux_packet(&[0x48, 0, 0]).is_none()); // X overflow
+        assert!(parse_ps2_aux_packet(&[0x29, 0x05]).is_none());
+        assert!(parse_ps2_aux_packet(&[0x00, 0x05, 0xfb]).is_none());
+    }
+
+    #[test]
+    fn ps2_aux_packet_keeps_nine_bit_axis_range() {
+        assert_eq!(parse_ps2_aux_packet(&[0x08, 0x80, 0x00]).unwrap().dx, 128);
+        assert_eq!(parse_ps2_aux_packet(&[0x18, 0x80, 0x00]).unwrap().dx, -128);
+        assert_eq!(parse_ps2_aux_packet(&[0x08, 0x00, 0xff]).unwrap().dy, -255);
+        assert_eq!(parse_ps2_aux_packet(&[0x28, 0x00, 0x80]).unwrap().dy, 128);
+    }
+
+    #[test]
+    fn ps2_aux_packet_closes_relative_pointer_gesture() {
+        let mut p = PointerPump::new_relative(ScreenGeom { w: 800, h: 600 }, DELIVERY_BATCHED);
+        let feed_packet = |p: &mut PointerPump, bytes: [u8; 3], ts: u64| {
+            let packet = parse_ps2_aux_packet(&bytes).unwrap();
+            if packet.dx != 0 {
+                p.feed(ev(ts, EV_REL, REL_X, packet.dx));
+            }
+            if packet.dy != 0 {
+                p.feed(ev(ts, EV_REL, REL_Y, packet.dy));
+            }
+            for (code, mask) in [
+                (BTN_LEFT, BUTTON_L),
+                (BTN_RIGHT, BUTTON_R),
+                (BTN_MIDDLE, BUTTON_M),
+            ] {
+                p.feed(ev(ts, EV_KEY, code, if packet.buttons & mask != 0 { 1 } else { 0 }));
+            }
+            p.feed(syn(ts));
+        };
+        feed_packet(&mut p, [0x08, 5, 0], 1); // hover move
+        feed_packet(&mut p, [0x09, 0, 0], 2); // left down
+        feed_packet(&mut p, [0x09, 2, 0], 3); // drag move
+        feed_packet(&mut p, [0x08, 0, 0], 4); // left up
+        let mut out = [ZERO_EVENT; 4];
+        let n = p.drain(&mut out);
+        assert_eq!(n, 4);
+        assert_eq!(out[0].phase, PHASE_HOVER_MOVE);
+        assert_eq!(out[1].phase, PHASE_DOWN);
+        assert_eq!(out[2].phase, PHASE_MOVE);
+        assert_eq!(out[3].phase, PHASE_UP);
+        assert!(out[2].x > out[1].x);
     }
 
     const REL_WHEEL_TEST: u16 = 0x08; // REL_WHEEL（勿引入生产常量进测面）

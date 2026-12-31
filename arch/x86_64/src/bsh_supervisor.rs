@@ -1148,10 +1148,20 @@ impl Cohort<'_> {
                 // draining service output instead of parking in WAIT_MANY.
                 .filter(|&h| self.links.signals(KEYBOARD_OWNER, h) == Ok(2))
             {
-                if let Some(byte) = efi_keyboard::poll().filter(|&b| {
-                    !matches!(b, efi_keyboard::PGUP_SENTINEL | efi_keyboard::PGDN_SENTINEL)
-                }) {
-                    let _ = self.links.send(KEYBOARD_OWNER, tx, &[byte], None);
+                match efi_keyboard::poll_event() {
+                    Some(efi_keyboard::PollEvent::Key(byte))
+                        if !matches!(byte, efi_keyboard::PGUP_SENTINEL | efi_keyboard::PGDN_SENTINEL) =>
+                    {
+                        let _ = self.links.send(KEYBOARD_OWNER, tx, &[byte], None);
+                    }
+                    Some(efi_keyboard::PollEvent::Aux(packet)) => {
+                        // The existing keyboard Links pair carries one-byte
+                        // translated keys and raw three-byte AUX packets. The
+                        // message length is the discriminator; no new tag,
+                        // syscall, or wire operation is introduced.
+                        let _ = self.links.send(KEYBOARD_OWNER, tx, &packet, None);
+                    }
+                    _ => {}
                 }
             }
             for (i, spec) in specs().iter().enumerate() {
