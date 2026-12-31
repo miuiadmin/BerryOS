@@ -191,10 +191,12 @@ def boot(cmd, log, timeout):
                     time.sleep(0.1)
                 start = len(data)
                 if command:
-                    for byte in command:
-                        vm.stdin.write(bytes([byte]))
-                        vm.stdin.flush()
-                        time.sleep(.02)
+                    # Each command fits in one PL011 FIFO. Under -icount a
+                    # wall-time delay after each byte can inject entire guest
+                    # heartbeat periods in the middle of an echoed command.
+                    require(len(command) <= 16 and vm.stdin.write(command) == len(command),
+                            'incomplete console command')
+                    vm.stdin.flush()
         finally:
             if vm.poll() is None:
                 vm.terminate()
