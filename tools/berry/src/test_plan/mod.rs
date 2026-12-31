@@ -294,7 +294,10 @@ impl State {
                     "missing capture line",
                 )?;
                 if step.assert.stable.is_some() {
-                    require(e.elapsed_ms >= step.sleep_ms().unwrap_or(0), "short sleep")?;
+                    require(
+                        step.stable_delay_ms().is_some_and(|ms| e.elapsed_ms >= ms),
+                        "short sleep",
+                    )?;
                     require(e.frames[0].sha256 == e.frames[1].sha256, "unstable screen")?;
                     require(
                         self.before_action.as_ref() != Some(&e.frames[0].sha256),

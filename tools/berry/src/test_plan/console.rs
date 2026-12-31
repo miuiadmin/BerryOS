@@ -283,8 +283,13 @@ impl Session {
             Kind::Shell => self.shell(step, deadline, e)?,
             Kind::Snapshot | Kind::Sleep => {
                 e.frames.push(self.shot(state.sample + 1, deadline)?);
-                if step.assert.stable.is_some() {
-                    thread::sleep(Duration::from_millis(step.sleep_ms().unwrap_or(120)));
+                if let Some(delay) = step.stable_delay_ms() {
+                    let wait = Duration::from_millis(delay);
+                    require(
+                        deadline.saturating_duration_since(Instant::now()) > wait,
+                        "step timeout",
+                    )?;
+                    thread::sleep(wait);
                     e.frames.push(self.shot(state.sample + 2, deadline)?);
                 }
                 e.lines = e.frames.iter().map(Shot::line).collect();

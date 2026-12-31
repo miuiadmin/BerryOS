@@ -83,6 +83,7 @@ fn capture(step: &Step, _: &State) -> Result<Evidence> {
         }
         Kind::Snapshot => {
             e.frames = if step.assert.stable.is_some() {
+                e.elapsed_ms = 120;
                 vec![shot(4, 'b'), shot(5, 'b')]
             } else {
                 vec![shot(1, 'a')]
@@ -133,7 +134,7 @@ fn runner_order_and_replay() {
     verify(&bytes).unwrap();
     assert!(verify(&bytes[..bytes.len() - 1]).is_err());
     // Re-seal mutated evidence: offline checking must actually redo the work.
-    for mutation in 0..13 {
+    for mutation in 0..15 {
         let mut bad: Receipt = serde_json::from_slice(&bytes).unwrap();
         match mutation {
             0 => {
@@ -154,7 +155,9 @@ fn runner_order_and_replay() {
             9 => bad.steps[2].evidence.frames[0] = shot(2, 'c'),
             10 => bad.steps[4].evidence.exit_code = Some(1),
             11 => bad.steps[4].evidence.lines[0] = "echo start".into(),
-            _ => bad.steps[1].evidence.elapsed_ms = 20_000,
+            12 => bad.steps[1].evidence.elapsed_ms = 20_000,
+            13 => bad.steps[3].evidence.elapsed_ms = 0,
+            _ => bad.steps[3].evidence.elapsed_ms = 119,
         }
         bad.sha256.clear();
         bad.sha256 = sha256_hex(&serde_json::to_vec(&bad).unwrap());
@@ -209,6 +212,36 @@ fn gesture_input_and_delay_boundaries() {
         "kind: snapshot\n    assert",
         "kind: sleep\n    args: [100]\n    assert",
     );
-    Plan::parse(sleep.as_bytes()).unwrap();
+    let plan = Plan::parse(sleep.as_bytes()).unwrap();
+    assert_eq!(plan.steps[3].stable_delay_ms(), Some(100));
     reject(sleep.replace("args: [100]", "args: [5001]"));
+}
+
+#[test]
+fn stable_snapshot_reserves_time_for_both_captures_before_any_action() {
+    let budget = |ms| {
+        PASS.replace(
+            "stable: true}\n    timeout_ms: 10000",
+            &format!("stable: true}}\n    timeout_ms: {ms}"),
+        )
+    };
+    for ms in [1, 119, 120] {
+        reject(budget(ms));
+    }
+    let plan = Plan::parse(budget(121).as_bytes()).unwrap();
+    assert_eq!(plan.steps[1].stable_delay_ms(), None);
+    assert_eq!(plan.steps[3].stable_delay_ms(), Some(120));
+    let mut calls = 0;
+    let result = evaluate(plan, gate(), |step, state| {
+        calls += 1;
+        let mut e = capture(step, state)?;
+        if step.id == "gallery-stable" {
+            e.elapsed_ms = 119;
+        }
+        Ok(e)
+    })
+    .unwrap();
+    assert_eq!(calls, 4);
+    assert_eq!(result.failed_step.as_deref(), Some("gallery-stable"));
+    verify(&serde_json::to_vec(&result).unwrap()).unwrap();
 }
