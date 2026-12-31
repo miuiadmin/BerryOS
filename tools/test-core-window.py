@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Synthetic unit cases only; no real hypervisor, VM input or screenshot evidence."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
+
+from mkcpio import build_archive
 
 api = runpy.run_path(str(Path(__file__).with_name('core-window.py')))
 
@@ -101,6 +105,151 @@ class WindowTest(unittest.TestCase):
         plan.write_text(json.dumps(original))
         with self.assertRaisesRegex(ValueError, 'independent'):
             self.check()
+
+
+class X86WindowTest(unittest.TestCase):
+    """In-memory FAT adapter and synthetic GOP frames; no disk or VM creation."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'fixture'
+        self.path = self.root / 'vmware/receipt.json'
+        fixtures = runpy.run_path(str(Path(__file__).with_name('test-x86-static-gate.py')))
+        product = Path(__file__).resolve().parents[1] / 'products/x86-headless'
+        commands = ('true', 'false', 'sysinfo', 'seq', 'wc', 'printenv')
+        self.elf = fixtures['_elf']()
+        self.efi = fixtures['_pe']()
+        self.stamp = 'aaaaaaaaaaaa|level 1|v0.2.1-beta.18'
+        self.files = {
+            b'.berryver': self.stamp.encode(), b'etc/motd': (product / 'motd').read_bytes(),
+            b'etc/profile.bsh': (product / 'profile.bsh').read_bytes(),
+            b'etc/x86-exec.manifest': ''.join(f'{n} {len(self.elf)} 1 2 3 4\n' for n in commands).encode(),
+            **{f'bin/{n}'.encode(): self.elf for n in ('bsh', *commands)},
+        }
+        self.identity = self.bind()
+        self.tokens = api['prepare'](self.root, self.identity)['tokens']
+
+    def bind(self, *, sha=None, ptype=b'\xee', efi=None, kernel=None, files=None):
+        header = bytes(450) + ptype
+        image = Mock(suffix='.img', **{'is_symlink.return_value': False, 'is_file.return_value': True,
+                                       'open.side_effect': lambda mode: io.BytesIO(header)})
+
+        def extract(path, entries):
+            self.assertIs(path, image)
+            self.assertEqual(entries, ('/EFI/BOOT/BOOTX64.EFI', '/KERNEL.ELF', '/ROOTFS.CPI'))
+            return dict(zip(entries, (efi or self.efi, kernel or self.elf,
+                                      build_archive(files or self.files.items())), strict=True))
+
+        with patch.dict(api['raw_identity'].__globals__, fat_files=extract):
+            return api['raw_identity'](image, 'x86_64', 'a' * 40, sha or hashlib.sha256(header).hexdigest())
+
+    def test_calibration_uses_the_real_product_dialogue_only(self):
+        token = '12' * 12
+        commands = list(api['calibration_dialogue'](self.identity, token))
+        self.assertEqual([c for c, _ in commands], ['', 'sysinfo', 'type guifbd', 'echo ' + token, 'cat .berryver'])
+        self.assertEqual(commands[0][1], ('bsh> ',))
+        self.assertEqual(commands[-1][1][-1], self.stamp + 'bsh> ')
+        self.assertIn('guifbd not found', commands[-1][1])
+        self.assertIn(token, commands[-1][1])
+        for other in ({'arch': 'aarch64'}, {'variant': 'experimental-bsh'}):
+            with self.assertRaisesRegex(ValueError, 'x86_64 Core'):
+                list(api['calibration_dialogue'](other, token))
+
+    def test_raw_core_only(self):
+        self.assertEqual(self.identity['variant'], 'x86-headless')
+        self.assertEqual(self.identity['edition'], 'core-x86_64')
+        self.assertEqual(self.identity['product'], 'berryos-x86-headless')
+        self.assertEqual(self.identity['berryver'], self.stamp)
+        arm = self.elf[:18] + b'\xb7\0' + self.elf[20:]
+        for change in [dict(sha='0' * 64), dict(ptype=b'\x06'), dict(efi=self.elf), dict(kernel=arm)]:
+            with self.subTest(change=change.keys()), self.assertRaises(ValueError):
+                self.bind(**change)
+        for name, body in [(b'bin/bsh', arm), (b'bin/guifbd', self.elf), (b'etc/profile.bsh', b'echo fixture\n'),
+                           (b'.berryver', self.stamp.replace('a' * 12, 'b' * 12).encode()),
+                           (b'.berryver', self.stamp.replace('beta.18', 'beta.15').encode()),
+                           (b'etc/x86-exec.manifest', self.files[b'etc/x86-exec.manifest'].replace(
+                               str(len(self.elf)).encode(), b'1'))]:
+            with self.subTest(file=name), self.assertRaises(ValueError):
+                self.bind(files=list((self.files | {name: body}).items()))
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            self.bind(files=[*self.files.items(), (b'bin/bsh', self.elf)])
+
+    def fill(self, width=800, height=256):
+        gop, font = api['x86_gop']()
+        ink = gop['DEFAULT_INK']
+        for platform, token in self.tokens.items():
+            path = self.root / platform / 'receipt.json'
+            receipt = json.loads(path.read_text())
+            receipt.update(conditions_confirmed=True, host_arch='x86_64', controller='SATA',
+                           firmware='UEFI', version='17.6.0' if platform == 'vmware' else '7.2.0')
+            steps = [['bsh> '], ['bsh> sysinfo', 'os      BerryOS 0.2.1-beta.18', 'machine x86_64',
+                                'board   x86-uefi-virt', 'form    server-headless', 'bsh> '],
+                     ['bsh> type guifbd', 'guifbd not found', 'bsh> '],
+                     ['bsh> echo ' + token, token, 'bsh> '], ['bsh> cat .berryver', self.stamp + 'bsh> ']]
+            screen = [gop['BANNER_SEGMENTS'], b'', *self.files[b'etc/motd'].splitlines()]
+            if width == 640:  # The two wide dots make this line 84 cells.
+                screen[-1:] = [screen[-1][:-4], screen[-1][-4:]]
+            for step, lines in zip(receipt['steps'], steps, strict=True):
+                screen.extend(line.encode() for line in lines[:-1])
+                cursor = [(lines[-1].encode(), ink), (None, ink)]
+                pixels = bytearray()
+                for line in [*screen, cursor][-(height // 16):]:
+                    spans = line if isinstance(line, list) else [(line, ink)]
+                    for row in gop['render_line_rows'](spans, font):
+                        pixels.extend(row.ljust(width * 3, b'\0'))
+                frame = f'P6\n{width} {height}\n255\n'.encode() + pixels.ljust(width * height * 3, b'\0')
+                (path.parent / step['file']).write_bytes(frame)
+                step.update(lines=lines, sha256=hashlib.sha256(frame).hexdigest())
+            path.write_text(json.dumps(receipt))
+
+    def test_native_frames_still_require_human_review(self):
+        with self.assertRaises(ValueError):
+            api['verify'](self.root, self.identity)
+        self.fill()
+        result = api['verify'](self.root, self.identity)
+        self.assertEqual((result['state'], result['frames']), ('review-required', 10))
+        self.assertIs(result['boot_verified'], False)
+        self.assertIs(result['keyboard_verified'], False)
+        receipt = json.loads(self.path.read_text())
+        for key, wrong in [('product', 'berryos-x86-desktop'), ('platform', 'qemu'), ('firmware', ''),
+                           ('controller', 'QEMU'), ('input', 'headless'), ('boot', 'resume'), ('serial_input', True)]:
+            self.path.write_text(json.dumps(dict(receipt, **{key: wrong})))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                api['verify'](self.root, self.identity)
+
+    def test_scrolled_prompt_and_transcription(self):
+        self.fill(640, 200)
+        self.assertEqual(api['verify'](self.root, self.identity)['frames'], 10)
+        original = self.path.read_text()
+        for index, wrong in [(1, 'os      BerryOS 0.2.1-beta.17'), (2, 'guifbd is /bin/guifbd'),
+                             (3, self.tokens['virtualbox']), (4, self.stamp)]:
+            data = json.loads(original)
+            data['steps'][index]['lines'][1] = wrong
+            self.path.write_text(json.dumps(data))
+            with self.subTest(step=index), self.assertRaisesRegex(ValueError, 'transcription'):
+                api['verify'](self.root, self.identity)
+
+    def test_rehashed_frame_must_show_boot_and_current_challenge(self):
+        self.fill()
+        receipt = self.path.read_text()
+        for index in (0, 1, 3, 4):
+            dst = self.path.parent / f'{index}.ppm'
+            original = dst.read_bytes()
+            if index == 3:
+                replacement = (self.root / 'virtualbox/3.ppm').read_bytes()
+            else:
+                # Erase just the boot banner, identity or final stamp/cursor row.
+                stride = 16 * 800 * 3
+                offset = len(b'P6\n800 256\n255\n') + {0: 0, 1: 5, 4: 14}[index] * stride
+                replacement = original[:offset] + bytes(stride) + original[offset + stride:]
+            dst.write_bytes(replacement)
+            changed = json.loads(receipt)
+            changed['steps'][index]['sha256'] = hashlib.sha256(replacement).hexdigest()
+            self.path.write_text(json.dumps(changed))
+            with self.subTest(frame=index), self.assertRaisesRegex(ValueError, 'glyphs'):
+                api['verify'](self.root, self.identity)
+            dst.write_bytes(original)
 
 
 class BshWindowTest(unittest.TestCase):

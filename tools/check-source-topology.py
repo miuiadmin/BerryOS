@@ -10,11 +10,11 @@ import tempfile
 import tomllib
 
 from board_evidence import read_file, require
-from release_lock import needs_bundle, verify_lock
+from release_lock import needs_bundle, verify_input_files, verify_lock
 from source_topology import INPUT_SECTIONS, check_sources
 
 
-def audit(path: Path, release=None, root=None, mirrors=None):
+def audit(path: Path, release=None, root=None, mirrors=None, input_files=None):
     raw = read_file(path.parent, path.name)
     lock = None
     if release:
@@ -26,11 +26,23 @@ def audit(path: Path, release=None, root=None, mirrors=None):
         name = lock["supply_chain"].get("source_manifest_path")
         if name:
             require(path.resolve() == (root / name).resolve(), "清单路径与锁不符")
-    return check_sources(raw, path.parent, lock, mirrors)
+    receipt = check_sources(raw, path.parent, lock, mirrors)
+    receipt["input_bindings"] = "NOT_RUN"
+    if input_files is not None:
+        if lock is None:
+            raise ValueError("四元输入绑定须提供发行锁")
+        # check_sources above binds manifest identity, commit and platform to
+        # the lock. The same lock must also name all four selected payloads.
+        require(bool(lock['supply_chain'].get('source_manifest_sha256')), '四元输入绑定须锁定来源清单摘要')
+        errors = verify_input_files(lock, input_files)
+        require(not errors, '; '.join(errors))
+        receipt.update(input_bindings='BOUND', input_layers=list(INPUT_SECTIONS))
+    return receipt
 
 
 def self_test():
     from board_evidence_fixture import write_assets
+    import release_lock
     from release_lock import _sample_spec, generate_lock, verify_lock_file
     from source_topology import _git, platform_interval
 
@@ -193,7 +205,8 @@ def self_test():
         for kind in INPUT_SECTIONS:
             section = co_repo['inputs'][kind]
             data = f'synthetic {kind}'.encode()
-            file_inputs[kind] = root / kind
+            file_inputs[kind] = root / 'selected-inputs' / f'opaque-{kind}.payload'
+            file_inputs[kind].parent.mkdir(parents=True, exist_ok=True)
             file_inputs[kind].write_bytes(data)
             field = 'manifest_sha256' if kind == 'product' else 'artifact_sha256'
             section[field] = hashlib.sha256(data).hexdigest()
@@ -207,6 +220,27 @@ def self_test():
         errors = verify_lock_file(release, input_files=file_inputs, l1_machine_check=True)
         require(len(errors) == 1 and '重复来源仓' in errors[0], '同仓例外放宽了严格 L1 门')
         rejected.append('L1 严格门同仓例外')
+        bound = audit(path, release, input_files=file_inputs)
+        require(bound['input_bindings'] == 'BOUND' and bound['input_layers'] == list(INPUT_SECTIONS),
+                '四元输入绑定正例失败')
+        reject('缺一层输入', '须各提供一份',
+               lambda: audit(path, release, input_files={k: v for k, v in file_inputs.items() if k != 'board'}))
+        reject('输入层错绑', 'artifact_sha256',
+               lambda: audit(path, release, input_files=dict(file_inputs, core=file_inputs['soc'])))
+        cross = copy.deepcopy(shared)
+        cross['sources']['core']['git_commit'] = 'e' * 40
+        cross_path = root / 'cross-sources.toml'
+        cross_path.write_bytes(render(cross))
+        cross_lock = tomllib.loads(release.read_text())
+        cross_lock['supply_chain'].update(
+            source_manifest_path=cross_path.name,
+            source_manifest_sha256=hashlib.sha256(cross_path.read_bytes()).hexdigest(),
+        )
+        cross_lock['supply_chain']['canonical_sha256'] = release_lock.compute_canonical_sha256(cross_lock)
+        cross_release = root / 'cross-release.lock.toml'
+        cross_release.write_text(release_lock.render_lock(cross_lock), encoding='utf-8')
+        reject('跨提交来源错配', 'git_commit 与锁不符',
+               lambda: audit(cross_path, cross_release, input_files=file_inputs))
         path.write_bytes(raw)
         release.write_text(generate_lock(spec, root)[1], encoding='utf-8')
         old = audit(path, release)
@@ -246,23 +280,32 @@ def main():
     parser.add_argument('--release-lock', type=Path)
     parser.add_argument('--root', type=Path, help='发行锁包根目录，默认锁旁')
     parser.add_argument('--mirror', action='append', default=[], metavar='LAYER=DIR', help='指定本地 Git 镜像，可重复')
+    parser.add_argument('--input-file', action='append', default=[], metavar='LAYER=PATH',
+                        help='显式绑定四元输入文件，可重复；须配合 --release-lock')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     if args.self_test:
-        if args.manifest or args.release_lock or args.root or args.mirror:
+        if args.manifest or args.release_lock or args.root or args.mirror or args.input_file:
             parser.error('自检不得混入外部输入')
         self_test()
         return 0
-    if not args.manifest or (args.root and not args.release_lock):
-        parser.error('须传入 manifest；--root 须配合 --release-lock')
+    if not args.manifest or (args.root and not args.release_lock) or (args.input_file and not args.release_lock):
+        parser.error('须传入 manifest；--root/--input-file 须配合 --release-lock')
     mirrors = {}
     for entry in args.mirror:
         kind, _, path = entry.partition('=')
         if kind not in INPUT_SECTIONS or kind in mirrors or not path:
             parser.error('--mirror 须指定唯一的 core、soc、board 或 product=DIR')
         mirrors[kind] = Path(path)
+    input_files = {}
+    for entry in args.input_file:
+        kind, _, path = entry.partition('=')
+        if kind not in INPUT_SECTIONS or kind in input_files or not path:
+            parser.error('--input-file 须指定唯一的 core、soc、board 或 product=PATH')
+        input_files[kind] = Path(path)
     try:
-        receipt = audit(args.manifest, args.release_lock, args.root, mirrors)
+        receipt = audit(args.manifest, args.release_lock, args.root, mirrors,
+                        input_files if input_files else None)
         print(json.dumps(receipt, sort_keys=True))
     except (ValueError, OSError, RuntimeError, TypeError) as exc:
         print(f'source-topology: FAIL: {exc}; source_independence=NOT_PROVEN', file=sys.stderr)

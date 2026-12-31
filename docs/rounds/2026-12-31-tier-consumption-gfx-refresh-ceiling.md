@@ -1,0 +1,9 @@
+### 方向 2 六维消费：已装渲染器交集补齐刷新率/FPS 天花板（2026-12-31）
+
+**设计**：沿 2.3 的单源消费链——`berry-tierface` 把 GPU 档 × CPU×GPU 象限钳进刷新率天花板（`base_refresh_cap`），内核 `TierReceipt` 携带 `max_refresh_hz`/`target_fps_cap`，`berry-policy::TierProjection::for_gfx` 把回执与已装渲染器 `Raster2d`（G1）取交。核对发现的跨层退化不一致：`for_gfx` 只把特效按 G1 交集，刷新率/FPS 天花板仍沿用回执里的高 GPU 档值——G4 回执在软光栅扫描输出上特效已压到 E2，面板却仍可按 240 Hz 运行；单源对 G1 + 强 CPU 的上限是 120、弱 CPU 是 60。无屏（S0/G0 → park）与 Watch（S1 ≤ 60 Hz，后端上限不低于 60）两路核对后未发现实缺。
+
+**实现**：`tierface` 把 `base_refresh_cap` 的 GPU 侧 match 抽成公开纯函数 `gpu_refresh_cap(gpu, coupling)`（原值零改动，无 ABI 变化）；`for_gfx` 在 `receipt.gpu_tier > G1` 时除特效外再以 `gpu_refresh_cap(G1, derive_compute_coupling(回执 CPU 档, G1))` 对两帽各取 min，并同步 `effects.target_fps_cap`。回执字段本身保持不可变；交集只向下——GPU 侧天花板对 GPU 档不单调（G2 的 60 低于强 CPU 软光栅的 120），G1/G2 回执与压力已压低的天花板均不被抬升。现行 virtio-gpu 2D/G1 靴回执与后端同档，零漂移。
+
+**门**：`cargo test -p berry-tierface --target <host>` 29/29——新增 `gpu_refresh_cap` 矩阵钉板与恒等式测试：`min(回执天花板, gpu_refresh_cap(G1, 回执 CPU 象限))` 在 5 画像 × 5 外壳 × 4 宽度 × 4 GPU 档 × 6 面板率 × 8 压力（19 200 组）上逐值等于「回执天花板 ∩ 换 G1 重走 `classify`+`apply_runtime_pressure`」。`cargo test --manifest-path user/Cargo.toml -p berry-policy --target <host>` 12/12：正例 G4/C3/240 → 120、G3/C1/120 → 60、两帽各自取交（240/90 → 120/90）、回执不变；反例 0/1/30/60/90/120/240 不被抬、G1 与 G2 回执不触碰、未经 `for_gfx` 的投影保持 240、无屏仍 None。去掉交集三行的变异实测两测红（(240,240) ≠ (120,120)）。`cargo test --manifest-path user/bins/guifbd/Cargo.toml --lib` 111/111：新增仲裁器跨层腿，G4 回执经 `for_gfx` 喂入后 `tier_cap_hz`/高票源均压在 120，G1 回执保持 60。`gui-wmd --lib` 83/83、`smoke-tier-consume.py --self-test`、`test-tierface-receipt.py`、`test-watch-semantic-budget.py` 均过；`git diff --check` 干净。
+
+**边界**：只修 `berry-policy` 投影与 `tierface` 纯函数抽取，不改内核回执、GUI 二进制入口、`svcmgr`、协议与仲裁器；`gui-wmd`/`gui-inputd` 只读一次回执、`guifbd` 仅在既有 serve-loop 预算内按代重读的 2.3 边界不变。高配硬件（G3/G4 回执）的本机实证为 `NOT_RUN`——当前靴只有 G1 回执，120/60 的差异仅由宿主测试证明；不改任何定稿阈值，不声称性能。

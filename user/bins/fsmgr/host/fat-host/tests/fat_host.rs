@@ -2513,6 +2513,36 @@ fn private_root_without_a_volume_directory_never_falls_back_to_public_data() {
 }
 
 #[test]
+fn private_root_keeps_volume_view_when_ram_overlay_root_is_removed() {
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    assert_eq!(f.mkdir(b"SBX\0APP"), Some(ST_OK));
+    assert_eq!(put_file(&mut f, b"SBX\0APP\0PRIVATE.BIN", b"private"), (ST_OK, 0));
+    let mut fat = Some(remount());
+
+    let mut tree = Tree::new();
+    tree.with_private(|private| {
+        assert_eq!(private.mkdir(b"DATA"), ST_OK);
+        assert_eq!(private.mkdir(b"DATA\0APP"), ST_OK);
+        assert_eq!(private.unlink(b"DATA\0APP"), ST_OK);
+        assert_root_view(private, &mut fat, true, &[("PRIVATE.BIN", TYPE_FILE)]);
+
+        // dir_items(None) also covers a file in place of the root. The
+        // three operations must not reinterpret it as a missing directory.
+        assert_eq!(private.put(b"DATA\0APP", 0, b"not a directory"), ST_OK);
+        for req in [Req::List, Req::Readdir { path: b"", start: 0 }, Req::Stat { path: b"" }] {
+            assert_eq!(root_reply(private, root_view(&mut fat, true), req), [ST_BAD, 7, 0, 0, 0]);
+        }
+    });
+
+    // The public endpoint still has no authority over the reserved volume
+    // tree after the private overlay has been removed.
+    let public = root_readdir(&Tree::new(), &mut fat);
+    assert!(!public.iter().any(|(name, _)| name == "PRIVATE.BIN"));
+    assert!(!public.iter().any(|(name, _)| name == "SBX"));
+}
+
+#[test]
 fn private_root_reports_unreadable_volume_instead_of_a_partial_ram_view() {
     let (mut f, _) = mount16();
     assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));

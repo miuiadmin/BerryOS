@@ -5,7 +5,7 @@ use berry_fsproto::{
     encode_reply_dir, encode_reply_list, encode_reply_stat, encode_reply_status, DirPage, Req,
     LIST_MAX, ST_BAD, ST_NOENT, TYPE_DIR,
 };
-use berry_fstree::{ReadDirRes, Tree};
+use berry_fstree::{ReadDirRes, StatRes, Tree};
 
 use crate::fat::{Fat, FatList};
 use crate::trap;
@@ -100,10 +100,21 @@ impl Root<'_> {
             Self::Public(_) => (b"", RESERVED),
             Self::Private { ram, .. } => (ram, &[]),
         };
-        let items = tree.dir_items(path).ok_or(ST_NOENT)?;
-        let mut shadow = Vec::with_capacity(hidden.len() + items.len());
+        // The RAM root is an overlay, not the authority for the private
+        // volume.  A client may remove the empty overlay directory; keep the
+        // volume-backed view reachable instead of turning LIST/READDIR/STAT
+        // into a false ST_NOENT while GET still resolves the same FAT path.
+        let items = tree.dir_items(path);
+        if items.is_none() {
+            // dir_items also returns None for a file. A conflicting RAM file
+            // is not an empty overlay and must not silently reveal FAT entries.
+            if !matches!(&self, Self::Private { .. }) { return Err(ST_NOENT); }
+            if !matches!(tree.stat(path), StatRes::Noent) { return Err(ST_BAD); }
+        }
+        let size = items.as_ref().map_or(0, ExactSizeIterator::len);
+        let mut shadow = Vec::with_capacity(hidden.len() + size);
         shadow.extend_from_slice(hidden);
-        for (name, ty) in items {
+        for (name, ty) in items.into_iter().flatten() {
             if hidden.contains(&name) {
                 continue;
             }

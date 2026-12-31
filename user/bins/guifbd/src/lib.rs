@@ -3958,4 +3958,63 @@ mod tests {
         assert!(arb.hz() <= later.cap_hz);
     }
 
+    /// CPU×GPU 降档跨层：`berry-policy::for_gfx` 把 G4 回执的 240 Hz 交集到
+    /// Raster2d 的 120 Hz，启动拍把投影两帽喂给仲裁器后 `tier_cap_hz` 与
+    /// 高票源都压在 120；G1 回执（现行 virtio-gpu 2D 靴）保持 60 不变。
+    #[test]
+    fn panelarb_consumes_backend_intersected_ceiling() {
+        let cfg = gp::softpanel::PanelCfg::DEFAULT;
+        let receipt = berry_sys::TierReceipt {
+            cpu_tier: 3,
+            screen_tier: 4,
+            gpu_tier: 4,
+            effects_tier: 4,
+            max_refresh_hz: 240,
+            target_fps_cap: 240,
+            ..berry_sys::TierReceipt::zeroed()
+        };
+        let (_, tier) = berry_policy::TierProjection::from_receipt(receipt)
+            .for_gfx()
+            .expect("display + raster backend");
+        let mut arb = gp::arbiter::Arbiter::new(&cfg, 240);
+        let update = arb
+            .apply_tier_projection(tier.receipt.gen, tier.max_refresh_hz, tier.target_fps_cap, 0)
+            .expect("boot generation applies");
+        assert_eq!((update.cap_hz, update.source_hz), (120, 240));
+        assert_eq!(arb.tier_cap_hz(), 120);
+        assert_eq!(arb.hz(), 120);
+        assert_eq!(
+            arb.on_vote(
+                1,
+                false,
+                gp::arbiter::Ballot {
+                    sticky: false,
+                    intent: gp::Intent::Interactive as u8,
+                    min_hz: 0,
+                    max_hz: 480,
+                    preferred_hz: 240,
+                },
+            ),
+            gp::arbiter::Decision::Stay,
+            "vote source cannot exceed the raster-intersected ceiling"
+        );
+        assert!(arb.hz() <= 120);
+
+        let raster = berry_sys::TierReceipt {
+            gpu_tier: 1,
+            effects_tier: 2,
+            max_refresh_hz: 60,
+            target_fps_cap: 60,
+            ..receipt
+        };
+        let (_, tier) = berry_policy::TierProjection::from_receipt(raster).for_gfx().unwrap();
+        assert_eq!((tier.max_refresh_hz, tier.target_fps_cap), (60, 60));
+        let mut arb = gp::arbiter::Arbiter::new(&cfg, 60);
+        let update = arb
+            .apply_tier_projection(tier.receipt.gen, tier.max_refresh_hz, tier.target_fps_cap, 0)
+            .expect("boot generation applies");
+        assert_eq!(update.cap_hz, 60);
+        assert_eq!(arb.tier_cap_hz(), 60);
+    }
+
 }
