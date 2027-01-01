@@ -169,7 +169,9 @@ def host_self_test() -> int:
     loop = b'TIERLOOP base gen=16 drop ok recover ok stable ok mm ok\n'
     for gen in (0, 7, 16, 123, 0xffffffff):
         check('kernel generation decoded as decimal', parse_gen(loop.replace(b'16', str(gen).encode())) == gen)
+    check('CRLF is a line ending', parse_gen(loop.replace(b'\n', b'\r\n')) == 16)
     for bad in (loop[:-1], b'fake ' + loop, loop + loop, loop + b'TIERLOOP base gen=',
+                loop.replace(b'16', b'1\r6'), loop.replace(b'\n', b'\r\r\n'),
                 loop.replace(b'16', b'01'), loop.replace(b'16', b'4294967296')):
         try:
             parse_gen(bad)
@@ -242,11 +244,14 @@ def host_self_test() -> int:
              "TIERPRESS op=8 gen=20 thermal=0 effects=2 projected=2\n"
              "TIERACK complete writes=4 reads=10\nTIERPRESS ok\n")
     parse_pressure(probe, 2)
+    parse_pressure(probe.replace('\n', '\r\n'), 2)
+    check('independent output logs', pressure_log(Path('out'), True) != pressure_log(Path('out'), False))
     for broken in (probe.replace("gen=17", "gen=27"), probe.replace("projected=1", "projected=3"),
                    probe.replace("thermal=5", "thermal=4"), probe + probe, probe.replace('base=16', 'base=0'),
                    probe.replace('applied=18', 'applied=19'), probe.replace('last=17', 'last=18'),
                    probe.replace('synced gen=18 writes=2', 'synced gen=18 writes=3'),
                    probe.replace('reads=10', 'reads=11'), probe.replace('TIERPRESS ok\n', ''),
+                   probe.replace('base=16', 'base=1\r6'), probe.rstrip('\n'),
                    probe.replace('TIERACK synced gen=18 writes=2\n', '') + 'TIERACK synced gen=18 writes=2\n'):
         try:
             parse_pressure(broken, 2)
@@ -309,6 +314,7 @@ def parse_evidence(text: str, *, expect_gui: bool, expected: tuple[int, ...] | N
 
 
 def parse_pressure(text: str, baseline: int) -> list[tuple[int, ...]]:
+    text = text.replace('\r\n', '\n')
     check_boot(text)
     rows = [tuple(map(int, match.groups())) for match in PRESSURE_RE.finditer(text)]
     require(len(rows) == text.count("TIERPRESS op=8") == 4, "missing/duplicate pressure rows")
@@ -325,7 +331,8 @@ def parse_pressure(text: str, baseline: int) -> list[tuple[int, ...]]:
                 f'TIERACK lost applied={gen[1]} last={gen[0]} writes=2',
                 f'TIERACK synced gen={gen[1]} writes=2', *samples[1:],
                 'TIERACK complete writes=4 reads=10', 'TIERPRESS ok']
-    evidence = [line for line in text.splitlines() if 'TIERACK' in line or 'TIERPRESS' in line]
+    evidence = [line for line in text.split('\n')[:-1] if 'TIERACK' in line or 'TIERPRESS' in line]
+    require(text.count('TIERACK') == 4 and text.count('TIERPRESS') == 5, 'partial pressure evidence')
     require(evidence == expected, 'incomplete, repeated or out-of-order pressure reconciliation')
     return rows
 
@@ -393,20 +400,25 @@ def build_pressure_probe(work: Path) -> Path:
     return work / "cargo-target" / target / "release/tier-pressure"
 
 
+def pressure_log(output: Path, isolated: bool) -> Path:
+    return output / ('pressure-recovery.log' if isolated else 'probe-pressure.log')
+
+
 def pressure_diagnostic(args, desktop: Path, baseline: int) -> dict:
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         work = Path(tmp)
         probe = build_pressure_probe(work)
         archive = work / 'pressure.cpio'
         archive.write_bytes(add_entries(desktop.read_bytes(), [(b'bin/stdhello', probe)])[0])
-        log = args.output / 'probe-pressure.log'
+        log = pressure_log(args.output, args.pressure_only)
         # The unrelated demo tasks emit individual UART bytes with no line
         # delimiter. Isolate this leg instead of stripping bytes from evidence.
         # Kernel self-tests stay on so the producer starts at a nonzero gen.
-        text = boot(args, archive, log, desktop=True, markers=('TIERPRESS ok', 'EXIT ok'),
-                    qemu_args=('-fw_cfg', 'name=opt/berry/demo-face,string=off'))
-        result = parse_pressure(text, baseline)
-        return {'gen_thermal_effects_projected': result, 'log_sha256': FORM['sha256_path'](log),
+        boot(args, archive, log, desktop=True, markers=('TIERPRESS ok', 'EXIT ok'),
+             qemu_args=('-fw_cfg', 'name=opt/berry/demo-face,string=off'))
+        raw = log.read_bytes()
+        result = parse_pressure(raw.decode('utf-8', errors='replace'), baseline)
+        return {'gen_thermal_effects_projected': result, 'log': log.name, 'log_sha256': hashlib.sha256(raw).hexdigest(),
                 'kernel_sha256': FORM['sha256_path'](args.kernel), 'probe_sha256': FORM['sha256_path'](probe),
                 'archive_sha256': FORM['sha256_path'](archive), 'lost_ack_reconciled_gen': result[1][0],
                 'writes': 4, 'producer_reads': 10}

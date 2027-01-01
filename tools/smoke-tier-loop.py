@@ -55,7 +55,7 @@ def boot(kernel, rootfs, log, timeout):
                               stderr=subprocess.STDOUT)
         try:
             while time.monotonic() < deadline:
-                data = log.read_bytes().replace(b'\r', b'')
+                data = log.read_bytes().replace(b'\r\n', b'\n')
                 require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
                 require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
                 if re.search(rb'APP ok n=\d+\n', data):
@@ -72,14 +72,17 @@ def boot(kernel, rootfs, log, timeout):
                 except subprocess.TimeoutExpired:
                     vm.kill()
                     vm.wait()
-    data = log.read_bytes().replace(b'\r', b'')
-    require(b'panic' not in data, 'unexpected fault')
+    data = log.read_bytes()
+    require(b'panic' not in data.lower() and b"kill user task 'user_svcmgr'" not in data,
+            'unexpected fault')
+    # The receipt digest must describe the file, not its normalized view.
     return data
 
 
 def parse_base_generation(data: bytes) -> int:
     # One regex group gives bytes, not a tuple. Indexing twice previously
     # recorded the first character's ASCII value instead of the generation.
+    data = data.replace(b'\r\n', b'\n')
     marker = re.findall(rb'^TIERLOOP base gen=(0|[1-9][0-9]{0,9}) drop ok recover ok stable ok mm ok\n',
                         data, re.M)
     require(len(marker) == data.count(b'TIERLOOP base gen=') == 1,
