@@ -78,8 +78,8 @@ def verify_guest(data: bytes, rollback: bool = False) -> dict:
             b'eco: warm early exit', b'eco: reload: domain')), 'guest fault or unexpected restart')
     start = raw.find(b'eco: warm armed\n')
     require(start >= 0 and b'eco: warm done\n' in raw[start:], 'missing warm transaction')
-    window = raw[start:]
-    require(b'=== EXCEPTION' not in window and b'panic' not in window.lower(), 'fault in warm transaction')
+    window = raw[start:raw.index(b'eco: warm done\n', start)]
+    require(b'=== EXCEPTION' not in raw[start:] and b'panic' not in raw[start:].lower(), 'fault in warm transaction')
     require(window.count(TERM) == (4 if rollback else 3), 'missing stop, failed candidate or teardown')
     expected = [*FIRST, *PHASES, *(FALLBACK if rollback else SECOND), 'eco: warm done']
     trace = [line for line in raw.split(b'\n') if b'eco: warm ' in line or b'warm: ' in line]
@@ -102,6 +102,7 @@ def model_selftest() -> dict:
     verify_guest(cold, True)
     bad = [cold, good + good, good + b'KERNEL PANIC', good + b'=== EXCEPTION',
            good.replace(TERM, b'', 1), good.replace(b'probed=3', b'probed=2'),
+           good.replace(TERM, b'', 1) + TERM + b'\n',
            good.replace(b'value=9', b'value=4'), good.replace(b'gen=2', b'gen=1'),
            good.replace(b'Healthy', b'cold_reset Corrupt'), good.replace(b'gen=1', b'gen=\r1'),
            good.replace(b'eco: warm stopped', b'eco: warm spawned'), good.replace(b'eco: warm done', b''),

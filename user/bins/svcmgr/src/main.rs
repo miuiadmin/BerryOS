@@ -1594,9 +1594,15 @@ const APP_SLOT_ZERO: AppSlot =
 #[cfg(not(feature = "watch-semantic-consumer"))]
 static mut APP_SLOTS_TBL: [AppSlot; APP_SLOTS] = [APP_SLOT_ZERO; APP_SLOTS];
 
-/// manifest 读窗（MANIFEST_MAX）：.bss 静态——1KiB 级缓冲不进栈
-/// （STEP_WIN/HEX_WIN 同款纪律；svcmgr 用户栈薄）。
-static mut APP_MF_WIN: [u8; MANIFEST_MAX] = [0; MANIFEST_MAX];
+/// Borrow the ledger output scratch for one manifest pass. Only the prefix
+/// actually filled by bap_scan is parsed. Never cache a view across passes.
+///
+/// The returned borrow cannot outlive the caller's exclusive scratch view.
+#[inline(always)]
+fn manifest_window(scratch: &mut [u8; cbox::LEDGER_MAX]) -> &mut [u8] {
+    const _: () = assert!(MANIFEST_MAX <= cbox::LEDGER_MAX);
+    &mut scratch[..MANIFEST_MAX]
+}
 
 // ---- GUI-7：[ui] 声明条目记账（appd 枚举面）----
 
@@ -1694,12 +1700,6 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
     // collection slice without changing the product's selected rootfs.
     #[cfg(feature = "watch-semantic-consumer")]
     let apps: &mut [AppSlot] = &mut [];
-    let mf: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(APP_MF_WIN) as *mut u8,
-            MANIFEST_MAX,
-        )
-    };
     // SAFETY: GUI-7 ui 条目双窗同款——本进程独占、单线程顺序读写
     // （bap_scan 收集 + ui_face 查表两段共用）。
     let icons: &mut [UiEntry] = unsafe {
@@ -2714,6 +2714,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
             Err(_) => eco_line(console, b"cbox bat"),
         }
     }
+    // SAFETY: boot ledger flush has returned. Only CBOX_IN is used for
+    // stdout below. Death flushes cannot start until the supervision loop.
+    let mf = manifest_window(unsafe { &mut *core::ptr::addr_of_mut!(CBOX_OUT) });
     // —— 开机双模式 §5.3/§9（任务书 V5）：生产形的 `.bap` 入表 + bsh 几何记账——
     //    目录扫描 [`cpio_catalog_scan`] 与特权包度量在 launcher_assemble **之前**同步跑一次：
     //    走查整段不跑后 `APP_SLOTS_TBL`/`APP_ACCOUNT_N` 的落值改由此处承担
@@ -3933,8 +3936,11 @@ fn ver_check(console: Handle, h_ver: Handle) {
 /// 522B > 旧 512B——溢出即 ps 行截断；640B 帽留余。零可观测漂移：窗只
 /// 是容量，行数由账本/协议决定）。
 const PS_WIN_LEN: usize = 640;
-/// ps 输出收集窗（18 行 × 最坏 ~29B 渲染 ≈ 522B；640B 帽）。
-static mut PS_WIN: [u8; PS_WIN_LEN] = [0; PS_WIN_LEN];
+// ps/berryctl run only in post_boot_checks, after the boot walk returns
+// and before supervision. Reuse the former's stdout scratch with the same
+// 640-byte limit. No ledger reader or writer runs in either probe.
+use self::CBOX_IN as PS_WIN;
+const _: () = assert!(PS_WIN_LEN <= cbox::LEDGER_MAX);
 
 /// 账本行（name 内联定宽——no_std 零分配；name_len=0 = 空槽）。
 #[derive(Clone, Copy)]
@@ -9732,7 +9738,7 @@ struct BapScan {
 /// 产物，拼装盘上的 .bap 不凭生产端承诺）：重复/未知条目一律 `bap shape`
 /// 拒。manifest 可达 1KiB > 步进窗 512B——**专用 vmo_read 直读进 mf 窗**
 /// （步进窗只须盖头+名）；ELF 只记几何（段泵送在 spawn_rootfs_elf，归档
-/// 永不整档驻留）。manifest 读窗预算（附 A）恒安全：APP_MF_WIN =
+/// 永不整档驻留）。manifest 读窗预算（附 A）恒安全：manifest_window =
 /// MANIFEST_MAX = 1024B ≥ 最坏 395B（v1 全量段 + GUI-7 [ui] 三行 ≈ +70B）
 /// ——SDK-1a 无需扩窗。
 fn bap_scan(
@@ -11988,12 +11994,8 @@ fn app_serve_list(console: Handle, svc: Handle) {
     let step: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(STEP_WIN) as *mut u8, 512)
     };
-    let mf: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut(
-            core::ptr::addr_of_mut!(APP_MF_WIN) as *mut u8,
-            MANIFEST_MAX,
-        )
-    };
+    // SAFETY: LIST cannot recycle, flush or start another request.
+    let mf = manifest_window(unsafe { &mut *core::ptr::addr_of_mut!(CBOX_OUT) });
     let icons: &mut [UiEntry] = unsafe {
         core::slice::from_raw_parts_mut(
             core::ptr::addr_of_mut!(APP_ICON_WIN) as *mut UiEntry,
@@ -12228,12 +12230,6 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                     512,
                 )
             };
-            let mf: &mut [u8] = unsafe {
-                core::slice::from_raw_parts_mut(
-                    core::ptr::addr_of_mut!(APP_MF_WIN) as *mut u8,
-                    MANIFEST_MAX,
-                )
-            };
             let icons: &mut [UiEntry] = unsafe {
                 core::slice::from_raw_parts_mut(
                     core::ptr::addr_of_mut!(APP_ICON_WIN) as *mut UiEntry,
@@ -12252,6 +12248,9 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
             // 误导判读）。守卫面全静态不可翻（cpio 内存驻留/compat 编译
             // 期/FS_A boot 定局），前移价值在定序自洽，不在新覆盖的失败
             // 面（详见 `app_read_guards` 头注）。
+            // SAFETY: this read-only pass precedes any recycle. Only a bool
+            // escapes it; recycling can use CBOX_OUT before the second pass.
+            let mf = manifest_window(unsafe { &mut *core::ptr::addr_of_mut!(CBOX_OUT) });
             if app_read_guards(console, id, off, len, step, mf, icons, views).is_none() {
                 (false, 1)
             } else {
@@ -12367,6 +12366,9 @@ fn app_serve_spawn(console: Handle, svc: Handle, id: &[u8]) {
                         eco_app(console, id, sigproto::ECO_SIG_REFUSED);
                         (false, 4)
                     } else {
+                    // SAFETY: any recycle and death flush are complete.
+                    // app_launch re-reads the manifest; no cached view survives.
+                    let mf = manifest_window(unsafe { &mut *core::ptr::addr_of_mut!(CBOX_OUT) });
                     let (_, _, tail) = app_launch(
                         console,
                         FS_A.load(Ordering::Relaxed),
