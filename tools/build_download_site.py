@@ -9,7 +9,7 @@ import tempfile
 
 import release_notes
 from download_center import build
-from download_edition import REPO, fetch
+from download_edition import REPO, check_identity, fetch, published_beta, tag_commit
 from release_assets import RECORD, editions_for, public_names, read_tag_record
 
 NOTES_DIR = Path(__file__).resolve().parent.parent / 'releases' / 'notes'
@@ -44,13 +44,7 @@ def releases():
 
 
 def verify_run(tag, commit, run_id):
-    if not re.fullmatch('[0-9a-f]{40}', commit) or not re.fullmatch('[1-9][0-9]{0,19}', run_id):
-        raise ValueError('bad release identity')
-    run = api('/actions/runs/' + run_id)
-    expected = dict(id=int(run_id), event='push', path='.github/workflows/release.yml',
-                    head_branch=tag, head_sha=commit, conclusion='success', status='completed')
-    if run['repository']['full_name'] != REPO or any(run.get(k) != v for k, v in expected.items()):
-        raise ValueError('not a successful release workflow for this tag')
+    check_identity(tag, commit, run_id, request=api)
 
 
 def notes_html(tag):
@@ -74,10 +68,18 @@ def catalog(release):
     return assets
 
 
+def asset_identity(assets):
+    # Reading a release changes download_count. Only immutable identity and
+    # serving state participate in the final publication check.
+    keys = ('id', 'state', 'size', 'digest', 'browser_download_url')
+    return {name: tuple(row.get(k) for k in keys) for name, row in assets.items()}
+
+
 def render(output):
     release = latest(releases())
     tag = release['tag_name']
-    commit = api('/commits/' + tag)['sha']
+    published_beta(release, tag)
+    commit = tag_commit(tag, api)
     assets = catalog(release)
     if output.exists() or output.is_symlink():
         raise ValueError('use a new site directory')
@@ -90,7 +92,10 @@ def render(output):
         for name in sorted(assets.keys() - {RECORD}):
             fetch(folder, name, assets[name], tag)
         html = build(folder, tag, commit, run_id, notes_html=notes_html(tag))
-    if latest(releases())['tag_name'] != tag or api('/commits/' + tag)['sha'] != commit:
+    fresh = latest(releases())
+    published_beta(fresh, tag)
+    if (tag_commit(tag, api) != commit or fresh.get('id') != release.get('id')
+            or asset_identity(catalog(fresh)) != asset_identity(assets)):
         raise ValueError('release changed while building the site')
     # Never upload the source checkout, a raw disk, a workflow log or a secret.
     output.mkdir(parents=True)

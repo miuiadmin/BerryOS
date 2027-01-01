@@ -8,7 +8,7 @@
 - 上游基准: [路线图-v1.2.md](路线图-v1.2.md)（现行）、[版本管理标准v1.0.md](版本管理标准v1.0.md)（1.4.0）、[命名与前缀规范-v1.1.md](命名与前缀规范-v1.1.md)、[BerryOS命名体系-v1.1.md](BerryOS命名体系-v1.1.md)、[多形态产品与板级组合规范-v1.0.md](多形态产品与板级组合规范-v1.0.md)、[BSP与板级平台契约标准-v1.0.md](BSP与板级平台契约标准-v1.0.md)、[能力分级与弹性伸缩架构规范-v1.0.md](能力分级与弹性伸缩架构规范-v1.0.md)、[存储布局与沙箱设计-v1.0.md](存储布局与沙箱设计-v1.0.md)、[AI工程面设计-v1.0.md](AI工程面设计-v1.0.md)
 - 结论方式: 七路只读调研（文档 206 件逐件 + 代码十二方向 + 门禁 + 六维 + 版本发布 + 测试基建 + 综合）对齐仓库现行标准与代码实况后一次裁决；已定稿规范不重复调研、不重投票
 
-> **状态快照**：按当前检出的代码和 [分轮实测](rounds/README.md) 追溯，提交或 PR 号表示实测点，不表示当前发行版本。源码三处版本为 `0.2.1-beta.22`；公开发布状态须由 `tools/beta_status.py` 按提交动态查询。含 `x86-desktop` 的内部五束与公发五版不同，公发五版含 `diagnostics-x86_64`。真机、VMware/VirtualBox 前台和未实跑腿均保持 `NOT_PROVEN`/`NOT_RUN`。
+> **状态快照**：按当前检出的代码和[分轮实测](rounds/README.md)追溯。源码版本查 `python3 -B tools/check-version-sources.py`，公开发行查 `python3 -B tools/beta_status.py --revision <commit>`；二者不可互代。含 `x86-desktop` 的内部五束与公发五版不同，公发五版含 `diagnostics-x86_64`。没有当前版本实测的真机及 VMware/VirtualBox 前台仍为 `NOT_PROVEN`。
 
 ## §1 对齐结论（十二方向实况）
 
@@ -24,8 +24,8 @@
 | 8 berry- 命名统一 | `check-berry-naming.py` v2 实扫 247 packages/21 bins，legacy package/bin=18/13，规范白名单=56/1，membership drift=0，stale=0。`gui_guard.py` 同时阻止退役 crate 目录回流，不依赖被引用。历史例外只按精确路径与名称核对。 | Cargo.toml、tools/check-berry-naming.py、tools/gui_guard.py、[归属核对](rounds/2026-12-31-membership.md) |
 | 9 应用拦截防旁路 | ARM64 直启区分 MMS 越权请求与 TERMINAL 同名换包，拒绝原因分别为 fs、content；启动早期与停机后故障均判失败。真实 APP_SPAWN 与能力到句柄的映射仍须独立验收。门为 `test-admission-path.py`、`test-locked-policy.py`、`smoke-signed-app.py --policy product-locked`；直启不代替 EFI。 | tools/mkapp/src/gate.rs、user/bins/svcmgr/src/{admission.rs,sigproto.rs,tree_probe.rs}、[权限回执](rounds/2026-12-31-grant-fault.md) |
 | 10 应用沙箱 | `FsGrant::Sandbox`、rights contract、`$appdata` FAT 私树双靴与跨域负例已落。失败路径按所有权回收非零私有端点和只读 VMO；正常路径移交，绝不回退主端。下一片补活句柄枚举和逐代撤销，四棵树完整验收与真实硬件仍待证明。 | kernel/src/handle.rs、user/bins/fsmgr、tools/test-handle-rights-contract.py、tools/smoke-runtime-isolation.py、tools/smoke-app-private-data.py、[授权回收](rounds/2026-12-31-app-authority.md) |
-| 11 版本号管理 | 根、user、uname 三源 `0.2.1-beta.22`。发行构建记录按严格字段和唯一键解析；四张产品盘复核 `.berryver` 的提交、平台 level 和版本，Core Preview 单独核自己的版本。源码、标签、公开附件与下载验收分别记录。 | Cargo.toml、user/Cargo.toml、user/berry-libc/uname-release.txt、tools/check-version-sources.py、tools/beta_release.py、tools/beta_status.py、.github/workflows/release.yml |
-| 12 多平台镜像 | 内部五束为 ARM64 desktop/shell 与 x86 shell-preview/headless/desktop；公发五版将 x86 desktop 换为 `diagnostics-x86_64`。按平台、产品分发 raw IMG，同一张原盘分别核 VMware、VirtualBox。下一片：两家外部 VM 实测；`test-x86-static-gate.py`、`test-core-window.py` 与 `release_assets.py --self-test` 仅验静态件或宿主判据。 | tools/release_assets.py、tools/beta_release.py、tools/core-window.py、[原盘验收](虚拟机镜像与验收矩阵.md) |
+| 11 版本号管理 | 根、user、uname 三源同值，系统轨为 `0.x.y-beta.N`。发布状态、命令行下载与建站按完整标签、提交、仓库及成功作业对账。源码、公开附件与下载验收分别记录。 | Cargo.toml、user/Cargo.toml、user/berry-libc/uname-release.txt、tools/check-version-sources.py、tools/beta_release.py、tools/beta_status.py、.github/workflows/release.yml |
+| 12 多平台镜像 | 内部五束为 ARM64 desktop/shell 与 x86 shell-preview/headless/desktop；公发五版将 x86 desktop 换为 `diagnostics-x86_64`。按架构与产品发布 raw IMG，数据盘另列。网页静态链接和浏览器切换均须通过，不能据此认定厂商 VM 已启动。 | tools/release_assets.py、tools/check_download_picker.py、tools/core-window.py、[原盘验收](虚拟机镜像与验收矩阵.md) |
 
 总体画像：0.2.x beta「内核与验收体系厚、形态与真机面薄」。
 
@@ -107,7 +107,7 @@
 ## §5 命名与版本收口
 
 - 命名：Berry Room 落点收至 berry-appwin/berry-sdk、BERRYDEMO 收至 APPDEMO、uitest 验收收至 gui8-smoke.py；历史引文留白名单；存量 ABI 不改名；新增面按命名规范审查。残留修一处：susface/Cargo.toml 字面 version 加例外注释或改 workspace 继承。
-- 版本：以根 Cargo.toml 为系统版本单源（现 `0.2.1-beta.22`、API level 1）；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；扩 ver_inventory 对拍锁、uname、完整 banner 与生成 .berryver；正式发版走 §3 轮 11 闭环；发版前不得声称 1.0。公开状态另由 `tools/beta_status.py` 按提交查询。
+- 版本：以根 Cargo.toml 为系统版本单源；里程碑升 minor、修复集升 patch、同线候选递增 beta.N、ABI 破坏独升 abi.toml level；以 `tools/ver_inventory.py` 对拍锁与 uname，另验开机 banner 与 `.berryver`。系统预发行轨保持 `0.x.y-beta.N`，组件按各自轨道管理。公开状态另由 `tools/beta_status.py` 按提交查询。
 
 ### 实施记录：方向 6/7/10 共享像素帧租约（纯宿主）
 

@@ -28,6 +28,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 INDEX = '索引.md'
 MASTER = 'BerryOS全栈整顿总纲-v1.0.md'
+SLICES = '整顿切片池-v1.0.md'
 # 轮次记录拆分（2026-12-26）：docs/轮次实施记录.md 冻结为历史台账（sha 钉死），
 # 新条目按 PR 各写 docs/rounds/<YYYY-MM-DD>-<slug>.md，不再并发追加同一文件。
 # docs/rounds/ 不进索引登记面（docs-audit 面 2 豁免），由下面的契约腿单独执法。
@@ -247,6 +248,17 @@ def audit(documents, explicit, root=REPO):
     if not {INDEX, MASTER} <= files:
         raise ValueError(f'审计入口缺席: {sorted({INDEX, MASTER} - files)}')
     check_live_tables(documents[MASTER], root)
+    # Never turn a live status line into a second, rapidly stale version
+    # source. Historical snapshots belong to the dated records instead.
+    for name in (MASTER, SLICES):
+        snapshots = [line for line in documents.get(name, '').splitlines() if line.startswith('> **状态快照**')]
+        if (len(snapshots) != 1 or any(tool not in snapshots[0] for tool in
+                ('tools/check-version-sources.py', 'tools/beta_status.py --revision'))):
+            raise ValueError(f'动态版本入口缺席或重复: {name}')
+        for line in documents[name].splitlines():
+            if (line == snapshots[0] or line.startswith(('| 11 版本号管理', '- 版本：', '**实况（代码/证据）**：根 workspace'))):
+                if re.search(r'\b[vV]?\d+\.\d+\.\d+-beta\.\d+\b', line):
+                    raise ValueError(f'现行版本快照硬编码: {name}')
     labels = index_labels(documents[INDEX])
     heads = {name: '\n'.join(text.split('\n', 12)[:12]) for name, text in documents.items()}
     head_map = {name: head_status(head) for name, head in heads.items()}
@@ -411,6 +423,9 @@ def self_test() -> int:
     expect_red('显式枚举漂移', {standard: docs[standard].replace('Type: standard', 'Type: note', 1)})
     expect_red('头块含归档', {standard: docs[standard].replace('Status: current', 'Status: historical', 1)})
     master = docs[MASTER]
+    for name in (MASTER, SLICES):
+        expect_red('现行版本快照硬编码', {name: docs[name].replace('> **状态快照**', '> **状态快照** `0.2.1-beta.9`')})
+        expect_red('动态版本入口缺席', {name: docs[name].replace('tools/check-version-sources.py', '旧口径')})
     # Regression: two different 08 entries and a blank line once hid 09–12.
     def live_row(section, key):
         body = master.split(f'\n## §{section} ', 1)[1].split('\n## ', 1)[0]

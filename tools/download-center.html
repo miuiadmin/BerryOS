@@ -22,13 +22,14 @@
 #notes strong{color:#14223b}
 #notes a{overflow-wrap:anywhere}
 @media(max-width:720px){#notes{padding:18px 17px}#notes h2.notes-title{font-size:22px}}
+[hidden]{display:none!important}.data-disk{font-weight:600}.card small{overflow-wrap:anywhere}
 </style></head>
-<body><header><div class="brand"><img src="data:image/svg+xml;base64,@@LOGO@@" alt="">BerryOS</div><a class="tag" id="release" target="_blank" rel="noopener"></a></header>
-<main><noscript>请启用 JavaScript，或访问 <a href="https://github.com/miuiadmin/BerryOS/releases">GitHub Releases</a>。</noscript>
-<section class="intro row"><div><h1>选择你的 BerryOS</h1><p>按虚拟机或设备的 CPU 架构选盘。下载的是可启动硬盘镜像，不是安装 ISO。</p></div><nav aria-label="来宾处理器架构"><button aria-pressed="true" data-cpu="arm64">ARM64</button><button aria-pressed="false" data-cpu="x86_64">x86_64</button></nav></section>
-<section id="cards" class="grid" aria-live="polite"></section><div id="notice" role="status"></div>
+<body><header><div class="brand"><img src="data:image/svg+xml;base64,@@LOGO@@" alt="">BerryOS</div><a class="tag" id="release" href="https://github.com/miuiadmin/BerryOS/releases/tag/@@TAG@@" target="_blank" rel="noopener">@@TAG@@ · 预发行 ↗</a></header>
+<main><noscript>以下列出所有架构。可直接下载原盘并对照校验清单；本地转换需要 JavaScript。</noscript>
+<section class="intro row"><div><h1>选择你的 BerryOS</h1><p>按来宾 CPU 架构下载通用 raw IMG，不是安装 ISO。需要纯命令行请选择 Core。</p></div><nav hidden id="architectures" aria-label="来宾处理器架构"><button aria-pressed="true" data-cpu="arm64">ARM64</button><button aria-pressed="false" data-cpu="x86_64">x86_64</button></nav></section>
+<section id="cards" class="grid" aria-live="polite">@@CARDS@@</section><div id="notice" role="status"></div>
 <section id="notes" class="release-notes" aria-label="版本特性 / Release notes"@@NOTES_ATTR@@>@@NOTES@@</section>
-<section class="verify"><div><h3>校验 IMG，生成虚拟磁盘</h3><p>选择或拖入下载的原始 .img。校验通过后可导出 VDI 或 VMDK，无需安装转换工具。文件留在本机。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
+<section class="verify" id="verifier" hidden><div><h3>校验系统 IMG，生成虚拟磁盘</h3><p>选择或拖入原始系统盘。通过后可在本机导出 VDI 或 VMDK，不上传文件。配套数据盘另按清单校验。</p></div><div><button class="drop" id="drop">选择文件或拖到这里</button><input id="file" type="file" accept=".img" hidden><output id="result" aria-live="polite"></output></div></section>
 <section id="exporter" hidden aria-label="本地磁盘导出">
  <div class="row"><h3 id="disk-title"></h3><button id="forget">移除镜像</button></div>
  <div class="line"><strong>系统盘 · 由已校验的 IMG 转换</strong><label>格式 <select id="format"><option value="vdi">VDI</option><option value="vmdk">VMDK</option></select></label><button id="system-save">保存系统盘</button></div>
@@ -44,9 +45,8 @@
 const cfg=@@CONFIG@@;
 const base='https://github.com/miuiadmin/BerryOS', url=base+'/releases/download/'+cfg.tag+'/';
 const el=id=>document.getElementById(id), disks=Object.entries(cfg.disks);
-const text={full:['Desktop','图形桌面','开机进入桌面，使用文件、设置和应用启动器。','BerryOS Desktop'],shell:['Core','纯命令行','直接进入 bsh，不加载图形服务。适合希望从终端开始的用户。','bsh> run echo BerryOS'],'x86-headless':['Core · 纯 Shell','x86_64 命令行','EFI 直接进入 bsh：清单命令、管道、RAM 文件与目录、virtio-blk 数据盘。与 ARM64 Core 同名异架构，像 Linux 的 server 镜像。','bsh> blkinfo'], 'core-preview':['Core Preview','实验性预览','进入 mini>，可运行预置工具并使用可选数据盘。不是完整 bsh。','mini> storage'],diagnostics:['Diagnostics','仅诊断','通过 BerryDump 检查 EFI 硬件环境。不包含日常系统或交互式命令行。','BerryDump · EFI']};
-const desktopArt=`<div class="art"><svg width="192" height="125" viewBox="0 0 192 125" aria-label="桌面示意图"><rect x="6" y="5" width="180" height="105" rx="9" fill="#153263"/><rect x="12" y="11" width="168" height="92" rx="5" fill="#148bb5"/><path d="M12 80 Q60 15 120 56 T180 46 V103 H12Z" fill="#1bd9bd"/><path d="M84 110H108L112 120H80Z" fill="#153263"/></svg></div>`;
-const screen='@@SCREEN@@';
+const cards=new Map([...el('cards').querySelectorAll('article')].map(card=>[card.dataset.variant,card]));
+const titleOf=key=>cards.get(key).querySelector('h2').textContent;
 const version=cfg.tag.match(/^v0\.(\d+)\.(\d+)-beta\.(\d+)$/);
 if(version && (+version[1]>2 || (+version[1]===2 && (+version[2]>1 || (+version[2]===1 && +version[3]>=11))))){
  if(+version[1]>2 || +version[2]>1 || +version[3]>=12){
@@ -68,7 +68,7 @@ function updateCapacity(){
 }
 function ready(key,d,bytes){
  verified={key,d,bytes};
- el('disk-title').textContent=`${text[key][0]} · ${d.arch} · 本地导出`;
+ el('disk-title').textContent=`${titleOf(key)} · ${d.arch} · 本地导出`;
  const expandable=!el('sata-info').hidden && (+version[1]>2 || +version[2]>1 || +version[3]>=12);
  el('profile-panel').hidden=!(expandable && d.arch==='arm64' && ['full','shell'].includes(key));
  el('size').value='256';updateCapacity();el('exporter').hidden=false;
@@ -92,16 +92,15 @@ el('forget').onclick=()=>{seq++;forgetDisk();el('result').textContent='';el('dro
 function select(cpu){
  seq++;forgetDisk();el('result').textContent='';
  document.querySelectorAll('[data-cpu]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.cpu===cpu)));
- el('cards').replaceChildren();el('notice').textContent='';
- for(const key of (cpu==='arm64'?['full','shell']:['x86-headless','preview','diagnostic']).filter(k=>cfg.disks[k])){
-  const d=cfg.disks[key], [title,tag,description,sample]=text[key], card=document.createElement('article');card.className='card';
-  const visual=key==='full'?(screen?`<div class="art"><img alt="BerryOS Desktop 实测截图" src="${screen}"></div>`:desktopArt):`<div class="art term"><small>BerryOS &nbsp; / &nbsp; ${d.arch}</small><span>${sample}</span><small>${key==='core'?'BerryOS<br>bsh> ▌':tag}</small></div>`;
-  card.innerHTML=`${visual}<div class="row"><h2>${title}</h2><span class="pill">${tag}</span></div><div class="body"><p>${description}</p></div><code class="name">${d.file}</code><a class="cta" href="${url+d.file}">下载 ${title} · ${d.bytes/1048576} MiB ↓</a><div class="row links"><a href="${url+d.sums}">查看校验清单 ↗</a><button>复制 SHA-256</button></div>`;
-  card.querySelector('button').onclick=async()=>{try{await navigator.clipboard.writeText(d.sha);el('notice').textContent=title+' 摘要已复制。'}catch{el('notice').textContent=title+' SHA-256：'+d.sha;el('notice').style.overflowWrap='anywhere'}};
-  el('cards').append(card);
- }
+ el('notice').textContent='';
+ for(const [key,d] of disks)cards.get(key).hidden=d.arch!==cpu;
 }
-document.querySelectorAll('[data-cpu]').forEach(b=>b.onclick=()=>select(b.dataset.cpu));select('arm64');
+for(const [key,d] of disks){
+ const button=cards.get(key).querySelector('button');
+ button.onclick=async()=>{try{await navigator.clipboard.writeText(d.sha);el('notice').textContent=titleOf(key)+' 摘要已复制。'}catch{el('notice').textContent=titleOf(key)+' SHA-256：'+d.sha;el('notice').style.overflowWrap='anywhere'}};
+ button.hidden=false;
+}
+document.querySelectorAll('[data-cpu]').forEach(b=>b.onclick=()=>select(b.dataset.cpu));
 
 async function check(file){
  forgetDisk();const ticket=++seq, result=el('result');result.className='';result.textContent='正在校验…';
@@ -115,11 +114,12 @@ async function check(file){
   const match=disks.find(([,d])=>d.sha===hash&&d.bytes===file.size);
   if(!match)throw Error('SHA-256 不匹配，请核对版本或重新下载。');
   const [key,d]=match;
-  if(d.arch!==document.querySelector('[aria-pressed=true]').dataset.cpu){result.className='error';result.textContent=`文件完整，但架构与当前选项不同：${text[key][0]} / ${d.arch}。请确认虚拟机架构。`;return}
+  if(d.arch!==document.querySelector('[data-cpu][aria-pressed=true]').dataset.cpu){result.className='error';result.textContent=`文件完整，但架构与当前选项不同：${titleOf(key)} / ${d.arch}。请确认虚拟机架构。`;return}
   ready(key,d,bytes);
-  result.className='ok';result.textContent=`校验通过 · ${text[key][0]} / ${d.arch} · ${cfg.tag}`+(file.name!==d.file?'。文件名不同，实际内容对应 '+d.file:'');
+  result.className='ok';result.textContent=`校验通过 · ${titleOf(key)} / ${d.arch} · ${cfg.tag}`+(file.name!==d.file?'。文件名不同，实际内容对应 '+d.file:'');
  }catch(e){if(ticket===seq){result.className='error';result.textContent=e.message}}
 }
 const drop=el('drop');drop.onclick=()=>el('file').click();el('file').onchange=e=>{check(e.target.files[0]);e.target.value=''};
 for(const ev of ['dragover','drop'])window.addEventListener(ev,e=>e.preventDefault());drop.ondragover=()=>drop.classList.add('over');drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{drop.classList.remove('over');check(e.dataTransfer.files[0])};
+el('architectures').hidden=el('verifier').hidden=false;select('arm64');
 </script></body></html>

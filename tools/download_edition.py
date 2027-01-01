@@ -80,13 +80,34 @@ def fetch(folder, name, metadata, tag):
         raise ValueError(f'truncated download or incorrect SHA-256: {name}')
 
 
-def check_identity(tag, commit, run_id):
+def published_beta(release, tag):
+    if (not isinstance(release, dict) or release.get('tag_name') != tag
+            or release.get('draft') is not False or release.get('prerelease') is not True
+            or not isinstance(release.get('published_at'), str) or not release['published_at'].strip()):
+        raise ValueError('expected the requested published prerelease')
+
+
+def tag_commit(tag, request):
+    # A branch of the same name is not a release. Resolve annotated tags to
+    # the actual commit, not to the object SHA or a moving target_commitish.
+    identity = request('/commits/refs/tags/' + tag)
+    commit = identity.get('sha') if isinstance(identity, dict) else None
+    if not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit):
+        raise ValueError('invalid tag commit')
+    return commit
+
+
+def check_identity(tag, commit, run_id, *, request=None):
     if not isinstance(run_id, str) or not re.fullmatch('[1-9][0-9]{0,19}', run_id):
         raise ValueError('invalid release run ID')
-    run = api('/actions/runs/' + run_id)
+    if not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit):
+        raise ValueError('invalid tag commit')
+    run = (request or api)('/actions/runs/' + run_id)
     expected = {'id': int(run_id), 'event': 'push', 'head_branch': tag, 'head_sha': commit,
                 'path': '.github/workflows/release.yml', 'status': 'completed', 'conclusion': 'success'}
-    if any(run.get(k) != v for k, v in expected.items()) or run.get('repository', {}).get('full_name') != REPO:
+    if (not isinstance(run, dict) or type(run.get('id')) is not int
+            or not isinstance(run.get('repository'), dict) or run['repository'].get('full_name') != REPO
+            or any(run.get(k) != v for k, v in expected.items())):
         raise ValueError('release workflow has not succeeded for the requested tag and commit')
 
 
@@ -100,15 +121,12 @@ def download(edition, tag, output):
     if dest.exists() or dest.is_symlink():
         raise ValueError(f'already exists: {dest}; choose another output directory')
     release = api('/releases/tags/' + tag)
-    if release.get('tag_name') != tag or release.get('draft') is not False:
-        raise ValueError('unexpected release tag or draft')
+    published_beta(release, tag)
     assets = {a['name']: a for a in release['assets']}
     required = set(names.values()) | {sums}
     if len(assets) != len(release['assets']) or not required <= assets.keys():
         raise ValueError('edition unavailable, incomplete or duplicated; use beta.10 or newer')
-    commit = api('/commits/' + tag)['sha']
-    if not re.fullmatch('[0-9a-f]{40}', commit):
-        raise ValueError('invalid tag commit')
+    commit = tag_commit(tag, api)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp) / 'assets'
@@ -133,6 +151,8 @@ def download(edition, tag, output):
             checks = []
         for tool, *args in checks:
             subprocess.run([sys.executable, TOOLS / tool, *args], check=True, stdout=sys.stderr)
+        if tag_commit(tag, api) != commit:
+            raise ValueError('release tag changed during download')
         if dest.exists() or dest.is_symlink():
             raise ValueError('destination already exists')
         folder.rename(dest)
