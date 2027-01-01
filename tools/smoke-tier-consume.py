@@ -403,14 +403,10 @@ def pressure_diagnostic(args, desktop: Path, baseline: int) -> dict:
         # The unrelated demo tasks emit individual UART bytes with no line
         # delimiter. Isolate this leg instead of stripping bytes from evidence.
         # Kernel self-tests stay on so the producer starts at a nonzero gen.
-        # Like the frame-link TCG leg, measure a functional contract on the
-        # instruction clock, not a schedulability limit on a loaded host.
         text = boot(args, archive, log, desktop=True, markers=('TIERPRESS ok', 'EXIT ok'),
-                    qemu_args=('-fw_cfg', 'name=opt/berry/demo-face,string=off',
-                               '-icount', 'shift=0,sleep=off'))
+                    qemu_args=('-fw_cfg', 'name=opt/berry/demo-face,string=off'))
         result = parse_pressure(text, baseline)
-        return {'guest_clock': 'tcg-icount-shift=0,sleep=off',
-                'gen_thermal_effects_projected': result, 'log_sha256': FORM['sha256_path'](log),
+        return {'gen_thermal_effects_projected': result, 'log_sha256': FORM['sha256_path'](log),
                 'kernel_sha256': FORM['sha256_path'](args.kernel), 'probe_sha256': FORM['sha256_path'](probe),
                 'archive_sha256': FORM['sha256_path'](archive), 'lost_ack_reconciled_gen': result[1][0],
                 'writes': 4, 'producer_reads': 10}
