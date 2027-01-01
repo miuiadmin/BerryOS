@@ -135,6 +135,57 @@ fn take_a11y_idempotent_and_iter_filters_dead() {
     assert_eq!(ui.a11y_iter().count(), 2);
 }
 
+
+#[test]
+fn replace_a11y_is_atomic_and_reuses_slots() {
+    let mut ui = Ui::<48>::new(100, 100);
+    let (a, b) = two_leaf(&mut ui);
+    ui.set_a11y(a, 1, b"old-a").unwrap();
+    ui.set_a11y(b, 2, b"old-b").unwrap();
+
+    let root = ui.root();
+    let dead = ui.add(root, rect_spec(4, 4)).unwrap();
+    ui.remove(dead).unwrap();
+
+    // 坏节点先验失败，旧表保持原样。
+    assert_eq!(
+        ui.replace_a11y(&[a], &[(dead, 1, b"new")]),
+        Err(UiError::NodeBad)
+    );
+    let old: Vec<_> = ui.a11y_iter().map(|e| (e.node, e.role, e.label.as_bytes())).collect();
+    assert_eq!(old.len(), 2);
+    assert!(old.iter().any(|(_, _, label)| *label == b"old-a"));
+    assert!(old.iter().any(|(_, _, label)| *label == b"old-b"));
+
+    // 成功事务移除 a、更新 b，并登记 a 的新内容，最终唯一条目数稳定。
+    ui.replace_a11y(&[a], &[(a, 5, b"new-a"), (b, 3, b"new-b")]).unwrap();
+    let entries: Vec<_> = ui.a11y_iter().map(|e| (e.node, e.role, e.label.as_bytes())).collect();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|(_, role, label)| *role == 5 && *label == b"new-a"));
+    assert!(entries.iter().any(|(_, role, label)| *role == 3 && *label == b"new-b"));
+}
+
+#[test]
+fn replace_a11y_allows_full_table_rebuild_after_remove() {
+    let mut ui = Ui::<96>::new(100, 100);
+    let root = ui.root();
+    let mut ids = Vec::new();
+    for _ in 0..(berry_ui::A11Y_MAX + 1) {
+        ids.push(ui.add(root, rect_spec(4, 4)).unwrap());
+    }
+    for (i, id) in ids[..berry_ui::A11Y_MAX].iter().enumerate() {
+        ui.set_a11y(*id, 1, &[b'a' + (i as u8 % 26)]).unwrap();
+    }
+
+    // 40 个候选全部指向同一被移除节点：候选长度超过 A11Y_MAX，
+    // 但事务去重后只占一个槽，最终表仍保持 A11Y_MAX。
+    let mut add = Vec::new();
+    for _ in 0..(berry_ui::A11Y_MAX + 1) {
+        add.push((ids[0], 3, b"reused" as &[u8]));
+    }
+    ui.replace_a11y(&[ids[0]], &add).unwrap();
+    assert_eq!(ui.a11y_iter().count(), berry_ui::A11Y_MAX);
+}
 #[test]
 fn set_a11y_label_length_loud() {
     let mut ui = Ui::<48>::new(100, 100);

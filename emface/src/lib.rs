@@ -37,6 +37,8 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::result_unit_err)]
 
+pub mod pm;
+
 // ---------------------------------------------------------------------------
 // EM 表形状（自 sched/src/em.rs 单源迁此——sched 侧 re-export 后零第二实现）
 // ---------------------------------------------------------------------------
@@ -122,12 +124,16 @@ pub enum ClusterTier {
     Prime = 3,
 }
 
-/// 缺少显式 ClusterPowerExt 时按域最高容量选择 DVFS 槽。
+/// 缺少显式 ClusterPowerExt 时按域**有效容量**选择 DVFS 槽（调用方 `em_domain_summary_by_idx`
+/// 取 `min(EM 满频 cap, 域内首核 cpu_capacity)`——K2 刀 e 取小律；本函数只是阈值映射）。
 /// 频域序号不是层级；例如默认单域容量 1024 映射到 Prime。
+/// 阈值（刀 g，对齐 MIDR 容量表）：`<= 460 -> Little`（A35 380 / A53 431 / A55·A510 442 都是小核——
+/// 此前 400 把 A5x 切进 Mid 槽，双簇手机的 `TIER_LITTLE` 帽落空），`<= 700 -> Mid`，`<= 920 -> Big`
+/// （A72 750 / A75 850 / A73 900），其余 `Prime`（A76+ 1024）。
 pub const fn tier_from_max_cap(capacity: u32) -> ClusterTier {
     match capacity {
-        0..=400 => ClusterTier::Little,
-        401..=700 => ClusterTier::Mid,
+        0..=460 => ClusterTier::Little,
+        461..=700 => ClusterTier::Mid,
         701..=920 => ClusterTier::Big,
         _ => ClusterTier::Prime,
     }
@@ -136,8 +142,12 @@ pub const fn tier_from_max_cap(capacity: u32) -> ClusterTier {
 /// 簇级扩展物理功耗元数据（与 [`EmDomain`] 并行存放，保持 `EmDomain` 布局 100% 兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterPowerExt {
-    /// 簇能效层级（Little / Mid / Big / Prime）。
+    /// 簇能效层级（Little / Mid / Big / Prime）——仅当 [`Self::tier_explicit`] 为真时被域分档采信。
     pub tier: ClusterTier,
+    /// `tier` 是否为描述（DT/固件/测试）显式给出的层级。`ZERO` 为 false = "缺席，走容量启发式"；
+    /// 为 true 时即便 `tier == Little` 且其余元数据全零也按显式 Little 分档——此前"缺席"与
+    /// "显式 Little"都等于 `ZERO` 不可分（K2 刀 f），零元数据的 Little 簇会被启发式抬档。
+    pub tier_explicit: bool,
     /// 共享缓存域（L2/簇缓存）编号。
     pub cache_domain: u8,
     /// 共享调频调压 OPP 域编号。
@@ -153,9 +163,11 @@ pub struct ClusterPowerExt {
 }
 
 impl ClusterPowerExt {
-    /// 零值缺省元数据（未提供扩展表或对称退化路径的保守回退）。
+    /// 零值缺省元数据（未提供扩展表或对称退化路径的保守回退）：`tier_explicit = false`，
+    /// 域分档不采信 `tier` 字段。
     pub const ZERO: Self = Self {
         tier: ClusterTier::Little,
+        tier_explicit: false,
         cache_domain: 0,
         opp_domain: 0,
         static_mw_per_cpu: 0,
@@ -163,6 +175,11 @@ impl ClusterPowerExt {
         cluster_rail_wake_uj: 0,
         dsu_mw_step: 0,
     };
+
+    /// 只声明层级的扩展元数据（其余功耗项零）：`tier` 被域分档采信（K2 刀 f）。
+    pub const fn with_tier(tier: ClusterTier) -> Self {
+        Self { tier, tier_explicit: true, ..Self::ZERO }
+    }
 }
 
 /// 表体形状判（私有芯——`em_shape_ok`/`em_domain_from`/`EmDomain::from_points` 共用，判据
@@ -492,9 +509,32 @@ pub fn overutil_judgment(util: u32, cap: u32) -> bool {
 // 表驱动钉板（host 测——sched 侧同款判据此前 host 不可达）
 // ---------------------------------------------------------------------------
 
+/// 同档可能挂载多个 fmax 不同的时钟域，层级绝对帽不足以表达按比例降频。
+/// `absolute` 是非零来源取最小值的结果（无限制用 u32::MAX）。已注册的非零
+/// 域至少保留 1 kHz，防止向下取整的 0 被解读成取消限频。
+#[inline]
+pub fn domain_ceiling_khz(fmax: u32, absolute: u32, factor_q10: u32) -> u32 {
+    if fmax == 0 { return 0; }
+    let scaled = ((u64::from(fmax) * u64::from(factor_q10.min(1024))) >> 10) as u32;
+    scaled.max(1).min(absolute)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domain_ceiling_intersects_own_ratio_and_absolute_votes() {
+        for (max, pressure, expected) in [
+            (1_000_000, 512, 500_000), (2_000_000, 512, 1_000_000),
+            (3_200_000, 768, 2_400_000), (0, 768, 0), (1, 256, 1),
+            (u32::MAX, u32::MAX, u32::MAX), (u32::MAX, 512, 0x7fff_ffff),
+        ] {
+            for vote in [1, 400_000, 1_000_000, u32::MAX] {
+                assert_eq!(domain_ceiling_khz(max, vote, pressure), expected.min(vote));
+            }
+        }
+    }
 
     fn pt(freq: u32, power: u32, cap: u32) -> EmPoint {
         EmPoint { freq_khz: freq, power_mw: power, capacity: cap }
@@ -867,6 +907,13 @@ mod tests {
         assert_eq!(z.idle_wake_uj, 0);
         assert_eq!(z.cluster_rail_wake_uj, 0);
         assert_eq!(z.dsu_mw_step, 0);
+        // K2 刀 f：缺席（ZERO）与显式 Little 由 tier_explicit 区分；with_tier 只置层级位。
+        assert!(!z.tier_explicit, "ZERO 须是缺席态（tier 不被采信）");
+        let little = ClusterPowerExt::with_tier(ClusterTier::Little);
+        assert!(little.tier_explicit && little.tier == ClusterTier::Little);
+        assert_eq!(little.static_mw_per_cpu, 0);
+        assert_ne!(little, ClusterPowerExt::ZERO, "显式 Little 不得再等于缺席");
+        assert!(ClusterPowerExt::with_tier(ClusterTier::Prime).tier_explicit);
     }
 
     /// Linux 6.12 `em_compute_costs` 低效 OPP 剪枝：剔除被高档支配的低效/等耗档，

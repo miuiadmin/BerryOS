@@ -40,14 +40,14 @@ use berry_gfx::cmd::{Cmd, Color, DisplayList, ImageSrc, ScaleMode};
 use berry_gfx::color::{TextureDesc, TextureFormat};
 use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
 use berry_gfx::queue::Queue;
-use berry_libc::io::self_vmar_h;
-use berry_libc::mmap::VMO_MAX;
+use crate::gifts::self_vmar_h;
+use berry_mmap::VMO_MAX;
 use berry_sys::{
     berry_handle_close, berry_vmar_map, berry_vmar_unmap, berry_vmo_commit, berry_vmo_create,
     berry_vmo_read, Handle, RIGHT_READ, RIGHT_WRITE,
 };
 use berry_ui::{Coverage, IconSource};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// 缓存映射 VA（mmap VA 窗 [0x5000_0000,0x6000_0000) 内固定 +32MiB
@@ -200,49 +200,46 @@ struct WallpaperCacheSource {
     cache: Option<WallCache>,
 }
 
-/// 多任务底图（首次打开切换器时才烘——不占开机链；`OnceLock` 保证只烘一次）：内容带一段，
-/// 状态栏带与导航带各一段（2026-12-04 起整屏压暗——两条带的字与导航键画在底图上面）。
-static BLUR: OnceLock<WallCache> = OnceLock::new();
-static BLUR_TOP: OnceLock<WallCache> = OnceLock::new();
-static BLUR_BOT: OnceLock<WallCache> = OnceLock::new();
+/// 一次滤完整张壁纸；三段只引用不同的连续行，旋转或栏高变化不再分配 VMO。
+static BLUR: OnceLock<Option<WallCache>> = OnceLock::new();
+// 桌面单线程建树时发布切线，消费期不改。像素只读，旧帧借用的切片始终有效。
+static BLUR_ROWS: AtomicU64 = AtomicU64::new(0);
 
-/// 顶带底图与底带底图的映射位：自 `BLURCACHE_VA` 起 +12MiB 与 +14MiB（各 ≤ 2MiB；内容带一段
-/// 自基址起须 ≤ 12MiB——三者都落在 [+80MiB, +96MiB) 这 16MiB 窗内，不碰 +96MiB 的透明墨面帧缓冲）。
-const BLURCACHE_VA_TOP: usize = BLURCACHE_VA + 12 * 1024 * 1024;
-const BLURCACHE_VA_BOT: usize = BLURCACHE_VA + 14 * 1024 * 1024;
-
-/// 烘多任务底图：内容带 `[y0, y0 + h)` 的预模糊压暗壁纸，加上它上面的状态栏带 `[0, y0)` 与
-/// 下面的导航带 `[y0 + h, 壁纸高)` 各一段。首次调用时烘（约一帧的代价），之后直返。
-/// 返回内容带那一段是否可用（壁纸缓存降级、几何或内核对象拒 → 永久不可用，切换器退纯暗底）；
-/// 两条带那两段各自可用与否看 [`blur_bands_ready`]。
-pub fn ensure_blur_band(y0: u32, h: u32) -> bool {
-    if let Some(b) = BLUR.get() {
-        return b.h > 0;
-    }
-    let sharp = SHARP.get();
-    let baked = sharp.and_then(|c| bake_blur(c, y0, h, BLURCACHE_VA, 12 * 1024 * 1024));
-    let ok = baked.is_some();
-    let _ = BLUR.set(baked.unwrap_or(WallCache { w: 0, h: 0, px: &[] }));
-    if let (true, Some(c)) = (ok, sharp) {
-        let bot_y0 = y0.saturating_add(h);
-        let _ = BLUR_TOP.set(
-            bake_blur(c, 0, y0, BLURCACHE_VA_TOP, 2 * 1024 * 1024)
-                .unwrap_or(WallCache { w: 0, h: 0, px: &[] }),
-        );
-        let _ = BLUR_BOT.set(
-            bake_blur(c, bot_y0, c.h.saturating_sub(bot_y0), BLURCACHE_VA_BOT, 2 * 1024 * 1024)
-                .unwrap_or(WallCache { w: 0, h: 0, px: &[] }),
-        );
-    } else {
-        let _ = BLUR_TOP.set(WallCache { w: 0, h: 0, px: &[] });
-        let _ = BLUR_BOT.set(WallCache { w: 0, h: 0, px: &[] });
-    }
-    ok
+fn blur_rows(src_h: u32, vp_h: u32, top: u32, content: u32) -> Option<u64> {
+    let bottom = top.checked_add(content)?;
+    if vp_h == 0 || bottom > vp_h || content == 0 { return None; }
+    // 和桌面清晰壁纸相同的整幅映射。两条相邻带共用一条切线，不分别四舍五入高度。
+    let line = |y| (u64::from(y) * u64::from(src_h) + u64::from(vp_h / 2)) / u64::from(vp_h);
+    let (a, b) = (line(top), line(bottom));
+    (a < b).then_some((a << 32) | b)
 }
 
-/// 状态栏带与导航带那两段底图是否都烘好了（没烘好时两条带只铺纯暗底）。
+fn blur_slice(c: &WallCache, cuts: u64, id: u16) -> Option<WallCache> {
+    let (a, b) = ((cuts >> 32) as u32, cuts as u32);
+    if a >= b || b > c.h || c.w == 0 { return None; }
+    let (start, end) = match id {
+        WALLPAPER_BLUR_TOP => (0, a),
+        WALLPAPER_BLUR => (a, b),
+        WALLPAPER_BLUR_BOT => (b, c.h),
+        _ => return None,
+    };
+    if start == end { return None; }
+    let row = |y: u32| (y as usize).checked_mul(c.w as usize);
+    Some(WallCache { w: c.w, h: end - start, px: c.px.get(row(start)?..row(end)?)? })
+}
+
+/// 只在允许模糊时调用。无效的临时几何不得耗掉首次烘焙机会。
+pub fn ensure_blur_band(vp_h: u32, top: u32, content: u32) -> bool {
+    let Some(sharp) = SHARP.get() else { return false };
+    let Some(cuts) = blur_rows(sharp.h, vp_h, top, content) else { return false };
+    if BLUR.get_or_init(|| bake_blur(sharp)).is_none() { return false; }
+    BLUR_ROWS.store(cuts, Ordering::Release);
+    true
+}
+
 pub fn blur_bands_ready() -> bool {
-    BLUR_TOP.get().is_some_and(|b| b.h > 0) && BLUR_BOT.get().is_some_and(|b| b.h > 0)
+    blur_cache_of(WALLPAPER_BLUR_TOP).flatten().is_some()
+        && blur_cache_of(WALLPAPER_BLUR_BOT).flatten().is_some()
 }
 
 /// 清晰壁纸缓存（boot 烘好后的只读面；底图懒烘时从这里取源）。
@@ -329,6 +326,28 @@ impl IconSource for WallpaperCacheSource {
 mod tests {
     use super::*;
 
+    #[test]
+    fn blur_views_follow_reflow_without_copying_or_crossing_seams() {
+        static PX: [u32; 48] = [0; 48];
+        let full = WallCache { w: 4, h: 12, px: &PX };
+        for (h, top, content) in [(12, 2, 8), (12, 3, 8), (21, 5, 13), (9, 2, 6)] {
+            let cuts = blur_rows(full.h, h, top, content).unwrap();
+            let mut cursor = 0;
+            for id in [WALLPAPER_BLUR_TOP, WALLPAPER_BLUR, WALLPAPER_BLUR_BOT] {
+                let band = blur_slice(&full, cuts, id).unwrap();
+                assert_eq!(band.px.as_ptr(), PX[cursor..].as_ptr());
+                assert_eq!(band.px.len(), (band.w * band.h) as usize);
+                cursor += band.px.len();
+            }
+            assert_eq!(cursor, PX.len());
+        }
+        assert_eq!(blur_rows(12, 0, 0, 0), None);
+        assert_eq!(blur_rows(12, 10, u32::MAX, 1), None);
+        assert_eq!(blur_rows(12, 1000, 0, 1), None);
+        assert!(blur_slice(&full, 13, WALLPAPER_BLUR).is_none());
+        assert!(blur_slice(&full, 12, WALLPAPER_BLUR_TOP).is_none());
+    }
+
     /// 内层供件：id 7 的 2×2 符号蒙版，没有像素面。
     struct Inner;
 
@@ -378,56 +397,34 @@ pub fn wrap(inner: &'static dyn IconSource, vp_w: u32, vp_h: u32) -> &'static dy
     Box::leak(Box::new(WallpaperCacheSource { inner, cache }))
 }
 
-/// 三段多任务底图里 `id` 对应的那一段的缓存（不是底图资源号 = None）。
-fn blur_cache_of(id: u16) -> Option<Option<&'static WallCache>> {
-    match id {
-        WALLPAPER_BLUR => Some(BLUR.get()),
-        WALLPAPER_BLUR_TOP => Some(BLUR_TOP.get()),
-        WALLPAPER_BLUR_BOT => Some(BLUR_BOT.get()),
-        _ => None,
-    }
+/// 外层 None 表示非模糊资源；内层 None 表示该带为空或降级。
+fn blur_cache_of(id: u16) -> Option<Option<WallCache>> {
+    if !matches!(id, WALLPAPER_BLUR | WALLPAPER_BLUR_TOP | WALLPAPER_BLUR_BOT) { return None; }
+    Some(BLUR.get().and_then(Option::as_ref).and_then(|c| {
+        blur_slice(c, BLUR_ROWS.load(Ordering::Acquire), id)
+    }))
 }
 
-/// 底图每段向上下各多采的源行数（等效虚化半径 ~16px 的两倍）：三段各在窗内滤波，接缝处只靠
-/// 多采的这一截才连得上——不然每条边的滤波核都被截断，段与段之间是一条看得出的棱。
-const BLUR_EDGE_MARGIN: u32 = 32;
 /// 多任务底图的压暗（[`thumb::blur_wallpaper_in_place`] 的分子、分母）：壁纸虚化后亮度留 75%。iOS 实测
 /// 多任务界面把壁纸压暗到 75%（2026-12-05 调研；此前这里压到 52%，比 iOS 暗二十多个百分点）。
 const BLUR_DARKEN: (u32, u32) = (75, 100);
 
-/// 从已烘好的清晰壁纸截取 `[y0, y0 + h)`（向上下各多采 [`BLUR_EDGE_MARGIN`] 行，越出壁纸的
-/// 按边行补齐），先在堆上缩到 1/4（内容带那段 ~450 KiB，远低于 4 MiB 堆帽，避免整幅 7 MiB 暂存
-/// 爆堆）做两遍盒滤波与压暗（[`BLUR_DARKEN`]），再经 SmoothArgb 双线性拉回原尺寸、整体上移一个
-/// 边距落入 `va_want`（落在目的面之外的行由光栅裁掉），多任务切换器拖卡与弹簧期 1:1 零缩放直拷。
-/// `cap` = 该映射位起允许的最大页取整字节数。
-fn bake_blur(sharp: &WallCache, y0: u32, h: u32, va_want: usize, cap: usize) -> Option<WallCache> {
-    let w = sharp.w;
-    if w < 8 || h < 16 || y0.saturating_add(h) > sharp.h {
-        return None;
-    }
-    let px_count = (w as u64).checked_mul(h as u64)?;
-    let byte_len = px_count.checked_mul(4)?;
-    let page_len = ((byte_len + 0xFFF) & !0xFFF) as usize;
-    if page_len > cap {
-        return None;
-    }
-    // 1/4 缩放源 + 虚化（内容带那段约 272×417 ≈ 450 KiB）：等效全幅半径 ~16px 的奶油毛玻璃虚化。
-    let src_y0 = y0.saturating_sub(BLUR_EDGE_MARGIN);
-    let src_y1 = (y0 + h + BLUR_EDGE_MARGIN).min(sharp.h);
-    let src_h = src_y1 - src_y0;
-    let dw = w;
-    let dh = src_h;
-    let bw = (dw / 4).max(8);
-    let bh = (dh / 4).max(16);
-    let mut small = vec![0u32; (bw as usize) * (bh as usize)];
+/// 固定 +80..96MiB 映射窗；整幅只滤一次，三段的接缝不再独立采样。
+fn bake_blur(sharp: &WallCache) -> Option<WallCache> {
+    let (w, h) = (sharp.w, sharp.h);
+    if w < 8 || h < 16 { return None; }
+    let px_count = u64::from(w) * u64::from(h);
+    let page_len = usize::try_from(px_count.checked_mul(4)?.checked_add(4095)?).ok()? & !4095;
+    if page_len > (16 * 1024 * 1024).min(VMO_MAX) || px_count as usize > sharp.px.len() { return None; }
+    let va_want = BLURCACHE_VA;
+    let (bw, bh) = ((w / 4).max(8), (h / 4).max(16));
+    let len = (bw as usize).checked_mul(bh as usize)?;
+    let mut small = Vec::new();
+    small.try_reserve_exact(len).ok()?;
     for by in 0..bh as usize {
-        // 缩略源的最后一行可能不足 4 像素：钉在源窗末行，免得采样越过 src_y1。
-        let sy = src_y0 + ((by * (dh as usize)) / (bh as usize)).min(dh as usize - 1) as u32;
-        let srow = (sy as usize) * (w as usize);
-        let drow = by * (bw as usize);
+        let row = (by * h as usize / bh as usize) * w as usize;
         for bx in 0..bw as usize {
-            let sx = (bx * (w as usize)) / (bw as usize);
-            small[drow + bx] = sharp.px[srow + sx];
+            small.push(sharp.px[row + bx * w as usize / bw as usize]);
         }
     }
     let radius = if w >= 600 { 4 } else { 3 };
@@ -437,9 +434,9 @@ fn bake_blur(sharp: &WallCache, y0: u32, h: u32, va_want: usize, cap: usize) -> 
     let desc = TextureDesc::new(w as usize, h as usize, (w as usize) * 4, TextureFormat::Rgbx).ok()?;
     let mut dl = DisplayList::new();
     dl.push(Cmd::DrawImage {
-        src: ImageSrc::SmoothArgb { sw: bw, sh: bh, dw, dh, px: &small },
+        src: ImageSrc::SmoothArgb { sw: bw, sh: bh, dw: w, dh: h, px: &small },
         x: 0,
-        y: src_y0 as i32 - y0 as i32,
+        y: 0,
         fg: Color { r: 0, g: 0, b: 0 },
         bg: None,
     })

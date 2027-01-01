@@ -21,7 +21,7 @@
 //! ```
 //!
 //! **稳态 = 非燃 CPU 阻塞形**：Idle 相 10s IDLE 帽单次睡满（骨架面）；
-//! 时钟续摆每轮回读 CLOCK_REALTIME——分钟界最迟 10s 内换字。
+//! 时钟按分钟边界预约；其它事件只在距上次校时已满 10s 时顺带校准。
 //!
 //! **自测**（裁决七：合成注入在 push_pointer = 逻辑真线）：首帧
 //! FRAME_CALLBACK 过链 → `LAUNCH ok`；合成 swipe ×2（视口广义坐标，
@@ -81,7 +81,7 @@
 //! 即熄。APP_CHILDREN 真值 launcher 无协议面不可见，以 wm 表可见窗近似
 //!（=「app 画面在场」的用户可见真值）。
 //!
-//! **前台真值（契约 C3）**：启动器只认一个「有没有应用在前台」的真值 = [`appshell::fg::foreground`]（= 协议单源 [`gp::wm_foreground_app`]：窗表里存在可见的、不带桌面旗标 [`gp::WM_WIN_F_DESKTOP`] 的 APP 层窗；旗标由 wmd 按挂接角色打在启动器自己的窗上，本侧不记自己的窗号）。
+//! **前台真值（契约 C3）**：启动器只认一个「有没有应用在前台」的真值 = [`appshell::fg::foreground`]（= 协议单源 [`gp::wm_foreground_app`]：窗表里存在可见的、不带桌面旗标 [`gp::WM_WIN_F_DESKTOP`] 的 APP 层窗；旗标由 wmd 按挂接角色打在启动器自己的窗上，不靠自窗号判断前台）。
 //! 真值来自 wmd 窗表，经四条路刷新：表变更事件（启动器经 [`gp::OP_WM_SUBSCRIBE`] 订阅，事件端进泵的等待集——[`LoopHost::drain_table_events`] 醒了即查一次；事件帧尽力而为、满即丢，所以下面三条照旧）、拉起回执到手即查一次并开观察窗（[`LoopHost::flush_pending_spawn`]）、前台态与观察窗内 2 Hz 轮询、导航键后 100 ms 快查（[`LoopHost::on_head`] 表查拍）、点击时的自愈门（[`LoopHost::fg_gate_tap`]）。
 //! 查败与桌面态分开：查败不改态、不重画、100 ms 后重查（[`appshell::fg::FgState::retry_fast`]）。
 //! 真 = 前台态：时钟换字与加载灯、呼吸灯的翻字还回状态栏左组整组的 damage，关机键只还回
@@ -92,7 +92,7 @@
 use berry_appshell as appshell;
 use berry_appproto as ap;
 use berry_guiproto as gp;
-use berry_libc::io::{app_cli_h, self_vmar_h};
+use crate::gifts::{app_cli_h, self_vmar_h};
 use berry_sys::{
     berry_boot_event, berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close, berry_power_off, Handle,
     BERRY_ERR_AGAIN, BERRY_ERR_BUSY, CLOCK_REALTIME,
@@ -321,7 +321,36 @@ fn sem_dispatch(host: &mut LoopHost, ui: &mut UiMain, node_id: u32, t_now: u64) 
     }
 }
 
+type FgInsets = (u32, gp::WmEntry, gp::WmInsets);
+
+fn resolve_fg_insets(
+    cached: Option<FgInsets>, version: u32, entry: gp::WmEntry,
+    query: impl FnOnce() -> Option<gp::WmInsets>,
+) -> (gp::WmInsets, Option<FgInsets>) {
+    let previous = cached.filter(|(_, old, _)| *old == entry);
+    if let Some((v, _, ins)) = previous {
+        if version == v { return (ins, previous); }
+    }
+    match query() {
+        Some(ins) => (ins, Some((version, entry, ins))),
+        None => (previous.map_or(gp::WM_INSETS_ZERO, |(_, _, ins)| ins), previous),
+    }
+}
+
+/// 物理输入先检查分区，后做减法。直接饱和相减会把铰链左边的点吸到右半屏 x=0。
+fn pane_point(pane: berry_ui::damage::RectI, x: u32, y: u32) -> Option<(u32, u32)> {
+    let p = pane.to_wire();
+    let (x, y) = (x.checked_sub(p.x)?, y.checked_sub(p.y)?);
+    (x < p.w && y < p.h).then_some((x, y))
+}
+
+#[path = "reflow.rs"]
+mod reflow;
+
 struct LoopHost {
+    reflow: reflow::State,
+    activity: crate::taskbar::Activity,
+    pane: berry_ui::damage::RectI,
     native_keys: Handle,
     tablet_down: bool,
     /// wm/present 客户端端柄（back 键查表/收窗 RPC 面）。
@@ -362,6 +391,7 @@ struct LoopHost {
     /// 状态栏时钟续摆：上帧摆字（None = 尚未/永不摆：注入缺席时
     /// REALTIME 恒 -ENOTSUP，本面静默，桌面保持建树时的 12:00 占位）。
     last_clock: Option<appshell::locale::ClockFace>,
+    wall_clock: WallClock,
     /// 语言、地区、时间制与卡片排布（2026-12-03 桌面三件）：建树那一次读自设置应用的
     /// `SETTINGS.CFG`（启动器只在自己 init 那一窗用 fs）；此后设置应用每存一次盘就经
     /// 它与启动器之间的输入通道报来（[`LoopHost::apply_locale_notify`]）。运行环里不读
@@ -372,9 +402,8 @@ struct LoopHost {
     locale_notify: Option<gp::HostLocaleNotify>,
     /// 收到还没处置的界面样式变更（`WM_EVT_STYLE`，窗口管理器广播）。
     style_evt: Option<gp::WmStyle>,
-    /// 最近一次出过声的样式密度：显示密度与本进程不一样时，每一拍样式广播都会到（拖滑杆时限速 120
-    /// 毫秒一步），同一个密度只出一行。
-    style_density_noted: Option<gp::Density>,
+    /// 前台应用退场后再提交的显示密度。
+    pending_density: Option<gp::Density>,
     /// 关闭动效的前置（2026-12-05）：前台应用的最后一帧已抓好、窗正在收起，等离前台那一拍起收起动画
     /// （`leave_fg`）；带着抓的时刻，过了两秒还没离前台就作废（应用没有退——将来返回键被应用消费了）。
     pending_close: Option<(crate::openanim::Captured, u64)>,
@@ -384,6 +413,8 @@ struct LoopHost {
     switcher: Option<crate::switcher::Switcher>,
     /// 开应用放大动画（Some = 正在放大，或正留着占位卡等应用的第一帧；见 `openanim`）。
     opening: Option<crate::openanim::Opening>,
+    /// 切换器和开关动画不占 UI 动画槽，单独记录下一拍；无动作不挂定时器。
+    motion_clock: MotionClock,
     /// 收起动效期间落下的那一点（屏上坐标）：抬起时没拖出闲散就算一次点击。
     close_tap: Option<(u32, u32)>,
     /// 收起动效期间点下、等着本拍 `on_tick` 去办的那一点（屏上坐标）——当场收掉叠层、照点位走底下那套点击面。
@@ -461,8 +492,8 @@ struct LoopHost {
     /// 前台应用是不是铺到边窗（`WM_WIN_F_EDGE_TO_EDGE`）：真时启动器走透明墨面（`0xFFFE`）
     /// 与绘制作用域（只画状态栏左右组与导航带，跳过整屏壁纸）。
     fg_e2e: bool,
-    /// 最近一次读到的四边安全区（进入铺到边前台时经 `OP_WM_INSETS` 刷新）。
-    fg_insets: gp::WmInsets,
+    /// 全零也是有效安全区。只有同一窗口、几何与表版本才复用，避免每拍重复 RPC。
+    fg_insets: Option<FgInsets>,
     /// 进本轮铺到边前台后首张全带墨面是否已呈现（未呈前撞忙不丢帧，保系统栏符号必落）。
     ink_seeded: bool,
     /// 最近一次投给前台应用的事件时刻（CLOCK_MONOTONIC ns；None = 还没投过）——前台态带内帧
@@ -470,6 +501,7 @@ struct LoopHost {
     feed_last_ns: Option<u64>,
     /// 带内帧让路之后再看的时刻（进泵的等待帽，静下来准时醒；None = 没有让路的帧）。
     band_retry_ns: Option<u64>,
+    hinge: crate::hinge::Delivery,
     /// 轮 12 三片：SEMDISPATCH 哨兵重组缓冲（smoke 门内唯一可达——常态恒空
     /// 零漂移；键盘事件两路收敛点 on_key 喂入）。
     sem_disp_buf: [u8; 24],
@@ -498,6 +530,8 @@ pub fn run(
     hi: Handle,
     ui: &'static mut UiMain,
     desktop: Desktop,
+    layout: crate::layout_io::OwnedLayout,
+    shell_ids: [u16; 3],
     locale: appshell::locale::Locale,
     smoke: bool,
     prod_form: bool,
@@ -505,11 +539,30 @@ pub fn run(
     let mut rt0 = 0u64;
     let rtc_readable = berry_clock_read(CLOCK_REALTIME, &mut rt0) == 0;
     let selftest = selftest_gate(prod_form, smoke, rtc_readable);
-    let mut host = LoopHost {
+    let native_keys = if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
+        crate::gifts::stdin_h()
+    } else { 0 };
+    let mut host = initial_host(ui, desktop, layout, shell_ids, locale, hw, hi, native_keys,
+                                subscribe_table(hw), smoke, prod_form, selftest);
+    let _ = berry_boot_event(0, STAGE_LAUNCH_ROUTE, 0);
+    let cfg = appshell::pump::PumpCfg {
+        hw, hi, vmar: self_vmar_h(), surface_id: 0xFFFF, clear_bg: CLEAR_BG,
+    };
+    appshell::pump::run(cfg, ui, &mut host)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initial_host(
+    ui: &UiMain, desktop: Desktop, layout: crate::layout_io::OwnedLayout, shell_ids: [u16; 3],
+    locale: appshell::locale::Locale, hw: Handle, hi: Handle, native_keys: Handle, evt_h: Handle,
+    smoke: bool, prod_form: bool, selftest: bool,
+) -> LoopHost {
+    LoopHost {
+        reflow: reflow::State::new(ui, layout, shell_ids),
+        activity: crate::taskbar::Activity::default(),
+        pane: ui.display_rect(),
         tablet_down: false,
-        native_keys: if std::env::var_os("BERRY_DESKTOP_KEYS").is_some() {
-            berry_libc::io::stdin_h()
-        } else { 0 },
+        native_keys,
         hw,
         desktop,
         smoke,
@@ -519,21 +572,23 @@ pub fn run(
         spawn_ok: 0,
         launched: false,
         first_frame_ns: None,
-        evt_h: subscribe_table(hw),
+        evt_h,
         evt_err_n: 0,
         st: Selftest::WaitFirst,
         snap_frame: None,
         click_ready: false,
         power_armed: None,
         last_clock: None,
+        wall_clock: WallClock::default(),
         locale,
         locale_notify: None,
         style_evt: None,
-        style_density_noted: None,
+        pending_density: None,
         pending_close: None,
         recents_notify: None,
         switcher: None,
         opening: None,
+        motion_clock: MotionClock::default(),
         close_tap: None,
         close_tap_due: None,
         close_band_h: 0,
@@ -559,29 +614,14 @@ pub fn run(
         fg_rect: None,
         fg_origin: (0, 0),
         fg_e2e: false,
-        fg_insets: gp::WM_INSETS_ZERO,
+        fg_insets: None,
         ink_seeded: false,
         feed_last_ns: None,
         band_retry_ns: None,
+        hinge: crate::hinge::Delivery::default(),
         sem_disp_buf: [0; 24],
         sem_disp_len: 0,
-    };
-    // —— 开机事件环（契约 §6.1 第 27 行「LAUNCH_ROUTE | 路由与表订阅完成」）：
-    //    `launcher: route on` 已打（main）、表订阅（上方 `subscribe_table`——
-    //    成败皆「完成」：失败形退化为表查拍，路由照启）、输入代答路由随帧循环
-    //    启用——此刻投；下一站就是首帧 DESKTOP。
-    let _ = berry_boot_event(0, STAGE_LAUNCH_ROUTE, 0);
-    let cfg = appshell::pump::PumpCfg {
-        hw,
-        hi,
-        vmar: self_vmar_h(),
-        // 波3-件②：系统面 marker（guifbd 带裁剪豁免——launcher 帧自带
-        // 状态栏/导航条带视觉）。
-        surface_id: 0xFFFF,
-        clear_bg: CLEAR_BG,
-        evt: host.evt_h,
-    };
-    appshell::pump::run(cfg, ui, &mut host)
+    }
 }
 
 /// 订阅 wmd 表变更事件（OP_WM_SUBSCRIBE 走启动器自己的 wm 通道）：ack = 1B ST_OK + 随行恰 1 handle（订阅者事件端）；字节长不是 1、满/拒绝/畸形 = 0（只靠表查拍，诊断一行）。
@@ -778,6 +818,9 @@ impl appshell::pump::HostHooks for LoopHost {
         //    即查一次表（flush 内 poll_fg）：应用若已建窗，熄灯帧就是带内
         //    帧而不是盖住它的整帧。
         self.flush_pending_spawn(ui, t_now);
+        self.display_head(ui, t_now);
+        let hw = self.hw;
+        self.hinge.retry(t_now, |wire| send_hinge(hw, wire));
         if self.native_keys != 0 {
             let mut bytes = [0u8; 256];
             for _ in 0..8 {
@@ -785,7 +828,11 @@ impl appshell::pump::HostHooks for LoopHost {
                 let rc = berry_channel_recv(self.native_keys, bytes.as_mut_ptr(), &mut n,
                     core::ptr::null_mut(), &mut nh);
                 if rc == BERRY_ERR_AGAIN { break; }
-                if rc != 0 || n == 0 { self.native_keys = 0; break; }
+                if rc != 0 || n == 0 {
+                    let h = core::mem::replace(&mut self.native_keys, 0);
+                    if h != 0 { appshell::rpc::close_h(h); }
+                    break;
+                }
                 // Native absolute HID messages have their own channel framing;
                 // ASCII keyboard batches can never start with this tag.
                 if bytes[0] == 0xff {
@@ -835,29 +882,7 @@ impl appshell::pump::HostHooks for LoopHost {
         //    locale_notify；它清 last_clock，要赶在同一拍的时钟续摆之前，所以放在这里。
         self.apply_locale_notify(ui, t_now);
 
-        // —— 前台真值刷新（契约 C3）：①表变更事件——订阅端 READABLE 即醒（事件端
-        //    在泵的等待集里），排空后查一次表；②表查拍——前台态/观察窗/快查窗内按
-        //    拍距查表（事件的兜底）。表变了即迁移（进前台只置位、本拍 on_tick 收口；
-        //    离前台整帧重画回桌面）。桌面稳态三窗皆闭且无事件 = 零 RPC 零额外醒。
-        let on_evt = self.drain_table_events();
-        // —— 界面样式变更（设置应用的滑杆与深色开关推进窗口管理器、它广播）：圆角系数只影响落笔，当场设、
-        //    整帧重画。显示密度牵动桌面与两条带的几何——本进程的版式是建树时手算的像素，运行期不重排，
-        //    重启后按新密度建树；字号比例与主题档本进程暂不认（桌面没有暗色的一套配色）。
-        if let Some(style) = self.style_evt.take() {
-            if style.radius_permille != ui.radius_scale() {
-                ui.set_radius_scale(style.radius_permille);
-                ui.wake(t_now);
-            }
-            let style_density = style.density();
-            if Some(style_density) != appshell::display::density() && self.style_density_noted != Some(style_density) {
-                self.style_density_noted = Some(style_density);
-                crate::elog_fmt(format_args!("launcher: display scale changed, takes effect after restart"));
-            }
-        }
-        if on_evt || self.fgst.due(t_now) {
-            self.fgst.step(t_now);
-            self.poll_fg(ui, t_now, if on_evt { "evt" } else { "poll" });
-        }
+        // 几何通知已在本拍第一枚输入前消费。
 
         // —— 运行呼吸拍（塞班式呼吸灯，1Hz 微脉动）：呼吸窗内每拍按前台
         //    真值续亮/翻相位（"o"↔" "——前台真值由上方表查拍维护，本面不再
@@ -865,6 +890,9 @@ impl appshell::pump::HostHooks for LoopHost {
         //    （mark_band(status.left) + flush_band——不标灯自己，见 LAMP_OFF），
         //    否则 A 面 set_text 会把整视口带进 damage。拍距由 extra_deadline
         //    保证准时醒（1Hz 一醒——Idle 10s 帽不吞拍）。
+        // 到期闹钟先消费。若仍需为前台让路，下面的呼吸灯或时钟分支会重约；
+        // 否则墙钟读失败、时间回拨等情形可能把过去的 deadline 永久留给帧泵。
+        if self.band_retry_ns.is_some_and(|d| t_now >= d) { self.band_retry_ns = None; }
         if self.breath_on && t_now >= self.breath_next_ns {
             if self.fgst.fg && !self.band_may_draw(t_now) {
                 // 前台应用正在收输入：这一拍让路——只因没静满就把拍点推到静下来再看（等待帽取它）；
@@ -896,52 +924,56 @@ impl appshell::pump::HostHooks for LoopHost {
         //    deadline 已含本窗，3s 准时醒；复位 set_props 自标 damage
         //    出帧，无需另 wake；前台态下只还回关机键格——mark_band）。
         if let Some(dl) = self.power_armed {
-            if t_now > dl {
+            if t_now >= dl {
                 set_power_face(ui, &self.desktop.nav, false);
                 self.mark_band(self.desktop.nav.power);
                 self.power_armed = None;
             }
         }
 
-        // —— 波一刀 B：状态栏真时钟续摆——稳态每 10s（IDLE 帽）醒一回，
-        //    读 CLOCK_REALTIME；分钟字变才动笔（set_text 等长换文 = 纯
-        //    PAINT；a11y label 同步 in-place 覆写）+ wake（Idle→Run 保
-        //    产出帧——inject_swipe 同款正统路径）。分钟界最迟 10s 内
-        //    换字（分钟级摆字语境足够）。前台态下只还回左组整组的矩形
-        //    （mark_band(status.left) + flush_band——时钟与跟在它后面的两枚灯是一块，
-        //    见 LAMP_OFF），不再整屏重画盖掉应用画面；应用正在收输入时让路
-        //    （band_may_draw），静下来再换字。
-        let mut rt = 0u64;
-        if berry_clock_read(CLOCK_REALTIME, &mut rt) == 0 {
-            if let Some(face) = self.locale.face((rt / 1_000_000_000) as i64) {
-                if self.last_clock != Some(face) {
-                    if self.fgst.fg && !self.band_may_draw(t_now) {
-                        self.defer_band(t_now);
-                    } else {
-                        self.band_retry_ns = None;
-                        if let Err(e) = ui.set_text(self.desktop.clock, face.text()) {
-                            fail(&format!("clock set_text err={e:?}"));
-                        }
-                        self.mark_band(self.desktop.status.left);
-                        // 读屏标签带时区（屏面上不显——2026-12-03 起只显时刻）：`HH:MM Shanghai`。
-                        let mut label = [b' '; appshell::scene::STATUS_CLOCK_MAX + 1 + 40];
-                        let n = face.len as usize;
-                        label[..n].copy_from_slice(face.text());
-                        let zone = self.locale.zone_name();
-                        let mut tail = zone;
-                        if let Some(at) = tail.iter().rposition(|&b| b == b'/') {
-                            tail = &tail[at + 1..];
-                        }
-                        let zl = tail.len().min(40);
-                        label[n] = b' ';
-                        label[n + 1..n + 1 + zl].copy_from_slice(&tail[..zl]);
-                        // a11y in-place 覆写（同节点不占新槽）；Err 非关键面容忍。
-                        let _ = ui.set_a11y(self.desktop.clock, berry_ui::ROLE_TEXT, &label[..n + 1 + zl]);
-                        self.wake_unless_fg(ui, appshell::rpc::now());
-                        self.last_clock = Some(face);
-                    }
-                }
+        // 时钟只在跨分钟、地区变更或顺带校时时读取。前台输入未静止时保留候选，
+        // 不为同一分钟的文字反复进内核，也不把过期分钟边界留在等待集合里。
+        if self.desktop.status_h == 0 {
+            self.wall_clock.edge = None;
+            return;
+        }
+        if self.wall_clock.due(t_now) {
+            let mut rt = 0u64;
+            let sample = (berry_clock_read(CLOCK_REALTIME, &mut rt) == 0).then_some(rt);
+            let face = sample.and_then(|ns| self.locale.face((ns / 1_000_000_000) as i64));
+            self.wall_clock.observe(t_now.max(appshell::rpc::now()), sample, face);
+        }
+        if let Some(face) = self.wall_clock.pending {
+            if self.last_clock == Some(face) {
+                self.wall_clock.pending = None;
+                return;
             }
+            if self.fgst.fg && !self.band_may_draw(t_now) {
+                self.defer_band(t_now);
+                return;
+            }
+            self.band_retry_ns = None;
+            if let Err(e) = ui.set_text(self.desktop.clock, face.text()) {
+                fail(&format!("clock set_text err={e:?}"));
+            }
+            self.mark_band(self.desktop.status.left);
+            // 读屏标签带时区（屏面上不显——2026-12-03 起只显时刻）：`HH:MM Shanghai`。
+            let mut label = [b' '; appshell::scene::STATUS_CLOCK_MAX + 1 + 40];
+            let n = face.len as usize;
+            label[..n].copy_from_slice(face.text());
+            let zone = self.locale.zone_name();
+            let mut tail = zone;
+            if let Some(at) = tail.iter().rposition(|&b| b == b'/') {
+                tail = &tail[at + 1..];
+            }
+            let zl = tail.len().min(40);
+            label[n] = b' ';
+            label[n + 1..n + 1 + zl].copy_from_slice(&tail[..zl]);
+            // a11y in-place 覆写（同节点不占新槽）；Err 非关键面容忍。
+            let _ = ui.set_a11y(self.desktop.clock, berry_ui::ROLE_TEXT, &label[..n + 1 + zl]);
+            self.wake_unless_fg(ui, appshell::rpc::now());
+            self.last_clock = Some(face);
+            self.wall_clock.pending = None;
         }
     }
 
@@ -1043,10 +1075,14 @@ impl appshell::pump::HostHooks for LoopHost {
                 self.dispatch_desktop_click(ui, node, t_now);
             }
         }
-        // 卡片多任务切换器：先消费本拍截流的指针事件，再推弹簧并落动作。
-        self.step_switcher(ui, t_now);
-        // 开应用放大动画：推一拍、到门槛发 spawn、等第一帧过了帽就撤。
-        self.step_opening(ui, t_now);
+        let budget = ui.motion_budget();
+        let expired = self.transition_deadline(budget).is_some_and(|d| t_now >= d);
+        let sample = self.motion_clock.take_sample(
+            t_now, ui.motion_interval_ns(), expired || !budget.springs || self.sw_ptr_n != 0,
+        );
+        // 手势、生成进程、等待第一帧的硬截止独立于装饰帧的采样时钟。
+        self.step_switcher(ui, t_now, sample);
+        self.step_opening(ui, t_now, sample);
         // snap 动画步进（每迭代必调——snap 驱动面；返回值仅为「有吸附
         // 在推进」观察位，自测判据已不依赖）。
         self.desktop.pager.tick(ui, t_now);
@@ -1061,6 +1097,11 @@ impl appshell::pump::HostHooks for LoopHost {
             self.band_dirty = [None; BAND_DIRTY_MAX];
             self.band_full_repaint = false;
         }
+    }
+
+    fn on_hinge_req(&mut self, _ui: &mut UiMain, wire: &[u8; 9]) {
+        let hw = self.hw;
+        self.hinge.offer(*wire, appshell::rpc::now(), |value| send_hinge(hw, value));
     }
 
     fn on_presented(&mut self, ui: &mut UiMain, presented: u64) {
@@ -1093,6 +1134,10 @@ impl appshell::pump::HostHooks for LoopHost {
                 }
             }
         }
+        if self.reflow.nav_dirty && self.launched {
+            self.publish_nav_geometry(ui);
+        }
+        self.reflow.nav_dirty = false;
         if !self.launched && presented >= 1 {
             // 标记（字节精确）：首帧呈现回执过链恰一次。附带遥测快照行
             //（refresh 刀4 第一个读者到席证）：jank/deadline_miss/
@@ -1113,12 +1158,7 @@ impl appshell::pump::HostHooks for LoopHost {
             // 导航键位自报：网页客户端下面那排导航键按钮按这一行点（tools/berry/web/berry.js 经
             // /api/navgeom 取）——三枚键命中区的中心，客机像素坐标。首帧呈现后布局已定，此刻的界
             // 就是最终的界。
-            let (vw, vh) = ui.viewport();
-            let centre = |n: NodeId| ui.bounds(n).map(|r| (r.x + r.w / 2, r.y + r.h / 2)).unwrap_or((-1, -1));
-            let (bx, by) = centre(self.desktop.nav.back);
-            let (hx, hy) = centre(self.desktop.nav.home);
-            let (rx, ry) = centre(self.desktop.nav.recents);
-            elog!("launcher: navgeom w={vw} h={vh} back={bx},{by} home={hx},{hy} recents={rx},{ry} end");
+            self.publish_nav_geometry(ui);
             // 开机事件环（契约 §6.1 第 28 行「DESKTOP | 桌面首帧已呈现；终态，
             // 1000 只由它置」）：**与 `LAUNCH ok` 同一时刻**——首帧 FRAME_CALLBACK
             // 过链、presented ≥ 1 的这一拍，早一拍都不行（上一站 LAUNCH_ROUTE 在
@@ -1144,6 +1184,25 @@ impl appshell::pump::HostHooks for LoopHost {
     }
 
     fn on_frame(&mut self, ui: &mut UiMain, presented: u64, t_now: u64) {
+        let animating = self.switcher.as_ref().is_some_and(|sw| sw.ctrl.is_animating())
+            || self.opening.as_ref().is_some_and(|op| !op.zoom.done());
+        let interval = ui.motion_interval_ns();
+        self.motion_clock.schedule(animating, t_now, interval);
+        // 只调整桌面装饰性闹钟。其他事件仍可提前推进；按压与
+        // 应用首帧等待不能共用静默区间。过期时保留下一拍重试语义。
+        if self.sw_ptr_n == 0 {
+            if let Some(first) = self.motion_clock.due.filter(|d| *d > t_now) {
+                let due = match (&self.switcher, &self.opening) {
+                    (Some(sw), _) => crate::switcher::cards_due(ui, sw, first, interval),
+                    (None, Some(op)) => crate::openanim::zoom_due(ui, op, first, interval),
+                    _ => first,
+                };
+                if due > t_now { self.motion_clock.due = Some(due); }
+            }
+        }
+        // 到期帧必须在面板下一拍之前交付。已过期而重建失败的候选只在下一拍重试。
+        let end = self.transition_deadline(ui.motion_budget());
+        self.motion_clock.limit(t_now, end);
         // —— 自测状态机（boot 一次性；标记字节精确）——
         match self.st {
             Selftest::WaitFirst => {
@@ -1229,21 +1288,16 @@ impl appshell::pump::HostHooks for LoopHost {
         let now_ns = appshell::rpc::now();
         let breath = if self.breath_on && self.breath_next_ns > now_ns { Some(self.breath_next_ns) } else { None };
         let fg = self.fgst.deadline(now_ns);
-        let sw_anim = self
-            .switcher
-            .as_ref()
-            .and_then(|sw| sw.ctrl.is_animating().then_some(now_ns.saturating_add(16_000_000)));
-        let open_anim = self
-            .opening
-            .as_ref()
-            .and_then(|op| (!op.zoom.done()).then_some(now_ns.saturating_add(16_000_000)));
         let open_hold = self.opening.as_ref().and_then(|op| op.hold_deadline());
         let pending_sp = self.pending_spawn.is_some().then_some(now_ns.saturating_add(1_000_000));
         [
             self.power_armed,
-            sw_anim,
+            self.wall_clock.edge,
+            self.desktop.pager.next_wakeup(),
+            self.reflow.retry,
+            self.hinge.deadline(),
+            self.motion_clock.due,
             self.sw_close_dl,
-            open_anim,
             open_hold,
             pending_sp,
             breath,
@@ -1261,13 +1315,18 @@ impl appshell::pump::HostHooks for LoopHost {
     /// 照旧进引擎。前台真值是上一次查表的结果（可能比窗表旧一拍）——判定只看「非空」。开机首帧
     /// 上屏之前（[`boot_input_dropped`]）的帧整个吞掉。
     fn on_pointer_frame(&mut self, ev: &gp::PointerEvent) -> bool {
-        if boot_input_dropped(self.launched, ev.timestamp_ns, self.first_frame_ns) {
+        if boot_input_dropped(self.launched, ev.timestamp_ns, self.first_frame_ns) || !self.reflow.accepts(ev) {
+            return true;
+        }
+        if pane_point(self.pane, ev.x, ev.y).is_none() && self.router.gesture.is_some() {
+            self.cancel_app_contact(ev.timestamp_ns);
             return true;
         }
         if let Some(ref sw) = self.switcher {
+            let local = pane_point(self.pane, ev.x, ev.y);
             let to_engine = match ev.phase {
                 gp::PHASE_DOWN => {
-                    let e = !(ev.y >= sw.vp.content_top && ev.y < sw.vp.content_bottom);
+                    let e = !local.is_some_and(|(_, y)| y >= sw.vp.content_top && y < sw.vp.content_bottom);
                     self.sw_engine_stream = e;
                     e
                 }
@@ -1281,9 +1340,15 @@ impl appshell::pump::HostHooks for LoopHost {
             if to_engine {
                 return false;
             }
+            let p = self.pane.to_wire();
+            let mut event = inputfeed::to_window(ev, p.x, p.y);
+            if local.is_none() { event.phase = gp::PHASE_CANCEL; }
             if self.sw_ptr_n < self.sw_ptrs.len() {
-                self.sw_ptrs[self.sw_ptr_n] = Some(*ev);
+                self.sw_ptrs[self.sw_ptr_n] = Some(event);
                 self.sw_ptr_n += 1;
+            } else if matches!(event.phase, gp::PHASE_UP | gp::PHASE_CANCEL) {
+                // 过载时可丢一帧 MOVE，不可把手势留在拖动态。
+                self.sw_ptrs[self.sw_ptr_n - 1] = Some(event);
             }
             return true;
         }
@@ -1291,7 +1356,8 @@ impl appshell::pump::HostHooks for LoopHost {
         // 闲散就算一次点击，记下来等本拍的 `on_tick` 当场收掉叠层、照点位走底下那套点击面（点到图标就开它）。
         // 导航带照旧交给引擎（导航键是逃生面）。放大那一段（含等首帧的占位）仍由引擎的点击面整击吞掉。
         if self.opening.as_ref().is_some_and(|op| op.is_closing()) {
-            if ev.y >= self.close_band_h {
+            if !pane_point(self.pane, ev.x, ev.y).is_some_and(|(_, y)| y < self.close_band_h) {
+                self.close_tap = None;
                 return false;
             }
             let slop = berry_ui::drag_slop_px_for(self.desktop.sys.big).unsigned_abs() as u32;
@@ -1311,12 +1377,17 @@ impl appshell::pump::HostHooks for LoopHost {
             return true;
         }
         let fg = self.fgst.fg && self.router.has_feeders();
-        let in_content = self.fg_rect.map_or(false, |r| inputfeed::in_rect(ev.x, ev.y, r));
+        // 分区变化后导航带可能落在原应用窗内部。只在按下时求交；已捕获的拖动仍归应用。
+        let in_content = pane_point(self.pane, ev.x, ev.y).is_some_and(|(_, y)| {
+            y >= self.desktop.status_h && y < self.pane.to_wire().h.saturating_sub(self.desktop.nav_h)
+        }) && self.fg_rect.is_some_and(|r| inputfeed::in_rect(ev.x, ev.y, r));
         let Some(i) = self.router.route(fg, ev.phase, in_content) else {
             return false;
         };
         let (ox, oy) = self.fg_origin;
-        self.feed_push(i, inputfeed::to_window(ev, ox, oy));
+        let local = inputfeed::to_window(ev, ox, oy);
+        self.reflow.contact = self.router.gesture.map(|_| local);
+        self.feed_push(i, local);
         self.feed_flush(i);
         true
     }
@@ -1354,6 +1425,10 @@ impl appshell::pump::HostHooks for LoopHost {
     }
 
     /// 额外唤醒句柄：各应用输入通道端（应用一发 INPUT_POLL 即醒，不等空闲帽）。
+    fn event_wake_handle(&mut self) -> Handle {
+        self.evt_h
+    }
+
     fn extra_wake_handles(&mut self, out: &mut [Handle; appshell::pump::EXTRA_WAKE_MAX]) -> usize {
         let mut hs = [0 as Handle; FEEDERS_MAX];
         let n = self.router.wake_handles(&mut hs);
@@ -1436,7 +1511,8 @@ impl LoopHost {
             (false, false) => return,
         };
         self.tablet_down = pressed;
-        let (w, h) = ui.viewport();
+        // 平板输入描述整个物理帧，不能把它压缩到某个分区。
+        let (w, h) = ui.frame_size();
         let scale = |lo, hi, extent: u32| {
             ((u16::from_le_bytes([lo, hi]) as u64 * extent as u64) >> 15) as u32
         };
@@ -1476,7 +1552,8 @@ impl LoopHost {
         let mut rep = [0u8; 256];
         let mut rhs = [0 as Handle; 8];
         let m = gp::encode_wm_table_get_req(&mut req);
-        let (n, _) = rpc(self.hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(self.hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { appshell::rpc::close_h(*h); }
         match gp::parse_wm_snapshot_rep(&rep[..n]) {
             Some(Ok(snap)) => Ok(snap),
             Some(Err(st)) => Err(st),
@@ -1490,6 +1567,10 @@ impl LoopHost {
     /// 收口丢内容带 damage）；离前台 = [`Self::leave_fg`] 整帧重画。
     fn poll_fg(&mut self, ui: &mut UiMain, t_now: u64, src: &str) {
         let r = self.table_get();
+        if let Ok(snap) = &r {
+            self.observe_shell(ui, snap, t_now);
+            self.sync_taskbar(ui, snap, t_now);
+        }
         match look(r.as_ref().map_err(|&st| st)) {
             Look::Bad(st) => {
                 elog!("launcher: fg table bad st={st} src={src}");
@@ -1535,8 +1616,19 @@ impl LoopHost {
         }
     }
 
-    /// 查一次系统安全区（`OP_WM_INSETS`）；查败时退回全零安全区。
-    fn insets_get(&self) -> gp::WmInsets {
+    fn sync_taskbar(&mut self, ui: &mut UiMain, snap: &gp::WmSnapshot, now: u64) {
+        match self.activity.sync(ui, &mut self.desktop.pins, snap) {
+            Ok(true) => {
+                self.mark_band(self.desktop.nav_bar);
+                self.wake_unless_fg(ui, now);
+            }
+            Ok(false) => {}
+            Err(err) => elog!("launcher: taskbar update {err:?}"),
+        }
+    }
+
+    /// 查一次系统安全区；失败不是「成功返回全零」，不缓存到新的表版本。
+    fn insets_get(&self) -> Option<gp::WmInsets> {
         let mut req = [0u8; 16];
         let mut rep = [0u8; 256];
         let mut rhs = [0 as Handle; 8];
@@ -1545,28 +1637,23 @@ impl LoopHost {
         for h in rhs.iter().take(nh) {
             appshell::rpc::close_h(*h);
         }
-        match gp::parse_wm_insets_rep(&rep[..n]) {
-            Some(Ok(ins)) => ins,
-            _ => gp::WM_INSETS_ZERO,
-        }
+        gp::parse_wm_insets_rep(&rep[..n]).and_then(Result::ok)
     }
 
     /// 记下前台应用窗的路由几何与铺到边态：铺到边窗按安全区收缩内容带、窗内原点 `(0,0)`，
     /// 并切换透明墨面绘制作用域（只画状态栏左右组与导航带、跳过壁纸）且首拍标齐三块带节点；
     /// 旧避让窗沿用有效矩形与原有整屏带内帧。
     fn note_fg_geom(&mut self, ui: &mut UiMain, snap: Option<&gp::WmSnapshot>) {
-        let Some(e) = snap.and_then(foreground_entry) else { return };
+        let Some(snap) = snap else { return };
+        let Some(e) = foreground_entry(snap) else { return };
         let eff = (e.x, e.y, e.w, e.h);
+        let previous = (self.fg_rect, self.fg_origin, self.fg_e2e);
         if gp::wm_win_edge_to_edge(e) {
-            let ins = if !self.fg_e2e || self.fg_insets == gp::WM_INSETS_ZERO {
-                self.insets_get()
-            } else {
-                self.fg_insets
-            };
+            let (ins, cache) = resolve_fg_insets(self.fg_insets, snap.version, *e, || self.insets_get());
             let (safe, origin) = inputfeed::route_geom(eff, ins);
             self.fg_rect = Some(safe);
             self.fg_origin = origin;
-            self.fg_insets = ins;
+            self.fg_insets = cache;
             if !self.fg_e2e {
                 self.fg_e2e = true;
                 self.ink_seeded = false;
@@ -1583,8 +1670,12 @@ impl LoopHost {
                 self.ink_seeded = false;
                 ui.clear_paint_scope();
             }
+            self.fg_insets = None;
             self.fg_rect = Some(eff);
             self.fg_origin = (eff.0 as u32, eff.1 as u32);
+        }
+        if previous.0.is_some() && previous != (self.fg_rect, self.fg_origin, self.fg_e2e) {
+            self.cancel_app_contact(appshell::rpc::now());
         }
     }
 
@@ -1597,7 +1688,7 @@ impl LoopHost {
             return false;
         }
         let mut buf = [0u8; 32];
-        let mut hs = [0 as Handle; 4];
+        let mut hs = [0 as Handle; 8];
         let mut seen = false;
         for _ in 0..64 {
             let mut nb = buf.len();
@@ -1608,6 +1699,10 @@ impl LoopHost {
                     self.evt_err_n += 1;
                     elog!("launcher: table evt recv err={st}");
                 }
+                if st != BERRY_ERR_AGAIN {
+                    let h = core::mem::replace(&mut self.evt_h, 0);
+                    if h != 0 { appshell::rpc::close_h(h); }
+                }
                 break;
             }
             for h in &hs[..nh] {
@@ -1615,6 +1710,10 @@ impl LoopHost {
             }
             match gp::parse_wm_evt(&buf[..nb]) {
                 Some(gp::WmEvt::Table(_)) => seen = true,
+                Some(gp::WmEvt::DisplayMetrics(_) | gp::WmEvt::Configure(_)) => {
+                    self.reflow.invalidate_wm();
+                    seen = true;
+                }
                 Some(gp::WmEvt::Style(style)) => self.style_evt = Some(style),
                 _ => {}
             }
@@ -1651,6 +1750,7 @@ impl LoopHost {
             None => return,
         }
         self.last_clock = None;
+        self.wall_clock = WallClock::default();
         if self.locale.lang != lang_before {
             desktop::relabel_apps(ui, &mut self.desktop, icons::registry(), self.locale.lang);
             let _ = ui.drain_damage();
@@ -1680,6 +1780,7 @@ impl LoopHost {
         // 各 feeder 攒着的两路缓冲清掉（都是给刚刚那个应用的，它再回来时送过去就是幻影输入）；
         // feeder 留在表里等同一个应用再次登记。
         self.fg_rect = None;
+        self.fg_insets = None;
         self.fg_origin = (0, 0);
         self.router.drop_gesture();
         self.router.clear_buffers();
@@ -1691,7 +1792,7 @@ impl LoopHost {
         // 此刻还摆在应用窗位：上面那次整帧重画的第一帧看不出换过画面，之后才收向桌面上的图标。
         // 进多任务的离前台不起收起（那是前卡收进卡位的另一条动画）；其余来源才收向图标。
         match self.pending_close.take() {
-            Some((cap, at)) if self.allow_zoom() && src != "recents" && t_now.saturating_sub(at) <= CLOSE_ARM_CAP_NS => {
+            Some((cap, at)) if self.allow_zoom(ui) && src != "recents" && t_now.saturating_sub(at) <= CLOSE_ARM_CAP_NS => {
                 self.start_close(ui, cap, t_now);
             }
             Some((cap, _)) => crate::openanim::drop_capture(cap),
@@ -1699,10 +1800,10 @@ impl LoopHost {
         }
     }
 
-    fn allow_zoom(&self) -> bool {
+    fn allow_zoom(&self, ui: &UiMain) -> bool {
         // G1 software rendering never meets the E3 launch/return threshold.
         app_zoom_allowed(self.smoke, self.desktop.sys.settings.anim,
-            berry_gfx::caps::Device::new().supports_app_zoom())
+            ui.motion_budget().springs && berry_gfx::caps::Device::new().supports_app_zoom())
     }
 
     fn discard_pending_close(&mut self) {
@@ -1712,9 +1813,9 @@ impl LoopHost {
     }
 
     /// Reject before taking a snapshot, not after allocating it.
-    fn arm_close(&mut self, wm_h: Handle, t_now: u64) {
+    fn arm_close(&mut self, ui: &UiMain, wm_h: Handle, t_now: u64) {
         self.discard_pending_close();
-        self.pending_close = if self.allow_zoom() && self.fgst.fg {
+        self.pending_close = if self.allow_zoom(ui) && self.fgst.fg {
             crate::openanim::capture_fg(wm_h).map(|cap| (cap, t_now))
         } else {
             None
@@ -1726,6 +1827,7 @@ impl LoopHost {
     /// （同格命中且在上次 spawn ok 回执窗内 → 吞第二击，见 `spawn_dedup` 字段注），最后是系统页或桌面图标。
     /// 切换器开着、放大动画在途这两处前置判在调用处。
     fn dispatch_desktop_click(&mut self, ui: &mut UiMain, node: NodeId, t_now: u64) {
+        if self.pin_click(ui, node, t_now) { return; }
         if self.fg_gate_tap(ui, t_now) {
             return;
         }
@@ -1756,12 +1858,13 @@ impl LoopHost {
         let to = target.unwrap_or_else(|| {
             let (vw, vh) = ui.viewport();
             let nav_h = crate::desktop::nav_bar_h(vw, vh);
-            (vw as i32 / 2, (vh.saturating_sub(nav_h) / 2) as i32, 0, 0)
+            let pane = ui.display_rect();
+            (pane.x + (vw / 2) as i32, pane.y + (vh.saturating_sub(nav_h) / 2) as i32, 0, 0)
         });
         if let Some(old) = self.opening.take() {
             crate::openanim::finish(ui, old);
         }
-        self.opening = crate::openanim::start_close(ui, cap, to, t_now);
+        self.opening = crate::openanim::start_close(ui, self.desktop.pane_host, cap, to, t_now);
         let (vw, vh) = ui.viewport();
         self.close_band_h = vh.saturating_sub(crate::desktop::nav_bar_h(vw, vh));
         self.close_tap = None;
@@ -1861,16 +1964,15 @@ impl LoopHost {
             }
         }
         if core::mem::take(&mut self.band_full_repaint) {
-            let (vw, vh) = ui.viewport();
-            let vw_i = vw as i32;
-            let top_h = self.desktop.status_h as i32;
-            let nav_h = self.desktop.nav_h as i32;
+            let pane = ui.display_rect();
+            let top_h = (self.desktop.status_h as i32).min(pane.h);
+            let nav_h = (self.desktop.nav_h as i32).min(pane.h);
             if top_h > 0 {
-                ui.invalidate_rect(berry_ui::damage::RectI::new(0, 0, vw_i, top_h));
+                ui.invalidate_rect(berry_ui::damage::RectI::new(pane.x, pane.y, pane.w, top_h));
                 any = true;
             }
             if nav_h > 0 {
-                ui.invalidate_rect(berry_ui::damage::RectI::new(0, (vh as i32).saturating_sub(nav_h), vw_i, nav_h));
+                ui.invalidate_rect(berry_ui::damage::RectI::new(pane.x, pane.bottom() - nav_h, pane.w, nav_h));
                 any = true;
             }
         }
@@ -1900,6 +2002,7 @@ impl LoopHost {
     /// 多吞一击也不盖住可能还在的应用画面；表恢复后下一击自愈）。不销窗。
     fn fg_gate_tap(&mut self, ui: &mut UiMain, t_now: u64) -> bool {
         let r = self.table_get();
+        if let Ok(snap) = &r { self.sync_taskbar(ui, snap, t_now); }
         match look(r.as_ref().map_err(|&st| st)) {
             // 查败：不改态、返回当前真值，100ms 后重查。
             Look::Bad(_) => {
@@ -1983,7 +2086,7 @@ impl LoopHost {
         self.mark_band(self.desktop.status.left);
         if out != SpawnOut::Failed {
             // 运行呼吸灯点火（近似语义见 breath_on 字段注；首拍在一拍后）。
-            self.breath_on = true;
+            self.breath_on = self.desktop.status_h != 0;
             self.breath_next_ns = t_now.saturating_add(BREATH_BEAT_NS);
             // 双击幂等窗两条路都起算（rpc 阻塞同步归——now() 即 ok 回执时刻）：图标路按同格判、
             // 多任务键路按记忆应用的 id 判（[`spawn_dedup_hit`]）。
@@ -2006,7 +2109,20 @@ impl LoopHost {
     /// 导航键一击的动作面（Click 与 LongPress 两条臂共用）：返回键与主页键先撤双击幂等窗（离场意图
     /// 声明——其后再点图标 = 蓄意重开，窗不得吞），再走导航动作；返回 false = 不是导航键，调用方落
     /// 桌面点击面。
+    fn pin_click(&mut self, ui: &mut UiMain, node: NodeId, t_now: u64) -> bool {
+        let Some(id) = self.desktop.pins.hit(node) else { return false };
+        let last = self.spawn_dedup.as_ref().map(|(a, t)| (&a.id[..a.id_len as usize], *t));
+        if self.pending_spawn.is_some() || self.opening.is_some() || spawn_dedup_hit(last, Some(id), t_now) {
+            return true;
+        }
+        if self.switcher.is_some() { self.close_switcher(ui, t_now); }
+        // 与应用列表、切换器同一条唤起/恢复通路，绝不按一个陈旧的窗号切换。
+        self.queue_spawn(ui, id, t_now);
+        true
+    }
+
     fn nav_key_fire(&mut self, ui: &mut UiMain, node: NodeId, t_now: u64) -> bool {
+        if self.pin_click(ui, node, t_now) { return true; }
         if nav_click_clears_dedup(node, &self.desktop.nav) {
             self.spawn_dedup = None;
         }
@@ -2082,7 +2198,7 @@ impl LoopHost {
     /// 掉 feeder、关句柄。
     fn feed_service(&mut self, t_now: u64) {
         let mut buf = [0u8; 16];
-        let mut hs = [0 as Handle; 2];
+        let mut hs = [0 as Handle; 8];
         let mut dead: [bool; FEEDERS_MAX] = [false; FEEDERS_MAX];
         for i in 0..FEEDERS_MAX {
             let Some(h) = self.router.feeders[i].as_ref().map(|f| f.h) else { continue };
@@ -2270,7 +2386,8 @@ fn set_breath_face(ui: &mut UiMain, node: NodeId, lit: bool) {
 /// Grid 本身）。4 事件 < INPUT_BUF_MAX=8——单泵全序消费（速度环在 UP
 /// 分派前完备）。
 fn inject_swipe(ui: &mut UiMain, base: u64) {
-    let (vp_w, vp_h) = ui.viewport();
+    let pane = ui.display_rect().to_wire();
+    let (vp_w, vp_h) = (pane.w, pane.h);
     let x0 = vp_w / 2;
     let y = vp_h / 2;
     let step = (vp_w / 20).max(9); // slop 严格 >8px——极窄屏兜底
@@ -2280,9 +2397,9 @@ fn inject_swipe(ui: &mut UiMain, base: u64) {
     let ev = |phase: u8, x: u32, dt: u64| PtrEvent {
         phase,
         pointer_id: 1,
-        x,
-        y,
-        ts_ns: base + dt * 1_000_000, // dt = 毫秒（终验单位定谳——见头注）
+        x: pane.x + x,
+        y: pane.y + y,
+        ts_ns: base.saturating_add(dt * 1_000_000), // dt = 毫秒（终验单位定谳——见头注）
         buttons: gp::BUTTON_L,
         pressure_mi: 500,
     };
@@ -2419,7 +2536,8 @@ impl LoopHost {
                 let mut rep = [0u8; 256];
                 let mut rhs = [0 as Handle; 8];
                 let m = gp::encode_wm_focus_req(&mut req, wid);
-                let (n, _) = rpc(wm_h, &req[..m], &[], &mut rep, &mut rhs);
+                let (n, nh) = rpc(wm_h, &req[..m], &[], &mut rep, &mut rhs);
+                for h in rhs.iter().take(nh) { appshell::rpc::close_h(*h); }
                 if rep[0] != 0 {
                     // 焦点给不上（窗已亡等）就不发 BACK——BACK 落自窗 =
                     // 桌面窗被兜底销；交给快查拍按表收口。
@@ -2430,11 +2548,11 @@ impl LoopHost {
             }
             match plan {
                 BackPlan::SendBack => {
-                    self.arm_close(wm_h, t_now);
+                    self.arm_close(ui, wm_h, t_now);
                     self.send_back(wm_h, t_now);
                 }
                 BackPlan::FocusThenBack(_) if focused_ok => {
-                    self.arm_close(wm_h, t_now);
+                    self.arm_close(ui, wm_h, t_now);
                     self.send_back(wm_h, t_now);
                 }
                 BackPlan::FocusThenBack(_) => {
@@ -2487,7 +2605,7 @@ impl LoopHost {
             }
             // 关闭动效（2026-12-05）：前台有应用就先抓它最后一帧（窗一藏就抓不到了），藏窗、离前台的那一拍
             // 起收起动画。要回桌面 tab 的先回——动画第一帧的底就得是桌面。
-            self.arm_close(wm_h, t_now);
+            self.arm_close(ui, wm_h, t_now);
             if self.pending_close.is_some() && self.desktop.tabs.cur != 0 {
                 if let Err(e) = desktop::switch_sys_page(ui, &mut self.desktop, 0) {
                     elog!("launcher: home tab err={e:?}");
@@ -2606,6 +2724,7 @@ impl LoopHost {
             from_app,
             t_now,
             self.desktop.band_slot,
+            self.desktop.pane_host,
         ) {
             Ok(None) => {}
             Ok(Some(sw)) => {
@@ -2653,14 +2772,14 @@ impl LoopHost {
     }
 
     /// 消费截流到切换器内容带里的指针并推进一拍弹簧；把控制器产出的动作落到 wmd / spawn。
-    fn step_switcher(&mut self, ui: &mut UiMain, t_now: u64) {
+    fn step_switcher(&mut self, ui: &mut UiMain, t_now: u64, sample: bool) {
         if self.switcher.is_none() {
             self.sw_ptr_n = 0;
             self.sw_close_dl = None;
             return;
         }
         if let Some(dl) = self.sw_close_dl {
-            if t_now > dl {
+            if t_now >= dl {
                 elog!("launcher: recents select timed out -- back to desktop");
                 self.close_switcher(ui, t_now);
                 return;
@@ -2670,6 +2789,7 @@ impl LoopHost {
         let n = self.sw_ptr_n;
         self.sw_ptr_n = 0;
         if let Some(sw) = self.switcher.as_mut() {
+            crate::switcher::sync_backdrop(ui, sw, t_now);
             for i in 0..n {
                 if let Some(ev) = self.sw_ptrs[i].take() {
                     if let Some(act) = crate::switcher::on_pointer(ui, sw, icons::registry(), &ev, t_now) {
@@ -2678,7 +2798,7 @@ impl LoopHost {
                     }
                 }
             }
-            if action.is_none() {
+            if sample && action.is_none() {
                 action = crate::switcher::on_tick(ui, sw, icons::registry(), t_now);
             }
         }
@@ -2704,13 +2824,19 @@ impl LoopHost {
                 }
             }
             appshell::recents::SwitcherAction::Dismiss(idx) => {
+                // 先保存窗号再摘卡；重建回滚时卡数不变，旧卡对应的窗也要保留。
+                let Some(sw) = self.switcher.as_mut() else { return };
+                let count = sw.count;
+                if idx >= count {
+                    return;
+                }
+                let wid = sw.cards[idx].wid;
+                let empty = crate::switcher::remove_card(ui, sw, icons::registry(), idx, t_now);
+                if sw.count == count {
+                    return;
+                }
                 // 没有窗的占位卡（应用还在起）上滑：只摘卡，不发销窗。
-                let wid = self
-                    .switcher
-                    .as_ref()
-                    .and_then(|sw| (idx < sw.count).then(|| sw.cards[idx].wid))
-                    .filter(|&wid| wid != 0);
-                if let Some(wid) = wid {
+                if wid != 0 {
                     let mut req = [0u8; 32];
                     let mut rep = [0u8; 256];
                     let mut rhs = [0 as Handle; 8];
@@ -2720,9 +2846,6 @@ impl LoopHost {
                         appshell::rpc::close_h(*h);
                     }
                 }
-                let empty = self.switcher.as_mut().map_or(true, |sw| {
-                    crate::switcher::remove_card(ui, sw, icons::registry(), idx, t_now)
-                });
                 if empty {
                     self.close_switcher(ui, t_now);
                 }
@@ -2738,7 +2861,8 @@ impl LoopHost {
         let mut rep = [0u8; 256];
         let mut rhs = [0 as Handle; 8];
         let m = gp::encode_wm_back_req(&mut req);
-        let (n, _) = rpc(wm_h, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(wm_h, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { appshell::rpc::close_h(*h); }
         if rep[0] != 0 {
             elog!("launcher: back send st={}", rep[0]);
         } else {
@@ -2963,6 +3087,7 @@ fn on_widget_event(ui: &mut UiMain, desktop: &mut Desktop, event: u32, value: u3
             let anim = value == 1;
             if desktop.sys.settings.anim != anim {
                 desktop.sys.settings.anim = anim;
+                desktop::apply_motion_setting(ui, anim);
                 settings_io::save_settings(&desktop.sys.settings);
             }
         }
@@ -2999,7 +3124,7 @@ impl LoopHost {
         if let Some(old) = self.opening.take() {
             crate::openanim::finish(ui, old);
         }
-        let started = if !self.allow_zoom() {
+        let started = if !self.allow_zoom(ui) {
             if !self.smoke {
                 if let Ok(r) = ui.bounds(slot.icon.unwrap_or(slot.cell)) {
                     let name = core::str::from_utf8(entry.id_bytes()).unwrap_or("?");
@@ -3020,6 +3145,7 @@ impl LoopHost {
                 buf[..n].copy_from_slice(&id[..n]);
                 crate::openanim::start(
                     ui,
+                    self.desktop.pane_host,
                     self.hw,
                     RecentsApp { id: buf, id_len: n as u8 },
                     icon_id,
@@ -3037,11 +3163,11 @@ impl LoopHost {
     /// 开应用放大动画推一拍：到门槛发 spawn（与点击路同一条入队口——加载灯、回执记账、
     /// 双击幂等窗都在 `flush_pending_spawn`）；发了之后等应用第一帧，过了帽还没见应用窗就撤下
     /// 占位卡、整帧回桌面。
-    fn step_opening(&mut self, ui: &mut UiMain, t_now: u64) {
+    fn step_opening(&mut self, ui: &mut UiMain, t_now: u64, sample: bool) {
         use crate::openanim::ZoomStep;
         let step = match self.opening.as_mut() {
-            Some(op) => crate::openanim::step(ui, op, t_now),
-            None => ZoomStep::Idle,
+            Some(op) if sample => crate::openanim::step(ui, op, t_now),
+            _ => ZoomStep::Idle,
         };
         if step == ZoomStep::Spawn {
             let app = self.opening.as_mut().map(|op| {
@@ -3057,7 +3183,7 @@ impl LoopHost {
                 crate::openanim::finish(ui, op);
             }
         }
-        let held_out = self.opening.as_ref().and_then(|op| op.hold_deadline()).is_some_and(|d| t_now > d);
+        let held_out = self.opening.as_ref().and_then(|op| op.hold_deadline()).is_some_and(|d| t_now >= d);
         if held_out {
             elog!("launcher: open zoom held out -- back to desktop");
             if let Some(op) = self.opening.take() {
@@ -3065,17 +3191,179 @@ impl LoopHost {
             }
         }
     }
+
+    fn transition_deadline(&mut self, budget: berry_ui::MotionBudget) -> Option<u64> {
+        let zoom = self.opening.as_mut().and_then(|op| op.zoom.motion_deadline(budget));
+        let cards = self.switcher.as_mut().and_then(|sw| sw.ctrl.motion_deadline(budget));
+        zoom.into_iter().chain(cards).min()
+    }
 }
 
-// ---- 导航动作面的两条判据测试。aarch64-musl 目标可编译，宿主无 qemu-user
-// ---- 不可执行（launcher 只编得进 musl 目标）。不依赖节点句柄的六个门控纯谓词
-// ---- （selftest_gate / click_ready_gate / click_marker_gate / note_spawn_ack /
-// ---- spawn_dedup_hit / boot_input_dropped）2026-12-08 起搬进
-// ---- berry-appshell 的 launchgate——那边宿主上编得过，用例每趟 test-host 都跑；
-// ---- 留在这里的两条依赖 NavNodes，仍只编译不执行。----
+fn send_hinge(hw: Handle, wire: &[u8; 9]) -> Option<u8> {
+    let mut rep = [0u8; 256];
+    let mut rhs = [0 as Handle; 8];
+    let (n, nh) = rpc(hw, wire, &[], &mut rep, &mut rhs);
+    for &h in rhs.iter().take(nh) { appshell::rpc::close_h(h); }
+    let status = gp::parse_status_rep(&rep[..n]);
+    match status {
+        Some(gp::ST_OK | gp::ST_BUSY) => {}
+        Some(st) => elog!("launcher: hinge st={st}"),
+        None if n != 0 => elog!("launcher: hinge malformed n={n}"),
+        None => {}
+    }
+    status
+}
+
+/// 单调时钟只负责等待，字形一律从真实墙钟转换。check 不加入 extra_deadline，
+/// 无 RTC 时不为探测而新增周期定时器。edge 为下一次可见分钟边界。
+#[derive(Default)]
+struct WallClock {
+    check: u64,
+    edge: Option<u64>,
+    pending: Option<appshell::locale::ClockFace>,
+}
+
+impl WallClock {
+    fn due(&self, now: u64) -> bool { now >= self.check }
+
+    fn observe(&mut self, now: u64, realtime: Option<u64>, face: Option<appshell::locale::ClockFace>) {
+        const MINUTE: u64 = 60_000_000_000;
+        self.pending = face;
+        self.edge = realtime.zip(face).and_then(|(rt, _)| now.checked_add(MINUTE - rt % MINUTE));
+        self.check = now.saturating_add(10_000_000_000).min(self.edge.unwrap_or(u64::MAX));
+    }
+}
+
+/// 自动动画的到点门：键盘、指针等唤醒不修改前一次取样锚。
+/// 新上限即刻重算；降为瞬切时无需等下一次面板时钟。
+#[derive(Default)]
+struct MotionClock {
+    last: Option<u64>,
+    due: Option<u64>,
+}
+
+impl MotionClock {
+    fn take_sample(&mut self, now: u64, interval: u64, instant: bool) -> bool {
+        if !instant && self.last.is_some_and(|last| now < last.saturating_add(interval)) {
+            return false;
+        }
+        self.last = Some(self.last.map_or(now, |last| last.max(now)));
+        true
+    }
+
+    fn limit(&mut self, now: u64, end: Option<u64>) {
+        if let (Some(due), Some(end)) = (self.due, end) {
+            if end > now { self.due = Some(due.min(end)); }
+        }
+    }
+
+    fn schedule(&mut self, active: bool, now: u64, interval: u64) {
+        if !active {
+            *self = Self::default();
+        } else {
+            // 重建若因节点不足失败，留到下一拍重试而非同一刻忙等。
+            self.due = Some(self.last.unwrap_or(now).saturating_add(interval.max(1)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_pointer_does_not_fold_hinge_into_recents_or_nav() {
+        let pane = berry_ui::damage::RectI::new(1104, 80, 1080, 1800);
+        assert_eq!(pane_point(pane, 1103, 300), None);
+        assert_eq!(pane_point(pane, 1104, 79), None);
+        assert_eq!(pane_point(pane, 1104, 80), Some((0, 0)));
+        assert_eq!(pane_point(pane, 2183, 1879), Some((1079, 1799)));
+        assert_eq!(pane_point(pane, 2184, 1879), None);
+        assert_eq!(pane_point(pane, u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn clock_polls_are_independent_of_frame_rate_and_rebase_after_wall_jump() {
+        let mut c = WallClock::default();
+        let face = Some(appshell::locale::ClockFace::EMPTY);
+        let mut reads = 0;
+        for i in 0..1200 {
+            let now = i * 8_333_333;
+            if c.due(now) {
+                reads += 1;
+                c.observe(now, Some(now), face);
+            }
+        }
+        assert_eq!(reads, 1);
+        assert_eq!(c.edge, Some(60_000_000_000));
+        let t = 10_000_000_000;
+        assert!(c.due(t));
+        c.observe(t, Some(59_999_999_999), face);
+        assert_eq!(c.edge, Some(t + 1));
+        assert!(c.due(t + 1));
+        c.observe(t + 1, Some(0), face);
+        assert_eq!(c.edge, Some(t + 1 + 60_000_000_000));
+        c.observe(t + 2, None, None);
+        assert_eq!((c.edge, c.pending, c.due(t + 3)), (None, None, false));
+        c.observe(u64::MAX - 2, Some(0), face);
+        assert_eq!(c.edge, None);
+    }
+
+    #[test]
+    fn transition_limit_beats_sampling_without_spinning_on_failed_commit() {
+        let mut c = MotionClock::default();
+        assert!(c.take_sample(100, 50, false));
+        c.schedule(true, 100, 50);
+        c.limit(100, Some(120));
+        assert_eq!(c.due, Some(120));
+        assert!(c.take_sample(120, 50, true));
+        c.schedule(true, 120, 50);
+        c.limit(120, Some(120));
+        assert_eq!(c.due, Some(170));
+        c.take_sample(110, 50, true);
+        assert_eq!(c.last, Some(120));
+    }
+
+    #[test]
+    fn independent_animation_clock_preserves_deadlines_and_bypasses_for_gestures() {
+        let mut c = MotionClock::default();
+        assert!(c.take_sample(10, 30, false));
+        c.schedule(true, 10, 30);
+        for wake in 11..40 {
+            assert!(!c.take_sample(wake, 30, false));
+            c.schedule(true, wake, 30);
+            assert_eq!(c.due, Some(40));
+        }
+        assert!(c.take_sample(40, 30, false));
+        assert!(!c.take_sample(50, 60, false));
+        c.schedule(true, 50, 60);
+        assert_eq!(c.due, Some(100));
+        assert!(c.take_sample(51, 60, true)); // 真实输入或立即收尾
+        assert!(c.take_sample(61, 10, false)); // 预算恢复，不等旧限额
+        c.schedule(false, 61, 10);
+        assert_eq!(c.due, None);
+        assert!(c.take_sample(62, 10, false));
+        c.schedule(true, 62, u64::MAX);
+        assert_eq!(c.due, Some(u64::MAX));
+    }
+
+    #[test]
+    fn safe_area_cache_tracks_rotation_and_retries_transient_failures() {
+        let win = gp::WmEntry { id: 7, parent: 0, group: 0, x: 0, y: 0, w: 400, h: 900,
+            layer: gp::WM_LAYER_APP, z: 1, flags: gp::WM_WIN_F_EDGE_TO_EDGE };
+        let zero = gp::WM_INSETS_ZERO;
+        let inset = gp::WmInsets { status_top: 18, cutout_left: 20, nav_bottom: 50, ime_bottom: 140, ..zero };
+        let (_, cache) = resolve_fg_insets(None, 1, win, || Some(zero));
+        assert_eq!(resolve_fg_insets(cache, 1, win, || panic!("zero is valid")).0, zero);
+        let (ins, cache) = resolve_fg_insets(cache, 2, win, || Some(inset));
+        assert_eq!(inputfeed::route_geom((0, 0, win.w, win.h), ins).0, (20, 18, 380, 742));
+        let (old, retry) = resolve_fg_insets(cache, 3, win, || None);
+        assert_eq!((old, retry), (inset, cache));
+        assert_eq!(resolve_fg_insets(retry, 3, win, || Some(zero)).0, zero);
+        let rotated = gp::WmEntry { w: win.h, h: win.w, ..win };
+        assert_eq!(resolve_fg_insets(cache, 2, rotated, || Some(zero)).0, zero);
+        assert_eq!(resolve_fg_insets(cache, 2, gp::WmEntry { id: 8, ..win }, || None), (zero, None));
+    }
 
     /// 引擎消息的导航动作面：Click 不论节点都进动作面判定；LongPress 只对导航五键进；其余消息不进。
     /// 返回键与主页键一击撤双击幂等窗，其余三键不撤。

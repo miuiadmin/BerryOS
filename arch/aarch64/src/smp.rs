@@ -17,16 +17,13 @@
 //! ⑤CPACR_EL1.FPEN=0b11（同 boot.rs——消 reset 依赖）；
 //! ⑥GIC per-CPU：只动本核 GICC（banked）PMR=0xff + CTLR=1——**绝不碰
 //!   GICD**（全局；副核重跑 gic::init 的 GICD_CTLR=0 会清光 CPU0 中断）；
-//! ⑦SP = 低半 32KiB 早期栈（主核换高半主栈后已弃用——单写者复用）；
+//! ⑦SP 从一开始就独占逻辑核栈，开 MMU 后从物理地址换成同槽高半地址；
 //! ⑧稳态 park = `wfi` 真睡（TCG 实证 wfe=立即返回的 hint 忙转——副核
 //!   忙转会拖主核 ~40% 吞吐，S-0 B 相对照）；
 //! ⑨CNTKCTL_EL1.EL0VCTEN 自开（per-CPU 复位 0——主核开过不影响副核）；
 //! ⑩TPIDR_EL1 = 副核 per-CPU块地址（`.bss` 高半；S-3 per-CPU 区的种子）。
 //!
-//! 打印纪律（bring-up 窗口 UART 单写者）：副核只写内存 + 至多 1 个哨兵
-//! 字符 `'s'` 进 UART（PA 直写，入口执行的第一证据）；主核从 CPU_ON 到
-//! 心跳观测之间静默，之后才打印——probe 相曾见双写者字节交错撕行
-//! （`'S1:s cpuS_1SEC:low'`），本纪律即其修复。
+//! 启动输出由主核独占；迟到的副核也不向 UART 插入字符。
 //!
 //! 纪律：asm 只用 movz/movk/ldr=（无 ADRP——2b-1 双向坑）；高半取低半
 //! 符号地址越 ±4GB，入口 PA 经链接脚本 `.rodata` 指针字 `__smp_sec_entry`
@@ -37,7 +34,7 @@
 //! console/RX 钉 CPU0（SPI_ROUTES target=0x01）、副核稳态零 UART 写。
 
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::{uart_put_dec, uart_put_hex64, uart_puts};
 
@@ -91,9 +88,9 @@ const _: () = assert!(core::mem::offset_of!(SmpReport, gicc_iar) == 104);
 const _: () = assert!(core::mem::offset_of!(SmpReport, itgt33) == 112);
 const _: () = assert!(core::mem::offset_of!(SmpReport, tpidr) == 120);
 
-/// 副核报告区（高半 `.bss`，主核 boot 清零一次；副核经 PA 写——超时也能收尸）。
+/// 每核独占 128B 报告，先经 PA 写再经高半补齐。只有 HB1 Acquire 后才可读。
 #[no_mangle]
-pub static mut SMP_SEC_REPORT: SmpReport = zero_report();
+pub static mut SMP_SEC_REPORT: [SmpReport; MAX_CPUS_V2] = [zero_report(); MAX_CPUS_V2];
 
 /// 心跳 1：副核十项初始化全走完、入 park 前（主核见此才解除静默开始打印）。
 /// Wave 2BE 起按核分槽——多核 bring-up 各自心跳，互不覆写。
@@ -124,7 +121,7 @@ pub struct SmpCpu {
     pub mpidr: u64,      // 入口 MPIDR 原始值
     pub present: u64,    // 主核恒 1；副核 = bring-up 心跳闭环（hb2 后置）
     pub last_vct: u64,   // RR.tick 记账基准（A11 per-CPU——本核独占写）
-    pub current: u64,    // 本核 CURRENT 任务指针（S-2b——null = 副核 park 态）
+    pub current: AtomicU64, // 本核 Release 发布，跨核 ACK 用 Acquire；0 = park
     pub el0_ticks: u64,  // PAR 金丝雀：tick 采样时 CURRENT 为 EL0 用户任务的计数
     pub last_task: u64,  // PAR 见证：tick 采样时本核当前任务（0 = 非 EL0 清钉）
     pub par_witness: u64, // PAR 粘性 witness（仅 CPU0 块有意义，见 par_sample）
@@ -180,7 +177,7 @@ const fn zero_cpu() -> SmpCpu {
         mpidr: 0,
         present: 0,
         last_vct: 0,
-        current: 0,
+        current: AtomicU64::new(0),
         el0_ticks: 0,
         last_task: 0,
         par_witness: 0,
@@ -198,7 +195,7 @@ const fn zero_cpu() -> SmpCpu {
 }
 
 // 编译期钉板：secondary_entry asm 硬编码偏移（cpu@[x24]、mpidr@[x24,#8]、
-// present@[x24,#16]）与结构布局一致——SmpReport 同款纪律（钉全不钉零头）。
+// present 兼容槽偏移 16）与结构布局一致——SmpReport 同款纪律（钉全不钉零头）。
 // 本块是 S-3 per-CPU 区的种子，重排/插字段要到 S-3 才有消费者显形，
 // 编译期先拦（C-2a Stat 布局案：同尺寸不同字段序 = 最阴的静默错）。
 const _: () = assert!(core::mem::size_of::<SmpCpu>() == 128); // ticks@64 起第二 cache 行
@@ -271,19 +268,44 @@ pub fn last_vct_slot() -> Option<*mut u64> {
 /// 访问器的存储面（sched 侧 current_task/set_current 经此读写；null = 副核
 /// park 态空态契约）。None = TPIDR_EL1 未装（cpu0_init/ktest 前防御窗）——
 /// 调用方回落自有全局（与 last_vct_slot 同款契约）。
-pub fn current_slot() -> Option<*mut u64> {
+pub fn current_slot() -> Option<&'static AtomicU64> {
     let base: u64;
     // SAFETY: 只读系统寄存器。
     unsafe { asm!("mrs {}, tpidr_el1", out(reg) base) };
     if base == 0 {
         return None;
     }
-    // SAFETY: 非零即本核钉入的 SmpCpu 地址；current 字段本核独占写
-    //（切换原语锁窗内单写者）。
-    Some(unsafe { core::ptr::addr_of_mut!((*(base as *mut SmpCpu)).current) })
+    // SAFETY: 非零即开机钉入的静态 SmpCpu 地址。只借用原子字段，不借用整块。
+    Some(unsafe { &*(&raw const (*(base as *const SmpCpu)).current) })
 }
 
-/// 本核 PREEMPT_COUNT 槽（G3-1a）：TPIDR_EL1 → `SmpCpu.preempt_count`——
+/// 读取指定核的 CURRENT 原始指针。副核进入 park 后为 0；CPU0 的 idle
+/// 上下文仍是非零指针。仅供热插拔 owner 的排空检查使用，不构造 Task 引用。
+#[inline]
+pub fn cpu_current_raw(cpu: usize) -> u64 {
+    if cpu >= MAX_CPUS_V2 {
+        return 0;
+    }
+    // SAFETY: 下标已验证；启动和离线均不释放静态槽。只读指针值，不借用任务。
+    unsafe { (&*(&raw const SMP_CPUS[cpu].current)).load(Ordering::Acquire) }
+}
+
+/// ktest 口：直接写指定核的 CURRENT 原始槽（[`cpu_current_raw`] 的配对写口），
+/// 返回旧值供成对恢复——热插拔 ACK 样本在对核造 `CurrentActive`。只写 raw
+/// 槽、不触任何调度结构；生产面 CURRENT 写点只有切换原语锁窗，本口仅供
+/// ktest。越界核号忽略并返回 0。
+///
+/// # Safety
+/// 屏蔽窗、单线程；`cpu` 的归属核此刻不在跑（ktest 对核未起，槽无并发写者）；
+/// `raw` 若非零，须在恢复前保持有效且地址稳定。
+pub unsafe fn cpu_current_set_raw_kt(cpu: usize, raw: u64) -> u64 {
+    if cpu >= MAX_CPUS_V2 {
+        return 0;
+    }
+    // SAFETY: 核号已检查，按上述 ktest 契约替换并返回原值。
+    unsafe { (&*(&raw const SMP_CPUS[cpu].current)).swap(raw, Ordering::AcqRel) }
+}
+
 /// 抢占禁用计数的 per-CPU 存储面（sched 侧 preempt_disable/enable 经此读写；
 /// m3 修复批起原子面——返回共享引用，sched 侧消费全安全代码）。
 /// None = TPIDR_EL1 未装（cpu0_init/ktest 前防御窗）——调用方回落自有全局
@@ -383,31 +405,83 @@ pub fn sec_park_ctx() -> *mut crate::task::TaskContext {
     unsafe { &raw mut SMP_SEC_PARK_CTX[cpu_id()] }
 }
 
-/// 副核高半栈（S-2b 修复：低半 `__boot_stack_top` 只供 asm 早期）。副核
-/// Rust 入口立即换到本栈——此后探测环帧/tick IRQ 帧/park 存档帧全在高半：
-/// 主表与任意用户表（内核高半共享）都映，park 帧恢复后 `load_frame` 读栈
-/// 不再依赖低半映射。实测雷（rootfs 形态 c1=0 排障）：exit 链 park 切点
-/// `activate_aspace(0,0)` 切主表（2b-2 起无低半映射）→ 恢复的 park 帧 SP=
-/// 低半栈 → 读 IRQ 栈帧 fault → 向量风暴死循环（SP 每轮 `-0x120` 下坠，
-/// tick 永不进——`pre1==t1` 同冻即此死状指纹）。16KiB 同早期栈量级；换栈
-/// 点在 `-> !` 入口（永不 ret），旧低半帧弃置无害。
-///
-/// Wave 2AY/2CC 起按 [`MAX_CPUS_V2`]（32）分槽——每核一枚独立 16KiB 高半栈，
-/// `sec_stack_top()` 按本核 `cpu_id()` 取顶；现役 bring-up 只有 CPU1，行为
-/// 零漂移。
+/// 副核早期栈与高半栈共用本核物理页，不借用主核早期栈；
+/// 汇编在 HB1 之前换到本核栈，Rust 序言、探测环、IRQ 和 park 存档均在高半。
+/// 用户表只共享内核高半，恢复 park 帧时不得再依赖低半映射。
+/// `sec_stack_top()` 与汇编的寻址步长一致，每核独占 16 KiB。
 #[repr(C, align(16))]
 struct SecStackBuf([u8; 16384]);
 /// Wave 0 W0-6a 实抓根修：此前声明为不可变 `static` 被编译器放进 `.rodata`，
 /// 启用 EL1 W^X（`.rodata` 只读禁执行）后副核首压栈即触发硬件权限异常。
 /// 改为 `static mut` 使其正确落入可写禁执行的 `.bss` 段。
+#[no_mangle]
 static mut SMP_SEC_STACK: [SecStackBuf; MAX_CPUS_V2] =
     [const { SecStackBuf([0; 16384]) }; MAX_CPUS_V2];
+const _: () = assert!(core::mem::size_of::<SecStackBuf>() == (1 << 14));
 
 /// 本核高半栈顶（满减栈 = 数组尾）。
 pub fn sec_stack_top() -> usize {
     // SAFETY: static mut 槽位寻址（本核槽本核独占——secondary_main 入口
     // 单线程换栈窗，此后本核栈自用；跨核槽只经各自 secondary_main 独占）。
     unsafe { (&raw const SMP_SEC_STACK[cpu_id()]).addr() + 16384 }
+}
+
+// ── 刀 3-3 前置⑤·簇 refcount ──────────────────────────────────────────────────
+// 每核所属簇的 CPU 掩码（kernel `platform_cpu::install` 按 DT `cpu-map` 写；0 = 无簇信息 = 单成员）。
+static CLUSTER_MASK: [AtomicU32; MAX_CPUS_V2] = [const { AtomicU32::new(0) }; MAX_CPUS_V2];
+// 每簇"已声明入睡"计数，按簇首核号（mask 最低位）索引。
+static CLUSTER_SLEEPING: [AtomicU32; MAX_CPUS_V2] = [const { AtomicU32::new(0) }; MAX_CPUS_V2];
+
+/// 写本核簇掩码（install 期单写者；0 = 无簇信息）。
+pub fn set_cluster_mask(cpu: usize, mask: u32) {
+    if cpu < MAX_CPUS_V2 {
+        CLUSTER_MASK[cpu].store(mask, Ordering::Release);
+    }
+}
+
+/// 本核簇掩码（0 = 无簇信息）。
+pub fn cluster_mask(cpu: usize) -> u32 {
+    CLUSTER_MASK.get(cpu).map_or(0, |a| a.load(Ordering::Acquire))
+}
+
+/// 本核簇的成员数（0 = 无簇信息——律里簇级一律不放行）。
+pub fn cluster_members(cpu: usize) -> u32 {
+    cluster_mask(cpu).count_ones()
+}
+
+/// 本核声明簇入睡（只在请求簇级 power down 时调）：计数 +1，返 true = 全员已入睡、簇级放行；
+/// false = 有兄弟醒着，调用方降级核级（**此时也算入了计数**，必须配对 [`cluster_sleep_exit`]——
+/// 否则兄弟永远凑不齐）。律在 `psface::cluster_level_allowed`。
+pub fn cluster_sleep_enter(cpu: usize) -> bool {
+    let leader = cluster_mask(cpu).trailing_zeros() as usize;
+    let after = CLUSTER_SLEEPING[leader.min(MAX_CPUS_V2 - 1)].fetch_add(1, Ordering::AcqRel) + 1;
+    berry_psface::cluster_level_allowed(1, after, cluster_members(cpu))
+}
+
+/// 配对退出（回来后调）：计数 −1。
+pub fn cluster_sleep_exit(cpu: usize) {
+    let leader = cluster_mask(cpu).trailing_zeros() as usize;
+    CLUSTER_SLEEPING[leader.min(MAX_CPUS_V2 - 1)].fetch_sub(1, Ordering::AcqRel);
+}
+
+/// ktest 读面：簇首核的入睡计数。
+pub fn cluster_sleeping_for_ktest(cpu: usize) -> u32 {
+    let leader = cluster_mask(cpu).trailing_zeros() as usize;
+    CLUSTER_SLEEPING[leader.min(MAX_CPUS_V2 - 1)].load(Ordering::Acquire)
+}
+
+/// 本核**主栈**（idle 调用链所在）的栈顶：主核 = 链接器 `__stack_top`（boot 换的高半主栈）；
+/// 副核 = [`sec_stack_top`]。消费面：`psci::cpu_suspend` 包装的栈帧 clean-to-PoC 界（刀 3-3）。
+pub fn cpu_stack_top() -> usize {
+    extern "C" {
+        static __stack_top: u8;
+    }
+    if cpu_id() == 0 {
+        // SAFETY: 链接器定值符号，只取地址。
+        unsafe { (&raw const __stack_top).addr() }
+    } else {
+        sec_stack_top()
+    }
 }
 
 /// 副核参与门（gate，S-2a/S-2b 拆步天然缝）：置位前副核 secondary_main
@@ -426,103 +500,127 @@ pub fn par_enabled() -> bool {
     SMP_PAR.load(core::sync::atomic::Ordering::Acquire) >= 1
 }
 
+/// 架构声明：`pinned==0` 的 boot 直构用户任务是否可被放置路由到副核。
+///
+/// aarch64 恒 false——这类任务共享 BOOTSTRAP_HT/共表特形，`place()` 律②
+/// 继续把它们钉在 CPU0（放置纯度是副核出选正确性的唯一保证）。只有硬件
+/// 前置（每核 TSS/syscall/CR3 击落）全部就位、并经显式用户态 AP 闭环验证过的
+/// 架构才把它置 true；x86 的 shared SMP 切片 4 起这么做。
+pub fn user_ap_capable() -> bool {
+    false
+}
+
 /// Scheduler v2.0 最大支持逻辑核数（Per-CPU 动态算力 / 热压力 / 频率缩放表维度）。
 pub const MAX_CPUS_V2: usize = 32;
 
-/// 双缓存行（128B）对齐的 32 核 `AtomicU32` 表（`32 × 4B = 128B`）：
-/// 将只读为主的静态容量、慢速热控压力与高频 AMU/DVFS 频率缩放隔离到各自独立
-/// 缓存行对，消除跨核伪共享。
-#[repr(C, align(64))]
-struct AlignedCpuU32Table([AtomicU32; MAX_CPUS_V2]);
+// 单字原子快照：cap[10:0]、热损[21:11]、(频率尺度-1)[31:22]。
+// Q10 的 0..=1024 需要 11 位，而频率范围 1..=1024 恰好 10 位。
+// 按核隔离，避免邻核频率写无故使本核所在的 64B 行失效。
+#[repr(align(64))]
+struct PerfSlot(AtomicU32);
+const PERF_FULL: u32 = 1024 | (1023 << 22);
+static CPU_PERF: [PerfSlot; MAX_CPUS_V2] =
+    [const { PerfSlot(AtomicU32::new(PERF_FULL)) }; MAX_CPUS_V2];
 
-const _: () = assert!(core::mem::size_of::<AlignedCpuU32Table>() == MAX_CPUS_V2 * 4);
-const _: () = assert!(core::mem::align_of::<AlignedCpuU32Table>() == 64);
-
-/// 每核原始架构算力（0..=1024，Q10 尺度；默认全 1024，QEMU 同构双核行为 100% 不变）。
-static CPU_CAP_ORIG: AlignedCpuU32Table =
-    AlignedCpuU32Table([const { AtomicU32::new(1024) }; MAX_CPUS_V2]);
-
-/// 每核热降频压力（0..=1024，Q10 尺度；默认全 0 = 无热降频）。
-static CPU_THERMAL_PRESSURE: AlignedCpuU32Table =
-    AlignedCpuU32Table([const { AtomicU32::new(0) }; MAX_CPUS_V2]);
-
-/// 每核实时频率不变性缩放因子（1..=1024，Q10 尺度；默认全 1024 = 满频）。
-static CPU_FREQ_SCALE: AlignedCpuU32Table =
-    AlignedCpuU32Table([const { AtomicU32::new(1024) }; MAX_CPUS_V2]);
-
-/// 每核原始算力（0..=1024，Linux `scale_capacity` Q10 口径）——S-3b
-/// `Topo::capacity` 填表源与 Scheduler v2.0 EAS 异构算力源。
-/// 默认全核 `1024`（QEMU virt 同构双核零漂移）；`cpu >= MAX_CPUS_V2` 返 `0`
-/// （保守——拓扑表外核无算力）。
-pub fn cpu_capacity(cpu: u32) -> u32 {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_CAP_ORIG.0[idx].load(Ordering::Relaxed)
-    } else {
-        0
-    }
-}
-
-/// 设置指定核的原始架构算力（钳位至 `0..=1024`；越界核号静默忽略）。
-pub fn set_cpu_capacity(cpu: u32, cap: u32) {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_CAP_ORIG.0[idx].store(cap.min(1024), Ordering::Relaxed);
-    }
-}
-
-/// 设置指定核的当前热降频压力（钳位至 `0..=1024`；越界核号静默忽略）。
-pub fn set_thermal_pressure(cpu: u32, pressure: u32) {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_THERMAL_PRESSURE.0[idx].store(pressure.min(1024), Ordering::Relaxed);
-    }
-}
-
-/// 读取指定核的当前热降频压力（`0..=1024`；越界核号返 `0`）。
-pub fn cpu_thermal_pressure(cpu: u32) -> u32 {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_THERMAL_PRESSURE.0[idx].load(Ordering::Relaxed)
-    } else {
-        0
-    }
-}
-
-/// 读取指定核扣除热降频压力后的有效算力：
-/// 域内返回 `cap_orig.saturating_sub(pressure).max(64)`（保底 64 防核完全饿死），
-/// 越界核号返 `0`。
-pub fn cpu_effective_capacity(cpu: u32) -> u32 {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        let cap_orig = CPU_CAP_ORIG.0[idx].load(Ordering::Relaxed);
-        if cap_orig == 0 {
-            return 0;
+#[inline]
+fn update_perf(cpu: u32, mask: u32, field: u32) {
+    let Some(slot) = CPU_PERF.get(cpu as usize) else { return };
+    let mut old = slot.0.load(Ordering::Relaxed);
+    loop {
+        let new = (old & !mask) | field;
+        if old == new { return; }
+        match slot.0.compare_exchange_weak(old, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(next) => old = next,
         }
-        let pressure = CPU_THERMAL_PRESSURE.0[idx].load(Ordering::Relaxed);
-        let floor = if cap_orig < 64 { cap_orig } else { 64 };
-        cap_orig.saturating_sub(pressure).max(floor)
-    } else {
-        0
     }
 }
 
-/// 设置指定核的实时频率不变性缩放因子（钳位至 `1..=1024`；越界核号静默忽略）。
+/// 一次读取某个逻辑 CPU 的完整画像。越界返回无容量、无热压、标称频率。
+#[inline]
+pub fn cpu_perf_snapshot(cpu: u32) -> (u32, u32, u32) {
+    let Some(slot) = CPU_PERF.get(cpu as usize) else { return (0, 0, 1024) };
+    let word = slot.0.load(Ordering::Relaxed);
+    (word & 0x7ff, (word >> 11) & 0x7ff, (word >> 22) + 1)
+}
+
+/// 热控降频时成对发布，保留架构算力。
+pub fn set_thermal_and_freq(cpu: u32, heat: u32, scale: u32) {
+    update_perf(cpu, !0x7ff, (heat.min(1024) << 11) | ((scale.clamp(1, 1024) - 1) << 22));
+}
+
+pub fn cpu_capacity(cpu: u32) -> u32 { cpu_perf_snapshot(cpu).0 }
+pub fn cpu_thermal_pressure(cpu: u32) -> u32 { cpu_perf_snapshot(cpu).1 }
+pub fn cpu_freq_scale(cpu: u32) -> u32 { cpu_perf_snapshot(cpu).2 }
+
+pub fn set_cpu_capacity(cpu: u32, cap: u32) {
+    update_perf(cpu, 0x7ff, cap.min(1024));
+}
+
+/// 容量来源是否为**权威描述**（DT `capacity-dmips-mhz` / 固件表——`platform_cpu::install` 写）。
+/// 为真时副核 bring-up 不再用 MIDR 猜值覆盖：旧判据"槽位 1024 = 未设"在 DT 合法给 1024 的
+/// 大核簇上会把它们砍成 MIDR 推值（probe-arm-dt 合成表：DT [682,682,1024,1024] 在 TCG A72 上
+/// 变 [682,682,750,750]——主核保留、副核被砍）。DT 缺席（virt 缺省）时为假，副核走 MIDR。
+static CAPS_AUTHORITATIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 标记容量来源是否权威（`install` 单写者、关 IRQ、先于副核 bring-up）。
+pub fn set_caps_authoritative(v: bool) {
+    CAPS_AUTHORITATIVE.store(v, Ordering::Release);
+}
+
+/// 容量是否已由权威描述给出（副核 bring-up 读；Acquire 对齐 `install` 的 Release）。
+pub fn caps_authoritative() -> bool {
+    CAPS_AUTHORITATIVE.load(Ordering::Acquire)
+}
+
+/// 读本核 `MIDR_EL1`（Implementer[31:24] | Variant[23:20] | Architecture[19:16] | PartNo[15:4] | Rev[3:0]）。
+pub fn midr() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, midr_el1", out(reg) v, options(nostack, preserves_flags)) };
+    v
+}
+
+/// 按 MIDR 推相对算力（A76 = 1024 基准——Linux `arch_scale_cpu_capacity` 思路，值取 ARM 公开
+/// DMIPS/MHz 相对表）。只有 ARM 自家 implementer（0x41）的几个 part 在表；其他 → 1024（对称缺省，
+/// `platform_cpu::install` 若给了 DT/firmware 容量会覆盖本表——它是更权威的源）。
+/// 容量只影响异构路径（EAS/`asymmetric_at`）——对称 QEMU（全 A72）全 750 → `min==max` 仍对称。
+pub const fn capacity_for_midr(midr: u64) -> u32 {
+    if (midr >> 24) & 0xFF != 0x41 {
+        return 1024;
+    }
+    match (midr >> 4) & 0xFFF {
+        0xD03 => 431,  // Cortex-A53
+        0xD04 => 380,  // Cortex-A35（效率核，低于 A53）
+        0xD05 => 442,  // Cortex-A55
+        0xD07 => 750,  // Cortex-A57
+        0xD08 => 750,  // Cortex-A72
+        0xD09 => 900,  // Cortex-A73
+        0xD0A => 850,  // Cortex-A75（A75/A55 对：912/442——这里取 850 留档）
+        0xD0B => 1024, // Cortex-A76（本表基准核心）
+        0xD0D => 950,  // Cortex-A77：中核档（< X 系 1024）
+        0xD0E => 950,  // Cortex-A78：中核档
+        0xD4E => 442,  // Neoverse E1：A55 级（原值 1024 与自身注释矛盾——2026-11 审计修正）
+        0xD40 => 1024, // Neoverse V1
+        0xD4C => 1024, // Neoverse N2
+        0xD44 => 1024, // Cortex-X1
+        0xD4D => 1024, // Cortex-X2
+        0xD4F => 900,  // Cortex-A710：三簇（X2/A710/A510）里的"中核"档（原值 1024 让中核在表里不存在）
+        0xD80 => 442,  // Cortex-A510（小核，A55 级；不是 1024）
+        _ => 1024,
+    }
+}
+
+pub fn set_thermal_pressure(cpu: u32, pressure: u32) {
+    update_perf(cpu, 0x7ff << 11, pressure.min(1024) << 11);
+}
+
 pub fn set_freq_scale(cpu: u32, scale: u32) {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_FREQ_SCALE.0[idx].store(scale.clamp(1, 1024), Ordering::Relaxed);
-    }
+    update_perf(cpu, 1023 << 22, (scale.clamp(1, 1024) - 1) << 22);
 }
 
-/// 读取指定核的实时频率不变性缩放因子（`1..=1024`；越界核号返中性标称值 `1024`）。
-pub fn cpu_freq_scale(cpu: u32) -> u32 {
-    let idx = cpu as usize;
-    if idx < MAX_CPUS_V2 {
-        CPU_FREQ_SCALE.0[idx].load(Ordering::Relaxed)
-    } else {
-        1024
-    }
+pub fn cpu_effective_capacity(cpu: u32) -> u32 {
+    let (cap, heat, _) = cpu_perf_snapshot(cpu);
+    berry_balface::effective_capacity(cap, heat)
 }
 
 /// SMP 活性（bring-up 闭环 = 至少一枚副核已上线）：PAR 金丝雀 spawn 门 =
@@ -532,19 +630,298 @@ pub fn smp_active() -> bool {
     nr_cpus() > 1
 }
 
-/// Wave 2BB：HAL 在线核数单源（初始 1 = 只有主核；bring-up 成功后由
-/// [`smp_bringup`] 按实际拉起数更新）。调度侧 `Topo::nr_cpus` 从此读 HAL，
-/// 不再自带 `2` 字面量——4/6/8/16/32 核 bring-up 只需改本计数，调度面零改动。
-static SMP_NCPUS: AtomicUsize = AtomicUsize::new(1);
-
-/// 设置在线核数（钳位至 `1..=MAX_CPUS_V2`；调用面 = bring-up 成功路径）。
-pub fn set_nr_cpus(n: usize) {
-    SMP_NCPUS.store(n.clamp(1, MAX_CPUS_V2), Ordering::Release);
+/// CPU 生命周期阶段：独立于 raw online mask，避免下线期间 IRQ/探针复活核位。
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CpuPhase {
+    Online = 0,
+    Draining = 1,
+    Quiesced = 2,
+    Offline = 3,
 }
 
-/// 读在线核数（`Acquire`——与 bring-up 的 `Release` 写序配套）。
+static CPU_PHASE: [AtomicU8; MAX_CPUS_V2] =
+    [const { AtomicU8::new(CpuPhase::Online as u8) }; MAX_CPUS_V2];
+static CPU_PHASE_EPOCH: [AtomicU64; MAX_CPUS_V2] =
+    [const { AtomicU64::new(0) }; MAX_CPUS_V2];
+
+#[inline]
+fn phase_load(cpu: usize) -> CpuPhase {
+    match CPU_PHASE[cpu].load(Ordering::Acquire) {
+        1 => CpuPhase::Draining,
+        2 => CpuPhase::Quiesced,
+        3 => CpuPhase::Offline,
+        _ => CpuPhase::Online,
+    }
+}
+
+#[inline]
+pub fn cpu_phase_epoch(cpu: usize) -> u64 {
+    if cpu >= MAX_CPUS_V2 {
+        return 0;
+    }
+    CPU_PHASE_EPOCH[cpu].load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn cpu_phase(cpu: usize) -> CpuPhase {
+    if cpu >= MAX_CPUS_V2 || (online_cpu_mask() & (1u32 << cpu)) == 0 {
+        CpuPhase::Offline
+    } else {
+        phase_load(cpu)
+    }
+}
+
+/// 只返回可接收新任务的核（严格 Online 阶段）。O(1)：由
+/// [`SCHEDULABLE_CPU_MASK`] 缓存，与 phase 转换同窗维护。
+#[inline]
+pub fn schedulable_cpu_mask() -> u32 {
+    SCHEDULABLE_CPU_MASK.load(Ordering::Acquire)
+}
+
+/// ktest 探针：O(1) 缓存与旧 O(N) 扫描（`online & phase==Online`）逐位相等。
+/// 返回 `None` 表示一致；`Some((cached, scanned))` 给出分裂现场。ktest 在每次
+/// phase 转换（publish/begin_offline/republish/set_online_mask）之后调它。
+pub fn schedulable_mask_consistency_kt() -> Option<(u32, u32)> {
+    let mut raw = online_cpu_mask();
+    let mut scanned = 0u32;
+    while raw != 0 {
+        let cpu = raw.trailing_zeros() as usize;
+        raw &= raw - 1;
+        if cpu < MAX_CPUS_V2 && phase_load(cpu) == CpuPhase::Online {
+            scanned |= 1u32 << cpu;
+        }
+    }
+    let cached = SCHEDULABLE_CPU_MASK.load(Ordering::Acquire);
+    if cached == scanned { None } else { Some((cached, scanned)) }
+}
+
+/// ktest 探针：`reap_target_cpu_mask` O(1) 缓存与 O(N) 扫描（`online &
+/// phase ∈ {Online, Draining}`）逐位相等。与 [`schedulable_mask_consistency_kt`]
+/// 同形；两者一起断言即覆盖 Draining 中间态的两个位图分裂面。
+pub fn reap_target_mask_consistency_kt() -> Option<(u32, u32)> {
+    let mut raw = online_cpu_mask();
+    let mut scanned = 0u32;
+    while raw != 0 {
+        let cpu = raw.trailing_zeros() as usize;
+        raw &= raw - 1;
+        if cpu < MAX_CPUS_V2 {
+            match phase_load(cpu) {
+                CpuPhase::Online | CpuPhase::Draining => scanned |= 1u32 << cpu,
+                CpuPhase::Quiesced | CpuPhase::Offline => {}
+            }
+        }
+    }
+    let cached = REAP_TARGET_CPU_MASK.load(Ordering::Acquire);
+    if cached == scanned { None } else { Some((cached, scanned)) }
+}
+
+/// REAPQ/延杀可用目标：Draining 仍可排水，Quiesced/Offline 不再接收。
+#[inline]
+pub fn reap_target_cpu_mask() -> u32 {
+    REAP_TARGET_CPU_MASK.load(Ordering::Acquire)
+}
+
+/// Bring-up 完成后的唯一在线发布点。
+#[inline]
+pub fn publish_cpu_online(cpu: usize) {
+    if cpu < MAX_CPUS_V2 {
+        CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        CPU_PHASE[cpu].store(CpuPhase::Online as u8, Ordering::Release);
+        ONLINE_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+        SCHEDULABLE_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+        REAP_TARGET_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+    }
+}
+
+/// 请求下线：只排除新放置，不声称已完成迁移/排空。
+#[inline]
+pub fn begin_cpu_offline(cpu: usize) -> bool {
+    if cpu == 0 || cpu >= MAX_CPUS_V2 || (online_cpu_mask() & (1u32 << cpu)) == 0 {
+        return false;
+    }
+    if CPU_PHASE[cpu]
+        .compare_exchange(
+            CpuPhase::Online as u8,
+            CpuPhase::Draining as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        SCHEDULABLE_CPU_MASK.fetch_and(!(1u32 << cpu), Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// owner 完成 RQ/DEPARTED/REAPQ 排空后的阶段推进；本函数不执行迁移。
+#[inline]
+pub fn mark_cpu_quiesced(cpu: usize) -> bool {
+    if cpu == 0 || cpu >= MAX_CPUS_V2 || (online_cpu_mask() & (1u32 << cpu)) == 0 {
+        return false;
+    }
+    if CPU_PHASE[cpu]
+        .compare_exchange(
+            CpuPhase::Draining as u8,
+            CpuPhase::Quiesced as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        REAP_TARGET_CPU_MASK.fetch_and(!(1u32 << cpu), Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// 完成下线：仅允许 Quiesced 核清除 raw online bit。
+#[inline]
+pub fn finish_cpu_offline(cpu: usize) -> bool {
+    if cpu == 0 || cpu >= MAX_CPUS_V2 || (online_cpu_mask() & (1u32 << cpu)) == 0 {
+        return false;
+    }
+    crate::tlbshoot::try_offline(cpu, || {
+        if CPU_PHASE[cpu]
+            .compare_exchange(
+                CpuPhase::Quiesced as u8,
+                CpuPhase::Offline as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        unregister_cpu_online(cpu);
+        true
+    })
+}
+
+
+/// 在线 CPU 位图真源（bit i = 1 表示逻辑核 i 在线）。初始只有 boot CPU0。
+/// 热插拔/稀疏拓扑直接读本位图，旧 ktest 通过 `set_nr_cpus` 仍得到连续低位形。
+static ONLINE_CPU_MASK: AtomicU32 = AtomicU32::new(1);
+/// 严格 Online 阶段核位图（= `schedulable_cpu_mask` 的 O(1) 缓存）。与
+/// `ONLINE_CPU_MASK` 分离：后者含 Draining，前者不含。写入点与 `CPU_PHASE`
+/// 的全部转换同窗（publish/republish/begin_offline/set_online_mask），
+/// CAS 成功分支内更新；Quiesced/Offline 转换时该位已在 Draining 时清掉。
+static SCHEDULABLE_CPU_MASK: AtomicU32 = AtomicU32::new(1);
+/// REAPQ/延杀可用目标位图（Online ∪ Draining）——`reap_target_cpu_mask` 的
+/// O(1) 缓存。与 `SCHEDULABLE_CPU_MASK` 同窗维护，差异只在 Draining：
+/// `begin_cpu_offline` 清 schedulable 但保留 reap_target，
+/// `mark_cpu_quiesced` 才清 reap_target。
+static REAP_TARGET_CPU_MASK: AtomicU32 = AtomicU32::new(1);
+/// 将已完成下线的核重新发布为 Online；不隐式修改 raw mask 以外的调度结构。
+/// 调用者必须先完成 PSCI/硬件上线，再显式调用此接口。
+#[inline]
+pub fn republish_cpu_online(cpu: usize) -> bool {
+    if cpu == 0 || cpu >= MAX_CPUS_V2 {
+        return false;
+    }
+    if CPU_PHASE[cpu]
+        .compare_exchange(
+            CpuPhase::Offline as u8,
+            CpuPhase::Online as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        ONLINE_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+        SCHEDULABLE_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+        REAP_TARGET_CPU_MASK.fetch_or(1u32 << cpu, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+/// 将核数转换为低位连续位图，32 核边界不发生 `1u32 << 32` 溢移。
+#[inline]
+const fn contiguous_cpu_mask(n: usize) -> u32 {
+    if n >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << n) - 1
+    }
+}
+
+/// 读取 HAL 真源在线 CPU 位图（Acquire 与发布侧 Release 配对）。
+#[inline]
+pub fn online_cpu_mask() -> u32 {
+    ONLINE_CPU_MASK.load(Ordering::Acquire)
+}
+
+/// 旧版 TLB 注册兼容口。在线位图已经是唯一真源，无需重复置位；
+/// 在核下线期间重放旧注册也不能复活该核。
+#[inline]
+pub fn register_cpu_online(_cpu: usize) {}
+
+/// 发布逻辑核 `cpu` 离线；越界核号静默忽略。
+#[inline]
+pub fn unregister_cpu_online(cpu: usize) {
+    if cpu < MAX_CPUS_V2 {
+        let bit = 1u32 << cpu;
+        let mut old = ONLINE_CPU_MASK.load(Ordering::Acquire);
+        loop {
+            let cleared = old & !bit;
+            let next = if cleared == 0 { 1 } else { cleared };
+            match ONLINE_CPU_MASK.compare_exchange_weak(
+                old,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => old = v,
+            }
+        }
+    }
+}
+
+/// 直接替换在线 CPU 位图；只保留 HAL 支持的核号。
+/// boot/test fixture 也同步 CPU_PHASE，避免 raw mask 与生命周期阶段分裂；生产热插拔
+/// 仍必须使用 publish/begin/mark/finish/republish 事务接口。
+#[inline]
+pub fn set_online_mask(mask: u32) {
+    let mask = mask & contiguous_cpu_mask(MAX_CPUS_V2);
+    let mask = if mask == 0 { 1 } else { mask };
+    let old = ONLINE_CPU_MASK.swap(mask, Ordering::AcqRel);
+    // 批量设置把每个核都定为 Online 或 Offline，可调度集与 REAP 目标集都
+    // 恰等于 online 集。
+    SCHEDULABLE_CPU_MASK.store(mask, Ordering::Release);
+    REAP_TARGET_CPU_MASK.store(mask, Ordering::Release);
+    let mut changed = old ^ mask;
+    while changed != 0 {
+        let cpu = changed.trailing_zeros() as usize;
+        changed &= changed - 1;
+        if (mask & (1u32 << cpu)) != 0 {
+            CPU_PHASE[cpu].store(CpuPhase::Online as u8, Ordering::Release);
+            CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        } else {
+            CPU_PHASE[cpu].store(CpuPhase::Offline as u8, Ordering::Release);
+            CPU_PHASE_EPOCH[cpu].fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// 设置在线核数（钳位至 `1..=MAX_CPUS_V2`；兼容测试与连续拓扑启动）。
+/// 该兼容API同时恢复连续低位在线掩码。
+pub fn set_nr_cpus(n: usize) {
+    let n = n.clamp(1, MAX_CPUS_V2);
+    set_online_mask(contiguous_cpu_mask(n));
+}
+
+/// 读在线核数（`Acquire`；由 authoritative 在线位图的人口数派生）。
 pub fn nr_cpus() -> usize {
-    SMP_NCPUS.load(Ordering::Acquire)
+    ONLINE_CPU_MASK.load(Ordering::Acquire).count_ones().max(1) as usize
 }
 
 /// PAR 金丝雀采样（S-2b §5.2 D1——on_irq_tick 锁窗内每 tick 一次；
@@ -744,9 +1121,18 @@ global_asm!(
     ".type secondary_entry,%function",
     "secondary_entry:",
     "    ldr x27, =0xFFFFFF8000000000",      // x27 = KERNEL_VA_BASE（全程钉住）
-    "    mov x25, x0",                       // x25 = context_id（低 8 位 = 逻辑核号；callee-saved 过 enable_mmu）
+    // 在首次按槽写内存之前验证完整上下文；x23 跨 enable_mmu 由 AAPCS64 保留。
+    "    and x23, x0, #0xff",
+    "    cbz x23, .Lsmp_el3_park",
+    "    cmp x23, #{slots}",
+    "    b.hs .Lsmp_el3_park",
+    "    ldr x9, ={cookie}",
+    "    orr x9, x9, x23",
+    "    cmp x0, x9",
+    "    b.ne .Lsmp_el3_park",
     "    ldr x26, =SMP_SEC_REPORT",
-    "    sub x26, x26, x27",                 // x26 = 报告区 PA（MMU 前经 PA 写）
+    "    sub x26, x26, x27",
+    "    add x26, x26, x23, lsl #7",         // 本核报告槽 PA
     "    stp x0, x1, [x26, #16]",            // 第一时间保存入口 x0..x3
     "    stp x2, x3, [x26, #32]",
     "    mrs x0, CurrentEL",
@@ -754,14 +1140,11 @@ global_asm!(
     "    str x0, [x26]",                     // entry_el
     "    mrs x1, mpidr_el1",
     "    str x1, [x26, #8]",                 // mpidr
-    "    ldr x1, =0x09000000",               // 哨兵字符 's'（副核唯一 UART 写；
-    "    mov x0, #0x73",                     //  PA 直写——入口执行的第一证据）
-    "    str w0, [x1]",
     "    ldr x0, =__vectors",                // ④VBAR_EL1 ← 向量表 PA（同 CPU0
     "    sub x0, x0, x27",                   //  一张表；CPU1 身份 TTBR0 常活）
     "    msr vbar_el1, x0",
     "    isb",
-    "    ldr x0, [x26]",                     // entry_el 重载（x0 刚被哨兵占用）
+    "    ldr x0, [x26]",                     // entry_el 重载（x0 已用作向量地址）
     "    cmp x0, #2",
     "    b.eq .Lsmp_from_el2",
     "    cmp x0, #3",
@@ -789,7 +1172,10 @@ global_asm!(
 
     // ---- EL1 续行（直达 或 eret 后）----
     ".Lsmp_el1:",
-    "    ldr x0, =__boot_stack_top",         // ⑦复用主核已弃用的低半 32KiB 早期栈
+    "    ldr x0, =SMP_SEC_STACK",
+    "    sub x0, x0, x27",
+    "    add x9, x23, #1",
+    "    add x0, x0, x9, lsl #14",           // ⑦本核栈顶 PA
     "    mov sp, x0",
     "    movz x0, #0x30, lsl #16",           // ⑤CPACR_EL1.FPEN=0b11（同 boot.rs）
     "    msr cpacr_el1, x0",
@@ -818,11 +1204,12 @@ global_asm!(
     "    str x0, [x26, #72]",
     "    mrs x0, cntfrq_el0",
     "    str x0, [x26, #80]",
-    // ---- ⑥GIC per-CPU：GICv2 走 banked GICC；GICv3 走系统寄存器（secondary_main）----
-    "    ldr x1, =0x08000004",               // GICD_TYPER
-    "    ldr w0, [x1]",
-    "    ubfx x1, x0, #24, #2",              // bits[25:24]（GICv3 QEMU 恒 0b11）
-    "    cmp x1, #3",
+    // ---- ⑥GIC per-CPU：按主核 `gic::detect_version()` 钉存的 `GIC_VERSION` 分流 ----
+    // 兼容 Apple HVF vGICv3（其 GICD_TYPER[25:24] 读 0，不可再用 TYPER 启发式）与 TCG GICv2/v3。
+    "    ldr x1, =GIC_VERSION",
+    "    sub x1, x1, x27",
+    "    ldrb w0, [x1]",
+    "    cmp w0, #3",
     "    b.eq .Lsmp_gicv3",
     "    ldr x1, =0x08010000",               // GICC PA
     "    ldr w0, [x1]",                      // CTLR 复位读（期望 0）
@@ -850,7 +1237,7 @@ global_asm!(
     "    bl enable_mmu",
     // ---- 高半续行：⑩TPIDR_EL1 = per-CPU 块 ----
     "    ldr x26, =SMP_SEC_REPORT",          // 换 VMA（TTBR1 生效）
-    "    and x23, x25, #0xff",               // x23 = 逻辑核号（context_id 低 8 位）
+    "    add x26, x26, x23, lsl #7",         // 同一报告槽高半地址
     "    ldr x24, =SMP_CPUS",                // per-CPU 块基址（128B/槽）
     "    add x24, x24, x23, lsl #7",         // x24 = 本核 per-CPU 块地址
     "    str x23, [x24]",                    // cpu = 逻辑核号
@@ -859,6 +1246,11 @@ global_asm!(
     "    msr tpidr_el1, x24",                // TPIDR_EL1 ← per-CPU 块地址
     "    mrs x1, tpidr_el1",
     "    str x1, [x26, #120]",               // 写读证据
+    // enable_mmu 已返回；切换为相同私有栈的高半别名。
+    "    ldr x9, =SMP_SEC_STACK",
+    "    add x10, x23, #1",
+    "    add x9, x9, x10, lsl #14",
+    "    mov sp, x9",
     // ---- 心跳 1 → wfe 邮箱 park（先置后查再 wfe：丢失唤醒免疫序）----
     "    dmb ish",
     "    ldr x9, =SMP_HB1",
@@ -870,7 +1262,9 @@ global_asm!(
     "    ldr x9, =SMP_RELEASE",
     "    add x9, x9, x23, lsl #3",           // 本核 release 邮箱槽
     "    ldr x0, [x9]",
-    "    cbnz x0, .Lsmp_released",
+    "    cmp x0, #1",
+    "    b.eq .Lsmp_released",
+    "    cbnz x0, .Lsmp_el3_park",           // 已超时或身份不符：终止，绝不进入 Rust
     "    wfe",
     "    ldr x9, =SMP_SEC_SPINS",
     "    add x9, x9, x23, lsl #3",           // 本核自旋计数槽
@@ -880,12 +1274,7 @@ global_asm!(
     "    b .Lsmp_park",
     ".Lsmp_released:",
     "    dmb ish",
-    "    ldr x9, =SMP_HB2",
-    "    add x9, x9, x23, lsl #3",           // 本核心跳 2 槽
-    "    mov x0, #1",
-    "    str x0, [x9]",
-    "    str x0, [x24, #16]",                // per-CPU 块 present=1
-    "    dmb ish",
+    // HB2 就绪后由主核置 present；未通过准入者始终保持 0。
     // ---- ⑧转高半 secondary_main（S-2b）：指针字 + blr——直接 `bl` 低半→高半
     //      CALL26 ±128MiB 越界断链，经 `.rodata` 指针字寄存器间接跳无此限
     //      （__smp_sec_entry 同款先例）；MMU 已开（bl enable_mmu 之后）高半
@@ -900,6 +1289,8 @@ global_asm!(
     "    b .Lsmp_el3_park",
     ".size secondary_entry, . - secondary_entry",
     ".ltorg",
+    slots = const MAX_CPUS_V2,
+    cookie = const SEC_COOKIE,
 );
 
 /// 读 boot asm 钉存的入口 EL（高半 `.bss` 普通静态量，主核单写点后只读）。
@@ -913,6 +1304,48 @@ fn cntvct() -> u64 {
     // SAFETY: 只读系统寄存器。
     unsafe { asm!("mrs {}, cntvct_el0", out(reg) v) };
     v
+}
+
+/// 仅统计目标集合。重复抵达某一核绝不能代替漏收的另一核。
+struct ReceiptProbe {
+    mask: u32,
+    before: [u32; MAX_CPUS_V2],
+    read: fn(usize) -> u32,
+}
+
+impl ReceiptProbe {
+    fn new(mask: u32, read: fn(usize) -> u32) -> Self {
+        let mut before = [0; MAX_CPUS_V2];
+        let mut pending = mask;
+        while pending != 0 {
+            let cpu = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            before[cpu] = read(cpu);
+        }
+        Self { mask, before, read }
+    }
+
+    fn received(&self) -> Option<u32> {
+        let mut pending = self.mask;
+        let mut total = 0u32;
+        while pending != 0 {
+            let cpu = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let delta = (self.read)(cpu).wrapping_sub(self.before[cpu]);
+            if delta == 0 { return None; }
+            total = total.saturating_add(delta);
+        }
+        Some(total)
+    }
+
+    fn wait(&self) -> Option<u32> {
+        let mut result = None;
+        wait_secs(3, || {
+            result = self.received();
+            result.is_some()
+        });
+        result
+    }
 }
 
 /// 状态谓词轮询（CNTVCT 截止帽；非竞速——谓词满足即真，到点再验一次即假）。
@@ -933,13 +1366,56 @@ fn wait_secs(secs: u64, mut pred: impl FnMut() -> bool) -> bool {
     }
 }
 
+const SEC_COOKIE: u64 = 0x5EC0_DEAD_BEEF_0000;
+const _: () = assert!(MAX_CPUS_V2 <= 256 && SEC_COOKIE & 255 == 0);
+const SEC_INIT: u64 = 1;
+const SEC_ADMITTED: u64 = 2;
+const SEC_REJECTED: u64 = 3;
+
+// 单次启动握手：0 等待，1 允许初始化，2 主核确认在线，3 放弃。只有主核写。
+fn boot_signal(cpu: usize, stage: u64) {
+    SMP_RELEASE[cpu].store(stage, Ordering::Release);
+    // SAFETY: 主核 EL1，先让发布可见，再唤醒正在检查邮箱的副核。
+    unsafe { asm!("dsb sy", "sev") };
+}
+
+/// 接收端初始化完成后等待主核最终确认。超时迟到者保持 IRQ 屏蔽，不触碰调度队列。
+/// # Safety
+/// 仅可由副核在 EL1、关中断且不持锁的启动窗调用一次。
+pub unsafe fn secondary_ready() {
+    let cpu = cpu_id();
+    // 异构容量（K2 刀 d）：副核自己读 MIDR 推相对算力——主核读不到别的核的 MIDR。
+    // DT/firmware 容量（`platform_cpu::install`，先于 bring-up）在席时它更权威，不覆盖——
+    // 见 [`CAPS_AUTHORITATIVE`] 头注（旧"1024 缺省=未设"判据会砍 DT 给 1024 的大核副核）。
+    let m = midr();
+    if !caps_authoritative() {
+        set_cpu_capacity(cpu as u32, capacity_for_midr(m));
+    }
+    uart_puts(b"\nSMP: cpu");
+    uart_put_dec(cpu as u64);
+    uart_puts(b" midr=");
+    uart_put_hex64(m);
+    uart_puts(b" cap=");
+    uart_put_dec(cpu_capacity(cpu as u32) as u64);
+    // 行尾换行：最后一个副核的 `cap=NNN` 此后紧跟主核的 `SMP ok ncores=N`——不换行会把两行
+    // 粘成 `cap=1024SMP ok ncores=4`（probe-arm-topology 的 fullmatch 标记读臂因此失配）。
+    uart_puts(b"\n");
+    SMP_HB2[cpu].store(1, Ordering::Release);
+    loop {
+        match SMP_RELEASE[cpu].load(Ordering::Acquire) {
+            SEC_ADMITTED => return,
+            SEC_INIT => unsafe { asm!("wfe", options(nostack, preserves_flags)) },
+            _ => loop { crate::wfi(); },
+        }
+    }
+}
+
 /// 单枚副核 bring-up：CPU_ON → 心跳 1 → dump → release → 心跳 2。
-/// Wave 2BE 起按核分槽——多核 bring-up 逐核调用，报告区复用（hb2 后冻结）。
-/// Wave 2CE 起 target MPIDR 走「16 核/簇」全编码（QEMU virt GICv3 同律：
-/// Aff0 = cpu % 16、Aff1 = cpu / 16——CPU16..31 落第二簇，不再被 Aff0 截断）。
+/// 心跳、栈、报告、准入邮箱全部按核分槽，不复用超时副核的资源。
+/// PSCI 与 GIC 路由共享亲和表。没有设备树时才回到 virt 的每簇 16 核编码。
 fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
-    let ctx_id: u64 = 0x5EC0_DEAD_BEEF_0000 | cpu as u64; // 低 8 位 = 逻辑核号
-    let target_mpidr: u64 = ((cpu / 16) as u64) << 8 | ((cpu % 16) as u64);
+    let ctx_id: u64 = SEC_COOKIE | cpu as u64; // 低 8 位 = 逻辑核号
+    let Some(target_mpidr) = crate::gic::target_mpidr(cpu) else { return false };
     let ret: u64;
     uart_puts(b"\nSMP: cpu_on cpu=");
     uart_put_dec(cpu as u64);
@@ -948,9 +1424,18 @@ fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
     uart_puts(b"\n");
     unsafe {
         asm!(
-            "hvc #0",
+            // 刀 3-4：conduit 分流（x17 此刻空着——CPU_ON 只占 x0–x3）。
+            "adrp x17, {c}",
+            "add x17, x17, :lo12:{c}",
+            "ldrb w17, [x17]",
+            "cbz w17, 1f",
+            "smc #0",
+            "b 2f",
+            "1: hvc #0",
+            "2:",
+            c = sym crate::psci::CONDUIT_SMC,
             inout("x0") 0xC400_0003u64 => ret,   // PSCI CPU_ON（S-0 钉板 fnid）
-            inout("x1") target_mpidr => _,         // target MPIDR（Aff1:Aff0 = 16 核/簇）
+            inout("x1") target_mpidr => _,         // target MPIDR（完整亲和域）
             inout("x2") entry_pa as u64 => _,     // entry PA（.text.boot VMA==PA）
             inout("x3") ctx_id => _,              // context_id（低 8 位 = 逻辑核号）
             out("x4") _, out("x5") _, out("x6") _, out("x7") _,
@@ -960,30 +1445,20 @@ fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
         );
     }
     if ret != 0 {
-        if cpu == 1 {
-            // 单核（默认 -smp 1）常态：PSCI 返回 -2（目标核不在）。
-            uart_puts(b"SMP: cpu_on ret=");
-            uart_put_hex64(ret);
-            uart_puts(b" -> single-core, skip\n");
-        } else {
-            // 已有副核在跑：后续核缺席即停，不再刷 15 行失败。
-            uart_puts(b"SMP: cpu_on stop at cpu=");
-            uart_put_dec(cpu as u64);
-            uart_puts(b"\n");
-        }
+        uart_puts(b"SMP: cpu_on skipped cpu=");
+        uart_put_dec(cpu as u64);
+        uart_puts(b" ret=");
+        uart_put_hex64(ret);
+        uart_puts(b"\n");
         return false;
     }
     if !wait_secs(5, || SMP_HB1[cpu].load(Ordering::Acquire) >= 1) {
-        // 超时也 dump：入口块（entry_el/mpidr/x0..x3）在 EL 分流前已写入——
-        // 副核死在半路也能收尸定位死点。
-        // SAFETY: 只读副核报告区（副核可能仍在写——值仅作诊断）。
-        let r = unsafe { (&raw const SMP_SEC_REPORT).read_volatile() };
-        uart_puts(b"SMP: FAIL hb timeout el=");
-        uart_put_hex64(r.entry_el);
-        uart_puts(b" mpidr=");
-        uart_put_hex64(r.mpidr);
-        uart_puts(b" x0=");
-        uart_put_hex64(r.x0);
+        // 无发布握手，volatile 也不能代替同步。只读主核已知参数与原子计数。
+        boot_signal(cpu, SEC_REJECTED);
+        uart_puts(b"SMP: FAIL hb timeout cpu=");
+        uart_put_dec(cpu as u64);
+        uart_puts(b" target=");
+        uart_put_hex64(target_mpidr);
         uart_puts(b" spins=");
         uart_put_hex64(SMP_SEC_SPINS[cpu].load(Ordering::Relaxed));
         uart_puts(b"\n");
@@ -991,7 +1466,13 @@ fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
     }
     // 副核已入 wfe park（静默）——dump 报告 + 主控打印窗口。
     // SAFETY: 副核此后只写本核 RELEASE 观察位与 spins 计数，报告区冻结。
-    let r = unsafe { (&raw const SMP_SEC_REPORT).read_volatile() };
+    let r = unsafe { (&raw const SMP_SEC_REPORT[cpu]).read_volatile() };
+    // HB1 已在私有栈上。身份不符不发 release、更不把误唤醒的核发布为在线。
+    if r.mpidr & 0xff_00ff_ffff != target_mpidr || r.x0 != ctx_id {
+        boot_signal(cpu, SEC_REJECTED);
+        uart_puts(b"SMP: FAIL secondary identity\n");
+        return false;
+    }
     uart_puts(b"SMP: sec up cpu=");
     uart_put_dec(cpu as u64);
     uart_puts(b" el=");
@@ -1020,14 +1501,21 @@ fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
     // 睡死（5s 帽收口 `SMP: FAIL hb2 timeout`）。TCG 的 wfe=hint 立返
     // （副核实际忙轮询 RELEASE）结构性掩蔽此窗——恰因此真机序必须在代码里
     // 修掉，不能靠 CI。
-    SMP_RELEASE[cpu].store(1, Ordering::Release);
-    // SAFETY: 特权指令；EL1。无 nomem/pure 选项 = 有内存副作用，编译器
-    // 不将其与上方 store 重排；dsb sy 保证 store 先于 sev 对全系统可见。
-    unsafe { asm!("dsb sy", "sev") };
+    boot_signal(cpu, SEC_INIT);
     if !wait_secs(5, || SMP_HB2[cpu].load(Ordering::Acquire) >= 1) {
-        uart_puts(b"SMP: FAIL hb2 timeout\n");
+        boot_signal(cpu, SEC_REJECTED);
+        uart_puts(b"SMP: FAIL hb2 timeout cpu=");
+        uart_put_dec(cpu as u64);
+        uart_puts(b"\n");
         return false;
     }
+    // CPU_ON、初始化、release、hb2 全部成功后才进入 authoritative HAL 位图；
+    // 失败/超时路径不会把未完成的逻辑核误报为在线。
+    // SAFETY: HB2 已 Acquire，副核只在等待最终许可。present 在启动窗由主核
+    // 单写，先于 online 位发布；不把仅完成第一阶段的迟到者计为在场。
+    unsafe { (&raw mut SMP_CPUS[cpu].present).write(1); }
+    publish_cpu_online(cpu);
+    boot_signal(cpu, SEC_ADMITTED);
     true
 }
 
@@ -1040,15 +1528,16 @@ fn bring_up_one(cpu: usize, entry_pa: usize) -> bool {
 ///
 /// 门（S-1 盒子）：`efi_boot`（EFI/handoff 路的 PSCI conduit 归固件管，
 /// 未实测——跳过）+ 入口 EL==1（默认机型；EL2 机型 HVC 挂死风险见
-/// [`BOOT_EL`] 注）。单核（无 -smp）时 CPU_ON 返回 -2 → 一行降级，boot 继续。
+/// [`BOOT_EL`] 注）。默认 virt 单核由 GIC 数量判定，不发多余 CPU_ON。
 ///
-/// `observe`：拉起成功后跑不跑 probe ③ 观察轮（三条 `SGI3 …` 观察行；其中
-/// 「同源双发合并」那一观察，合并时等满两秒才落笔、逐发时计数到 4 即返）。
-/// 调用方传「非生产形」——自检形照旧观察，生产形不为它停两秒。两条功能性探针
-/// （`SGI ok n=`、`SGI2 ok n=`）不受这个开关影响。
+/// `observe` 只控制 SGI3 诊断；双发观察在各核首次推进时采样，不证明第二发
+/// 是否已经合并。功能性探针均要求每个目标核独立推进。
 pub fn smp_bringup(efi_boot: bool, observe: bool) {
-    if efi_boot {
-        uart_puts(b"SMP: skip (EFI handoff boot)\n");
+    // 非默认 virt 板的 EFI/handoff 路（PSCI conduit / MADT 亲和拓扑归真板固件管）仍保持单核安全门；
+    // QEMU virt EFI 生产镜像（HVF/TCG）与 `-kernel` 同样在 EL1 通过 HVC 提供 PSCI CPU_ON，
+    // 放行副核拉起（单核 `-smp 1` 时 `gic::cpu_count() == 1` 自动零副作用退出）。
+    if efi_boot && (crate::alt_board() || crate::high_mmio()) {
+        uart_puts(b"SMP: skip (EFI non-virt handoff boot)\n");
         return;
     }
     let el = boot_el();
@@ -1058,66 +1547,58 @@ pub fn smp_bringup(efi_boot: bool, observe: bool) {
         uart_puts(b"; HVC conduit = default machine only, S-1 box)\n");
         return;
     }
-    // SAFETY: 读链接期定值指针字（高半 .rodata，无副作用）。
+    // SAFETY: 读链接期定值指针字（高半 .rodata，无副作用）；同时把主核写入的
+    // `GIC_VERSION` 缓存行刷至 PoC，确保非一致性真机副核在开 MMU 前按 PA 直读可见。
+    unsafe {
+        let gv_va = (&raw const crate::gic::GIC_VERSION) as usize;
+        asm!("dc cvac, {}", "dsb sy", in(reg) gv_va, options(nostack, preserves_flags));
+    }
     let entry_pa = unsafe { (&raw const __smp_sec_entry).read_volatile() } as usize;
-    // Wave 2BE/2CE：多核 bring-up 逐核拉起——1..MAX_CPUS_V2（32）逐个 CPU_ON，
-    // 缺席即停；成功数进 HAL 在线核数单源，`SMP ok ncores=` 打实际值。
+    // Wave 2BE/2CE：多核 bring-up 逐核尝试 1..MAX_CPUS_V2；某个逻辑核缺席
+    // 不再截断后续核，成功核由 bring_up_one 发布到 HAL authoritative mask。
     let mut brought_up: usize = 0;
-    for cpu in 1..MAX_CPUS_V2 {
+    // SAFETY: 主核启动单写窗，GIC 与默认 virt MMIO 已初始化，副核均未 release。
+    let slots = unsafe { crate::gic::cpu_count() };
+    for cpu in 1..slots {
         if !bring_up_one(cpu, entry_pa) {
-            break;
+            continue;
         }
-        // 2026-12-09 smp-sched 道巡检： bring-up 成功的副核当即登记进 TLB shootdown
-        // 的目标位图。`tlbshoot::ONLINE_MASK` 缺省只有 `0b11`，此外只在一枚核**自己
-        // 收到过** SGI #2 时才补登自己——没人替 CPU2..15 登记，开机后头一次
-        // `broadcast()` 就只发给 CPU1、等到它的回执就返回去释放页帧，CPU2..15 的
-        // TLB 从没被要求失效。`send_others()` 那一发的回执会替它们补登，但那要等
-        // 某条路径碰巧裸发；掩码广播（生产 `broadcast()`）不经过 `Others`。
-        // 现役双核上 CPU1 恒在缺省掩码里，此行零漂移。
-        crate::tlbshoot::register_cpu_online(cpu);
+        // bring_up_one 已发布 HAL 在线位；TLB 直接使用该位图。
         brought_up += 1;
     }
     if brought_up == 0 {
         return;
     }
-    // Wave 2BB：bring-up 成功 → HAL 在线核数单源真化（1 + 实际拉起数）。
-    set_nr_cpus(1 + brought_up);
+    // 不调用 set_nr_cpus：它会把稀疏成功集合错误压成低位连续掩码。
+    let online = online_cpu_mask();
+    let secondary_mask = online & !1u32;
+    let nr_secondaries = secondary_mask.count_ones();
     // 状态谓词全过才打标记（4-5a 纪律）：非竞速——两心跳都是内存状态断言。
     uart_puts(b"SMP ok ncores=");
     uart_put_dec(nr_cpus() as u64);
     uart_puts(b"\n");
-    // S-3a probe ①（已实测入册 2026-11-01——母案执行结果区 S-3a 段；Wave 2BH
-    // 起全域化）：CPU0 → 全部在线副核单发 SGI_RESCHEDULE(1)，
-    // filter=0b00 List=bits[1..nr_cpus-1]。probe ① 时收端未接分流臂 →
-    // 未知源面 loud `irq? id=1` 零代码观测；probe ② 起 trap.rs SGI 消费臂
-    // 接管（收讫计数，`irq?` 通道退役还给真未知源）。本点早于副核
-    // enable_sgi_this_core 也不丢：pending 在各副核 bank 锁存、使能即投递
-    // （实测兑现）。
-    let nr_secondaries = (nr_cpus() - 1) as u32;
-    let sgi_before = crate::trap::SGI_SEEN.load(Ordering::Acquire);
-    // bits[1..nr_cpus-1]（GICv2 低 8 位结构性够用；GICv3 另刀走全 16 位）。
-    let sgi_mask: u32 = (((1u32 << nr_secondaries) - 1) << 1) as u32;
+    // S-3a probe ①：只向真实在线副核发送，避免 sparse {0,31} 被压成 bit1。
+    let sgi_mask = secondary_mask;
+    let sgi = ReceiptProbe::new(sgi_mask, crate::trap::sgi_count);
     // SAFETY: MMIO 写；boot DAIF 屏蔽窗内（发不等收）。
-    unsafe {
-        crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask))
-    };
+    if sgi_mask != 0 {
+        unsafe {
+            crate::gic::send_sgi(
+                crate::gic::SGI_RESCHEDULE,
+                crate::gic::SgiTarget::List(sgi_mask),
+            )
+        };
+    }
     // S-3a probe ②：收讫状态谓词等待（HB2 同款 wait_secs——非竞速，命中才打
-    // 标记；smoke-smp 按相断言 `SGI ok` 恰一次）。超时 = 链断 loud（`SMP: FAIL`
-    // 前缀进 smoke 反向快败）；计数装载 Acquire 与 HB2 同款。
-    if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - sgi_before >= nr_secondaries) {
-        let n = crate::trap::SGI_SEEN.load(Ordering::Acquire) - sgi_before;
+    // 标记；smoke-smp 按相断言 `SGI ok` 恰一次）。超时 = 链断 loud。
+    if let Some(n) = sgi.wait() {
         uart_puts(b"SGI ok n=");
         uart_put_dec(n as u64);
         uart_puts(b"\n");
     } else {
         uart_puts(b"SMP: FAIL sgi timeout\n");
     }
-    // 观察轮开关（2026-12-01 第四轮）：下面三条 `SGI3 …` 观察行里，「同源双发合并」那一观察
-    // 为区分合并与逐发，合并时等满两秒才落笔（逐发时计数到 4 即返）——落在合并那一支的双核
-    // 靴因此在拉起这一步慢两秒。观察行不进任何冒烟断言（smoke-smp 只认 `SMP ok ncores=2`、
-    // `SGI ok n=`、`SGI2 ok n=`），生产形（`noktest` 在席，由调用方传 observe=false）不做；
-    // 自检形照旧全量观察。两条功能性探针（收讫、TLB 射击回执）留在开关之外：链断时仍是
-    // 三秒帽的响亮失败。
+    // SGI3 观察轮不进入生产形和必过的 SGI/SGI2 收讫判据。
     if observe {
         // S-3a probe ③：形态 + pending 合并语义观测（观察轮——实测入母案后 SGI
         // 观测面收官；`SGI3` 前缀与 `SGI ok`/`SMP: FAIL` 断言面零碰撞，观察行
@@ -1126,12 +1607,11 @@ pub fn smp_bringup(efi_boot: bool, observe: bool) {
         //
         // 观测 1——Others(0b01)：除己外全体 = 全部在线副核。SAFETY: MMIO 写；
         // DAIF 屏蔽窗内（发不等收）。
-        let before_others = crate::trap::SGI_SEEN.load(Ordering::Acquire);
+        let others = ReceiptProbe::new(secondary_mask, crate::trap::sgi_count);
         unsafe {
             crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::Others)
         };
-        if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_others >= nr_secondaries) {
-            let n = crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_others;
+        if let Some(n) = others.wait() {
             uart_puts(b"SGI3 others ok n=");
             uart_put_dec(n as u64);
             uart_puts(b"\n");
@@ -1140,21 +1620,17 @@ pub fn smp_bringup(efi_boot: bool, observe: bool) {
         }
         // 观测 2——同源双发合并：背靠背两发不等首投递。GICv2 同源 SGI 共享一个
         // pending 位 → 次发合并（计数 +1）；实测可能 delta=n（合并）/delta=2n
-        // （逐发竞速胜出）——观察不定论，实测入册（S-0 纪律）。相邻 MMIO 写
-        // 间隔远小于副核唤醒+ack 延迟 → 合并应结构性成立；2s 稳定窗兜底区分
-        // 合并/逐发。SAFETY: MMIO 写 ×2；DAIF 屏蔽窗内。
-        let before_merge = crate::trap::SGI_SEEN.load(Ordering::Acquire);
+        // （逐发竞速胜出）。首次收齐时的计数只是下界。SAFETY: 双发 SGI，DAIF 屏蔽。
+        let merge = ReceiptProbe::new(secondary_mask, crate::trap::sgi_count);
         unsafe {
             crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask));
             crate::gic::send_sgi(crate::gic::SGI_RESCHEDULE, crate::gic::SgiTarget::List(sgi_mask));
         }
-        if wait_secs(3, || crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_merge >= nr_secondaries) {
-            let delta = crate::trap::SGI_SEEN.load(Ordering::Acquire) - before_merge;
-            let merged = delta < 2 * nr_secondaries;
+        if let Some(delta) = merge.wait() {
             uart_puts(b"SGI3 merge ok n=");
             uart_put_dec(delta as u64);
-            if merged {
-                uart_puts(b" merged");
+            if delta < 2 * nr_secondaries {
+                uart_puts(b" pending-or-merged");
             }
             uart_puts(b"\n");
         } else {
@@ -1175,7 +1651,7 @@ pub fn smp_bringup(efi_boot: bool, observe: bool) {
             crate::gic::sgi_pending_this_core(crate::gic::SGI_RESCHEDULE as usize) as u64,
         );
         uart_puts(b" seen=");
-        uart_put_dec(crate::trap::SGI_SEEN.load(Ordering::Acquire) as u64);
+        uart_put_dec(crate::trap::sgi_total() as u64);
         uart_puts(b" daif_i=");
         uart_put_dec(crate::kern_lock::irq_enabled() as u64);
         uart_puts(b"\n");
@@ -1187,13 +1663,9 @@ pub fn smp_bringup(efi_boot: bool, observe: bool) {
     // `SGI2 ok n=` 恰一次 = smoke-smp 裸相断言源（S-4 §2 4-1 验收；Wave 2BH 起全域化——
     // 副核面从 CPU1 单核扩为 1..nr_cpus-1；2026-12-08 起收端只认在席请求，须先置再发）。
     {
-        let acks_of_online = |n: usize| -> u32 {
-            (1..n).fold(0u32, |acc, c| acc.wrapping_add(crate::tlbshoot::ack_count(c)))
-        };
-        let base = acks_of_online(nr_cpus());
+        let ack = ReceiptProbe::new(secondary_mask, crate::tlbshoot::ack_count);
         crate::tlbshoot::probe_shoot_others();
-        if wait_secs(3, || acks_of_online(nr_cpus()) >= base + nr_secondaries) {
-            let n = acks_of_online(nr_cpus()) - base;
+        if let Some(n) = ack.wait() {
             uart_puts(b"SGI2 ok n=");
             uart_put_dec(n as u64);
             uart_puts(b"\n");

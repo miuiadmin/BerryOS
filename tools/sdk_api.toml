@@ -331,6 +331,42 @@ spec = "docs/BerryUI-Shell组件包-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::DisplayArea"
+kind = "type"
+module = "layout"
+since = "SCREEN-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DisplayFeature"
+kind = "type"
+module = "layout"
+since = "SCREEN-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::DisplayTreeSlot"
+kind = "type"
+module = "layout"
+since = "SCREEN-2"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::DividerProps"
 kind = "type"
 module = "desc"
@@ -427,6 +463,66 @@ spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::FACE_CUSTOM_BASE"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FACE_INHERIT"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FACE_MONO"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FACE_SANS"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FACE_SERIF"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::FONT_SCALE_MAX"
 kind = "const"
 module = "tokens"
@@ -491,6 +587,18 @@ id = "berry_ui::sdk::FontFamily"
 kind = "type"
 module = "tokens"
 since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::FontSize"
+kind = "type"
+module = "sdk"
+since = "FONT-1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"
@@ -715,6 +823,18 @@ spec = "docs/BerryUI-F2核心盘点-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::MAX_TEXT_PX"
+kind = "const"
+module = "metrics"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::MSG_MAX"
 kind = "const"
 module = "crate"
@@ -724,6 +844,265 @@ capability = "none"
 owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::MotionBudget"
+kind = "type"
+module = "crate"
+since = "MOTION-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::MotionCeiling"
+kind = "type"
+module = "sdk"
+since = "MOTION-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Hinge"
+kind = "type"
+module = "sdk"
+since = "G6-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/SDK能力面扩展设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::HINGE_NONE"
+kind = "const"
+module = "sdk"
+since = "G6-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/SDK能力面扩展设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::WmLayout"
+kind = "type"
+module = "sdk"
+since = "G6-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/SDK能力面扩展设计草案-v0.1.md"
+breaking = []
+
+
+[[item]]
+id = "berry_ui::sdk::SHADOW_BLUR_MAX"
+kind = "const"
+module = "sdk"
+since = "G4-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/特效与合成层设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::WM_SYS_F_TITLEBAR"
+kind = "const"
+module = "sdk"
+since = "G5-3b"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::WM_TITLEBAR_H"
+kind = "const"
+module = "sdk"
+since = "G5-3b"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::ShellKind"
+kind = "type"
+module = "sdk"
+since = "G5-3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BlendMode"
+kind = "type"
+module = "sdk"
+since = "G4-1c"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/特效与合成层设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::BLEND_MODES"
+kind = "const"
+module = "sdk"
+since = "G4-1c"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/特效与合成层设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::Color"
+kind = "type"
+module = "sdk"
+since = "FONT-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::split_edge_hint"
+kind = "fn"
+module = "sdk"
+since = "G5-2b"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SPLIT_EDGE_FRAC_NUM"
+kind = "const"
+module = "sdk"
+since = "G5-2b"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::SPLIT_EDGE_FRAC_DEN"
+kind = "const"
+module = "sdk"
+since = "G5-2b"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/桌面形态与窗口布局设计草案-v0.1.md"
+breaking = []
+[[item]]
+id = "berry_ui::sdk::DisplayTopology"
+kind = "type"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = []
+[[item]]
+id = "berry_ui::sdk::Panel"
+kind = "type"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = []
+[[item]]
+id = "berry_ui::sdk::FoldState"
+kind = "type"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = []
+[[item]]
+id = "berry_ui::sdk::FOLD_OPEN_MIN_DEG"
+kind = "const"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = [{ date = "2026-12-25", note = "角度约定统一为 0 = 合上、180 = 展开（原 0 = 全开）；阈值 30 → 165；常量更名 FOLD_OPEN_MAX_DEG → FOLD_OPEN_MIN_DEG（含义从『开的上界』变『开的下界』）", successor = "berry_ui::sdk::FOLD_OPEN_MIN_DEG" }]
+[[item]]
+id = "berry_ui::sdk::FOLD_CLOSED_MAX_DEG"
+kind = "const"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = [{ date = "2026-12-25", note = "角度约定统一为 0 = 合上、180 = 展开（原 180 = 全合）；阈值 150 → 15；常量更名 FOLD_CLOSED_MIN_DEG → FOLD_CLOSED_MAX_DEG（含义从『合的下界』变『合的上界』）", successor = "berry_ui::sdk::FOLD_CLOSED_MAX_DEG" }]
+[[item]]
+id = "berry_ui::sdk::TOPOLOGY_FEATURES_MAX"
+kind = "const"
+module = "sdk"
+since = "G3-2a"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/异形屏铰链与多面板设计草案-v0.1.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::MotionPolicy"
+kind = "type"
+module = "crate"
+since = "MOTION-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -895,6 +1274,18 @@ spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
+id = "berry_ui::sdk::PanePreference"
+kind = "type"
+module = "layout"
+since = "SCREEN-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
 id = "berry_ui::sdk::ProgressProps"
 kind = "type"
 module = "desc"
@@ -1048,6 +1439,18 @@ capability = "none"
 owner = "berry-ui"
 stability = "stable"
 spec = "docs/BerryUI-F2核心盘点-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::RectI"
+kind = "type"
+module = "damage"
+since = "SCREEN-1"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "experimental"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
 breaking = []
 
 [[item]]
@@ -1837,6 +2240,18 @@ id = "berry_ui::sdk::install"
 kind = "fn"
 module = "vector"
 since = "S3"
+channel = "in-tree"
+capability = "none"
+owner = "berry-ui"
+stability = "stable"
+spec = "docs/BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md"
+breaking = []
+
+[[item]]
+id = "berry_ui::sdk::install_system"
+kind = "fn"
+module = "vector"
+since = "FONT-1"
 channel = "in-tree"
 capability = "none"
 owner = "berry-ui"

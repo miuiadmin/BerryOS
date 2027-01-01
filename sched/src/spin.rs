@@ -104,7 +104,7 @@ impl Default for SpinLock {
 ///
 /// **调用方纪律**：本类型不触 `DAIF`（保持 `sched/src/spin.rs` 零 HAL 依赖），调用方
 /// 仍须在 IRQ 屏蔽窗内取放并禁止持锁切换；需自动保存/屏蔽/恢复 `DAIF` 与 `lockdep`
-/// 锁秩执法时，请使用 `berry_hal_aarch64::kern_lock::IrqSpinLock<T, R>`。
+/// 锁秩执法时，请使用 `hal::kern_lock::IrqSpinLock<T, R>`。
 #[repr(C)]
 pub struct TypedSpinLock<T> {
     lock: SpinLock,

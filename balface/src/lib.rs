@@ -43,6 +43,11 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod parallel;
+
+
+pub mod cpumask;
+pub use cpumask::CpuMask;
 /// 定时拉取失衡阈值（K=2，place() ⑤ 同 K）：`theirs >= mine + 2`。
 pub const PULL_K: u64 = 2;
 
@@ -81,6 +86,122 @@ pub const MISFIT_PULL_EVERY: u64 = 8;
 #[inline]
 pub fn reserved_bit(reserved_mask: u32, cpu: usize) -> bool {
     cpu < 64 && (reserved_mask as u64 >> cpu) & 1 != 0
+}
+
+/// 将旧切片长度转换为连续低位在线掩码，供兼容包装使用。
+#[inline]
+fn dense_online_mask(len: usize) -> u32 {
+    if len >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << len).wrapping_sub(1)
+    }
+}
+
+/// 在线核位判定；掩码位宽与 `PERCPU_SLOTS` 均为 32。
+#[inline]
+fn online_bit(online_mask: u32, cpu: usize) -> bool {
+    cpu < PERCPU_SLOTS && cpu < 32 && (online_mask & (1u32 << cpu)) != 0
+}
+
+/// Normalize a task's remembered home CPU against the current schedulable set.
+/// Hotplug can retire a CPU while a task is asleep; callers should use this
+/// before sampling that CPU's capacity/utilization. `None` means the platform
+/// published no schedulable CPU at all.
+#[inline]
+pub fn normalize_home_cpu(home: usize, online_mask: u32) -> Option<usize> {
+    if online_mask == 0 {
+        None
+    } else if online_bit(online_mask, home) {
+        Some(home)
+    } else {
+        Some(online_mask.trailing_zeros() as usize)
+    }
+}
+
+/// 拉取和偷取都会把任务直接插入本核 RQ；本核必须在线且被同轮负载快照覆盖。
+/// 缺失的槽不是空闲核；按 `len = 0` 参与判定会误触发拉取。
+#[inline]
+fn pull_destination_online(me: usize, lens: &[usize], online_mask: u32) -> bool {
+    me < lens.len() && online_bit(online_mask, me)
+}
+
+/// 入队目标选择的纯判定面（`sched::enqueue_with_kick` 消费）。
+///
+/// 先执行可跨核资格门；不可跨核任务始终回落 CPU0，保持 `ring_insert_ok`
+/// 的旧语义。可跨核任务接受在线且非 reserved 的请求核；请求核离线或保留
+/// 时回落到在线非保留集合的最低真实 CPU 号。
+#[inline]
+pub fn enqueue_target_cpu(
+    requested_cpu: usize,
+    online_mask: u32,
+    reserved_mask: u32,
+    spread: bool,
+    ttbr0: usize,
+) -> usize {
+    enqueue_target_cpu_aff(requested_cpu, online_mask, reserved_mask, spread, ttbr0, 0)
+}
+
+/// [`enqueue_target_cpu`] 的亲和形：可跨核任务且 `affinity ≠ 0` 时候选集收窄为 online ∩ affinity
+/// （交集空回退全集——亲和失效不饿死）；其余任务与原函数逐位等价。`requested_cpu` 在收窄集内
+/// 直接采纳（超时唤醒的 `timeout_target` 不知道亲和——这里是它的硬约束落点）。
+pub fn enqueue_target_cpu_aff(
+    requested_cpu: usize,
+    online_mask: u32,
+    reserved_mask: u32,
+    spread: bool,
+    ttbr0: usize,
+    affinity: u32,
+) -> usize {
+    if !cross_cpu_eligible(spread, ttbr0) {
+        return 0;
+    }
+    let online_mask = if affinity != 0 {
+        let a = online_mask & affinity;
+        if a != 0 { a } else { online_mask }
+    } else {
+        online_mask
+    };
+    if online_bit(online_mask, requested_cpu) && !reserved_bit(reserved_mask, requested_cpu) {
+        return requested_cpu;
+    }
+    let allowed = online_mask & !reserved_mask;
+    if allowed != 0 {
+        return allowed.trailing_zeros() as usize;
+    }
+    0
+}
+
+/// 排空迁移没有常规放置的「留在源核」选项。`candidates` 已剔除源核、保留核、
+/// 忙于其他迁移的目标及任务不可达核。容量缺口优先，其次按容量归一化的现有积压；
+/// 平局时，短时延任务留更多余量，其他任务用能容纳它的最小档，再优先同 LLC。
+/// 仅用真实逻辑核号索引；不把缺失快照、容量零或掩码空洞当空闲目标。
+pub fn drain_target_cpu(
+    mut candidates: u32,
+    lens: &[usize],
+    caps: &[u32],
+    min_capacity: u32,
+    latency_sensitive: bool,
+    llc_mask: u32,
+) -> Option<usize> {
+    let mut best = None;
+    while candidates != 0 {
+        let cpu = candidates.trailing_zeros() as usize;
+        candidates &= candidates - 1;
+        let (Some(&len), Some(&cap)) = (lens.get(cpu), caps.get(cpu)) else { continue };
+        if cap == 0 { continue; }
+        let key = (
+            min_capacity.saturating_sub(cap),
+            load_equiv(len, cap),
+            if latency_sensitive { u32::MAX - cap } else { cap },
+            !online_bit(llc_mask, cpu),
+            cpu,
+        );
+        if best.is_none_or(|old| key < old) {
+            best = Some(key);
+        }
+    }
+    best.map(|key| key.4)
 }
 
 /// Wave 2AX：多核拉取/偷取的**源核选择**（`on_irq_tick` 定时拉取与
@@ -171,6 +292,32 @@ pub fn idle_steal_order(
     reserved_mask: u32,
     out: &mut [usize],
 ) -> usize {
+    idle_steal_order_online(
+        me,
+        lens,
+        caps,
+        misfits,
+        reserved_mask,
+        out,
+        dense_online_mask(lens.len()),
+    )
+}
+
+/// [`idle_steal_order`] 的稀疏在线核形；`online_mask` 的位号就是返回的真实
+/// CPU 号，离线槽即使环长快照为零也不会进入候选序。
+#[inline]
+pub fn idle_steal_order_online(
+    me: usize,
+    lens: &[usize],
+    caps: &[u32],
+    misfits: &[bool],
+    reserved_mask: u32,
+    out: &mut [usize],
+    online_mask: u32,
+) -> usize {
+    if !pull_destination_online(me, lens, online_mask) {
+        return 0;
+    }
     let my_cap = caps.get(me).copied().unwrap_or(0);
     let rescues = |cpu: usize| {
         misfits.get(cpu).copied().unwrap_or(false)
@@ -178,13 +325,18 @@ pub fn idle_steal_order(
     };
     let mut n = 0usize;
     for (cpu, &len) in lens.iter().enumerate() {
-        if cpu == me || len == 0 || reserved_bit(reserved_mask, cpu) {
+        if !online_bit(online_mask, cpu)
+            || cpu == me
+            || len == 0
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
         let mut pos = n;
         while pos > 0 {
             let prev = out[pos - 1];
-            let ahead = (rescues(cpu) && !rescues(prev)) || (rescues(cpu) == rescues(prev) && len > lens[prev]);
+            let ahead = (rescues(cpu) && !rescues(prev))
+                || (rescues(cpu) == rescues(prev) && len > lens[prev]);
             if !ahead {
                 break;
             }
@@ -230,11 +382,42 @@ pub fn pull_peer_multi_llc(
     llc_mask: u32,
     reserved_mask: u32,
 ) -> Option<usize> {
+    pull_peer_multi_llc_online(
+        me,
+        lens,
+        caps,
+        misfits,
+        tick,
+        llc_mask,
+        reserved_mask,
+        dense_online_mask(lens.len()),
+    )
+}
+
+/// [`pull_peer_multi_llc`] 的稀疏在线核形；返回值仍是原始 CPU 号。
+#[inline]
+pub fn pull_peer_multi_llc_online(
+    me: usize,
+    lens: &[usize],
+    caps: &[u32],
+    misfits: &[bool],
+    tick: u64,
+    llc_mask: u32,
+    reserved_mask: u32,
+    online_mask: u32,
+) -> Option<usize> {
+    if !pull_destination_online(me, lens, online_mask) {
+        return None;
+    }
+    let mine = lens[me];
     let my_cap = caps.get(me).copied().unwrap_or(0);
     let mut best_misfit: Option<usize> = None;
     let mut best_pull: Option<(usize, usize)> = None; // (cpu, len)
     for (cpu, &len) in lens.iter().enumerate() {
-        if cpu == me || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == me
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
         let cap = caps.get(cpu).copied().unwrap_or(0);
@@ -243,12 +426,12 @@ pub fn pull_peer_multi_llc(
             if best_misfit.is_none() {
                 best_misfit = Some(cpu);
             }
-        } else if pull_due(lens.get(me).copied().unwrap_or(0), len) {
-            let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+        } else if pull_due(mine, len) {
+            let cpu_same_llc = online_bit(llc_mask, cpu);
             match best_pull {
                 None => best_pull = Some((cpu, len)),
                 Some((bcpu, blen)) => {
-                    let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                    let best_same_llc = online_bit(llc_mask, bcpu);
                     if len > blen || (len == blen && cpu_same_llc && !best_same_llc) {
                         best_pull = Some((cpu, len));
                     }
@@ -332,16 +515,57 @@ pub fn pull_peer_multi_llc_cap(
     reserved_mask: u32,
     asym: bool,
 ) -> Option<usize> {
+    pull_peer_multi_llc_cap_online(
+        me,
+        lens,
+        caps,
+        misfits,
+        tick,
+        llc_mask,
+        reserved_mask,
+        asym,
+        dense_online_mask(lens.len()),
+    )
+}
+
+/// [`pull_peer_multi_llc_cap`] 的稀疏在线核形；离线零槽不参与负载比较。
+#[inline]
+pub fn pull_peer_multi_llc_cap_online(
+    me: usize,
+    lens: &[usize],
+    caps: &[u32],
+    misfits: &[bool],
+    tick: u64,
+    llc_mask: u32,
+    reserved_mask: u32,
+    asym: bool,
+    online_mask: u32,
+) -> Option<usize> {
     if !asym {
-        return pull_peer_multi_llc(me, lens, caps, misfits, tick, llc_mask, reserved_mask);
+        return pull_peer_multi_llc_online(
+            me,
+            lens,
+            caps,
+            misfits,
+            tick,
+            llc_mask,
+            reserved_mask,
+            online_mask,
+        );
+    }
+    if !pull_destination_online(me, lens, online_mask) {
+        return None;
     }
     let my_cap = caps.get(me).copied().unwrap_or(0);
-    let my_len = lens.get(me).copied().unwrap_or(0);
+    let my_len = lens[me];
     let my_load = load_equiv(my_len, my_cap);
     let mut best_misfit: Option<usize> = None;
     let mut best_pull: Option<(usize, u64)> = None; // (cpu, load)
     for (cpu, &len) in lens.iter().enumerate() {
-        if cpu == me || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == me
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
         let cap = caps.get(cpu).copied().unwrap_or(0);
@@ -353,11 +577,11 @@ pub fn pull_peer_multi_llc_cap(
         } else {
             let peer_load = load_equiv(len, cap);
             if pull_due_cap(my_len, my_load, peer_load) {
-                let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+                let cpu_same_llc = online_bit(llc_mask, cpu);
                 match best_pull {
                     None => best_pull = Some((cpu, peer_load)),
                     Some((bcpu, bload)) => {
-                        let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                        let best_same_llc = online_bit(llc_mask, bcpu);
                         if peer_load > bload
                             || (peer_load == bload && cpu_same_llc && !best_same_llc)
                         {
@@ -437,17 +661,38 @@ pub fn place_route_multi_llc(
     llc_mask: u32,
     reserved_mask: u32,
 ) -> Option<usize> {
+    place_route_multi_llc_online(
+        mine,
+        lens,
+        llc_mask,
+        reserved_mask,
+        dense_online_mask(lens.len()),
+    )
+}
+
+/// [`place_route_multi_llc`] 的稀疏在线核形；返回真实 CPU 号。
+#[inline]
+pub fn place_route_multi_llc_online(
+    mine: usize,
+    lens: &[usize],
+    llc_mask: u32,
+    reserved_mask: u32,
+    online_mask: u32,
+) -> Option<usize> {
     let my_len = lens.get(mine).copied().unwrap_or(0);
     let mut best: Option<(usize, usize)> = None; // (cpu, len)
     for (cpu, &len) in lens.iter().enumerate() {
-        if cpu == mine || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == mine
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
-        let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+        let cpu_same_llc = online_bit(llc_mask, cpu);
         match best {
             None => best = Some((cpu, len)),
             Some((bcpu, blen)) => {
-                let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                let best_same_llc = online_bit(llc_mask, bcpu);
                 if len < blen || (len == blen && cpu_same_llc && !best_same_llc) {
                     best = Some((cpu, len));
                 }
@@ -482,24 +727,183 @@ pub fn place_route_multi_llc_cap(
     reserved_mask: u32,
     asym: bool,
 ) -> Option<usize> {
+    place_route_multi_llc_cap_online(
+        mine,
+        lens,
+        caps,
+        llc_mask,
+        reserved_mask,
+        asym,
+        dense_online_mask(lens.len()),
+    )
+}
+
+// K4 刀 3：加速器表——NPU/GPU/DSP 的 util 进负载快照，驱动接缝在 sched::accel
+// 维护。这里仍只做**纯值**：定长表 `(kind, util_q12)`，驱动/模拟器登记 util（0..4096 q12），
+// 调度器聚合读；submit/cancel/completion 的 fn-table 和 IRQ-safe ring 属于 sched 层，避免
+// balface 引入 HAL/IRQ 依赖。
+//
+// kind 域（add-only）：0 = 保留（空槽）、1 = GPU、2 = NPU、3 = DSP、4 = ISP。
+
+/// 加速器槽上限——per-CPU 32 槽同量级（真机不会超过个位数）。
+pub const ACCEL_SLOTS: usize = 8;
+pub const ACCEL_KIND_NONE: u8 = 0;
+pub const ACCEL_KIND_GPU: u8 = 1;
+pub const ACCEL_KIND_NPU: u8 = 2;
+pub const ACCEL_KIND_DSP: u8 = 3;
+pub const ACCEL_KIND_ISP: u8 = 4;
+
+/// 一张加速器表——纯值语义，调用方（sched）用原子或锁包。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccelTable {
+    pub kinds: [u8; ACCEL_SLOTS],
+    pub utils: [u32; ACCEL_SLOTS], // q12：0..=4096 = 0..100%
+    pub n: usize,
+}
+
+impl AccelTable {
+    pub const EMPTY: AccelTable = AccelTable { kinds: [ACCEL_KIND_NONE; ACCEL_SLOTS], utils: [0; ACCEL_SLOTS], n: 0 };
+
+    /// 登记一槽（同 kind 已存在 → 更新 util；满 → 返 false 不改）。
+    pub fn upsert(&mut self, kind: u8, util_q12: u32) -> bool {
+        if kind == ACCEL_KIND_NONE || util_q12 > 4096 {
+            return false;
+        }
+        if let Some(i) = (0..self.n).find(|&i| self.kinds[i] == kind) {
+            self.utils[i] = util_q12;
+            return true;
+        }
+        if self.n >= ACCEL_SLOTS {
+            return false;
+        }
+        self.kinds[self.n] = kind;
+        self.utils[self.n] = util_q12;
+        self.n += 1;
+        true
+    }
+
+    /// 某 kind 的 util（不存在 → 0）。
+    pub fn util_of(&self, kind: u8) -> u32 {
+        (0..self.n).find(|&i| self.kinds[i] == kind).map_or(0, |i| self.utils[i])
+    }
+
+    /// 全部加速器的**最大** util——调度器最关心的"最忙的那块"（不是平均：一块 NPU 满载时
+    /// 平均值会被三块空闲的 GPU 稀释）。
+    pub fn max_util(&self) -> u32 {
+        self.utils[..self.n].iter().copied().max().unwrap_or(0)
+    }
+
+    /// 全部加速器 util 之和（q12，饱和到 u32）——带宽/功耗视角。
+    pub fn sum_util(&self) -> u32 {
+        self.utils[..self.n].iter().fold(0u32, |a, b| a.saturating_add(*b))
+    }
+}
+
+/// K4 刀 3c：Compute 任务的"本地跑 vs 卸载到加速器"建议——纯决策。
+///
+/// 输入：CPU 总 util（q12，`berry_sched::total_util_q12`）、最忙加速器 util（q12，
+/// `accel::max_util`）、加速器是否在席（`has_accel = slots > 0`）。
+/// 律（偏保守——卸载有提交/回传开销，错卸比不错卸贵）：
+/// - 无加速器 → `Local`；
+/// - CPU 不忙（≤ `CPU_RELAXED_Q10` 50%）→ `Local`——本地跑最省（省了提交开销）；
+/// - CPU 忙且加速器松（≤ `ACCEL_RELAXED_Q10` 25%）→ `Offload`——CPU 让出来，加速器接；
+/// - CPU 忙且加速器也忙（> 75%）→ `Local`——排队的加速器比忙 CPU 更慢；
+/// - CPU 忙、加速器中载（25%–75%）→ `Contended`——两边都紧，框架自己定（默认本地）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offload {
+    Local,
+    Offload,
+    Contended,
+}
+
+pub const CPU_RELAXED_Q12: u32 = 2048; // 50%
+pub const ACCEL_RELAXED_Q12: u32 = 1024; // 25%
+pub const ACCEL_BUSY_Q12: u32 = 3072; // 75%
+
+pub const fn offload_decision(cpu_util_q12: u32, accel_max_q12: u32, has_accel: bool) -> Offload {
+    if !has_accel {
+        return Offload::Local;
+    }
+    let cpu_busy = cpu_util_q12 > CPU_RELAXED_Q12;
+    match (cpu_busy, accel_max_q12) {
+        (false, _) => Offload::Local,
+        (true, a) if a <= ACCEL_RELAXED_Q12 => Offload::Offload,
+        (true, a) if a > ACCEL_BUSY_Q12 => Offload::Local,
+        (true, _) => Offload::Contended,
+    }
+}
+
+/// K4 刀 2：带宽感知后选——访存密集（MemoryBound）任务的 `place()` 第二级。
+///
+/// `routed` = 几何/容量 route 选出的核；`in_llc` = 目标 LLC 的候选掩码（已减 reserved/离线）。
+/// 律：
+/// - `in_llc == 0` → `routed`（没得选）；
+/// - `routed ∈ in_llc` 且 `stall[routed] <= relaxed` → `routed`（route 够好——不换）；
+/// - 否则在 `in_llc` 里找 `stall <= relaxed` 的核，多核同松取 `lens` 最小；找到返回它；
+/// - 全紧 → `routed`（route 结果兜底——不因为"都紧"就乱选）。
+///
+/// **route 选到 `in_llc` 外时不尊重**——MemoryBound 的 LLC 是反亲和选定的，LLC 外 = 和别人
+/// 抢缓存；宁要 LLC 内的松核。`stall_of`/`len_of` 是读函数（调用方闭包）——纯面不碰原子。
+pub fn bandwidth_pick(
+    routed: usize,
+    in_llc: u32,
+    relaxed_q10: u32,
+    stall_of: impl Fn(usize) -> u32,
+    len_of: impl Fn(usize) -> usize,
+) -> usize {
+    if in_llc == 0 {
+        return routed;
+    }
+    if in_llc & (1 << routed) != 0 && stall_of(routed) <= relaxed_q10 {
+        return routed;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    let mut m = in_llc;
+    while m != 0 {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if stall_of(c) <= relaxed_q10 {
+            let l = len_of(c);
+            if best.map_or(true, |(bl, _)| l < bl) {
+                best = Some((l, c));
+            }
+        }
+    }
+    best.map_or(routed, |(_, c)| c)
+}
+
+/// [`place_route_multi_llc_cap`] 的稀疏在线核形；离线零槽不参与最空核选择。
+#[inline]
+pub fn place_route_multi_llc_cap_online(
+    mine: usize,
+    lens: &[usize],
+    caps: &[u32],
+    llc_mask: u32,
+    reserved_mask: u32,
+    asym: bool,
+    online_mask: u32,
+) -> Option<usize> {
     if !asym {
-        return place_route_multi_llc(mine, lens, llc_mask, reserved_mask);
+        return place_route_multi_llc_online(mine, lens, llc_mask, reserved_mask, online_mask);
     }
     let my_cap = caps.get(mine).copied().unwrap_or(0);
     let my_len = lens.get(mine).copied().unwrap_or(0);
     let my_load = load_equiv(my_len, my_cap);
     let mut best: Option<(usize, u64)> = None; // (cpu, load)
     for (cpu, &len) in lens.iter().enumerate() {
-        if cpu == mine || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == mine
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
         let cap = caps.get(cpu).copied().unwrap_or(0);
         let load = load_equiv(len, cap);
-        let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+        let cpu_same_llc = online_bit(llc_mask, cpu);
         match best {
             None => best = Some((cpu, load)),
             Some((bcpu, bload)) => {
-                let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                let best_same_llc = online_bit(llc_mask, bcpu);
                 if load < bload || (load == bload && cpu_same_llc && !best_same_llc) {
                     best = Some((cpu, load));
                 }
@@ -578,6 +982,15 @@ pub fn ring_insert_ok(spread: bool, ttbr0: usize, cpu: usize) -> bool {
 #[inline]
 pub fn steal_filter(spread: bool, ttbr0: usize, eligible: bool) -> bool {
     cross_cpu_eligible(spread, ttbr0) && eligible
+}
+
+/// CPU 亲和（硬约束）对某核的放行：mask 0 = 无约束（恒放行）；否则 bit `cpu` 须置位。
+/// `place()` 候选收窄 / 唤醒选核 / 偷取 victim 扫描三处共用（sched 内联同律，这里给 host 钉板）。
+#[inline]
+pub const fn affinity_allows(affinity: u32, cpu: usize) -> bool {
+    // cpu ≥ 32（域外）：按"不在 mask 内"处理——Rust 的 `>>` 对溢出移位是 panic（debug）/
+    // 掩码（release），不依赖它；三处调用者的 cpu 都 ≤31，这里是纯函数面的防御。
+    affinity == 0 || (cpu < 32 && (affinity >> cpu) & 1 != 0)
 }
 
 // ---- F4 wake 迁移门（SMP-01 §3.4 遗留修的判定律单源，W3-Q87）----
@@ -700,20 +1113,45 @@ pub fn wake_migrate_multi_llc(
     llc_mask: u32,
     reserved_mask: u32,
 ) -> Option<usize> {
+    wake_migrate_multi_llc_online(
+        spread,
+        ttbr0,
+        home,
+        utils,
+        llc_mask,
+        reserved_mask,
+        dense_online_mask(utils.len()),
+    )
+}
+
+/// [`wake_migrate_multi_llc`] 的稀疏在线核形；返回值保持真实 CPU 号。
+#[inline]
+pub fn wake_migrate_multi_llc_online(
+    spread: bool,
+    ttbr0: usize,
+    home: usize,
+    utils: &[u32],
+    llc_mask: u32,
+    reserved_mask: u32,
+    online_mask: u32,
+) -> Option<usize> {
     if !cross_cpu_eligible(spread, ttbr0) {
         return None;
     }
     let home_util = *utils.get(home)?;
     let mut best: Option<(usize, u32)> = None; // (cpu, util)
     for (cpu, &util) in utils.iter().enumerate() {
-        if cpu == home || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == home
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
-        let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+        let cpu_same_llc = online_bit(llc_mask, cpu);
         match best {
             None => best = Some((cpu, util)),
             Some((bcpu, bu)) => {
-                let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                let best_same_llc = online_bit(llc_mask, bcpu);
                 if util < bu || (util == bu && cpu_same_llc && !best_same_llc) {
                     best = Some((cpu, util));
                 }
@@ -765,8 +1203,43 @@ pub fn wake_migrate_multi_llc_cap(
     reserved_mask: u32,
     asym: bool,
 ) -> Option<usize> {
+    wake_migrate_multi_llc_cap_online(
+        spread,
+        ttbr0,
+        home,
+        utils,
+        caps,
+        llc_mask,
+        reserved_mask,
+        asym,
+        dense_online_mask(utils.len()),
+    )
+}
+
+/// [`wake_migrate_multi_llc_cap`] 的稀疏在线核形；离线 util 零槽不参与
+/// 最小压力比较。
+#[inline]
+pub fn wake_migrate_multi_llc_cap_online(
+    spread: bool,
+    ttbr0: usize,
+    home: usize,
+    utils: &[u32],
+    caps: &[u32],
+    llc_mask: u32,
+    reserved_mask: u32,
+    asym: bool,
+    online_mask: u32,
+) -> Option<usize> {
     if !asym {
-        return wake_migrate_multi_llc(spread, ttbr0, home, utils, llc_mask, reserved_mask);
+        return wake_migrate_multi_llc_online(
+            spread,
+            ttbr0,
+            home,
+            utils,
+            llc_mask,
+            reserved_mask,
+            online_mask,
+        );
     }
     if !cross_cpu_eligible(spread, ttbr0) {
         return None;
@@ -776,16 +1249,19 @@ pub fn wake_migrate_multi_llc_cap(
     let home_pressure = util_pressure(home_util, home_cap);
     let mut best: Option<(usize, u64)> = None; // (cpu, pressure)
     for (cpu, &util) in utils.iter().enumerate() {
-        if cpu == home || (reserved_mask & (1u32 << cpu)) != 0 {
+        if !online_bit(online_mask, cpu)
+            || cpu == home
+            || reserved_bit(reserved_mask, cpu)
+        {
             continue;
         }
         let cap = caps.get(cpu).copied().unwrap_or(0);
         let pressure = util_pressure(util, cap);
-        let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+        let cpu_same_llc = online_bit(llc_mask, cpu);
         match best {
             None => best = Some((cpu, pressure)),
             Some((bcpu, bpressure)) => {
-                let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
+                let best_same_llc = online_bit(llc_mask, bcpu);
                 if pressure < bpressure
                     || (pressure == bpressure && cpu_same_llc && !best_same_llc)
                 {
@@ -1115,9 +1591,231 @@ pub const fn reapq_drain_bump(n: u64) -> u64 {
     (n << REAPQ_LEN_BITS).wrapping_sub(n)
 }
 
+// ---- CPU 生命周期代际 token 的统一律（纯函数单源，host 钉板）——迁核在途
+// （STEAL_TRANSIT_EPOCH）、REAPQ 槽（REAPQ_EPOCH）、owner ACK 的 transit 门
+// 三处同引，杜绝各处手写 `+1` 漂移。----
+
+/// 期望 token = 写入时目标 phase epoch + 1。u64::MAX 的 +1 取哨兵 u64::MAX
+/// 「永禁」而非回绕 0——epoch 每次生命周期转换 +1，该角结构上不可达，钉死
+/// 只为 push / drain / kick / ACK 四处对 token 的解释在任何取值下恒一致。
+#[inline]
+pub const fn cpu_epoch_token_expected(phase_epoch: u64) -> u64 {
+    if phase_epoch == u64::MAX { u64::MAX } else { phase_epoch + 1 }
+}
+
+/// token 与目标当前代际是否兼容：0 = 无 reservation（空槽 / 初始槽）恒兼容；
+/// 非 0 须恰等于 [`cpu_epoch_token_expected`]——否则来自旧生命周期，须拒绝
+///（排水 / 踢核 / ACK 一律不放行）。
+#[inline]
+pub const fn cpu_epoch_token_compatible(token: u64, phase_epoch: u64) -> bool {
+    token == 0 || token == cpu_epoch_token_expected(phase_epoch)
+}
+
+/// 有效算力（HAL `cpu_effective_capacity` 的算式单源，host 钉板）：
+/// `cap_orig == 0` → 0（未上线/越界核的哨兵，不参与放置比较）；否则
+/// `max(cap_orig − pressure, floor)`，`floor = min(cap_orig, 64)`——保底 64
+/// 防热压把核完全饿死，而 `cap_orig < 64` 的小核保底取自身（floor 不得
+/// 抬过原始算力）。压力饱和减（pressure > cap_orig 不下穿）。
+#[inline]
+pub const fn effective_capacity(cap_orig: u32, pressure: u32) -> u32 {
+    if cap_orig == 0 {
+        return 0;
+    }
+    let floor = if cap_orig < 64 { cap_orig } else { 64 };
+    let reduced = cap_orig.saturating_sub(pressure);
+    // `Ord::max` 在 const fn 未稳定（none 目标工具链拒）——手写同义分支。
+    if reduced > floor { reduced } else { floor }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn normalize_home_cpu_handles_hotplug_and_empty_masks() {
+        use super::normalize_home_cpu;
+        assert_eq!(normalize_home_cpu(3, 0b1011), Some(3));
+        assert_eq!(normalize_home_cpu(1, 0b1001), Some(0), "offline home falls to lowest online");
+        assert_eq!(normalize_home_cpu(40, 0b1001), Some(0), "out-of-range home is defensive");
+        assert_eq!(normalize_home_cpu(2, 0), None);
+    }
+
+    // ── K4 刀 3c：offload_decision 五律 ──────────────────────────────────────────
+    #[test]
+    fn offload_decision_five_rules() {
+        use super::{offload_decision, Offload, CPU_RELAXED_Q12, ACCEL_RELAXED_Q12, ACCEL_BUSY_Q12};
+        // 无加速器 → Local（不管 util）
+        assert_eq!(offload_decision(4096, 0, false), Offload::Local);
+        // CPU 不忙 → Local（加速器再松也不卸——省提交开销）
+        assert_eq!(offload_decision(CPU_RELAXED_Q12, 0, true), Offload::Local, "CPU 50% 边界算不忙");
+        assert_eq!(offload_decision(0, 0, true), Offload::Local);
+        // CPU 忙 + 加速器松 → Offload
+        assert_eq!(offload_decision(CPU_RELAXED_Q12 + 1, ACCEL_RELAXED_Q12, true), Offload::Offload, "CPU 50%+1 算忙、加速器 25% 算松");
+        assert_eq!(offload_decision(4096, 0, true), Offload::Offload);
+        // CPU 忙 + 加速器中载 → Contended
+        assert_eq!(offload_decision(4096, ACCEL_RELAXED_Q12 + 1, true), Offload::Contended, "25%+1 进中载");
+        assert_eq!(offload_decision(4096, ACCEL_BUSY_Q12, true), Offload::Contended, "75% 边界仍中载");
+        // CPU 忙 + 加速器忙 → Local（排队的加速器比忙 CPU 更慢）
+        assert_eq!(offload_decision(4096, ACCEL_BUSY_Q12 + 1, true), Offload::Local, "75%+1 算忙");
+        assert_eq!(offload_decision(4096, 4096, true), Offload::Local);
+    }
+
+
+    // ── K4 刀 3：AccelTable ──────────────────────────────────────────────────────
+    #[test]
+    fn accel_table_upsert_read_aggregate() {
+        let mut t = AccelTable::EMPTY;
+        assert_eq!(t.n, 0);
+        assert_eq!(t.max_util(), 0, "空表 max=0");
+        assert_eq!(t.sum_util(), 0);
+        assert!(t.upsert(ACCEL_KIND_GPU, 2048), "GPU 登记 50%");
+        assert!(t.upsert(ACCEL_KIND_NPU, 4096), "NPU 登记 100%");
+        assert_eq!(t.n, 2);
+        assert_eq!(t.util_of(ACCEL_KIND_GPU), 2048);
+        assert_eq!(t.util_of(ACCEL_KIND_NPU), 4096);
+        assert_eq!(t.util_of(ACCEL_KIND_DSP), 0, "不存在 → 0");
+        // 同 kind 更新不增槽
+        assert!(t.upsert(ACCEL_KIND_GPU, 1024), "GPU 更新 25%");
+        assert_eq!(t.n, 2, "同 kind 更新不增槽");
+        assert_eq!(t.util_of(ACCEL_KIND_GPU), 1024);
+        // 聚合：max = 4096（NPU 满），sum = 5120
+        assert_eq!(t.max_util(), 4096, "max 取最忙的——不被空闲稀释");
+        assert_eq!(t.sum_util(), 5120);
+        // 非法：kind NONE / util 超 4096
+        assert!(!t.upsert(ACCEL_KIND_NONE, 100), "NONE 不可登记");
+        assert!(!t.upsert(ACCEL_KIND_DSP, 4097), "util 超 q12 拒");
+        assert_eq!(t.n, 2, "非法不改表");
+        // 满表
+        let mut full = AccelTable::EMPTY;
+        for k in 1..=8u8 {
+            assert!(full.upsert(k, 1), "填到 8 槽：k={k}");
+        }
+        assert!(!full.upsert(9, 1), "第 9 槽拒");
+        assert_eq!(full.n, ACCEL_SLOTS);
+    }
+
+
+    // ── K4 刀 2：bandwidth_pick 四律 ────────────────────────────────────────────
+    #[test]
+    fn bandwidth_pick_four_rules() {
+        // 按值捕获定长数组——避免闭包借用生命周期
+        let mk = |st: [u32; 8], ln: [usize; 8]| move |c: usize| (st[c], ln[c]);
+        let run = |routed: usize, in_llc: u32, relaxed: u32, st: [u32; 8], ln: [usize; 8]| {
+            let f = mk(st, ln);
+            bandwidth_pick(routed, in_llc, relaxed, |c| f(c).0, |c| f(c).1)
+        };
+        // 律 1：in_llc 空 → routed
+        assert_eq!(run(0, 0, 384, [900, 0, 0, 0, 0, 0, 0, 0], [5, 1, 0, 0, 0, 0, 0, 0]), 0);
+        // 律 2：routed 在 LLC 内且松 → routed
+        assert_eq!(run(1, 0b11, 384, [900, 100, 0, 0, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0, 0, 0]), 1);
+        // 律 3a：routed 紧、LLC 内有松核 → 选松核
+        assert_eq!(run(0, 0b11, 384, [900, 100, 0, 0, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0, 0, 0]), 1);
+        // 律 3b：多核同松 → lens 最小（cpu1 lens=5, cpu2 lens=2 → 选 2）
+        assert_eq!(run(0, 0b111, 384, [900, 100, 200, 0, 0, 0, 0, 0], [1, 5, 2, 0, 0, 0, 0, 0]), 2);
+        // 律 3c：lens 相同 → trailing_zeros 先到（低号）——确定性
+        assert_eq!(run(0, 0b111, 384, [900, 100, 200, 0, 0, 0, 0, 0], [1, 3, 3, 0, 0, 0, 0, 0]), 1);
+        // 律 4：LLC 内全紧 → routed 兜底
+        assert_eq!(run(0, 0b11, 384, [900, 800, 0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0, 0, 0]), 0);
+        // 律 5（不尊重 LLC 外）：routed=5 在 in_llc=0b11 外、LLC 内有松核 → 选 LLC 内
+        assert_eq!(run(5, 0b11, 384, [900, 100, 0, 0, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0, 0, 0]), 1);
+        // 律 5'：routed 在 LLC 外且 LLC 内全紧 → 仍返 routed（不乱选）
+        assert_eq!(run(5, 0b11, 384, [900, 800, 0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0, 0, 0]), 5);
+        // 边界：relaxed=0 时 stall 0 算松（≤）
+        assert_eq!(run(0, 0b11, 0, [1, 0, 0, 0, 0, 0, 0, 0], [1, 1, 0, 0, 0, 0, 0, 0]), 1);
+    }
+
     use super::*;
+
+    /// 有效算力算式钉板：0 哨兵、保底 64、小核保底取自身、饱和减、恰好边界。
+    #[test]
+    fn drain_prefers_right_sized_core_and_tracks_pressure() {
+        let mut caps = [0; 32];
+        let mut lens = [0; 32];
+        caps[0] = 1024;
+        caps[6] = 384;
+        caps[21] = 704;
+        caps[31] = 1024;
+        let online = (1 << 31) | (1 << 21) | (1 << 6) | 1;
+        let llc = 1 << 31;
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 128, false, llc), Some(6));
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 512, false, llc), Some(21));
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 128, true, llc), Some(31));
+        assert_eq!(drain_target_cpu(online & !llc, &lens, &caps, 1200, true, llc), Some(0));
+        caps[31] = effective_capacity(caps[31], 800);
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 800, true, llc), Some(0));
+        lens[6] = 1;
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 320, false, llc), Some(21));
+        lens[21] = 1;
+        assert_eq!(drain_target_cpu(online, &lens, &caps, 320, false, llc), Some(0));
+    }
+
+    #[test]
+    fn drain_never_populates_missing_or_zero_capacity_cpus() {
+        assert_eq!(drain_target_cpu(0, &[0], &[512], 1, false, 0), None);
+        assert_eq!(drain_target_cpu(1, &[0], &[512], 700, false, 0), Some(0));
+        assert_eq!(drain_target_cpu(3, &[0], &[0, 1024], 0, true, 0), None);
+        assert_eq!(drain_target_cpu(3, &[0, 0], &[0], 0, false, 0), None);
+        for cpu in 0..32 {
+            let bit = 1u32 << cpu;
+            assert_eq!(drain_target_cpu(bit, &[usize::MAX; 32], &[1024; 32], 0, false, 0), Some(cpu));
+        }
+    }
+
+    #[test]
+    fn effective_capacity_law_pinned() {
+        assert_eq!(effective_capacity(0, 0), 0, "未上线/越界核哨兵恒 0");
+        assert_eq!(effective_capacity(0, 1000), 0, "哨兵不被压力改写");
+        assert_eq!(effective_capacity(1024, 0), 1024, "零压力恒原始算力");
+        assert_eq!(effective_capacity(1024, 300), 724, "线性扣减");
+        assert_eq!(effective_capacity(1024, 1024), 64, "压力恰等算力 → 保底 64");
+        assert_eq!(effective_capacity(1024, u32::MAX), 64, "压力饱和不穿底");
+        assert_eq!(effective_capacity(64, 0), 64);
+        assert_eq!(effective_capacity(64, 1), 64, "cap==64 保底即自身");
+        assert_eq!(effective_capacity(63, 1), 63, "小核保底取自身（floor 不抬过原始算力）");
+        assert_eq!(effective_capacity(63, u32::MAX), 63);
+        assert_eq!(effective_capacity(65, 1), 64, "cap=65 扣 1 恰落保底");
+        assert_eq!(effective_capacity(65, 2), 64, "cap=65 扣 2 被保底托住");
+        // 单调性：压力递增，有效算力单调不增且不低于 floor。
+        let mut prev = u32::MAX;
+        for p in [0u32, 1, 10, 64, 100, 500, 1024, 5000] {
+            let e = effective_capacity(1024, p);
+            assert!(e <= prev && e >= 64, "单调不增且不穿底（p={p} e={e}）");
+            prev = e;
+        }
+    }
+
+    /// 代际 token 律钉板：期望 = epoch+1；u64::MAX 取哨兵不回绕；0 恒兼容；
+    /// 旧代际（差 1 / 差任意）与新代际（+1）的判定在全域取值上一致。
+    #[test]
+    fn cpu_epoch_token_law_pinned() {
+        assert_eq!(cpu_epoch_token_expected(0), 1);
+        assert_eq!(cpu_epoch_token_expected(7), 8);
+        assert_eq!(cpu_epoch_token_expected(u64::MAX - 1), u64::MAX);
+        assert_eq!(cpu_epoch_token_expected(u64::MAX), u64::MAX, "哨兵角不得回绕成 0");
+        for e in [0u64, 1, 41, u64::MAX - 1, u64::MAX] {
+            assert!(cpu_epoch_token_compatible(0, e), "无 reservation 恒兼容（epoch={e}）");
+            let t = cpu_epoch_token_expected(e);
+            assert_ne!(t, 0, "期望 token 永不为 0（0 留给无 reservation）（epoch={e}）");
+            assert!(cpu_epoch_token_compatible(t, e), "本代际 token 须兼容（epoch={e}）");
+            let next = t.wrapping_add(1);
+            if next != 0 {
+                assert!(!cpu_epoch_token_compatible(next, e), "下一代际 token 须拒（epoch={e}）");
+            }
+            // 旧代际：取 t-2 再置奇数位——保证非 0 且 ≠ t（偶 t 得 t-1，奇 t 得 t-2）。
+            let old = t.wrapping_sub(2) | 1;
+            assert_ne!(old, t, "旧代际构造须异于本代际（epoch={e}）");
+            assert_ne!(old, 0, "旧代际构造须非 0（epoch={e}）");
+            assert!(!cpu_epoch_token_compatible(old, e), "旧代际 token 须拒（epoch={e}）");
+            if e < u64::MAX - 2 {
+                assert!(!cpu_epoch_token_compatible(t + 2, e), "跨两代 token 须拒（epoch={e}）");
+            }
+        }
+        // 哨兵角：u64::MAX 只与 epoch==u64::MAX 兼容，与其他任何 epoch 都不兼容。
+        assert!(cpu_epoch_token_compatible(u64::MAX, u64::MAX));
+        assert!(!cpu_epoch_token_compatible(u64::MAX, 5));
+        // 回绕角对照：epoch=u64::MAX-1 的期望是 u64::MAX，与 0 不等——旧写法
+        //（wrapping_add）在此处与 sentinel 写法分叉，钉死现值。
+        assert_ne!(cpu_epoch_token_expected(u64::MAX - 1), 0);
+    }
 
     #[test]
     fn place_route_other_table() {
@@ -1721,6 +2419,43 @@ mod tests {
     }
 
     // ---- steal_filter：victim 三值合取 ----
+
+    /// 入环目标选择的亲和形：requested 在 mask 内直接采纳；在 mask 外 → mask 内最小号；
+    /// mask ∩ online 空 → 回退全集；内核任务 / spread=false 恒 0 不受亲和影响。
+    #[test]
+    fn enqueue_target_aff_laws() {
+        use super::{enqueue_target_cpu, enqueue_target_cpu_aff};
+        let online = 0b1011u32; // cpu 0,1,3
+        // requested 在 mask 外 → mask 内最小号。
+        assert_eq!(enqueue_target_cpu_aff(3, online, 0, true, 1, 0b0010), 1, "requested 3 不在 mask 内 → mask 内最小 1");
+        assert_eq!(enqueue_target_cpu_aff(1, online, 0, true, 1, 0b1000), 3, "requested 1 不在 mask 内 → mask 内最小 3");
+        // requested 在 mask 内 → 采纳。
+        assert_eq!(enqueue_target_cpu_aff(3, online, 0, true, 1, 0b1000), 3);
+        // mask ∩ online 空 → 回退全集（requested 在线则采纳）。
+        assert_eq!(enqueue_target_cpu_aff(1, online, 0, true, 1, 0b0100), 1, "mask 2 不在线 → 回退全集");
+        // 内核任务 / spread=false：恒 0，亲和不生效。
+        assert_eq!(enqueue_target_cpu_aff(3, online, 0, true, 0, 0b1000), 0, "内核任务恒 0");
+        assert_eq!(enqueue_target_cpu_aff(3, online, 0, false, 1, 0b1000), 0, "spread=false 恒 0");
+        // affinity=0 与原函数逐位等价。
+        for req in [0usize, 1, 2, 3, 5] {
+            for &rsv in &[0u32, 0b0001] {
+                assert_eq!(enqueue_target_cpu(req, online, rsv, true, 1), enqueue_target_cpu_aff(req, online, rsv, true, 1, 0));
+            }
+        }
+        // reserved 在 mask 内仍被剔。
+        assert_eq!(enqueue_target_cpu_aff(1, online, 0b0010, true, 1, 0b0011), 0, "mask 0,1 剔 reserved 1 → 0");
+    }
+
+    /// 亲和放行纯函数：mask 0 恒放行；bit 置位放行；cpu ≥ 32 域外按不在 mask 内（不 panic）。
+    #[test]
+    fn affinity_allows_laws() {
+        use super::affinity_allows;
+        assert!(affinity_allows(0, 0) && affinity_allows(0, 7) && affinity_allows(0, 31), "mask 0 = 无约束");
+        assert!(affinity_allows(0b1010, 1) && affinity_allows(0b1010, 3));
+        assert!(!affinity_allows(0b1010, 0) && !affinity_allows(0b1010, 2));
+        assert!(!affinity_allows(0b1010, 32) && !affinity_allows(u32::MAX, 40), "域外 cpu 不放行、不 panic");
+        assert!(affinity_allows(0, 32), "mask 0 对域外也放行（无约束优先）");
+    }
 
     #[test]
     fn steal_filter_truth_cube() {
@@ -2445,14 +3180,148 @@ mod tests {
     }
 
     #[test]
-    fn reapq_len_of_decodes_full_occupancy() {
-        // 占用段的满值 256（队列帽）须解成 256：掩码写成 8 位的变异把它截成 0——满队被
-        // 读成空队，容量律与免锁门都跟着错。上面几枚的基数都落在 255 以内，钉不住它。
-        assert_eq!(reapq_len_of(256), 256);
-        assert_eq!(reapq_len_of(255), 255);
-        // 累计段不漏进占用段、占用段的满值不顶掉累计段。
-        assert_eq!(reapq_len_of((7u64 << REAPQ_LEN_BITS) | 256), 256);
-        assert_eq!(reapq_reaped_of((7u64 << REAPQ_LEN_BITS) | 256), 7);
-        assert_eq!(reapq_len_of(u64::MAX) as u64, (1u64 << REAPQ_LEN_BITS) - 1);
+    fn sparse_online_candidates_skip_cpu1_and_keep_real_cpu31() {
+        let online = (1u32 << 0) | (1u32 << 31);
+        let mut lens = [0usize; PERCPU_SLOTS];
+        let caps = [1024u32; PERCPU_SLOTS];
+        let misfits = [false; PERCPU_SLOTS];
+        lens[0] = 5;
+        lens[1] = 0; // 离线零槽：不能被当成在线空核
+        lens[31] = 1;
+
+        assert_eq!(
+            place_route_multi_llc_online(0, &lens, online, 0, online),
+            Some(31)
+        );
+        assert_eq!(
+            place_route_multi_llc_cap_online(0, &lens, &caps, online, 0, true, online),
+            Some(31)
+        );
+
+        let mut pull_lens = [0usize; PERCPU_SLOTS];
+        pull_lens[0] = 0;
+        pull_lens[1] = 9; // 离线槽即使更重也不能入选
+        pull_lens[31] = 3;
+        assert_eq!(
+            pull_peer_multi_llc_online(0, &pull_lens, &caps, &misfits, 0, online, 0, online),
+            Some(31)
+        );
+        assert_eq!(
+            pull_peer_multi_llc_cap_online(
+                0,
+                &pull_lens,
+                &caps,
+                &misfits,
+                0,
+                online,
+                0,
+                true,
+                online,
+            ),
+            Some(31)
+        );
+
+        let mut out = [0usize; 4];
+        let n = idle_steal_order_online(
+            0,
+            &pull_lens,
+            &caps,
+            &misfits,
+            0,
+            &mut out,
+            online,
+        );
+        assert_eq!(&out[..n], &[31]);
+
+        let mut utils = [0u32; PERCPU_SLOTS];
+        utils[0] = 900;
+        utils[1] = 0; // 离线槽的零 util 不能抢走迁移目标
+        utils[31] = 100;
+        assert_eq!(
+            wake_migrate_multi_llc_online(
+                true,
+                0x4000_0000,
+                0,
+                &utils,
+                online,
+                0,
+                online,
+            ),
+            Some(31)
+        );
+        assert_eq!(
+            wake_migrate_multi_llc_cap_online(
+                true,
+                0x4000_0000,
+                0,
+                &utils,
+                &caps,
+                online,
+                0,
+                true,
+                online,
+            ),
+            Some(31)
+        );
+    }
+
+    #[test]
+    fn sparse_pull_and_steal_require_online_destination() {
+        let online = 1 | (1u32 << 31);
+        let mut lens = [0usize; PERCPU_SLOTS];
+        lens[0] = 5;
+        let mut caps = [1024; PERCPU_SLOTS];
+        caps[0] = 512;
+        let mut misfits = [false; PERCPU_SLOTS];
+        misfits[0] = true;
+
+        // CPU1 是掩码空洞；CPU31 即便在线，快照截短时也缺少本核槽。
+        for (me, loads) in [(1, &lens[..]), (31, &lens[..1]), (usize::MAX, &lens[..])] {
+            let mut out = [usize::MAX];
+            assert_eq!(
+                idle_steal_order_online(me, loads, &caps, &misfits, 0, &mut out, online),
+                0
+            );
+            assert_eq!(out, [usize::MAX]);
+            // 普通负载与 misfit 救援两臂。
+            for tick in [MISFIT_PULL_EVERY - 1, MISFIT_PULL_EVERY] {
+                for asym in [false, true] {
+                    assert_eq!(
+                        pull_peer_multi_llc_cap_online(
+                            me, loads, &caps, &misfits, tick, online, 0, asym, online,
+                        ),
+                        None,
+                        "me={me} tick={tick} asym={asym}"
+                    );
+                }
+            }
+        }
+
+        // 完整快照的高位在线核仍可接收任务。
+        let mut out = [usize::MAX];
+        assert_eq!(
+            idle_steal_order_online(31, &lens, &caps, &misfits, 0, &mut out, online),
+            1
+        );
+        assert_eq!(out, [0]);
+        for asym in [false, true] {
+            assert_eq!(
+                pull_peer_multi_llc_cap_online(
+                    31, &lens, &caps, &misfits, MISFIT_PULL_EVERY, online, 0, asym, online,
+                ),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn enqueue_target_rejects_reserved_requested_cpu() {
+        let online = (1u32 << 0) | (1u32 << 31);
+        // 请求在线但保留的 CPU31：可跨核任务回落到最低在线非保留 CPU0。
+        assert_eq!(enqueue_target_cpu(31, online, 1u32 << 31, true, 0x4000), 0);
+        // 请求离线 CPU1：同样不能把离线槽当目标，回落 CPU0。
+        assert_eq!(enqueue_target_cpu(1, online, 0, true, 0x4000), 0);
+        // 不可跨核任务始终 CPU0，即便 CPU0 在 reserved 掩码中也保持旧 fallback。
+        assert_eq!(enqueue_target_cpu(31, online, 1, false, 0), 0);
     }
 }

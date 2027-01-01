@@ -1993,6 +1993,10 @@ def qemu_command(
         "ramfb",
         "-fw_cfg",
         "name=opt/berry/display,string=800x600@60",
+        # EFI 发布盘默认生产形态（无 ktest/演示舰队）；本 rig 依赖自检形
+        # `APP ok n=10`/`PAGE ok n=2` 与演示舰队标记面——显式强制测试形态。
+        "-fw_cfg",
+        "name=opt/berry/ktest,string=1",
         "-qmp",
         f"unix:{sock_path},server=on,wait=off",
     ]

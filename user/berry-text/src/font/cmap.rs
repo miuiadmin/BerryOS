@@ -25,6 +25,13 @@ fn score(platform: u16, encoding: u16) -> u8 {
 
 /// 码点 → 字形号（0 是缺字符，按「没有映射」返 `None`）。
 pub fn lookup(t: &[u8], cp: u32) -> Result<Option<u16>, FontError> {
+    let Some((sub, fmt)) = select(t)? else { return Ok(None) };
+    lookup_in(sub, fmt, cp)
+}
+
+/// 选最佳子表并判格式——字体级常量，`Font::parse` 时调一次缓存。
+/// 返 `None` = 没有可用子表（`lookup` 恒返 `None`）。
+pub fn select(t: &[u8]) -> Result<Option<(&[u8], u16)>, FontError> {
     let mut r = Rd::new(t);
     if r.u16()? != 0 {
         return Err(FontError::BadTable("cmap"));
@@ -46,6 +53,11 @@ pub fn lookup(t: &[u8], cp: u32) -> Result<Option<u16>, FontError> {
     }
     let sub = t.get(best_off..).ok_or(FontError::Truncated)?;
     let fmt = Rd::new(sub).u16().map_err(|_| FontError::BadTable("cmap"))?;
+    Ok(Some((sub, fmt)))
+}
+
+/// 在已选子表里查码点。`sub`/`fmt` 须来自 [`select`]。
+pub fn lookup_in(sub: &[u8], fmt: u16, cp: u32) -> Result<Option<u16>, FontError> {
     match fmt {
         0 => {
             let g = sub.get(6..).and_then(|a| a.get(cp as usize)).copied().unwrap_or(0);

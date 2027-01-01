@@ -33,7 +33,7 @@
 //! 立「真存真读」数据面 + 控件真值反映。
 
 use berry_appshell::conf::{read_key, write_key, ConfKey, ReadOutcome as ConfRead};
-use berry_libc::io::fs_h;
+use crate::gifts::fs_h;
 
 /// boot 模式默认键（8.3 大写——fsmgr 单 FAT 卷根；单簇帽 2048 同
 /// layout_io `LAYOUT_BYTES_MAX` 纪律）。
@@ -46,21 +46,23 @@ const APP_SETTINGS_KEY: ConfKey = ConfKey { path: b"SETTINGS.CFG\0", cap: 2048 }
 /// 读设置应用的十键配置（单源在 `berry-prefs`）：只在启动器 init 调一次（运行环不碰 fs，
 /// 变更由设置应用经输入通道 HOST_NOTIFY_LOCALE / HOST_NOTIFY_RECENTS 实时报来）。
 /// 缺席或坏件回出厂默认；旧五/六键形（带分钟偏移）经 `region_for_offset` 折成偏移相同的地区。
-pub fn load_prefs(now_unix: i64) -> berry_prefs::State {
+/// 返 `(State, pristine)`：`pristine = true` 当且仅当**设置文件缺席**（`ConfRead` 非 Bytes）——
+/// 形态缺省（G5 §2.10）只在这时生效；文件在（哪怕解析失败/缺键）一律当用户态，不动 recents。
+pub fn load_prefs(now_unix: i64) -> (berry_prefs::State, bool) {
     match read_key(&APP_SETTINGS_KEY) {
         ConfRead::Bytes(b) => {
             if let Some(st) = berry_prefs::parse(&b) {
-                return st;
+                return (st, false);
             }
             if let Some((mut st, tz)) = berry_prefs::parse_legacy(&b) {
                 if let Some(r) = tz.and_then(|m| berry_prefs::region_for_offset(m, now_unix)) {
                     st.region = r;
                 }
-                return st;
+                return (st, false);
             }
-            berry_prefs::State::default_state()
+            (berry_prefs::State::default_state(), false)
         }
-        _ => berry_prefs::State::default_state(),
+        _ => (berry_prefs::State::default_state(), true),
     }
 }
 

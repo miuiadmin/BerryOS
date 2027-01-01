@@ -4,9 +4,9 @@
 Berry Room 是每应用运行时的概念名，不是应用依赖。此工具检查普通图形应用
 的构建声明与源码约束；它不授予窗口、文件或系统调用权限：
 
-- 现役路径经 `berry-appwin` 或 `berry-sdk` 使用公开 GUI 门面；
+- 现役路径一律经 `berry-sdk` 使用公开 GUI 门面（`legacy-appwin` 已退役，须迁 `berry-sdk`）；
   已退役的 `capabilities.wm=true`、`berry-room` 与 `guest-font-vmo` 均被检查；
-- 数据 RPC 只能经 `berry-fsclient`，且仅限 manifest 授予 fs 能力的 app；
+- 数据访问经 `berry-sdk` 的 `storage` / `fsdir` 门面，且仅限 manifest 授予 fs 能力的 app；
 - app 源码不得直接调用 channel/vmar/vmo/process/handle 等 syscall 面，
   不得解析/编码 WM RPC，不得持 frame/字体固定映射、stride 或像素基元；
 - `berry-nshfont` 是迁移期临时件，F9 后仓库内不得存在；
@@ -297,8 +297,9 @@ def check_app(app_dir: Path) -> list[str]:
         if unexpected:
             errors.append(f"{app_id}: berry-sdk 应用出现越界直接依赖 {sorted(unexpected)}")
     else:
+        # 授权 surface-escape 渲染面（无现役）：按 legacy 白名单校验依赖。
         if "berry-appwin" not in runtime_dependency_names or "berry-ui" not in runtime_dependency_names:
-            errors.append(f"{app_id}: 现役非 SDK 图形应用必须依赖 berry-appwin 与 berry-ui")
+            errors.append(f"{app_id}: 授权 surface-escape 图形应用必须依赖 berry-appwin 与 berry-ui")
         unexpected = dependency_names - LEGACY_ALLOWED_DEPENDENCIES
         if unexpected:
             errors.append(f"{app_id}: 普通 GUI app 出现非授权直接依赖 {sorted(unexpected)}")
@@ -380,6 +381,21 @@ def check_edge_to_edge(root: Path) -> list[str]:
     一个都不许不经 AppWin 建窗（不然把建窗那一句删掉就绕过了）。"""
     errors: list[str] = []
     real = (root / EDGE_APPWIN).is_file()
+    # 全托管 SDK 会话（UiSession::open）：铺到边建窗 / 安全区交给界面库 / 运行期重读 /
+    # 单源墨色四条由 berry-sdk 会话源统一承担——真树上核 SDK 源确实有这四条。
+    session = root / "user/berry-sdk/src/gui/session.rs"
+    session_ok = False
+    if session.is_file():
+        sdk_code = session.read_text(encoding="utf-8")
+        session_ok = all(
+            re.search(pattern, sdk_code) is not None
+            for pattern in (
+                r"\bAppWin::create_edge_to_edge\s*\(",
+                r"\.set_insets\s*\(",
+                r"\.take_insets\s*\(",
+                r"\bbar_ink_bits\s*\(",
+            )
+        )
     for rel in EDGE_MAINS:
         target = root / rel
         if not target.is_file():
@@ -391,15 +407,24 @@ def check_edge_to_edge(root: Path) -> list[str]:
         except (OSError, UnicodeError, ValueError) as error:
             errors.append(f"{rel}: 源码读取/注释解析失败：{error}")
             continue
-        # 建窗两条合规路径：legacy 面经 AppWin；sdk 面经 berry-sdk::gui 的 Gui（十维 S1，
-        # 建窗收编进 SDK，应用源码只出现会话类型）。
-        if re.search(r"\b(?:AppWin|Gui::open_edge_to_edge)\b", code) is None:
+        # 建窗三条合规路径：legacy 面经 AppWin；sdk 面经 berry-sdk::gui 的 Gui（十维 S1），
+        # 或经全托管 UiSession::open（开箱会话内部统一建窗、交给界面库安全区、读样式/墨色）。
+        via_raw = re.search(r"\b(?:AppWin|Gui::open_edge_to_edge)\b", code) is not None
+        via_session = re.search(r"\bUiSession::open\s*\(", code) is not None
+        if not (via_raw or via_session):
             if real:
-                errors.append(f"{rel}: 系统栏与安全区契约——现役图形应用必须经 berry-appwin 建窗或经 berry-sdk::gui 的 Gui::open_edge_to_edge 建窗")
+                errors.append(
+                    f"{rel}: 系统栏与安全区契约——现役图形应用必须经 berry-appwin / berry-sdk 建窗"
+                    "（AppWin / Gui::open_edge_to_edge / UiSession::open）"
+                )
             continue
-        for label, pattern in EDGE_MUSTS:
-            if re.search(pattern, code) is None:
-                errors.append(f"{rel}: 系统栏与安全区契约——缺「{label}」")
+        if via_session and not via_raw:
+            if real and not session_ok:
+                errors.append(f"{rel}: 系统栏与安全区契约——UiSession::open 的 SDK 会话源缺安全区/墨色条款")
+        else:
+            for label, pattern in EDGE_MUSTS:
+                if re.search(pattern, code) is None:
+                    errors.append(f"{rel}: 系统栏与安全区契约——缺「{label}」")
         for label, pattern in EDGE_BANS:
             if re.search(pattern, code) is not None:
                 errors.append(f"{rel}: 系统栏与安全区契约——出现禁令「{label}」")
@@ -592,7 +617,10 @@ def scan_root(root: Path) -> tuple[list[str], list[str]]:
         if surface == "retired-wm":
             errors.append(f"{manifest_path}: capabilities.wm=true 已退役，改用 [ui] + berry-sdk/berry-ui")
             continue
-        if surface in ("sdk", "legacy-appwin"):
+        if surface == "sdk":
+            apps.append(app_dir)
+        elif surface == "legacy-appwin":
+            errors.append(f"{manifest_path}: 现役 GUI 应用必须依赖 berry-sdk（legacy-appwin 已退役）")
             apps.append(app_dir)
         elif surface == "surface-escape":
             if app_id not in AUTHORIZED_SURFACE_ESCAPE:
@@ -641,17 +669,11 @@ def make_fixture(root: Path, *, valid: bool = True) -> None:
             "\n[ui]\nlabel = \"X\"\n",
             encoding="utf-8",
         )
-        if name == "settings":
-            deps = [
-                'berry-sdk = { path = "../../berry-sdk" }',
-                'berry-ui = { path = "../../berry-ui", features = ["vector"] }',
-            ]
-        else:
-            deps = [
-                'berry-appwin = { path = "../../berry-appwin" }',
-                'berry-gfx = { path = "../../berry-gfx" }',
-                'berry-ui = { path = "../../berry-ui", features = ["vector"] }',
-            ]
+        deps = [
+            'berry-sdk = { path = "../../berry-sdk" }',
+            'berry-ui = { path = "../../berry-ui", features = ["vector"] }',
+            'berry-gfx = { path = "../../berry-gfx" }',
+        ]
         if not valid:
             deps[1] = 'berry-nshfont = { path = "../../berry-nshfont" }'
         (app / "Cargo.toml").write_text(
@@ -804,15 +826,29 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-fs.") as name:
         root = Path(name)
         make_fixture(root, valid=True)
-        manifest = root / "user" / "bins" / "files" / "manifest.toml"
-        manifest.write_text(
-            manifest.read_text(encoding="utf-8").replace(
-                "console = true", 'console = true\nfs = ["rootfs"]'
+        cargo = root / "user" / "bins" / "files" / "Cargo.toml"
+        cargo.write_text(
+            cargo.read_text(encoding="utf-8").replace(
+                "[dependencies]\n",
+                '[dependencies]\nberry-fsclient = { path = "../../berry-fsclient" }\n',
             ),
             encoding="utf-8",
         )
         _, errors = scan_root(root)
-        expect_error("授 fs 但缺 fsclient", errors)
+        expect_error("SDK 应用直接依赖 berry-fsclient", errors)
+
+    with tempfile.TemporaryDirectory(prefix="berry-gui-guard-legacy.") as name:
+        root = Path(name)
+        make_fixture(root, valid=True)
+        cargo = root / "user" / "bins" / "files" / "Cargo.toml"
+        cargo.write_text(
+            "[workspace]\n[dependencies]\n"
+            'berry-appwin = { path = "../../berry-appwin" }\n'
+            'berry-ui = { path = "../../berry-ui", features = ["vector"] }\n',
+            encoding="utf-8",
+        )
+        _, errors = scan_root(root)
+        expect_error("legacy-appwin 已退役", errors)
 
     with tempfile.TemporaryDirectory(prefix="berry-gui-guard-buildroom.") as name:
         root = Path(name)
@@ -1075,6 +1111,15 @@ def self_test() -> int:
         if errors:
             failures += 1
             print(f"edge SDK 面正样本误红：{errors}")
+        # 全托管会话形态：一行 UiSession::open，安全区/样式/墨色由 SDK 会话内部承担，必须不红。
+        main.write_text(
+            "let mut session = UiSession::open(AppConfig::new(\"t\")).unwrap();\n",
+            encoding="utf-8",
+        )
+        errors = check_edge_to_edge(root)
+        if errors:
+            failures += 1
+            print(f"edge UiSession 正样本误红：{errors}")
         main.write_text(edge_src(), encoding="utf-8")
         # 夹具根：文件不在、空壳都不红。
         (root / "user/bins/camera/src/main.rs").unlink()
@@ -1087,7 +1132,7 @@ def self_test() -> int:
         appwin.parent.mkdir(parents=True, exist_ok=True)
         appwin.write_text("", encoding="utf-8")
         errors = check_edge_to_edge(root)
-        if len(errors) != 2 or not all("建窗文件不在" in e or "必须经 berry-appwin 建窗" in e for e in errors):
+        if len(errors) != 2 or not all("建窗文件不在" in e or "必须经 berry-appwin / berry-sdk 建窗" in e for e in errors):
             failures += 1
             print(f"edge 真树缺文件与空壳的面不对：{errors}")
         (root / "user/bins/camera/src/main.rs").write_text(edge_src(), encoding="utf-8")

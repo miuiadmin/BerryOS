@@ -10,14 +10,15 @@
 //! - 核号：启动核是 0 号，其余按文档序，见 [`parse_cpu_topo`]。
 //!
 //! 纪律同 crate 根：纯函数、零 panic、零分配；畸形输入一律 `None`，启动侧回落到「没有设备树」
-//! 的路径。核数上限 [`CPUS_MAX`] 取 16，与莓核规格契约里的 `MAX_CORES` 同值。本 crate 不依赖
-//! 任何别的 crate，同值现在只靠这句话——调度判定面 `berry-balface` 的同名常量与内核里的编译期
-//! 互钉，随多核基建与异构核调度实施计划步骤 1 的接线那一笔立。
+//! 的路径。`CPUS_MAX` 与 HAL、调度器和 PM 位图在内核编译时互钉。
 
 use crate::{
     align4, cstr_at, prop_u64, rd32, FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_MAGIC, FDT_NOP,
     FDT_PROP, FDT_HEADER_LEN, OFF_DT_STRINGS, OFF_DT_STRUCT, OFF_TOTALSIZE,
 };
+
+pub mod idle;
+pub mod opp;
 
 #[cfg(test)]
 mod qemu_smp8;
@@ -25,10 +26,11 @@ mod qemu_smp8;
 mod tests;
 
 /// 核数上限。设备树里使能的 cpu 节点超过这个数，整棵树按解析不了处理。
-pub const CPUS_MAX: usize = 16;
+pub const CPUS_MAX: usize = 32;
 
-/// `cpu-map` 的节点数上限：十六个线程、十六个核，其余留给簇与插槽的嵌套。
-pub const CPU_MAP_NODES_MAX: usize = 64;
+/// 32 个线程、核、簇、插槽分别计槽；留出树根和嵌套层。索引不与 NONE 混用。
+pub const CPU_MAP_NODES_MAX: usize = CPUS_MAX * 4 + 8;
+const _: () = assert!(CPU_MAP_NODES_MAX < NONE as usize && CPUS_MAX <= 32);
 
 /// 子树走查的深度上限（含根）。真实的设备树不超过二十层；超了按畸形处理，走查不递归。
 const DEPTH_MAX: usize = 32;
@@ -144,7 +146,13 @@ pub(crate) trait Visit {
 /// 从 `path` 指向的节点起走它的整棵子树（含它自己），深度优先、文档序。路径不存在、坏魔数、
 /// 越界、截断、未知 token、层数超限一律 `None`。不递归：深度记在计数器里。
 pub(crate) fn walk_tree<V: Visit>(dtb: &[u8], path: &[&[u8]], v: &mut V) -> Option<()> {
-    if path.is_empty() || path.len() + 1 >= DEPTH_MAX {
+    if path.is_empty() { return None; }
+    walk_from(dtb, path, v)
+}
+
+// 空路径仅在内部用于按 phandle 解析 OPP（表名与位置均非固定）。
+pub(crate) fn walk_from<V: Visit>(dtb: &[u8], path: &[&[u8]], v: &mut V) -> Option<()> {
+    if path.len() >= DEPTH_MAX - 1 {
         return None;
     }
     if rd32(dtb, 0)? != FDT_MAGIC {
@@ -157,11 +165,17 @@ pub(crate) fn walk_tree<V: Visit>(dtb: &[u8], path: &[&[u8]], v: &mut V) -> Opti
     if totalsize < FDT_HEADER_LEN || totalsize > dtb.len() {
         return None;
     }
-    let dt = &dtb[..totalsize];
-    if off_struct >= dt.len() || off_strings >= dt.len() {
-        return None;
-    }
-    let strings = &dt[off_strings..];
+    let blob = &dtb[..totalsize];
+    if off_struct < FDT_HEADER_LEN || off_struct % 4 != 0 || off_strings < FDT_HEADER_LEN { return None; }
+    // v17 限制结构/字符串各自的读取边界，不能把后续填充当成缺失的属性或终止符。
+    // 老版及无 size 的小型夹具按块边界截断。
+    let struct_size = if rd32(blob, 20)? >= 17 { rd32(blob, 36)? as usize } else { 0 };
+    let string_size = rd32(blob, 32)? as usize;
+    let end = if struct_size == 0 { off_strings } else { off_struct.checked_add(struct_size)? };
+    let send = if string_size == 0 { totalsize } else { off_strings.checked_add(string_size)? };
+    if end <= off_struct || (off_struct < send && off_strings < end) { return None; }
+    let strings = blob.get(off_strings..send)?;
+    let dt = blob.get(..end)?;
 
     let mut off = off_struct;
     let mut depth = 0usize; // 根的 BEGIN 后为 1
@@ -214,6 +228,10 @@ pub(crate) fn walk_tree<V: Visit>(dtb: &[u8], path: &[&[u8]], v: &mut V) -> Opti
                     }
                     depth -= 1;
                     if depth < base {
+                        if path.is_empty() {
+                            while rd32(dt, off)? == FDT_NOP { off = off.checked_add(4)?; }
+                            if rd32(dt, off)? != FDT_END { return None; }
+                        }
                         return Some(()); // 目标子树走完
                     }
                 } else {
@@ -326,6 +344,8 @@ impl Visit for CpuScan {
             if self.out.n >= CPUS_MAX {
                 return None;
             }
+            if self.cur.phandle != 0 && (self.cur.phandle == u32::MAX || self.out.cpus[..self.out.n]
+                .iter().any(|c| c.phandle == self.cur.phandle)) { return None; }
             self.out.cpus[self.out.n] = self.cur;
             self.out.n += 1;
         }
@@ -434,15 +454,16 @@ impl CpuMap {
         if cpu >= CPUS_MAX {
             return None; // 下标是 i8 存的，255 折成 -1 会撞上「没挂 cpu」
         }
-        self.nodes[..self.n].iter().position(|n| n.cpu == cpu as i8)
+        self.nodes.get(..self.n)?.iter().position(|n| n.cpu == cpu as i8)
     }
 
     fn ancestor(&self, mut node: usize, kind: TopoKind) -> Option<usize> {
         while node != NONE as usize {
-            if self.nodes[node].kind == kind {
-                return Some(node);
-            }
-            node = self.nodes[node].parent as usize;
+            let entry = self.nodes.get(node)?;
+            if entry.kind == kind { return Some(node); }
+            let parent = entry.parent as usize;
+            if parent >= node { return None; }
+            node = parent;
         }
         None
     }
@@ -457,13 +478,12 @@ impl CpuMap {
         self.ancestor(self.node_of(cpu)?, TopoKind::Core)
     }
 
-    /// 簇 `cluster` 里的 cpu 节点，位图（位 i = cpu 节点 i 在这个簇里；cpu 节点不超过
-    /// [`CPUS_MAX`] 个，十六位放得下）。
-    pub fn cluster_members(&self, cluster: usize) -> u16 {
-        let mut m = 0u16;
-        for (i, n) in self.nodes[..self.n].iter().enumerate() {
-            if n.cpu >= 0 && self.ancestor(i, TopoKind::Cluster) == Some(cluster) {
-                m |= 1 << n.cpu as u16;
+    /// 位 i 为**文档序** CPU 节点，含被禁用者。调度时必须转为启动核优先的逻辑序。
+    pub fn cluster_members(&self, cluster: usize) -> u32 {
+        let mut m = 0u32;
+        for (i, n) in self.nodes.iter().take(self.n).enumerate() {
+            if (n.cpu as usize) < CPUS_MAX && self.ancestor(i, TopoKind::Cluster) == Some(cluster) {
+                m |= 1 << n.cpu as usize;
             }
         }
         m
@@ -530,7 +550,37 @@ impl CpuTopo {
     /// 核号 `cpu` 的 cpu 节点；核号超出核数是 `None`。
     pub fn cpu(&self, cpu: usize) -> Option<&CpuNode> {
         let node = *self.node.get(cpu)?;
-        (node != NONE).then(|| &self.list.cpus[node as usize])
+        self.list.cpus.get(node as usize)
+    }
+
+    /// 仅报告同一个 core 的其它启用线程。嵌套簇、文档顺序和相邻核号均不能证明 SMT。
+    pub fn siblings(&self, cpu: usize) -> u32 {
+        let Some(&index) = self.node.get(cpu) else { return 0 };
+        let Some(core) = self.map.core_of(index as usize) else { return 0 };
+        let mut mask = 0;
+        for (other, &idx) in self.node.iter().take(self.nr).enumerate() {
+            if other != cpu && self.map.core_of(idx as usize) == Some(core) { mask |= 1 << other; }
+        }
+        mask
+    }
+
+    /// 归一化架构算力。缺一核的 DMIPS 时保持未知，不把缺值核隐式当作最快核。
+    /// 有完整频段时按每 MHz 算力 × 最高 kHz 计算；无频段时只比较单位频率算力。
+    pub fn capacities(&self, fmax: Option<&[u32]>) -> Option<[u32; CPUS_MAX]> {
+        if self.nr == 0 || self.nr > CPUS_MAX { return None; }
+        let mut score = [0u64; CPUS_MAX];
+        let mut peak = 0;
+        for (i, v) in score.iter_mut().enumerate().take(self.nr) {
+            let freq = match fmax { Some(freqs) => *freqs.get(i)?, None => 1 };
+            *v = u64::from(freq) * u64::from(self.capacity_dmips_mhz[i]);
+            if *v == 0 { return None; }
+            peak = peak.max(*v);
+        }
+        let mut out = [0; CPUS_MAX];
+        for i in 0..self.nr {
+            out[i] = ((u128::from(score[i]) * 1024 / u128::from(peak)) as u32).max(1);
+        }
+        Some(out)
     }
 
     /// 两个核是否同簇（[`CpuMap::same_cluster`] 按核号说）。任一核号超出核数是假。

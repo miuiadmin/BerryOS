@@ -578,6 +578,16 @@ fn app_alive(table: &WmTable, h: Handle) -> bool {
 }
 
 #[cfg(target_env = "musl")]
+/// 读内核形态（0x83/10 回执 `_rsv` 低字节）；无 auth / 老内核 / 读错 → 0。
+fn kernel_shell_kind() -> u8 {
+    let auth = berry_libc::io::self_proc_h();
+    if auth == 0 {
+        return 0;
+    }
+    let mut r = berry_sys::TierReceiptV1::default();
+    if berry_sys::policy_tier_receipt(auth, &mut r) == 0 { r.shell_kind() } else { 0 }
+}
+
 fn main() {
     // —— 启动序①：收割四端（extras 4 枚恰 8/8——Q12 冻结面）。0 值 =
     // 协议破缺（EFI 链 svcmgr arm Ok 恒随行）：eprintln + park 兜底。
@@ -619,6 +629,9 @@ fn main() {
     // —— 启动序④：表初始化（空表 + version≥1：counter 起 1 → 冷启动
     // WAIT(0) 恒立即答；epoch = 启动单调钟派生 u8——无持久化下唯一跨
     // 启动区分源）。
+    // G5 3b-2 刀 c：形态 → 缺省窗口布局（Tablet SplitV / Desktop Free / 其余 Fullscreen）
+    let shell_kind = kernel_shell_kind();
+    let mut table = WmTable::new_with_shell(info.display_w as u16, info.display_h as u16, now_ns(), shell_kind);
     let mut table = WmTable::new(info.display_w as u16, info.display_h as u16, now_ns());
     // 控制通道登记（GUI 根修第二轮）：带角色挂接与会话寻址只许从 wm_srv
     // （svcmgr 的 dup 源）到达。

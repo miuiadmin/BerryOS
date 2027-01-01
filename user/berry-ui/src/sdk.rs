@@ -12,7 +12,17 @@
 
 // —— 核心面：描述、布局、度量、主题、引擎门面 ——
 
-pub use crate::damage::DamageSet;
+pub use berry_gfx::cmd::{BlendMode, Color, BLEND_MODES};
+pub use berry_gfx::font::FontSize;
+/// G5 刀 3：形态（`ShellKind::infer(&HardwareCaps)`——规格里的 `FormFactor`）。
+pub use berry_gfx::tier::ShellKind;
+pub use berry_gfx::tier::MotionCeiling;
+/// G6 刀 1：G3/G5 刀 1 的门面投影——铰链带与布局形态。
+pub use berry_guiproto::{
+    split_edge_hint, Hinge, HINGE_NONE, WmLayout, SPLIT_EDGE_FRAC_DEN, SPLIT_EDGE_FRAC_NUM, WM_SYS_F_TITLEBAR,
+    WM_TITLEBAR_H,
+};
+pub use crate::damage::{DamageSet, RectI};
 pub use crate::desc::{
     Axis, ButtonProps, ButtonStyle, CardProps, CheckProps, ChipProps, ColProps, DividerProps, GridProps,
     IconProps, ImageProps, Insets, InputKind, InputProps, Msg, MsgBuf, NodeId, Orientation, PERMILLE_MAX,
@@ -22,8 +32,15 @@ pub use crate::desc::{
 pub use crate::flow::Pager;
 pub use crate::frame::{VoteBallot, SOFT_RENDER_HEAVY_PX};
 pub use crate::hit::PtrEvent;
-pub use crate::layout::CrossAlign;
+pub use crate::layout::{CrossAlign, DisplayArea, DisplayFeature, DisplayTreeSlot, PanePreference};
+/// G3 刀 2a：面板拓扑——与 `DisplayArea`（一块屏内的分区选择器）是两层。
+pub use crate::display_area::{
+    DisplayTopology, FoldState, Panel, FOLD_CLOSED_MAX_DEG, FOLD_OPEN_MIN_DEG, TOPOLOGY_FEATURES_MAX,
+};
 pub use crate::metrics::TextEm;
+pub use crate::metrics::{
+    FACE_CUSTOM_BASE, FACE_INHERIT, FACE_MONO, FACE_SANS, FACE_SERIF, MAX_TEXT_PX,
+};
 pub use crate::step::FixedStep;
 pub use crate::swipe::{SwipePager, SNAP_PAINT_MIN_NS};
 pub use crate::text_edit::KeyAct;
@@ -33,10 +50,10 @@ pub use crate::tokens::{
     RADIUS_SCALE_DEFAULT, RADIUS_SCALE_MAX, RADIUS_SCALE_MIN,
 };
 #[cfg(feature = "vector")]
-pub use crate::vector::{install, records, scratch};
+pub use crate::vector::{install, install_system, records, scratch};
 pub use crate::{
-    Coverage, Density, IconSource, ProportionalTextMetrics, ROLE_BUTTON, ROLE_IMAGE, ROLE_LIST_ITEM,
-    ROLE_TEXT, ROLE_TOGGLE, TextMetrics, TextProbe, TextScratch, Ui, UiError, UiMain, density_for,
+    Coverage, Density, IconSource, MotionBudget, MotionPolicy, ProportionalTextMetrics, ROLE_BUTTON, ROLE_IMAGE, ROLE_LIST_ITEM,
+    ROLE_TEXT, ROLE_TOGGLE, TextMetrics, TextProbe, TextScratch, Ui, UiError, UiMain, density_for, SHADOW_BLUR_MAX,
     drag_slop_px_for, vp, MSG_MAX, PRESS_MAP_MAX, HIT_TRANSPARENT_MAX, FLEX_MAP_MAX, BLEED_MAX,
     MAX_NODES, TEXT_INLINE,
 };

@@ -33,7 +33,7 @@ fn press_tree(ui: &mut Ui<16>) -> NodeId {
     let a = ui.add(root, rect_spec(C_BG, 30, 30)).unwrap();
     ui.layout();
     ui.drain_damage();
-    ui.set_press_map(&[(a, a)]).unwrap();
+    ui.replace_press_map(&[(a, a)]).unwrap();
     a
 }
 

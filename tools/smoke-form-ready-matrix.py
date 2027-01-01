@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""Build and collect the machine-generated READY matrix for product forms.
+
+The product contract is the only source of required/optional services.  This
+program records what the boot log reports and never turns a missing marker into
+a READY claim.  ARM64 legs use the existing AAVMF/pflash command shape from
+``gui8-smoke.py``; x86 uses an OVMF/USB-disk shape.  Phone and tablet currently
+have plan-only routes and are recorded as ``NOT_RUN``.
+
+Host contract::
+
+    python3 -B tools/smoke-form-ready-matrix.py --self-test
+
+Evidence run::
+
+    python3 -B tools/smoke-form-ready-matrix.py \
+        --forms server-headless watch phone tablet desktop x86-headless \
+        --output out/logs/form-ready-matrix --write-doc
+
+The JSON receipt schema is ``berry.form-ready-matrix.v1``.  QEMU/TCG is
+simulation evidence; real hardware, R11s and desktop input stay NOT_PROVEN.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Iterable
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+import berry_assemble as assembler  # noqa: E402
+
+SCHEMA = "berry.form-ready-matrix.v1"
+RECEIPT_NAME = "berry.form-ready-matrix.v1"
+DOC_PATH = ROOT / "docs" / "虚拟机镜像与验收矩阵.md"
+BEGIN_MARKER = "<!-- BEGIN berry.form-ready-matrix.v1 -->"
+END_MARKER = "<!-- END berry.form-ready-matrix.v1 -->"
+READY_STATES = frozenset({"READY", "DEGRADED", "UNREADY", "NOT_PROVEN", "NOT_RUN"})
+DIAG_FIELDS = (
+    "state", "product", "board", "reason", "target", "cap", "policy", "detail",
+    "form", "screen", "gpu", "appd", "launcher", "net",
+)
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+READY_RE = re.compile(r"^(?:[^\r\n]*?: )?READY_DIAG (?P<body>[^\r\n]+)$", re.M)
+SYSINFO_RE = re.compile(
+    r"(?m)^os\s+BerryOS\s+(?P<version>[^\s]+)\s*$\n"
+    r"machine\s+(?P<machine>[^\s]+)\s*$\n"
+    r"board\s+(?P<board>[^\s]+)\s*$\n"
+    r"form\s+(?P<form>[^\s]+)\s*$"
+)
+
+
+@dataclass(frozen=True)
+class FormProduct:
+    key: str
+    product_id: str
+    form: str
+    arch: str
+    boot: str
+
+
+# Five canonical forms plus the separately assembled x86 architecture leg.
+FORM_PRODUCTS: dict[str, FormProduct] = {
+    "server-headless": FormProduct("server-headless", "qemu-virt-headless", "server-headless", "aarch64", "AAVMF/pflash"),
+    "watch": FormProduct("watch", "qemu-virt-watch", "watch", "aarch64", "AAVMF/pflash"),
+    "phone": FormProduct("phone", "qcom-sdm660-r11s-phone", "phone", "aarch64", "AAVMF/pflash"),
+    "tablet": FormProduct("tablet", "qemu-virt-tablet", "tablet", "aarch64", "AAVMF/pflash"),
+    "desktop": FormProduct("desktop", "qemu-virt-rich", "desktop", "aarch64", "AAVMF/pflash"),
+    "x86-headless": FormProduct("x86-headless", "x86-headless", "server-headless", "x86_64", "OVMF"),
+}
+FORM_ALIASES = {"desktop-rich": "desktop", "x86-desktop": "x86-headless", "headless": "server-headless"}
+DEFAULT_FORMS = tuple(FORM_PRODUCTS)
+
+
+class MatrixError(RuntimeError):
+    """A parser, assembly or evidence-contract error."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise MatrixError(message)
+
+
+def sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _split_forms(values: Iterable[str] | None) -> list[str]:
+    raw = values or DEFAULT_FORMS
+    result: list[str] = []
+    for value in raw:
+        for token in value.split(","):
+            token = FORM_ALIASES.get(token.strip(), token.strip())
+            if not token:
+                continue
+            if token not in FORM_PRODUCTS:
+                raise MatrixError(f"unknown form {token!r}; choose from {', '.join(FORM_PRODUCTS)}")
+            if token not in result:
+                result.append(token)
+    if not result:
+        raise MatrixError("--forms must name at least one form")
+    return result
+
+
+def parse_ready_diag(data: bytes | str, *, expected_form: str | None = None) -> dict[str, str] | None:
+    """Parse exactly one complete READY_DIAG line; absent is an explicit result."""
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+    matches = list(READY_RE.finditer(text.replace("\r", "")))
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise MatrixError(f"READY_DIAG count={len(matches)}; expected one complete receipt")
+    fields: dict[str, str] = {}
+    tokens = matches[0].group("body").split(" ")
+    if len(tokens) != len(DIAG_FIELDS):
+        raise MatrixError(f"READY_DIAG field count={len(tokens)}; expected {len(DIAG_FIELDS)}")
+    for token, name in zip(tokens, DIAG_FIELDS):
+        key, sep, value = token.partition("=")
+        if key != name or not sep or not TOKEN_RE.fullmatch(value):
+            raise MatrixError(f"malformed READY_DIAG token {token!r} at {name}")
+        fields[name] = value
+    if fields["state"] not in {"READY", "DEGRADED", "UNREADY"}:
+        raise MatrixError(f"unknown READY_DIAG state {fields['state']!r}")
+    if expected_form is not None and fields["form"] != expected_form:
+        raise MatrixError(f"READY_DIAG form {fields['form']!r} != expected {expected_form!r}")
+    return fields
+
+
+def parse_sysinfo(data: bytes | str, *, expected_form: str | None = None,
+                  expected_board: str | None = None) -> dict[str, str] | None:
+    """Parse the four-line sysinfo identity, if present."""
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+    match = SYSINFO_RE.search(text.replace("\r", ""))
+    if not match:
+        return None
+    identity = {key: match.group(key) for key in ("version", "machine", "board", "form")}
+    if expected_form is not None and identity["form"] != expected_form:
+        raise MatrixError(f"sysinfo form {identity['form']!r} != expected {expected_form!r}")
+    if expected_board is not None and identity["board"] != expected_board:
+        raise MatrixError(f"sysinfo board {identity['board']!r} != expected {expected_board!r}")
+    return identity
+
+
+def _service_observed(data: bytes, fields: dict[str, str] | None,
+                      required: list[str], optional: list[str]) -> tuple[list[str], list[str]]:
+    """Derive a conservative observed-service list from explicit log evidence."""
+    text = data.decode("utf-8", "replace")
+    low = text.lower()
+    observed: set[str] = set()
+    if b"bsh> " in data:
+        observed.add("bsh")
+    if fields:
+        # The line itself is emitted by svcmgr's product_ready snapshot.
+        observed.add("svcmgr")
+        if fields.get("screen") == "present" or fields.get("gpu") not in {None, "none"}:
+            observed.add("guifbd")
+        if fields.get("appd") == "present":
+            observed.add("appd")
+        if fields.get("launcher") == "present":
+            observed.add("berry-launcher")
+        if fields.get("net") == "ok":
+            observed.update({"drv-net", "vnet"})
+        if fields.get("state") == "READY":
+            # READY is emitted only after required-contract verification.  It
+            # is machine evidence, not a second hand-maintained service list.
+            observed.update(required)
+    for service in (*required, *optional):
+        needle = service.lower()
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(needle)}(?:[ :]|$)", low):
+            observed.add(service)
+        if re.search(rf"proc[_ -]?set=[^\r\n]*\b{re.escape(needle)}\b", low):
+            observed.add(service)
+    return ([name for name in required if name in observed],
+            [name for name in optional if name in observed])
+
+
+def _plan_contract(plan: dict[str, Any]) -> tuple[str, str, list[str], list[str]]:
+    product = plan.get("product")
+    platform = plan.get("platform")
+    require(isinstance(product, dict) and isinstance(platform, dict), "resolved plan missing product/platform")
+    name, board, form = product.get("name"), product.get("board"), product.get("form")
+    services = product.get("services")
+    require(all(isinstance(value, str) and value for value in (name, board, form)),
+            "resolved plan identity is incomplete")
+    require(isinstance(services, dict), "resolved plan missing product.services contract")
+    required, optional = services.get("required", []), services.get("optional", [])
+    require(isinstance(required, list) and all(isinstance(item, str) for item in required),
+            "required service contract is malformed")
+    require(isinstance(optional, list) and all(isinstance(item, str) for item in optional),
+            "optional service contract is malformed")
+    return name, board, list(required), list(optional)
+
+
+def parse_boot_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], *,
+                       image: Path | None = None, log_sha256: str | None = None,
+                       boot: str | None = None) -> dict[str, Any]:
+    """Turn one serial capture into one schema-checked matrix row."""
+    name, board, required, optional = _plan_contract(plan)
+    diag = parse_ready_diag(data, expected_form=spec.form)
+    identity = parse_sysinfo(data, expected_form=spec.form, expected_board=board)
+    if identity is not None and identity["machine"] != spec.arch:
+        raise MatrixError(f"sysinfo machine {identity['machine']!r} != expected {spec.arch!r}")
+    observed_required, observed_optional = _service_observed(data, diag, required, optional)
+    notes = ["QEMU/TCG simulation evidence; real hardware=NOT_PROVEN"]
+    if spec.product_id == "qcom-sdm660-r11s-phone":
+        notes.append("R11s real hardware and vendor HAL/runtime cage=NOT_PROVEN")
+    if spec.arch == "x86_64":
+        notes.extend(("READY_DIAG=NOT_PROVEN (x86 product has no svcmgr READY_DIAG producer)",
+                      "desktop/input/GUI services=NOT_PROVEN"))
+    if diag is None:
+        state = "NOT_PROVEN"
+        notes.append("NOT_PROVEN(READY_DIAG absent)")
+    else:
+        state = diag["state"]
+    row: dict[str, Any] = {
+        "form": spec.form, "matrix_key": spec.key, "product_id": spec.product_id,
+        "product": name, "arch": spec.arch, "board": board, "boot": boot or spec.boot,
+        "image_sha256": sha256_path(image) if image and image.is_file() else None,
+        "ready_state": state, "ready_diag": diag, "sysinfo": identity,
+        "required_services": required, "optional_services": optional,
+        "required_services_observed": observed_required,
+        "optional_services_observed": observed_optional, "not_proven": notes,
+    }
+    if log_sha256:
+        row["serial_sha256"] = log_sha256
+    return row
+
+
+def _not_run_note(reason: str) -> str:
+    return reason if reason.startswith("NOT_RUN(") else f"NOT_RUN({reason})"
+
+
+def plan_only_row(spec: FormProduct, plan: dict[str, Any], reason: str) -> dict[str, Any]:
+    name, board, required, optional = _plan_contract(plan)
+    return {
+        "form": spec.form, "matrix_key": spec.key, "product_id": spec.product_id,
+        "product": name, "arch": spec.arch, "board": board, "boot": spec.boot,
+        "image_sha256": None, "ready_state": "NOT_RUN", "ready_diag": None,
+        "sysinfo": None, "required_services": required, "optional_services": optional,
+        "required_services_observed": [], "optional_services_observed": [],
+        "not_proven": [_not_run_note(reason), "real hardware=NOT_PROVEN"],
+    }
+
+
+def validate_row(row: dict[str, Any]) -> None:
+    keys = {
+        "form", "matrix_key", "product_id", "product", "arch", "board", "boot",
+        "image_sha256", "ready_state", "ready_diag", "sysinfo", "required_services",
+        "optional_services", "required_services_observed", "optional_services_observed",
+        "not_proven",
+    }
+    require(set(row) >= keys, f"matrix row missing keys: {sorted(keys - set(row))}")
+    require(row["ready_state"] in READY_STATES, f"invalid ready state {row['ready_state']!r}")
+    if row["image_sha256"] is not None:
+        require(isinstance(row["image_sha256"], str) and SHA256_RE.fullmatch(row["image_sha256"]),
+                "matrix image_sha256 must be lowercase SHA-256 or null")
+    for key in ("required_services", "optional_services", "required_services_observed",
+                "optional_services_observed", "not_proven"):
+        require(isinstance(row[key], list) and all(isinstance(value, str) for value in row[key]),
+                f"matrix {key} must be a string list")
+    require(set(row["required_services_observed"]) <= set(row["required_services"]),
+            "observed required service is outside contract")
+    require(set(row["optional_services_observed"]) <= set(row["optional_services"]),
+            "observed optional service is outside contract")
+    if row["ready_diag"] is not None:
+        require(isinstance(row["ready_diag"], dict), "ready_diag must be object or null")
+        require(set(row["ready_diag"]) == set(DIAG_FIELDS)
+                and len(row["ready_diag"]) == len(DIAG_FIELDS),
+                "ready_diag field set drift")
+
+
+def validate_receipt(receipt: dict[str, Any]) -> None:
+    require(receipt.get("schema") == SCHEMA, "matrix receipt schema drift")
+    require(receipt.get("evidence") == "QEMU/TCG boot receipts", "matrix evidence label drift")
+    rows = receipt.get("forms")
+    require(isinstance(rows, list) and rows, "matrix receipt forms must be non-empty list")
+    keys: set[str] = set()
+    for row in rows:
+        require(isinstance(row, dict), "matrix row must be object")
+        validate_row(row)
+        require(row["matrix_key"] not in keys, "duplicate matrix form key")
+        keys.add(row["matrix_key"])
+    require(receipt.get("hardware") == "NOT_PROVEN", "hardware boundary must be NOT_PROVEN")
+
+
+def _find_image(product_id: str) -> Path | None:
+    product_dir = ROOT / "out" / "products" / product_id
+    wanted = product_dir / f"berryos-{product_id}.img"
+    if wanted.is_file():
+        return wanted
+    images = sorted(product_dir.glob("*.img")) if product_dir.is_dir() else []
+    return images[0] if len(images) == 1 else None
+
+
+def _build_product(spec: FormProduct, output: Path, timeout: float) -> Path | None:
+    """Use the existing just image-product recipe and retain its log."""
+    log = output / "build.log"
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(ROOT / "cargo-target")
+    result = subprocess.run(["just", "image-product", spec.product_id], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=timeout)
+    log.write_text(result.stdout + result.stderr, encoding="utf-8", errors="replace")
+    image = _find_image(spec.product_id)
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}")[-600:]
+        raise MatrixError(f"image-product {spec.product_id} failed: {detail}")
+    return image
+
+
+def _wait_for(log: Path, process: subprocess.Popen[Any], marker: bytes, deadline: float) -> bytes:
+    while time.monotonic() < deadline:
+        data = log.read_bytes() if log.exists() else b""
+        if any(bad in data for bad in (b"KERNEL PANIC", b"EXC panic", b"=== EXCEPTION")):
+            raise MatrixError(f"boot panic before {marker!r}")
+        if marker in data:
+            return data
+        if process.poll() is not None:
+            return data
+        time.sleep(0.1)
+    raise MatrixError(f"boot timeout waiting for {marker!r}")
+
+
+def _boot_arm(spec: FormProduct, image: Path, output: Path, args: argparse.Namespace) -> tuple[bytes, str]:
+    code, vars_source = Path(args.aavmf_code), Path(args.aavmf_vars)
+    require(shutil.which(args.qemu_arm) is not None, f"QEMU not found: {args.qemu_arm}")
+    require(code.is_file() and vars_source.is_file(), "AAVMF code/vars missing")
+    gui = runpy.run_path(str(TOOLS / "gui8-smoke.py"))
+    run_dir = Path(tempfile.mkdtemp(prefix=f"form-ready-{spec.key}-", dir=str(output)))
+    vars_path, disk, serial, qmp = run_dir / "vars.fd", run_dir / "data.img", run_dir / "serial.log", run_dir / "qmp.sock"
+    shutil.copyfile(vars_source, vars_path)
+    gui["create_data_disk"](disk, with_smoke=False)
+    holder = argparse.Namespace(qemu=args.qemu_arm, code=str(code), image=str(image), input_path="qmp")
+    command = gui["qemu_command"](holder, disk, vars_path, qmp, serial)
+    command[command.index("-serial") + 1] = "stdio"
+    if "-accel" not in command:
+        command += ["-accel", "tcg"]
+    command += ["-net", "none"]
+    with serial.open("wb") as stream, subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE,
+                                                        stdout=stream, stderr=subprocess.STDOUT) as process:
+        try:
+            _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
+            assert process.stdin is not None
+            process.stdin.write(b"sysinfo\n"); process.stdin.flush()
+            _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
+            process.stdin.write(b"berryctl ready\n"); process.stdin.flush()
+            _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait()
+    return serial.read_bytes().replace(b"\r", b""), "AAVMF/pflash + QEMU/TCG"
+
+
+def _ovmf_path(name: str, candidates: tuple[str, ...]) -> Path:
+    if os.environ.get(name):
+        return Path(os.environ[name])
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.is_file():
+            return path
+    return Path(candidates[0])
+
+
+def _boot_x86(spec: FormProduct, image: Path, output: Path, args: argparse.Namespace) -> tuple[bytes, str]:
+    code, vars_source = Path(args.ovmf_code), Path(args.ovmf_vars)
+    require(shutil.which(args.qemu_x86) is not None, f"QEMU not found: {args.qemu_x86}")
+    require(code.is_file() and vars_source.is_file(), "OVMF code/vars missing")
+    run_dir = Path(tempfile.mkdtemp(prefix="form-ready-x86-", dir=str(output)))
+    vars_path, serial = run_dir / "vars.fd", run_dir / "serial.log"
+    shutil.copyfile(vars_source, vars_path)
+    command = [args.qemu_x86, "-machine", "q35", "-m", "256M", "-accel", "tcg",
+               "-display", "none", "-vga", "none", "-monitor", "none", "-serial", "stdio",
+               "-no-reboot", "-nic", "none",
+               "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+               "-drive", f"if=pflash,format=raw,file={vars_path}",
+               "-drive", f"if=none,file={image},format=raw,id=bb,snapshot=on",
+               "-device", "qemu-xhci", "-device", "usb-storage,drive=bb"]
+    with serial.open("wb") as stream, subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE,
+                                                        stdout=stream, stderr=subprocess.STDOUT) as process:
+        try:
+            _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
+            assert process.stdin is not None
+            process.stdin.write(b"sysinfo\n"); process.stdin.flush()
+            _wait_for(serial, process, b"bsh> ", time.monotonic() + args.timeout)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill(); process.wait()
+    return serial.read_bytes().replace(b"\r", b""), "OVMF + QEMU/TCG"
+
+
+def _write_receipt(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    receipt = {
+        "schema": SCHEMA, "evidence": "QEMU/TCG boot receipts", "forms": rows,
+        "hardware": "NOT_PROVEN",
+        "ready_source": "svcmgr product contract READY_DIAG when emitted",
+        "not_proven": ["real hardware=NOT_PROVEN", "R11s vendor HAL/runtime cage=NOT_PROVEN",
+                       "QEMU/TCG is simulation evidence, not a hardware READY certification"],
+    }
+    validate_receipt(receipt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return receipt
+
+
+def _cell(items: list[str]) -> str:
+    return "<br>".join(items) if items else "—"
+
+
+def render_doc_block(receipt: dict[str, Any]) -> str:
+    validate_receipt(receipt)
+    lines = [
+        BEGIN_MARKER, "### 五形态 READY 矩阵（机器生成）", "",
+        "以下表格只由 `berry.form-ready-matrix.v1` 回执生成；没有回执的形态不填入 READY 数字。", "",
+        "| 形态 | 产品 | 架构/引导 | 镜像 SHA-256 | READY 状态 | 必需服务（已观察） | 可选服务（已观察） | NOT_PROVEN / NOT_RUN |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for row in receipt["forms"]:
+        digest = row["image_sha256"] or "—"
+        notes = row["not_proven"]
+        lines.append("| {form} | {product} | {arch} / {boot} | {digest} | {state} | {required} | {optional} | {notes} |".format(
+            form=row["matrix_key"], product=row["product"], arch=row["arch"], boot=row["boot"],
+            digest=digest, state=row["ready_state"],
+            required=_cell(row["required_services_observed"]),
+            optional=_cell(row["optional_services_observed"]), notes=_cell(notes)))
+    lines.extend(["", "矩阵边界：QEMU/TCG 仅为仿真证据；R11s 真机、厂商 HAL、真实桌面输入和所有未列出的硬件能力均为 `NOT_PROVEN`。", END_MARKER])
+    return "\n".join(lines) + "\n"
+
+
+def write_doc(receipt: dict[str, Any], path: Path = DOC_PATH) -> None:
+    block = render_doc_block(receipt)
+    text = path.read_text(encoding="utf-8")
+    start, end = text.find(BEGIN_MARKER), text.find(END_MARKER)
+    if start >= 0 and end >= start:
+        end += len(END_MARKER)
+        text = text[:start] + block.rstrip("\n") + text[end:]
+    else:
+        anchor = "\n\n"
+        insert = text.find(anchor)
+        if insert < 0:
+            insert = 0
+        else:
+            insert += len(anchor)
+        text = text[:insert] + block + "\n" + text[insert:]
+    path.write_text(text, encoding="utf-8")
+
+
+def _assemble_plan(spec: FormProduct, directory: Path) -> dict[str, Any]:
+    directory.mkdir(parents=True, exist_ok=True)
+    plan_path = Path(assembler.do_product(spec.product_id, str(directory), str(ROOT)))
+    return json.loads(plan_path.read_text(encoding="utf-8"))
+
+
+def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
+    forms = _split_forms(args.forms)
+    output = Path(args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for key in forms:
+        spec = FORM_PRODUCTS[key]
+        leg = output / key
+        leg.mkdir(parents=True, exist_ok=True)
+        try:
+            plan = _assemble_plan(spec, leg / "plan")
+            require(plan["product"]["form"] == spec.form, f"{key}: plan form drift")
+            if spec.arch == "aarch64" and key in {"phone", "tablet"}:
+                row = plan_only_row(spec, plan, "image-product plan-only route; no rootfs/EFI image")
+            elif args.no_build:
+                row = plan_only_row(spec, plan, "NOT_RUN(--no-build)")
+            else:
+                image = _build_product(spec, leg, args.build_timeout)
+                if image is None or not image.is_file():
+                    row = plan_only_row(spec, plan, "NOT_RUN(image-product produced no image)")
+                elif args.no_boot:
+                    row = plan_only_row(spec, plan, "NOT_RUN(--no-boot)")
+                    row["image_sha256"] = sha256_path(image)
+                else:
+                    if spec.arch == "aarch64":
+                        data, boot = _boot_arm(spec, image, leg, args)
+                    else:
+                        data, boot = _boot_x86(spec, image, leg, args)
+                    log_path = leg / "serial.log"
+                    log_path.write_bytes(data)
+                    row = parse_boot_receipt(data, spec, plan, image=image,
+                                             log_sha256=sha256_path(log_path), boot=boot)
+        except (MatrixError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            try:
+                plan = _assemble_plan(spec, leg / "plan-failed")
+                row = plan_only_row(spec, plan, f"NOT_RUN({exc})")
+            except Exception:
+                row = {
+                    "form": spec.form, "matrix_key": spec.key, "product_id": spec.product_id,
+                    "product": spec.product_id, "arch": spec.arch, "board": "unknown",
+                    "boot": spec.boot, "image_sha256": None, "ready_state": "NOT_RUN",
+                    "ready_diag": None, "sysinfo": None, "required_services": [],
+                    "optional_services": [], "required_services_observed": [],
+                    "optional_services_observed": [], "not_proven": [f"NOT_RUN({exc})"],
+                }
+            print(f"NOT_RUN {key}: {exc}", file=sys.stderr)
+        validate_row(row)
+        rows.append(row)
+        _write_receipt(output / RECEIPT_NAME, rows)
+    receipt = _write_receipt(output / RECEIPT_NAME, rows)
+    if args.write_doc:
+        write_doc(receipt, Path(args.doc).resolve())
+    print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
+    return receipt
+
+
+def _fixture_plan(form: str, name: str = "fixture") -> dict[str, Any]:
+    return {"product": {"name": name, "board": "qemu-virt", "form": form,
+                         "services": {"required": ["svcmgr", "svc-fs"], "optional": ["mgmt-net"]}},
+            "platform": {"arch": "aarch64"}}
+
+
+def self_test() -> None:
+    line = (b"READY_DIAG state=UNREADY product=fixture board=qemu-virt reason=MISSING_REQUIRED_SVC "
+            b"target=devmgr cap=svc:devmgr policy=required detail=absent form=server-headless "
+            b"screen=absent gpu=none appd=absent launcher=absent net=pending\n")
+    data = (b"BerryOS boot fixture\n" + line +
+            b"os      BerryOS 0.2.1\nmachine aarch64\nboard   qemu-virt\nform    server-headless\n"
+            b"bsh> ")
+    fields = parse_ready_diag(data, expected_form="server-headless")
+    require(fields is not None and fields["state"] == "UNREADY", "READY_DIAG fixture parse")
+    identity = parse_sysinfo(data, expected_form="server-headless", expected_board="qemu-virt")
+    require(identity and identity["machine"] == "aarch64", "sysinfo fixture parse")
+    spec = FORM_PRODUCTS["server-headless"]
+    row = parse_boot_receipt(data, spec, _fixture_plan("server-headless"), log_sha256="0" * 64)
+    validate_row(row)
+    require(row["ready_state"] == "UNREADY" and row["required_services_observed"] == ["svcmgr"],
+            "matrix row observed-service projection")
+    mutations = [
+        data.replace(b"state=UNREADY", b"state=READY", 1).replace(b"READY_DIAG", b"READY_DIAG READY_DIAG", 1),
+        data + b"\n" + line,
+        data.replace(b"form=server-headless", b"form=watch", 1),
+        data.replace(b"machine aarch64", b"machine x86_64", 1),
+    ]
+    for mutated in mutations:
+        try:
+            parse_boot_receipt(mutated, spec, _fixture_plan("server-headless"))
+        except MatrixError:
+            continue
+        raise AssertionError("parser mutation accepted")
+    not_run = plan_only_row(FORM_PRODUCTS["tablet"], _fixture_plan("tablet"), "plan-only")
+    receipt = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts", "forms": [row, not_run],
+               "hardware": "NOT_PROVEN"}
+    validate_receipt(receipt)
+    block = render_doc_block(receipt)
+    require(BEGIN_MARKER in block and END_MARKER in block and "NOT_RUN" in block,
+            "generated documentation block")
+    with tempfile.TemporaryDirectory(prefix="berry-form-ready-") as temp:
+        path = Path(temp) / "matrix.md"
+        path.write_text("# fixture\n\ntext\n", encoding="utf-8")
+        write_doc(receipt, path)
+        written = path.read_text(encoding="utf-8")
+        require(written.count(BEGIN_MARKER) == 1 and written.count(END_MARKER) == 1,
+                "generated documentation marker count")
+    print(json.dumps({"schema": SCHEMA, "forms": 2, "parser": "PASS", "receipt": "PASS"}, sort_keys=True))
+    print("smoke-form-ready-matrix: self-test PASS")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--forms", nargs="+", help="forms or comma-separated forms")
+    parser.add_argument("--output", type=Path, default=Path("out/logs/form-ready-matrix"))
+    parser.add_argument("--receipt", type=Path, help="optional explicit receipt path")
+    parser.add_argument("--write-doc", action="store_true")
+    parser.add_argument("--doc", type=Path, default=DOC_PATH)
+    parser.add_argument("--no-build", action="store_true", help="assemble plans only")
+    parser.add_argument("--no-boot", action="store_true", help="build images but skip QEMU")
+    parser.add_argument("--timeout", type=float, default=240.0)
+    parser.add_argument("--build-timeout", type=float, default=1800.0)
+    parser.add_argument("--qemu-arm", default=os.environ.get("QEMU_AARCH64", "qemu-system-aarch64"))
+    parser.add_argument("--qemu-x86", default=os.environ.get("QEMU_X86_64", "qemu-system-x86_64"))
+    parser.add_argument("--aavmf-code", default=os.environ.get("AAVMF_CODE", "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"))
+    parser.add_argument("--aavmf-vars", default=os.environ.get("AAVMF_VARS", "/opt/homebrew/share/qemu/edk2-arm-vars.fd"))
+    parser.add_argument("--ovmf-code", type=Path, default=_ovmf_path(
+        "OVMF_CODE", ("/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/usr/share/OVMF/OVMF_CODE.fd")))
+    parser.add_argument("--ovmf-vars", type=Path, default=_ovmf_path(
+        "OVMF_VARS", ("/opt/homebrew/share/qemu/edk2-i386-vars.fd", "/usr/share/OVMF/OVMF_VARS.fd")))
+    args = parser.parse_args(argv)
+    if args.self_test:
+        if args.write_doc or args.receipt:
+            parser.error("--self-test does not accept --write-doc/--receipt")
+        self_test()
+        return 0
+    try:
+        receipt = run_matrix(args)
+        if args.receipt:
+            Path(args.receipt).write_text(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except (MatrixError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"smoke-form-ready-matrix: FAIL: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

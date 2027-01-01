@@ -1,6 +1,6 @@
 /* P7-x0 x86_64 最小集引导链接脚本（ADR #41 范围盒子）。
  *
- * 布局：链接基址 0x100000（1MiB，低 RAM 常规内核位；VMA==PMA 恒等——
+ * 布局：链接基址 0x02000000（32MiB，避开用户窗口；VMA==PMA 恒等——
  * PVH 入口期分页关闭，物理=线性）。首 1GiB 由 boot32 弹床以 512 × 2MiB
  * 大页恒等映射（qemu64 默认 CPU 不广播 1GiB 页，2MiB 是可移植面）。
  *
@@ -22,7 +22,10 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0x100000;
+    /* 固定用户窗为 2..8 MiB，三个子映像最末到 30 MiB。
+     * 内核所有 LOAD（包括 NOLOAD 堆）必须在用户映射之外。 */
+    . = 0x02000000;
+    __kernel_start = .;
 
     /* boot32 弹床置首（PVH 32 位入口；顺序非协议要求，集中可读性）。 */
     .text : {
@@ -61,6 +64,8 @@ SECTIONS {
     .data : ALIGN(16) {
         *(.data .data.*)
         *(.sdata .sdata.*)
+        /* 若 GOT 作为 orphan 落在 .bss 后，整个零填充堆与调度表计入 p_filesz。 */
+        *(.got .got.*)
     } :data
 
     .bss (NOLOAD) : ALIGN(16) {
@@ -73,6 +78,9 @@ SECTIONS {
     } :data
 
     __kernel_end = .;
+    ASSERT(ADDR(.usrprog) + SIZEOF(.usrprog) <= 0x02100000, "x86 text exceeds IRQ frame range")
+    ASSERT(__kernel_start >= 0x02000000 && __kernel_end <= 0x04000000,
+           "x86 kernel crosses reserved user or staging windows")
 
     /DISCARD/ : {
         *(.comment)

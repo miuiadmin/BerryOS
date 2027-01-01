@@ -179,12 +179,56 @@ fn props_diff_bit_mapping() {
     assert_eq!(props_diff(&Props::Root, &Props::Root), M::NONE);
 }
 
-/// staging 帽与动画槽帽同源（§6/D1：ANIM_STAGING_MAX = ANIM_MAX——
-/// 单 tick 应用数 ≤ 槽数 → 结构性不触帽）。
+/// 普通动画与弹簧各有 ANIM_MAX 个槽，同帧共用一个 staging。
 #[cfg(feature = "s7")]
 #[test]
-fn anim_staging_cap_same_source_as_anim_slots() {
-    assert_eq!(berry_ui::ANIM_STAGING_MAX, berry_ui::ANIM_MAX);
+fn anim_staging_cap_covers_both_tables() {
+    assert_eq!(berry_ui::ANIM_STAGING_MAX, 2 * berry_ui::ANIM_MAX);
+}
+
+/// 两张满表各驱动独立的 Rect，避免同一节点的 Width 脏位掩盖 Height 漏记。
+#[cfg(feature = "s7")]
+#[test]
+fn anim_staging_applies_full_anim_and_spring_tables_in_one_frame() {
+    use berry_gfx::cmd::CommandEncoder;
+    use berry_ui::anim::{Anim, AnimProp, Easing, SpringPreset, SpringProp};
+    use berry_ui::ANIM_MAX;
+
+    const FRAME_NS: u64 = 16_000_000;
+    let mut ui = Ui::<{ 2 * ANIM_MAX + 2 }>::new(100, 512);
+    let root = ui.root();
+    let column = ui.add(root, col(0)).unwrap();
+    let mut pairs = Vec::with_capacity(ANIM_MAX);
+    for _ in 0..ANIM_MAX {
+        let tall = ui.add(column, rect(Some(10), Some(10))).unwrap();
+        let wide = ui.add(column, rect(Some(10), Some(10))).unwrap();
+        ui.anim_add(Anim {
+            node: wide,
+            prop: AnimProp::Width,
+            from: 10,
+            to: 30,
+            start_ns: 0,
+            dur_ns: 2 * FRAME_NS,
+            easing: Easing::Linear,
+        })
+        .unwrap();
+        ui.spring_add(SpringProp::new(tall, AnimProp::Height, 10, 90, 0, SpringPreset::Smooth))
+            .unwrap();
+        pairs.push((tall, wide));
+    }
+
+    // 首帧完成初排、排空 damage 并给弹簧起拍；16ms 时两表同时改变几何。
+    ui.render_frame(0, &mut [], &mut CommandEncoder::new());
+    let out = ui.render_frame(FRAME_NS, &mut [], &mut CommandEncoder::new());
+    assert!(out.drew);
+
+    // Smooth 首步高度 10→13，Linear 中点宽度 10→20。后继节点的 y 还要用到
+    // 弹簧节点重测后的高度，单写 props 却漏记 layout_dirty 也会失败。
+    for (i, (tall, wide)) in pairs.into_iter().enumerate() {
+        let y = i as i32 * (13 + 10);
+        assert_eq!(ui.bounds(tall).unwrap(), RectI::new(0, y, 10, 13), "Height 弹簧 {i}");
+        assert_eq!(ui.bounds(wide).unwrap(), RectI::new(0, y + 13, 20, 10), "Width 动画 {i}");
+    }
 }
 
 // ---------- 三漏斗钉板（§11 项 5/6/7——双态） ----------

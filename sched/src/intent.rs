@@ -40,6 +40,15 @@ pub use berry_intface::{
     INTENT_LATENCY_CRITICAL, INTENT_MAINTENANCE, INTENT_UNSPECIFIED, INTENT_UTILITY,
 };
 
+/// 唤醒/启动 boost 的 intent 资格（**单源**——四处挂点〔首次入队 / 信号唤醒 / 超时唤醒 /
+/// 偷取〕共用）：`INTERACTIVE` 与 `LATENCY_CRITICAL`。此前只有 INTERACTIVE，而 LC 档
+/// 的 profile `uclamp_min = 0`——闹钟/心率告警这类 slack=0 的任务靠 weight 512–1024 抢到
+/// CPU，却在低 OPP 上跑首段：比交互更急的任务反而不"爆发"（档位语义倒挂）。UTILITY /
+/// BACKGROUND / MAINTENANCE / UNSPECIFIED 零开销。
+pub const fn wants_wake_boost(intent: u8) -> bool {
+    matches!(intent, INTENT_INTERACTIVE | INTENT_LATENCY_CRITICAL)
+}
+
 // ---- G5（§1.6-补）：intent_default——新任务缺省 intent 的产品级覆盖 ----
 
 /// 新任务 declared/effective 的产品级缺省档（boot-params

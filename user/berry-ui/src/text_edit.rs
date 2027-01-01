@@ -131,15 +131,67 @@ pub struct Limits {
 /// 回车         多行：换行（行数到了帽不换）；单行：提交
 /// Ctrl+A / E   行首 / 行尾；Ctrl+D 删后；Ctrl+U 抹到行首；Ctrl+K 抹到行尾
 /// ```
+/// 多行 Edit 的命中几何（paint 记录、输入侧消费）。行模型（`plan_lines`/行高/滚动）
+/// 依赖文本引擎测量，输入侧无法独立复现——paint 每帧把可视行的 y 区间与字节范围写进
+/// 这里，`Release` 的 (x, y) 据此选行、再在行内按 x 选字节。此前只传 x：点第二行左端
+/// 会选中首行 0。
+pub const EDIT_GEO_SLOTS: usize = 4;
+pub const EDIT_GEO_ROWS: usize = crate::TEXT_INLINE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditGeoRow {
+    /// 行顶/行底（绝对像素，含 EDIT_ROW0 与滚动后的行偏移）。
+    pub y0: i32,
+    pub y1: i32,
+    /// 该行在文本里的字节范围 [start, end)。
+    pub start: u16,
+    pub end: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditGeo {
+    pub node: crate::desc::NodeId,
+    /// 文本区左边与宽度（绝对像素）——行内 x→字节的换算基准。
+    pub zone_x: i32,
+    pub zone_w: i32,
+    pub rows: [EditGeoRow; EDIT_GEO_ROWS],
+    pub rows_n: u8,
+}
+
+impl EditGeo {
+    /// y 落在哪一行：返 (行号, start, end)。
+    pub fn row_at(&self, y: i32) -> Option<(usize, usize, usize)> {
+        let mut i = 0usize;
+        while i < self.rows_n as usize {
+            let r = self.rows[i];
+            if y >= r.y0 && y < r.y1 {
+                return Some((i, r.start as usize, r.end as usize));
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 pub fn edit(buf: &mut [u8], len: &mut usize, caret: &mut usize, lim: Limits, key: Key) -> KeyAct {
     if lim.readonly {
         return KeyAct::Ignored;
     }
     let cap = lim.cap.min(buf.len());
     let single = lim.max_lines == 1;
-    *len = (*len).min(cap);
+    // 字节帽截断必须落在 UTF-8 边界：此前 `*len.min(cap)` 把 3 字节的"中"硬截成 2，
+    // 容量没变却回写了残缺序列且不标脏（后续键返回 Ignored）。截断真改了内容 → 按
+    // Changed 交付，让调用方重存并标脏。帽本身仍按字节计（与 TEXT_INLINE 同单位）。
+    let len_before = *len;
+    if *len > cap {
+        *len = cap;
+        while *len > 0 && *len < buf.len() && (buf[*len] & 0xC0) == 0x80 {
+            *len -= 1;
+        }
+    }
+    let truncated = *len < len_before;
     *caret = snap(*caret, buf, *len);
-    match key {
+    let act = match key {
         Key::Byte(c) if (0x20..=0x7E).contains(&c) => {
             if lim.kind == InputKind::Number && !c.is_ascii_digit() && c != b'.' {
                 return KeyAct::Ignored;
@@ -194,6 +246,11 @@ pub fn edit(buf: &mut [u8], len: &mut usize, caret: &mut usize, lim: Limits, key
         }
         // Tab（0x09）、别的控制码、翻页：输入框里无事可做。
         Key::Byte(_) | Key::PageUp | Key::PageDown => KeyAct::Ignored,
+    };
+    if truncated && act == KeyAct::Ignored {
+        KeyAct::Changed
+    } else {
+        act
     }
 }
 
@@ -354,6 +411,27 @@ mod tests {
     fn keys(s: &[u8]) -> Vec<Key> {
         let mut seq = KeySeq::new();
         s.iter().filter_map(|&c| seq.push(c)).collect()
+    }
+
+    /// 容量收紧到字节中间不得截出残缺 UTF-8："中"(3B) 在 cap=2 下整码点退出，
+    /// 截断按 Changed 交付（调用方重存并标脏），且原文仍能无损解码。
+    #[test]
+    fn cap_truncation_lands_on_utf8_boundary_and_reports_change() {
+        let mut buf = vec![0u8; 64];
+        let text = "中".as_bytes();
+        buf[..text.len()].copy_from_slice(text);
+        let mut len = text.len();
+        let mut caret = len;
+        let tight = Limits { cap: 2, kind: InputKind::Text, max_lines: 1, readonly: false };
+        let act = edit(&mut buf, &mut len, &mut caret, tight, Key::Right);
+        assert_eq!(act, KeyAct::Changed, "truncation changed the content even though the key did nothing");
+        assert_eq!(len, 0, "a 3-byte code point never survives a 2-byte cap as a fragment");
+        assert_eq!(caret, 0);
+        assert!(std::str::from_utf8(&buf[..len]).is_ok());
+        // Already within the cap: no spurious Changed.
+        let (mut buf, mut len, mut caret) = t("ab|");
+        let act = edit(&mut buf, &mut len, &mut caret, Limits { cap: 2, ..lim(InputKind::Text, false) }, Key::Right);
+        assert_eq!(act, KeyAct::Ignored, "no truncation, no change");
     }
 
     #[test]

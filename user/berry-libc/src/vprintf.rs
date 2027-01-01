@@ -9,13 +9,14 @@
 //! **FP 变参在 q0..q7**，蹦床不摊——`%f/%g/%e` 族打 `?`（纯 Rust 程序的
 //! libc 格式面不该见到浮点；诚实缺口，v1 收口）。
 
+#[cfg(not(target_os = "macos"))]
 use core::arch::global_asm;
 
 use crate::{c_char, c_int, size_t, FILE};
 
 // SysV AMD64: reverse the integer slots for Grva::take (high to low).
 // 8 mod 16 on entry; each call has a 16-byte aligned stack. FP unsupported.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 global_asm!(
     ".text",
     ".globl snprintf",
@@ -40,7 +41,7 @@ global_asm!(
     "    ret",
 );
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 global_asm!(
     ".globl snprintf",
     "snprintf:",                 // (buf=x0, size=x1, fmt=x2, ... 变参 x3..x7)

@@ -1,0 +1,21 @@
+[package]
+name = "berry-halface"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "berry_halface"
+path = "src/lib.rs"
+
+# HAL 架构分派壳：按目标架构把 berry-sched 的 `hal::` 路径接到对应 HAL crate。
+# 两臂依赖名互异（Cargo 要求同名依赖跨目标同路径），分派只在 lib.rs 的 cfg
+# re-export 处发生——消费方零 cfg。
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+berry-hal-aarch64 = { path = "../arch/aarch64" }
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+berry-hal-x86_64 = { path = "../arch/x86_64-hal" }
+
+[features]
+# G3-3 lockdep：透传 aarch64 HAL feature（检测器/链栈在 HAL 侧 SmpCpu per-CPU 区）。
+lockdep = ["berry-hal-aarch64/lockdep"]

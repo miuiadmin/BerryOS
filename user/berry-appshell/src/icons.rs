@@ -306,6 +306,13 @@ pub fn registry() -> &'static [AppEntry] {
     unsafe { core::slice::from_raw_parts(p, REGISTRY_LEN.load(Ordering::Acquire)) }
 }
 
+/// 测试钩子（doc-hidden）：不经过 app 主机 IPC 直接装一份合成注册表（首装定局——同一测试
+/// 二进制只能装一次）。launcher 主机测试用它做 Apps 页"不可达应用注记"的端到端验证。
+#[doc(hidden)]
+pub fn install_registry_for_tests(entries: &'static [AppEntry]) {
+    set_registry(entries);
+}
+
 /// 注册表装载（幂等——首装定局，二次 set 恒保首装）。
 fn set_registry(entries: &'static [AppEntry]) {
     if REGISTRY_PTR.load(Ordering::Relaxed).is_null() {

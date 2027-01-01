@@ -279,7 +279,9 @@ pub fn irq_enabled() -> bool {
 }
 
 /// 读全宽 DAIF（p1 哨兵专用：包络契约「不触 DAIF」= enter/exit 全值相等，
-/// 只看 bit 7 盖不住 D/A/F 位被改的形态）。
+/// 只看 bit 7 盖不住 D/A/F 位被改的形态）。只供 `debug_assertions` 下的两处
+/// 哨兵用，release 不编译。
+#[cfg(debug_assertions)]
 #[inline]
 fn daif_raw() -> u64 {
     let daif: u64;

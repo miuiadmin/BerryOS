@@ -51,6 +51,8 @@ pub const BOOT_FACE_HEADLESS: u32 = 2;
 pub const FB_FLAG_LOGO_DRAWN: u32 = 1 << 0;
 pub const FB_FLAG_FB_OWNED: u32 = 1 << 1;
 pub const FB_FLAG_FB_IS_BLT_ONLY: u32 = 1 << 2;
+/// `fb_hz` 来自显示键（面板节拍真值）；未置位 = 回落 60。镜像 `berry_hofface::FB_FLAG_FB_HZ_FROM_KEY`。
+pub const FB_FLAG_FB_HZ_FROM_KEY: u32 = 1 << 3;
 
 /// 装载器日志帽（字节）——契约 §4 表 324 行，与 `hofface::LOADER_LOG_CAP` 同值。
 pub const LOADER_LOG_CAP: usize = 2048;
@@ -155,22 +157,29 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
 /// 解析 `opt/berry/display` 的 `WxH[@Hz]`（内核 `display_mode_req` 同式：率缺席
 /// 或非法取 60；宽高非十进制即 `None`）。宽先按 [`align_width`] 对齐。
 pub fn parse_display(item: &[u8]) -> Option<Geometry> {
+    parse_display_with_truth(item).map(|(g, _)| g)
+}
+
+/// [`parse_display`] 的带真值形：第二元 = `@Hz` 是否**显式且合法**（面板节拍真值）。
+/// false = 率缺席/非法回落 60——内核据此（`fb_flags.bit3`）不把 `fb_hz` 当真值去压制
+/// form 声明的面板能力。几何合法性与 [`parse_display`] 同律。
+pub fn parse_display_with_truth(item: &[u8]) -> Option<(Geometry, bool)> {
     let s = trimmed(item);
     let (geom, hz_s) = match s.iter().position(|&c| c == b'@') {
         Some(at) => (&s[..at], Some(&s[at + 1..])),
         None => (s, None),
     };
-    let hz = match hz_s {
-        None => 60,
+    let (hz, truth) = match hz_s {
+        None => (60, false),
         Some(t) => match parse_u32(trimmed(t)) {
-            Some(v) if (1..=1000).contains(&v) => v,
-            _ => 60, // 内核同式：非法率回退 60（内核多打一行 DISP hz fail，装载器不打）
+            Some(v) if (1..=1000).contains(&v) => (v, true),
+            _ => (60, false), // 内核同式：非法率回退 60（内核多打一行 DISP hz fail，装载器不打）
         },
     };
     let x = geom.iter().position(|&c| c == b'x')?;
     let w0 = parse_u32(trimmed(&geom[..x]))?;
     let h = parse_u32(trimmed(&geom[x + 1..]))?;
-    Geometry::new(w0, h, hz)
+    Some((Geometry::new(w0, h, hz)?, truth))
 }
 
 /// ASCII 不分大小写相等。
@@ -526,6 +535,28 @@ impl<'a> LoaderLog<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fb_flags.bit3` 的真值律：只有显示键带**合法** `@Hz` 才是面板节拍真值；率缺席 /
+    /// 非法回落 60 都是非真值——内核不得据此压制 form 声明的面板能力。
+    #[test]
+    fn display_hz_truth_only_for_explicit_valid_rate() {
+        let (_, t) = parse_display_with_truth(b"1080x1920@120").unwrap();
+        assert!(t, "显式合法 @Hz = 真值");
+        let (_, t) = parse_display_with_truth(b"800x600@90\n").unwrap();
+        assert!(t, "尾换行剥壳后仍真值");
+        let (g, t) = parse_display_with_truth(b"480x1000").unwrap();
+        assert_eq!(g.hz, 60);
+        assert!(!t, "率缺席 → 回落 60 非真值");
+        let (g, t) = parse_display_with_truth(b"640x480@0").unwrap();
+        assert_eq!(g.hz, 60);
+        assert!(!t, "非法率（0）→ 回落 60 非真值");
+        let (g, t) = parse_display_with_truth(b"640x480@abc").unwrap();
+        assert_eq!(g.hz, 60);
+        assert!(!t, "非数字率 → 回落 60 非真值");
+        assert_eq!(parse_display_with_truth(b"abc"), None, "几何非法 → None");
+        // 薄壳与带真值形几何同律。
+        assert_eq!(parse_display(b"1080x1920@120").unwrap(), parse_display_with_truth(b"1080x1920@120").unwrap().0);
+    }
 
     #[test]
     fn display_parses_like_the_kernel() {

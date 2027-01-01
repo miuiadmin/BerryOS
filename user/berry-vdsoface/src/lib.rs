@@ -12,6 +12,8 @@
 //! +0x08  freq     CNTFRQ_EL0 快照（Hz；0 = 页未就绪 → 回落 syscall）
 //! +0x10  seq      版本序（v1 恒 0：boot 一次写定终生不变）
 //! +0x18  ..       保留（0 填充；REALTIME epoch 随 v2 seqlock 扩展）
+//! +0x40  motion   对齐原子 u32（小端）；0=旧页/未发布，非零编码归 tierface
+//! +0x44  ..       保留，全部为 0
 //! ```
 //!
 //! 纪律：布局常量与换算式是**冻结 ABI 面**——magic/version 域只可追加
@@ -41,6 +43,13 @@ pub const VDSO_OFF_SEQ: usize = 0x10;
 
 /// 数据页大小（一页 = 4096B；映射粒度口径）。
 pub const VDSO_PAGE: usize = 4096;
+
+/// 系统动效上限：即便系统关闭所有动画，时钟页仍有效，两个信号互不相干。
+pub const VDSO_OFF_MOTION: usize = 0x40;
+const _: () = {
+    assert!(VDSO_OFF_MOTION >= VDSO_OFF_SEQ + 8);
+    assert!(VDSO_OFF_MOTION % 64 == 0 && VDSO_OFF_MOTION + 4 <= VDSO_PAGE);
+};
 
 /// ticks → 纳秒（与内核 `sys_clock_read` 同式：先商后余防中间溢出）。
 ///
@@ -142,6 +151,8 @@ mod tests {
         assert_eq!(VDSO_VA % VDSO_PAGE, 0);
         assert_eq!(VDSO_OFF_FREQ, 8);
         assert_eq!(VDSO_OFF_SEQ, 16);
+        assert_eq!(VDSO_OFF_MOTION, 64);
+        assert!(range_hits_vdso((VDSO_VA + VDSO_OFF_MOTION) as u64, 4));
         assert_eq!(VDSO_MAGIC, 0x4252_5644_4f53_3130); // "BRVDSO10"
     }
 

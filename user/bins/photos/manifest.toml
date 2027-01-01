@@ -3,7 +3,7 @@ id = "PHOTOS"
 version = "0.1.0"
 entry = "bin/photos"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

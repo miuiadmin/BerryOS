@@ -541,6 +541,31 @@ fn on_wake(task: &Task, reason: WakeReason) {
     // Release 末位与 wake_hist N 同纪律：读者先 Acquire 总账，则凡已计入
     // N 的样本槽写已可见；并发瞬态只保证 Σ≥N。
     WAKE_ACCT_N.fetch_add(1, Ordering::Release);
+    if WOKEN_HIST_ON.load(Ordering::Relaxed) {
+        // 诊断直方图（窗内按被唤醒任务名 id 计数；默认关——bench-lat 测量基座零足迹）。
+        let id = name_id(task.name);
+        let mut counted = false;
+        for e in WOKEN_HIST.iter() {
+            match e.0.load(Ordering::Relaxed) {
+                0 => {
+                    if e.0.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                        e.1.fetch_add(1, Ordering::Relaxed);
+                        counted = true;
+                        break;
+                    }
+                }
+                v if v == id => {
+                    e.1.fetch_add(1, Ordering::Relaxed);
+                    counted = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !counted {
+            WOKEN_HIST_OTHER.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if trace_off() {
         return; // 环/直方图记录面关（上方 per-source 计数不随关）
     }
@@ -750,6 +775,39 @@ pub fn wake_src_valid(src: u8) -> bool {
 }
 
 /// 源 wakes 计数读点（G1.5 断言/打印）。
+/// 窗内"被唤醒任务"直方图（诊断，默认关）：`woken_hist_reset` 清零并开启，`woken_hist_stop` 关闭。
+const WOKEN_HIST_N: usize = 16;
+static WOKEN_HIST: [(AtomicU32, AtomicU32); WOKEN_HIST_N] =
+    [const { (AtomicU32::new(0), AtomicU32::new(0)) }; WOKEN_HIST_N];
+static WOKEN_HIST_ON: AtomicBool = AtomicBool::new(false);
+static WOKEN_HIST_OTHER: AtomicU32 = AtomicU32::new(0);
+pub fn woken_hist_reset() {
+    for e in WOKEN_HIST.iter() {
+        e.0.store(0, Ordering::Relaxed);
+        e.1.store(0, Ordering::Relaxed);
+    }
+    WOKEN_HIST_OTHER.store(0, Ordering::Relaxed);
+    WOKEN_HIST_ON.store(true, Ordering::Relaxed);
+}
+pub fn woken_hist_stop() {
+    WOKEN_HIST_ON.store(false, Ordering::Relaxed);
+}
+/// 第 i 项（按计数降序未排序；表满时溢出项并入 `other`）。
+pub fn woken_hist(i: usize) -> Option<(u32, u32)> {
+    if i >= WOKEN_HIST_N {
+        return None;
+    }
+    let id = WOKEN_HIST[i].0.load(Ordering::Relaxed);
+    let n = WOKEN_HIST[i].1.load(Ordering::Relaxed);
+    if id == 0 {
+        None
+    } else {
+        Some((id, n))
+    }
+}
+pub fn woken_hist_other() -> u32 {
+    WOKEN_HIST_OTHER.load(Ordering::Relaxed)
+}
 pub fn wake_src_wakes(src: u8) -> u64 {
     WAKE_SRC_TABLE[berry_wsrcface::slot_index(src)].wakes.load(Ordering::Relaxed)
 }
@@ -1860,4 +1918,59 @@ pub(crate) fn procstat_snap_into(stage: &mut [u8], limit: usize) -> usize {
     stage[..hdr_len].copy_from_slice(&hbuf);
     // ④ 40+rows×40。
     hdr_len + rows * rec_len
+}
+
+// ---------------------------------------------------------------------------
+// —— HOTPLUG owner-ACK 遥测（ktest「HOTPLUG：ACK遥测」面；用户态 op=9 读 `CpuAckRecV1` 40B）。
+// 每次 `note_cpu_owner_ack(cpu)` 取 sched 的双采样稳定 ACK：block_code==0 记稳定，否则记阻塞；
+// 末次核号/阻塞码/摘要随之更新。计数器族——不随 trace_off 关。
+// （2026-11 勘误：本段曾被一次误操作的 `git checkout -- telemetry.rs` 连同整文件还原，按 ktest /
+// syscall / telface 三面契约重建；行为由 ktest「恰 +1 / +8 / 末次」断言钉死。）
+// ---------------------------------------------------------------------------
+static CPU_ACK_OK: AtomicU64 = AtomicU64::new(0);
+static CPU_ACK_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static CPU_ACK_LAST_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CPU_ACK_LAST_BLOCK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static CPU_ACK_LAST_SUMMARY: AtomicU32 = AtomicU32::new(0);
+
+/// 取一次 owner ACK 并记账；原样返回（字段由 sched 决定：cpu/phase/quiescent/block_code…）。
+pub fn note_cpu_owner_ack(cpu: usize) -> berry_sched::CpuOwnerAck {
+    let ack = berry_sched::cpu_owner_ack(cpu);
+    if ack.block_code == 0 {
+        CPU_ACK_OK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        CPU_ACK_BLOCKED.fetch_add(1, Ordering::Relaxed);
+    }
+    CPU_ACK_LAST_CPU.store(ack.cpu, Ordering::Relaxed);
+    CPU_ACK_LAST_BLOCK.store(ack.block_code, Ordering::Relaxed);
+    CPU_ACK_LAST_SUMMARY.store(berry_sched::cpu_owner_ack_summary(ack), Ordering::Relaxed);
+    ack
+}
+pub fn cpu_ack_ok_total() -> u64 {
+    CPU_ACK_OK.load(Ordering::Relaxed)
+}
+pub fn cpu_ack_blocked_total() -> u64 {
+    CPU_ACK_BLOCKED.load(Ordering::Relaxed)
+}
+/// 末次 ACK 的核号（从未记账 = usize::MAX）。
+pub fn cpu_ack_last_cpu() -> usize {
+    CPU_ACK_LAST_CPU.load(Ordering::Relaxed)
+}
+/// 末次 ACK 的阻塞码（0 = 稳定 quiescent）。
+pub fn cpu_ack_last_block() -> u8 {
+    CPU_ACK_LAST_BLOCK.load(Ordering::Relaxed)
+}
+/// 末次 ACK 的摘要（`cpu_owner_ack_summary` 位序：block | phase<<8 | quiescent<<16 | …）。
+pub fn cpu_ack_last_summary() -> u32 {
+    CPU_ACK_LAST_SUMMARY.load(Ordering::Relaxed)
+}
+/// op=9 快照（LE 40B 编码由 telface 负责）。
+pub fn cpu_ack_snapshot() -> berry_telface::CpuAckRecV1 {
+    berry_telface::CpuAckRecV1 {
+        ok_total: cpu_ack_ok_total(),
+        blocked_total: cpu_ack_blocked_total(),
+        last_cpu: cpu_ack_last_cpu() as u64,
+        last_block: u64::from(cpu_ack_last_block()),
+        last_summary: u64::from(cpu_ack_last_summary()),
+    }
 }

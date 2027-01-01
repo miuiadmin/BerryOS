@@ -43,6 +43,12 @@ impl ClockFace {
     }
 }
 
+/// 形态 → 多任务排布缺省（G5 §2.10）：Watch(1)/Phone(2) → 0 堆叠；Tablet(3)/Desktop(4) → 1 悬浮；
+/// 未声明(0)/未知 → 0（与 prefs 出厂默认一致——零漂移）。
+pub const fn default_recents_for(shell: u8) -> u8 {
+    matches!(shell, 3 | 4) as u8
+}
+
 /// 启动器的语言与时间状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Locale {
@@ -72,6 +78,17 @@ impl Locale {
     /// 出厂默认（表不可用时也无时区）。
     pub fn default_locale() -> Locale {
         Self::from_state(&prefs::State::default_state(), None)
+    }
+    /// 带形态提示的启动装配（G5 §2.10）：`shell` = 内核 `TierReceipt._rsv` 低字节（1 Watch /
+    /// 2 Phone / 3 Tablet / 4 Desktop；0 未声明）。**只在 prefs 是出厂默认时**改 `recents` 缺省
+    /// ——用户设过的（文件里 `"recents"` 有值 → State ≠ default）一律尊重。律：Watch/Phone → 堆叠
+    ///（iOS 形，单手持握）；Tablet/Desktop → 悬浮卡片（大屏多任务并排）。
+    /// 调用方保证 `st` 是出厂默认（设置文件缺席——`load_prefs` 的 `pristine` 位）；这里不再
+    /// 判 `st == default`（用户显式选了默认值和文件缺席在 `State` 上不可分——测试抓过一次）。
+    pub fn from_state_with_shell(st: &prefs::State, db: Option<&Tzdb<'static>>, shell: u8) -> Locale {
+        let mut l = Self::from_state(st, db);
+        l.recents = default_recents_for(shell);
+        l
     }
 
     /// 定下时间制。
@@ -127,6 +144,28 @@ impl Locale {
 
 #[cfg(test)]
 mod tests {
+
+    // ── G5 §2.10 形态 → recents 缺省（只在 prefs 出厂默认时）──────────────────────
+    #[test]
+    fn recents_default_follows_shell_only_when_prefs_pristine() {
+        use super::{default_recents_for, Locale};
+        let st = prefs::State::default_state();
+        assert_eq!(default_recents_for(0), 0, "未声明 → 堆叠（零漂移）");
+        assert_eq!(default_recents_for(1), 0, "Watch → 堆叠");
+        assert_eq!(default_recents_for(2), 0, "Phone → 堆叠（iOS 形）");
+        assert_eq!(default_recents_for(3), 1, "Tablet → 悬浮");
+        assert_eq!(default_recents_for(4), 1, "Desktop → 悬浮");
+        assert_eq!(default_recents_for(9), 0, "未知 → 堆叠");
+        // prefs 出厂默认：形态生效
+        assert_eq!(Locale::from_state_with_shell(&st, None, 3).recents, 1, "Tablet + 出厂 prefs → 悬浮");
+        assert_eq!(Locale::from_state_with_shell(&st, None, 2).recents, 0, "Phone + 出厂 prefs → 堆叠");
+        // 用户态不进这个函数——main.rs 按 `prefs_pristine` 分叉（文件在 → `from_state`）。
+        // 这里钉"进了就按形态"（用户显式选了默认值和文件缺席在 State 上不可分——判 `== default`
+        // 曾把用户选的堆叠翻成悬浮，测试抓到后改为调用方保证）。
+        let user = prefs::State { recents: 0, ..st };
+        assert_eq!(Locale::from_state_with_shell(&user, None, 4).recents, 1, "进了 from_state_with_shell 就按形态（Desktop → 悬浮）");
+    }
+
     use super::*;
 
     fn db() -> Tzdb<'static> {

@@ -1506,6 +1506,10 @@ while :; do
   # 消费通道随波 3 接线，此标记 = 真值在场的机器门）。
   grep -aqF 'BATT ok pct=' "$LOG" \
     || fail "BATT ok pct= 未随 SIMBAT 出现（刀 C 发布面断裂——查 simbattery print_batt）"
+  # K3 电源闭环端到端：siminj 帧 ac=0（电池态）→ simbattery → berry-power → 0x83/14 →
+  # 内核 set_power_supply 变化 → 自证行。老内核无 op 14 时 berry-power 不打（留窗表窗 1）。
+  grep -aqF 'PWR ok pct=' "$LOG" \
+    || fail "PWR ok 未随 SIMBAT 出现（0x83/14 电源闭环断裂——查 berry-power 上报 / 内核 op 14）"
   sleep 1
 done
 # sim-S2 A4②（PM-16 §4.2）：PM 微相——QMP system_powerdown 注入 PL061 GPIO3

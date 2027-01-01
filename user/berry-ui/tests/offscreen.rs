@@ -233,6 +233,41 @@ fn golden_pixel_raster_via_soft_queue() {
     }
 }
 
+/// 安全区缩小时，定尺寸行仍铺满整屏。List 窗外应露出底色，命中也应回到底层。
+#[test]
+fn list_clip_and_hit_agree_after_insets_change() {
+    use berry_ui::{desc::ListProps, Insets};
+
+    let (w, h) = (W as u32, H as u32);
+    let mut ui = Ui::<4>::new(w, h);
+    let root = ui.root();
+    let bg = ui.add(root, rect_spec(C1, None, None)).unwrap();
+    ui.set_bleed(bg, true).unwrap();
+    let props = Props::List(ListProps { item_count: 1, item_height: h });
+    let list = ui.add(root, ViewSpec { kind: ViewKind::List, key: 0, props }).unwrap();
+    let row = ui.add(list, rect_spec(C2, Some(w), Some(h))).unwrap();
+
+    let desc = TextureDesc::new(W, H, STRIDE, TextureFormat::Rgbx).unwrap();
+    let mut fb = vec![0xEE; STRIDE * H];
+    for inset in [0, 8] {
+        ui.set_insets(Insets { right: inset, bottom: inset, ..Insets::ZERO });
+        let mut enc = CommandEncoder::new();
+        let out = ui.render_frame(0, &mut [], &mut enc);
+        assert!(out.damage.full);
+        assert!(ui.damage().is_empty());
+        assert_eq!(ui.bounds(row).unwrap(), RectI::new(0, 0, w as i32, h as i32));
+        Queue::new().submit(&enc.finish(), &mut fb, &desc, &PassDescriptor::load()).unwrap();
+
+        for y in 0..h {
+            for x in 0..w {
+                let (node, color) = if x < w - inset && y < h - inset { (row, C2) } else { (bg, C1) };
+                assert_eq!(px(&fb, x as usize, y as usize), word(color), "paint inset={inset} ({x},{y})");
+                assert_eq!(ui.node_at(x, y), Some(node), "hit inset={inset} ({x},{y})");
+            }
+        }
+    }
+}
+
 // ---------- ③ 增量 damage：恰发节点界 + dirty 区外零扰动 ----------
 
 #[test]

@@ -36,7 +36,10 @@ pub fn append(c: u64) -> u64 {
     0
 }
 
-use super::{efi_user_pt, sys_user_rsp};
+use super::efi_user_pt;
+
+// [6 callee-saved, nr, arg, rip, flags, alignment, user_rsp]
+const FRAME_USER_SP: usize = 11;
 
 // The EFI loader reserves the entire 2 MiB user window. Temporarily expose
 // child backing pages at their identity addresses, supervisor RW/NX only.
@@ -105,7 +108,7 @@ pub unsafe fn run(id: u64, frame: *mut u64) -> u64 {
     let Some((name, entry, body)) = executable(id) else {
         return 127;
     };
-    let rsp = core::ptr::addr_of!(sys_user_rsp).read();
+    let rsp = frame.add(FRAME_USER_SP).read();
     let rip = frame.add(8).read() as usize;
     if !(USER_CODE_VA..USER_CODE_VA + PAGE).contains(&rip)
         || !(USER_STACK_TOP - PAGE..USER_STACK_TOP).contains(&(rsp as usize))
@@ -152,7 +155,7 @@ pub unsafe fn run(id: u64, frame: *mut u64) -> u64 {
     }
     frame.add(8).write(entry as u64);
     frame.add(9).write(2);
-    core::ptr::addr_of_mut!(sys_user_rsp).write((base + start) as u64);
+    frame.add(FRAME_USER_SP).write((base + start) as u64);
     0
 }
 
@@ -162,7 +165,7 @@ pub unsafe fn finish(status: u64, frame: *mut u64) -> u64 {
     for (i, slot) in SAVED.iter().enumerate() {
         frame.add(*slot).write(PARENT[i].load(Relaxed));
     }
-    core::ptr::addr_of_mut!(sys_user_rsp).write(PARENT[8].load(Relaxed));
+    frame.add(FRAME_USER_SP).write(PARENT[8].load(Relaxed));
     CHILD.store(false, Relaxed);
     status & 255
 }

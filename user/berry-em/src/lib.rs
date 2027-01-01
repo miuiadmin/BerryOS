@@ -316,6 +316,47 @@ pub fn eas_pick_cpu_llc(
     llc_mask: u32,
     reserved_mask: u32,
 ) -> Option<usize> {
+    eas_pick_cpu_llc_bounded(domains, utils, task_util, prev_cpu, llc_mask, reserved_mask, None)
+}
+
+/// 有实时容量时，旧归属和新候选都必须放得下新增工作；不改写 OPP 表或原有域负载。
+/// None 保留旧静态接口的任务单体容量语义。容量切片缺项不能成为候选。
+pub fn eas_pick_cpu_llc_bounded(
+    domains: &[EmDomain], utils: &[u32], task_util: u32, prev_cpu: usize,
+    llc_mask: u32, reserved_mask: u32, capacities: Option<&[u32]>,
+) -> Option<usize> {
+    eas_pick_cpu_llc_limited(domains, utils, task_util, prev_cpu, llc_mask, reserved_mask, capacities, &[], None)
+}
+
+// 频率上限落在两个点之间时，采用不超过上限的最高功耗点；低于首点沿用
+// 记账模型的最低点。只影响能耗及 DSU 档差，不用离散档位替换连续容量判断。
+fn scoring_top(d: &EmDomain, ceiling: u32) -> usize {
+    let last = d.npoints.saturating_sub(1);
+    if ceiling == u32::MAX { return last; }
+    d.points[..d.npoints].partition_point(|pt| pt.freq_khz <= ceiling).saturating_sub(1)
+}
+
+/// 物理频域与 ceilings_khz 按相同次序压紧，未指定上限的域按原始表评分。
+#[allow(clippy::too_many_arguments)]
+pub fn eas_pick_cpu_llc_limited(
+    domains: &[EmDomain], utils: &[u32], task_util: u32, prev_cpu: usize,
+    llc_mask: u32, reserved_mask: u32, capacities: Option<&[u32]>, ceilings_khz: &[u32],
+    own_utils: Option<&[u32]>,
+) -> Option<usize> {
+    let available = |d: &EmDomain, cpu: usize| -> Option<u32> {
+        if reserved_mask & (1 << cpu) != 0 { return None; }
+        let peak = em_max_capacity_of(d);
+        let cap = match capacities {
+            Some(caps) => peak.min(*caps.get(cpu)?),
+            None => peak,
+        };
+        let spare = spare_capacity(cap, utils[cpu]);
+        // 设计律（pick_cpu_laws 钉板，Linux Example 2）：域顶容量门控、余量只排序——无 capacities 时
+        // 允许 task > spare 落域（600 的任务可落余量 524 的 CPU3）；只有传了 capacities（限频/限额）
+        // 才按 spare 门控。2026-11 曾改成无条件余量门，被钉板夹具否决——不是疏漏，是律。
+        if cap == 0 || task_util > cap || (capacities.is_some() && task_util > spare) { return None; }
+        Some(spare)
+    };
     // 域归属：首个含该位且表非空的域；cpu ≥ utils.len() 或 ≥ 32 或无域
     // → None（cpu_mask u32 口径上限——v1 NR_CPU=2，泛化留 CP-19 拓扑演进）。
     let domain_of = |cpu: usize| -> Option<usize> {
@@ -329,14 +370,19 @@ pub fn eas_pick_cpu_llc(
     // 候选资格 = 有域且放得下（task_util ≤ 域顶容量）。
     let eligible = |cpu: usize| -> Option<usize> {
         let di = domain_of(cpu)?;
-        if task_util <= em_max_capacity_of(&domains[di]) {
-            Some(di)
-        } else {
-            None
-        }
+        available(&domains[di], cpu)?;
+        Some(di)
     };
     let score = |di: usize, cpu: usize| -> i64 {
-        energy_diff_uw(&domains[di], utils, task_util, cpu).expect("资格门内 diff 必 Some")
+        let domain = &domains[di];
+        let ceiling = ceilings_khz.get(di).copied().unwrap_or(u32::MAX);
+        let mut capped;
+        let table = if ceiling == u32::MAX { domain } else {
+            capped = *domain;
+            capped.npoints = scoring_top(domain, ceiling) + 1;
+            &capped
+        };
+        energy_diff_uw(table, utils, task_util, cpu).expect("资格门内 diff 必 Some")
     };
     // prev 先入座（平局保护——后来者须严格更省才替换）。
     let mut best: Option<(usize, i64)> = None;
@@ -353,17 +399,18 @@ pub fn eas_pick_cpu_llc(
             if d.cpu_mask & (1u32 << cpu) == 0 {
                 continue;
             }
-            if reserved_mask & (1u32 << cpu) != 0 {
-                continue; // 保留核不进候选集（EAS 放置全绕行）
-            }
-            let sp = spare_capacity(em_max_capacity_of(d), utils[cpu]);
+            let Some(sp) = available(d, cpu) else { continue };
             let cpu_same_llc = llc_mask & (1u32 << cpu) != 0;
+            // 平局按自身 util 取更空的线程：SMT 下同胞忙会让两个线程的（有效）余量相同，若此时往
+            // 忙线程上叠任务而同胞线程空着，就是两个任务分时一个超线程、另一个闲着——严格更差。
+            let own = |c: usize| own_utils.map_or(utils[c], |o| o[c]);
             match cand {
                 None => cand = Some((cpu, sp)),
                 Some((bcpu, best_sp)) => {
                     let best_same_llc = llc_mask & (1u32 << bcpu) != 0;
                     if sp > best_sp
-                        || (sp == best_sp && cpu_same_llc && !best_same_llc)
+                        || (sp == best_sp && own(cpu) < own(bcpu))
+                        || (sp == best_sp && own(cpu) == own(bcpu) && cpu_same_llc && !best_same_llc)
                     {
                         cand = Some((cpu, sp));
                     }
@@ -429,6 +476,7 @@ pub const FLAGSHIP_1_3_4_DOMAINS: [EmDomain; 4] = [
 pub const FLAGSHIP_1_3_4_EXT: [ClusterPowerExt; 4] = [
     ClusterPowerExt {
         tier: ClusterTier::Little,
+        tier_explicit: true,
         cache_domain: 0,
         opp_domain: 0,
         static_mw_per_cpu: 5,
@@ -438,6 +486,7 @@ pub const FLAGSHIP_1_3_4_EXT: [ClusterPowerExt; 4] = [
     },
     ClusterPowerExt {
         tier: ClusterTier::Mid,
+        tier_explicit: true,
         cache_domain: 1,
         opp_domain: 1,
         static_mw_per_cpu: 20,
@@ -447,6 +496,7 @@ pub const FLAGSHIP_1_3_4_EXT: [ClusterPowerExt; 4] = [
     },
     ClusterPowerExt {
         tier: ClusterTier::Big,
+        tier_explicit: true,
         cache_domain: 2,
         opp_domain: 2,
         static_mw_per_cpu: 45,
@@ -456,6 +506,7 @@ pub const FLAGSHIP_1_3_4_EXT: [ClusterPowerExt; 4] = [
     },
     ClusterPowerExt {
         tier: ClusterTier::Prime,
+        tier_explicit: true,
         cache_domain: 3,
         opp_domain: 3,
         static_mw_per_cpu: 90,
@@ -543,7 +594,7 @@ pub fn eff_opp_index_headroom(d: &EmDomain, util: u32) -> Option<usize> {
 /// - 过载（无核严格 fit）时按最大有效余量 `cap_eff[cpu] - utils[cpu]` 回退，并在 Big/Mid
 ///   仍有余量时继续尊重 `MemoryBound` 避让超大核约束。
 pub fn eas_pick_cpu_v2(ctx: &EasPickV2Ctx<'_>) -> Option<usize> {
-    eas_pick_cpu_v2_impl(ctx, 0)
+    eas_pick_cpu_v2_limited(ctx, 0, &[])
 }
 
 /// **Wave 2DG（CP-19 EAS v2 保留核全绕行）**：[`eas_pick_cpu_v2`] 的保留核
@@ -557,10 +608,11 @@ pub fn eas_pick_cpu_v2_reserved(
     ctx: &EasPickV2Ctx<'_>,
     reserved_mask: u32,
 ) -> Option<usize> {
-    eas_pick_cpu_v2_impl(ctx, reserved_mask)
+    eas_pick_cpu_v2_limited(ctx, reserved_mask, &[])
 }
 
-fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<usize> {
+/// v2 域级功耗评分上限，按 ctx.domains 顺序给定；空切片保留未限频评分。
+pub fn eas_pick_cpu_v2_limited(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32, ceilings_khz: &[u32]) -> Option<usize> {
     let nr_cpus = ctx.utils.len().min(MAX_CPUS_V2);
     if nr_cpus == 0 || ctx.domains.is_empty() {
         return None;
@@ -590,61 +642,30 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
     }
 
     // 1. 对称 PC 快路径：零能量积分开销（仅当静态域对称且在线核有效算力一致时启用；跳过 cap_eff==0 离线核）。
-    let sym_effective = if is_symmetric_domains(ctx.domains) {
-        let mut ref_cap: Option<u32> = None;
-        let mut all_equal = true;
-        for cpu in 0..nr_cpus {
-            if (candidate_mask & (1u32 << cpu)) == 0 {
-                continue;
+    // 一次遍历候选位，同时检查动态对称性并记录最低负载。即使旧归属空闲，
+    // 也必须先验证所有有效核等容；遇到差异立刻放弃临时结果，走异构评分。
+    if is_symmetric_domains(ctx.domains) {
+        let mut bits = candidate_mask;
+        let mut common = 0;
+        let mut best = None;
+        let mut symmetric = true;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cap = ctx.cap_eff.get(cpu).copied().unwrap_or(1024);
+            if cap == 0 { continue; }
+            if common != 0 && common != cap {
+                symmetric = false;
+                break;
             }
-            let c = ctx.cap_eff.get(cpu).copied().unwrap_or(1024);
-            if c == 0 {
-                continue;
-            }
-            match ref_cap {
-                None => ref_cap = Some(c),
-                Some(r) if r != c => {
-                    all_equal = false;
-                    break;
-                }
-                _ => {}
-            }
+            common = cap;
+            let home = cpu == ctx.prev_cpu;
+            let idle = ctx.cpu_idle_mask & (1 << cpu) != 0;
+            // 空闲原核优先；否则先看负载，同载依次偏好原核、空闲、低编号。
+            let key = (!(home && idle), ctx.utils[cpu], !home, !idle, cpu);
+            if best.is_none_or(|prior| key < prior) { best = Some(key); }
         }
-        all_equal
-    } else {
-        false
-    };
-    if sym_effective {
-        let online_cpu = |cpu: usize| -> bool {
-            cpu < nr_cpus
-                && (candidate_mask & (1u32 << cpu)) != 0
-                && ctx.cap_eff.get(cpu).copied().unwrap_or(1024) > 0
-        };
-        let prev_valid = online_cpu(ctx.prev_cpu);
-        if prev_valid && (ctx.cpu_idle_mask & (1u32 << ctx.prev_cpu)) != 0 {
-            return Some(ctx.prev_cpu);
-        }
-        let mut best: Option<(usize, u32, bool)> = if prev_valid {
-            Some((ctx.prev_cpu, ctx.utils[ctx.prev_cpu], false))
-        } else {
-            None
-        };
-        for cpu in 0..nr_cpus {
-            if !online_cpu(cpu) {
-                continue;
-            }
-            let u = ctx.utils[cpu];
-            let idle = (ctx.cpu_idle_mask & (1u32 << cpu)) != 0;
-            match best {
-                None => best = Some((cpu, u, idle)),
-                Some((b_cpu, b_u, b_idle)) => {
-                    if u < b_u || (u == b_u && b_cpu != ctx.prev_cpu && idle && !b_idle) {
-                        best = Some((cpu, u, idle));
-                    }
-                }
-            }
-        }
-        return best.map(|(cpu, _, _)| cpu);
+        if symmetric { return best.map(|key| key.4); }
     }
 
     // 2. UClamp 有效需求与加和负载。
@@ -684,8 +705,11 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
             if d.npoints == 0 || ext_of(di).tier == ClusterTier::Prime {
                 continue;
             }
-            for cpu in 0..nr_cpus {
-                if (d.cpu_mask & (1u32 << cpu)) != 0 && cpu_fits(d, cpu) {
+            let mut bits = d.cpu_mask & candidate_mask;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if cpu_fits(d, cpu) {
                     non_prime_can_fit = true;
                     break 'scan_non_prime;
                 }
@@ -701,44 +725,49 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
             SchedProfileMode::Performance | SchedProfileMode::Gaming
         );
 
-    let score_candidate = |di: usize, cpu: usize| -> Option<i64> {
+    // 同一频域的候选共享放置前 OPP、背景能耗和电源轨状态。每次决策局部计算，
+    // 不跨快照缓存；保留核仍计入背景，只有候选集合排除它们。
+    struct Baseline {
+        peak: u32,
+        sum: u128,
+        opp: usize,
+        top: usize,
+        dynamic: i128,
+        all_idle: bool,
+    }
+    let baseline = |d: &EmDomain, di: usize| -> Option<Baseline> {
+        let mut bits = d.cpu_mask & cpu_range_mask;
+        let mut peak = 0;
+        let mut sum = 0u128;
+        let mut all_idle = true;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            peak = peak.max(ctx.utils[i]);
+            sum += u128::from(ctx.utils[i]);
+            if !open_up && ctx.cpu_idle_mask & (1 << i) == 0 && cap_of(d, i) > 0 {
+                all_idle = false;
+            }
+        }
+        let top = scoring_top(d, ceilings_khz.get(di).copied().unwrap_or(u32::MAX));
+        let opp = eff_opp_index_headroom(d, peak)?.min(top);
+        let point = &d.points[opp];
+        let dynamic = ((sum * u128::from(point.power_mw) * 1000) / u128::from(point.capacity.max(1)))
+            .min(i64::MAX as u128) as i128;
+        Some(Baseline { peak, sum, opp, top, dynamic, all_idle })
+    };
+    let score_candidate = |di: usize, cpu: usize, base: &Baseline| -> Option<i64> {
         let d = &ctx.domains[di];
         let ext = ext_of(di);
-
-        // (a) 动态 C*V^2*f 域能耗差（含 1.25x headroom 与同域兄弟乘客税）。
-        let mut max_b = 0u32;
-        let mut sum_b = 0u128;
-        let mut max_a = 0u32;
-        let mut sum_a = 0u128;
-        for i in 0..nr_cpus {
-            if (d.cpu_mask & (1u32 << i)) == 0 {
-                continue;
-            }
-            let u = ctx.utils[i];
-            if u > max_b {
-                max_b = u;
-            }
-            sum_b += u as u128;
-
-            let (u_sum_after, u_req_after) = if i == cpu {
-                let added = u.saturating_add(add_util);
-                (added, added.max(eff_demand))
-            } else {
-                (u, u)
-            };
-            if u_req_after > max_a {
-                max_a = u_req_after;
-            }
-            sum_a += u_sum_after as u128;
-        }
-
-        let opp_b_idx = eff_opp_index_headroom(d, max_b)?;
-        let opp_a_idx = eff_opp_index_headroom(d, max_a)?;
-        let opp_b = &d.points[opp_b_idx];
+        // 新增负载只能非减，故无需重新搜索次大值。保留 u32 饱和加的原语义。
+        let prior = ctx.utils[cpu];
+        let added = prior.saturating_add(add_util);
+        let max_a = base.peak.max(added.max(eff_demand));
+        let sum_a = base.sum + u128::from(added - prior);
+        let opp_b_idx = base.opp;
+        let opp_a_idx = eff_opp_index_headroom(d, max_a)?.min(base.top);
         let opp_a = &d.points[opp_a_idx];
-
-        let dyn_b = ((sum_b * (opp_b.power_mw as u128) * 1000) / (opp_b.capacity.max(1) as u128))
-            .min(i64::MAX as u128) as i128;
+        let dyn_b = base.dynamic;
         let dyn_a = ((sum_a * (opp_a.power_mw as u128) * 1000) / (opp_a.capacity.max(1) as u128))
             .min(i64::MAX as u128) as i128;
         let dyn_delta = dyn_a - dyn_b;
@@ -766,15 +795,7 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
             } else {
                 0
             };
-            let mut online_domain_mask: u32 = 0;
-            for c in 0..nr_cpus {
-                let bit = 1u32 << c;
-                if (d.cpu_mask & bit) != 0 && cap_of(d, c) > 0 {
-                    online_domain_mask |= bit;
-                }
-            }
-            let domain_all_idle = (online_domain_mask & !ctx.cpu_idle_mask) == 0;
-            let rail_pen = if domain_all_idle {
+            let rail_pen = if base.all_idle {
                 let scale: i128 = if ctx.mode == SchedProfileMode::UltraSaver {
                     2
                 } else {
@@ -805,34 +826,30 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
             .position(|d| d.npoints > 0 && (d.cpu_mask & (1u32 << cpu)) != 0)
     };
 
-    // 4. 严格 fit 阶段：prev_cpu 先入座，仅严格更优时迁移。
+    // 先筛严格 fit，再按域评分。无可行候选的域不查 OPP。prev 原先先入座，
+    // 现在同分时显式优先其首个归属域，避免把它的整域能耗再算一遍。
+    let prev_domain = domain_of(ctx.prev_cpu);
     let mut best: Option<(usize, i64)> = None;
-    if let Some(pdi) = domain_of(ctx.prev_cpu) {
-        let d = &ctx.domains[pdi];
-        let skip = skip_prime_strict && ext_of(pdi).tier == ClusterTier::Prime;
-        if !skip && cpu_fits(d, ctx.prev_cpu) {
-            if let Some(sc) = score_candidate(pdi, ctx.prev_cpu) {
-                best = Some((ctx.prev_cpu, sc));
-            }
-        }
-    }
-
     for (di, d) in ctx.domains.iter().enumerate() {
-        if d.npoints == 0 {
+        if d.npoints == 0 || (skip_prime_strict && ext_of(di).tier == ClusterTier::Prime) {
             continue;
         }
-        if skip_prime_strict && ext_of(di).tier == ClusterTier::Prime {
-            continue;
-        }
-        for cpu in 0..nr_cpus {
-            if (d.cpu_mask & (1u32 << cpu)) == 0 {
-                continue;
+        let mut bits = d.cpu_mask & candidate_mask;
+        let mut base = None;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if !cpu_fits(d, cpu) { continue; }
+            if base.is_none() {
+                base = baseline(d, di);
             }
-            if !cpu_fits(d, cpu) {
-                continue;
-            }
-            if let Some(sc) = score_candidate(di, cpu) {
-                consider(&mut best, cpu, sc);
+            let Some(ref stats) = base else { break };
+            if let Some(sc) = score_candidate(di, cpu, stats) {
+                if cpu == ctx.prev_cpu && prev_domain == Some(di) && best.is_some_and(|(_, v)| v == sc) {
+                    best = Some((cpu, sc));
+                } else {
+                    consider(&mut best, cpu, sc);
+                }
             }
         }
     }
@@ -843,75 +860,34 @@ fn eas_pick_cpu_v2_impl(ctx: &EasPickV2Ctx<'_>, reserved_mask: u32) -> Option<us
 
     // 5. 过载回退阶段：按最大有效余量 `cap_eff[cpu] - utils[cpu]` 选核；
     //    MemoryBound 且存在 Big/Mid 有余量时避让 Prime。
-    let mut has_mid_or_big_spare = false;
-    if ctx.microarch == MicroarchHint::MemoryBound {
-        'scan_mb: for (di, d) in ctx.domains.iter().enumerate() {
-            if d.npoints == 0 {
-                continue;
-            }
-            if matches!(ext_of(di).tier, ClusterTier::Mid | ClusterTier::Big) {
-                for cpu in 0..nr_cpus {
-                    if (d.cpu_mask & (1u32 << cpu)) == 0
-                        || (reserved_mask & (1u32 << cpu)) != 0
-                    {
-                        continue; // Wave 2DG：保留核不算可用余量
-                    }
-                    let cap = cap_of(d, cpu);
-                    if cap.saturating_sub(ctx.utils[cpu]) > 0 {
-                        has_mid_or_big_spare = true;
-                        break 'scan_mb;
-                    }
-                }
-            }
-        }
-    }
-    let skip_prime_fallback = ctx.microarch == MicroarchHint::MemoryBound && has_mid_or_big_spare;
-
-    let mut fb: Option<(usize, u32, u32)> = None;
-    if let Some(pdi) = domain_of(ctx.prev_cpu) {
-        let d = &ctx.domains[pdi];
-        let skip = skip_prime_fallback && ext_of(pdi).tier == ClusterTier::Prime;
-        // Wave 2DG（CP-19 EAS v2 保留核全绕行）：prev 是保留核也不入座。
-        let prev_reserved = (reserved_mask & (1u32 << ctx.prev_cpu)) != 0;
-        if !skip && !prev_reserved {
-            let cap = cap_of(d, ctx.prev_cpu);
-            if cap > 0 {
-                fb = Some((ctx.prev_cpu, cap.saturating_sub(ctx.utils[ctx.prev_cpu]), cap));
-            }
-        }
-    }
-
+    // 只走在场候选位。并行维护全域和非 Prime 最佳项，避免为 MemoryBound
+    // 先扫一次全表再从头重选。严格大于才替换，保留域序及同域低编号平局律。
+    let memory = ctx.microarch == MicroarchHint::MemoryBound;
+    let mut avoid_prime = false;
+    let mut best_all = None;
+    let mut best_other = None;
+    let rank = |best: &mut Option<(usize, (u32, bool, u32))>, cpu, key| {
+        if best.is_none_or(|(_, prior)| key > prior) { *best = Some((cpu, key)); }
+    };
     for (di, d) in ctx.domains.iter().enumerate() {
-        if d.npoints == 0 {
-            continue;
-        }
-        if skip_prime_fallback && ext_of(di).tier == ClusterTier::Prime {
-            continue;
-        }
-        for cpu in 0..nr_cpus {
-            if (d.cpu_mask & (1u32 << cpu)) == 0
-                || (reserved_mask & (1u32 << cpu)) != 0
-            {
-                continue; // Wave 2DG：保留核不进候选集
-            }
+        if d.npoints == 0 { continue; }
+        let tier = ext_of(di).tier;
+        let mut bits = d.cpu_mask & candidate_mask;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
             let cap = cap_of(d, cpu);
-            if cap == 0 {
-                continue;
-            }
+            if cap == 0 { continue; }
             let spare = cap.saturating_sub(ctx.utils[cpu]);
-            match fb {
-                None => fb = Some((cpu, spare, cap)),
-                Some((b_cpu, b_spare, b_cap)) => {
-                    if spare > b_spare || (spare == b_spare && b_cpu != ctx.prev_cpu && cap > b_cap)
-                    {
-                        fb = Some((cpu, spare, cap));
-                    }
-                }
+            let key = (spare, cpu == ctx.prev_cpu && prev_domain == Some(di), cap);
+            rank(&mut best_all, cpu, key);
+            if memory && tier != ClusterTier::Prime {
+                avoid_prime |= spare != 0 && matches!(tier, ClusterTier::Mid | ClusterTier::Big);
+                rank(&mut best_other, cpu, key);
             }
         }
     }
-
-    fb.map(|(cpu, _, _)| cpu)
+    (if avoid_prime { best_other } else { best_all }).map(|(cpu, _)| cpu)
 }
 
 /// 乘客效应（Passenger-Effect）拆分疏散检测：
@@ -1349,6 +1325,14 @@ mod tests {
         assert_eq!(eas_pick_cpu_llc(&[dom], &utils, 100, 2, 0, 0b1000), Some(0));
         // reserved_mask={0,3}：两候选皆保留 → None（EAS 回退负载均衡）。
         assert_eq!(eas_pick_cpu_llc(&[dom], &utils, 100, 2, 0, 0b1001), None);
+        assert_eq!(eas_pick_cpu_llc(&[dom], &utils, 100, 0, 1, 1), Some(3));
+        let pick = |caps: &[u32], reserved| {
+            eas_pick_cpu_llc_bounded(&[dom], &utils, 100, 0, 1, reserved, Some(caps))
+        };
+        assert_eq!(pick(&[199, 0, 0, 200], 0), Some(3));
+        assert_eq!(pick(&[200, 0, 0, 200], 0), Some(0));
+        assert_eq!(pick(&[199, 0, 0, 200], 8), None);
+        assert_eq!(pick(&[199], 0), None);
     }
 
     /// 四簇拓扑（大中小加大核）：小核 CPU0-1、中核 CPU2-3、大核 CPU4-5、超大核 CPU6-7，共 8 核
@@ -2271,6 +2255,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn symmetric_sparse_matches_idle_and_locality_order() {
+        let ids = [0usize, 3, 17, 31];
+        let mut dom = SYMMETRIC_8C_DOMAINS[0];
+        dom.cpu_mask = ids.iter().fold(0, |mask, &c| mask | (1u32 << c));
+        for pattern in 0..256 {
+            let mut caps = [0u32; 32];
+            let mut utils = [0u32; 32];
+            for (j, &c) in ids.iter().enumerate() {
+                (caps[c], utils[c]) = [(0,0), (768,0), (768,400), (768,768)][(pattern >> (j*2)) & 3];
+            }
+            for prev in [0, 3, 17, 31, 32] {
+                for idle in [0, 1, 1<<17, 1<<31, u32::MAX] {
+                    for reserved in [0, 1, 1<<31, u32::MAX] {
+                        let mut ctx = flagship_ctx(&utils, &caps, idle, 400, prev);
+                        ctx.domains = core::slice::from_ref(&dom);
+                        let expected = ids.iter().copied()
+                            .filter(|&c| caps[c] != 0 && reserved & (1<<c) == 0)
+                            .min_by_key(|&c| {
+                                let free = idle & (1 << c) != 0;
+                                (!(free && c == prev), utils[c], c != prev, !free, c)
+                            });
+                        assert_eq!(eas_pick_cpu_v2_reserved(&ctx, reserved), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overload_sparse_matches_independent_ranking() {
+        // 故意将 Prime 放在域表首位，CPU31 与 CPU0 跨位图两端。
+        let mut domains = FLAGSHIP_1_3_4_DOMAINS;
+        let mut ext = FLAGSHIP_1_3_4_EXT;
+        domains.reverse();
+        ext.reverse();
+        let cpus = [31usize, 3, 17, 0];
+        for (d, &cpu) in domains.iter_mut().zip(&cpus) { d.cpu_mask = 1 << cpu; }
+        for pattern in 0..256usize {
+            let mut caps = [0; 32];
+            let mut utils = [0; 32];
+            for (i, &cpu) in cpus.iter().enumerate() {
+                let (cap, used) = [(0, 0), (200, 200), (300, 200), (500, 400)][(pattern >> (2*i)) & 3];
+                caps[cpu] = cap;
+                utils[cpu] = used;
+            }
+            for reserved in [0, 1 << 3, 1 << 31, (1 << 3) | (1 << 17), u32::MAX] {
+                for prev in [0, 3, 17, 31, 32] {
+                    for memory in [false, true] {
+                        let mut ctx = flagship_ctx(&utils, &caps, 0, 1024, prev);
+                        ctx.domains = &domains;
+                        ctx.ext = &ext;
+                        if memory { ctx.microarch = MicroarchHint::MemoryBound; }
+                        let live = |c: usize| caps[c] != 0 && reserved & (1 << c) == 0;
+                        let avoid = memory && [3, 17].iter().any(|&c| live(c) && caps[c] > utils[c]);
+                        let expected = cpus.iter().enumerate().filter(|&(_, &c)| live(c) && !(avoid && c == 31))
+                            .max_by_key(|&(i, &c)| (caps[c] - utils[c], c == prev, caps[c], 4-i))
+                            .map(|(_, &c)| c);
+                        assert_eq!(eas_pick_cpu_v2_reserved(&ctx, reserved), expected,
+                                   "pattern={pattern} reserved={reserved} prev={prev} memory={memory}");
+                    }
+                }
+            }
+        }
+    }
+
     /// 热降频压到过载回退时的平局律（任务 700：Prime 的 cap_eff 压到 875 以下就全域不严格
     /// fit，回退按 cap_eff − util 的余量选核）。回退候选序是 prev 先入座、再按域序，平局只有
     /// 「余量相等、不是 prev、容量更大」才换人：
@@ -2550,6 +2600,58 @@ mod tests {
         assert_eq!(pick(&cap), Some(4), "对称快路径不许直选掉线的 prev");
         cap[2] = 1024;
         assert_eq!(pick(&cap), Some(2), "prev 在线且空闲时直选");
+    }
+
+    #[test]
+    fn spawn_cost_uses_reachable_opp_but_keeps_continuous_fit() {
+        let a = em_domain_from(1, &[pt(500_000, 30, 400), pt(1_000_000, 160, 800)]).unwrap();
+        let b = em_domain_from(8, &[pt(500_000, 10, 200), pt(1_000_000, 40, 400),
+                                    pt(2_000_000, 200, 800)]).unwrap();
+        for (hz, index) in [(1, 0), (999_999, 0), (1_000_000, 1), (1_999_999, 1),
+                            (2_000_000, 2), (u32::MAX, 2)] {
+            assert_eq!(scoring_top(&b, hz), index);
+        }
+        let pick = |cap, ceiling, reserved| eas_pick_cpu_llc_limited(&[a,b], &[0;4], 500, 0,
+            0, reserved, Some(&[800,0,0,cap]), &[u32::MAX,ceiling], None);
+        assert_eq!(pick(800, u32::MAX, 0), Some(0));
+        assert_eq!(pick(600, 1_500_000, 0), Some(3));
+        assert_eq!(pick(499, 1_500_000, 0), Some(0));
+        assert_eq!(pick(600, 1_500_000, 8), Some(0));
+    }
+
+    // 固定样本覆盖稀疏位、跨域平局、保留核、热限频和双重 UClamp。
+    #[test]
+    fn domain_scan_preserves_selection() {
+        let mut seed = 0x42a67135u32;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        let mut digest = 0u64;
+        for i in 0..16384 {
+            let mut domains = FLAGSHIP_1_3_4_DOMAINS;
+            let mut caps = [0; 32];
+            let mut utils = [0; 32];
+            let mut mask = next() | 1;
+            for (j, d) in domains.iter_mut().enumerate() {
+                d.cpu_mask = if j == 3 { mask } else { mask & next() };
+                mask &= !d.cpu_mask;
+                for cpu in 0..32 {
+                    if d.cpu_mask & (1 << cpu) != 0 {
+                        let cap = em_max_capacity_of(d);
+                        caps[cpu] = cap - next() % (cap / 2);
+                        utils[cpu] = next() % cap;
+                    }
+                }
+            }
+            let mut ctx = flagship_ctx(&utils, &caps, next(), next() % 800, (next() % 33) as usize);
+            ctx.domains = &domains;
+            ctx.uclamp_min = next() % 256;
+            ctx.uclamp_max = 512 + next() % 513;
+            ctx.epp_perf = i % 3 == 0;
+            if i % 2 == 0 { ctx.microarch = MicroarchHint::MemoryBound; }
+            if i % 5 == 0 { ctx.mode = SchedProfileMode::UltraSaver; }
+            let pick = eas_pick_cpu_v2_reserved(&ctx, next() & next()).unwrap_or(32);
+            digest = digest.wrapping_mul(131).wrapping_add(pick as u64 + 1);
+        }
+        assert_eq!(digest, 16_096_276_814_443_002_501, "original selection fingerprint");
     }
 
     /// 严格 fit 阶段的平局律（过载回退阶段的同一条律已在上面钉过，这里是前一半）：

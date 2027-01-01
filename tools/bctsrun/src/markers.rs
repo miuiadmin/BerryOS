@@ -175,7 +175,7 @@ pub fn result_text(r: &ResultInput) -> String {
             v.push(format!("boot_image          = {img}"));
             v.push(format!("boot_image_sha256   = sha256:{isha}"));
             v.push(format!("manifest_platform_revision = {pr}（== {anchor}；版本声称位对账 ok——G3 镜像腿）"));
-            v.push("replay              = EFI 镜像流（AAVMF + img boot，零 -kernel/零 fw_cfg——smoke-image.sh 同款拓扑）".into());
+            v.push("replay              = EFI 镜像流（AAVMF + img boot，零 -kernel；ktest 测试形态键——smoke-image.sh 同款拓扑）".into());
             v.push(format!("image_face          = boot 相（EFI 十段 + 接续 src=handoff + bare 相 {n_bare} 件 + banner 形态/ident 非 nogit）；rootfs/RX 相留标准流——EFI 路无 virtio/simdev 面"));
         }
         None => {
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(lines[8], "boot_image          = /img/a.img");
         assert_eq!(lines[9], "boot_image_sha256   = sha256:beef");
         assert_eq!(lines[10], "manifest_platform_revision = 6（== 冻结件 platform_revision（tools/bcts/frozen/bcts@6.toml）；版本声称位对账 ok——G3 镜像腿）");
-        assert_eq!(lines[11], "replay              = EFI 镜像流（AAVMF + img boot，零 -kernel/零 fw_cfg——smoke-image.sh 同款拓扑）");
+        assert_eq!(lines[11], "replay              = EFI 镜像流（AAVMF + img boot，零 -kernel；ktest 测试形态键——smoke-image.sh 同款拓扑）");
         assert_eq!(lines[12], "image_face          = boot 相（EFI 十段 + 接续 src=handoff + bare 相 3 件 + banner 形态/ident 非 nogit）；rootfs/RX 相留标准流——EFI 路无 virtio/simdev 面");
         assert_eq!(lines[13], "host_gates          = g1: PASS；g2: FAIL");
         assert_eq!(lines[14], "image_boot          = PASS（EFI 镜像流 boot 相到齐 + banner/ident 门过）");

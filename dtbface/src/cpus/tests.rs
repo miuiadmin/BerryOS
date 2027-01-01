@@ -193,9 +193,10 @@ fn big_little() -> N {
     )
 }
 
-const NAMES17: [&str; 17] = [
+const NAMES33: [&str; 33] = [
     "cpu@0", "cpu@1", "cpu@2", "cpu@3", "cpu@4", "cpu@5", "cpu@6", "cpu@7", "cpu@8", "cpu@9", "cpu@a", "cpu@b",
-    "cpu@c", "cpu@d", "cpu@e", "cpu@f", "cpu@10",
+    "cpu@c", "cpu@d", "cpu@e", "cpu@f", "cpu@10", "cpu@11", "cpu@12", "cpu@13", "cpu@14", "cpu@15", "cpu@16",
+    "cpu@17", "cpu@18", "cpu@19", "cpu@1a", "cpu@1b", "cpu@1c", "cpu@1d", "cpu@1e", "cpu@1f", "cpu@20",
 ];
 
 // ---- 走查器本身 ----
@@ -444,31 +445,106 @@ fn address_cells_one_or_two_and_reg_length() {
 
 #[test]
 fn cpu_count_limit() {
-    let sixteen: Vec<N> = NAMES17[..16]
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| cpu(n, 1 + i as u32, u(i as u32), &[]))
-        .collect();
-    let t = topo_of(cpus_node(1, None, sixteen), 0).expect("十六个核装得下");
-    assert_eq!(t.nr, CPUS_MAX);
-    assert_eq!(t.mpidr[15], 15);
-    let seventeen: Vec<N> = NAMES17
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| cpu(n, 1 + i as u32, u(i as u32), &[]))
-        .collect();
-    let dtb = build(node("", &[], vec![cpus_node(1, None, seventeen)]));
-    assert!(parse_cpus(&dtb).is_none(), "第十七个核装不下");
-    assert!(parse_cpu_topo(&dtb, 0).is_none());
-    // 不使能的第十七个核同样装不下——表里连不使能的也放。
-    let mut seventeen: Vec<N> = NAMES17
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| cpu(n, 1 + i as u32, u(i as u32), &[]))
-        .collect();
-    seventeen[16].props.push(("status", s("disabled")));
-    let dtb = build(node("", &[], vec![cpus_node(1, None, seventeen)]));
-    assert!(parse_cpus(&dtb).is_none());
+    for count in [1, 8, 16, 17, 31, 32, 33] {
+        let nodes = || NAMES33[..count].iter().enumerate()
+            .map(|(i, &n)| cpu(n, 1 + i as u32, u((i / 16 * 256 + i % 16) as u32), &[]))
+            .collect::<Vec<_>>();
+        let topo = topo_of(cpus_node(1, None, nodes()), 0);
+        if count <= 32 {
+            let t = topo.expect("HAL 接受的 32 个逻辑槽必须都能由设备树描述");
+            assert_eq!(t.nr, count);
+            if count == 32 { assert_eq!(t.mpidr.get(31), Some(&0x10f)); }
+        } else {
+            assert!(topo.is_none());
+            let mut all = nodes();
+            all[32].props.push(("status", s("disabled")));
+            assert!(topo_of(cpus_node(1, None, all), 0).is_none());
+        }
+    }
+}
+
+fn opp_cpu(id: usize, table: u32, efficiency: u32) -> N {
+    cpu(NAMES33[id], 1 + id as u32, u(id as u32), &[
+        ("operating-points-v2", u(table)), ("dynamic-power-coefficient", u(100)),
+        ("capacity-dmips-mhz", u(efficiency)),
+    ])
+}
+
+fn opp_table(ph: u32, shared: bool, points: Vec<N>) -> N {
+    let mut table = node("opp-table", &[("compatible", s("operating-points-v2")), ("phandle", u(ph))], points);
+    if shared { table.props.push(("opp-shared", vec![])); }
+    table
+}
+
+fn opp_point(freq: u64, power: u32) -> N {
+    node("opp", &[("opp-hz", freq.to_be_bytes().to_vec()), ("opp-microwatt", u(power))], vec![])
+}
+
+#[test]
+fn opp_uses_shared_domain_identity_and_normalizes_dmips_times_frequency() {
+    let cpus = cpus_node(1, None, vec![opp_cpu(0, 41, 500), opp_cpu(1, 41, 500), opp_cpu(2, 42, 1000)]);
+    let mut turbo = opp_point(3_000_000_000, 300_000);
+    turbo.props.push(("turbo-mode", vec![]));
+    let little = opp_table(41, true, vec![
+        node("opp-1000000000", &[("opp-hz", cells(0, 1_000_000_000)), ("opp-microvolt", u(1_000_000))], vec![]),
+        node("disabled", &[("status", s("disabled"))], vec![]),
+        opp_point(500_000_000, 15_001), turbo,
+    ]);
+    let big = opp_table(42, false, vec![opp_point(2_000_000_000, 452_000)]);
+    let tree = build(node("", &[], vec![cpus, node("tables", &[], vec![little, big])]));
+    let t = parse_cpu_topo(&tree, 2).unwrap();
+    let model = opp::parse(&tree, &t).unwrap();
+    assert_eq!(&model.capacities[..3], &[1024, 256, 256]);
+    assert_eq!(model.count, 2);
+    assert_eq!(model.domains[0].mask, 1);
+    let d = model.domains[1];
+    assert_eq!((d.mask, d.count), (6, 2));
+    assert_eq!(d.points[0], opp::Point { khz: 500_000, mw: 16, capacity: 128 });
+    assert_eq!(d.points[1], opp::Point { khz: 1_000_000, mw: 100, capacity: 256 });
+    assert_eq!(&t.capacities(None).unwrap()[..3], &[1024, 512, 512]);
+}
+
+#[test]
+fn opp_rejects_broken_tables_and_never_merges_private_clocks() {
+    let sample = |cpus: Vec<N>, tables: Vec<N>| {
+        let mut kids = vec![cpus_node(1, None, cpus)];
+        kids.extend(tables);
+        let tree = build(node("", &[], kids));
+        opp::parse(&tree, &parse_cpu_topo(&tree, 0).unwrap())
+    };
+    let cores = || vec![opp_cpu(0, 41, 500), opp_cpu(1, 41, 500)];
+    let pt = || opp_point(1_000_000_000, 100_000);
+    let table = || opp_table(41, false, vec![pt()]);
+    let m = sample(cores(), vec![table()]).unwrap();
+    assert_eq!((m.count, m.domains[0].mask, m.domains[1].mask), (2, 1, 2));
+    assert!(sample(cores(), vec![table(), table()]).is_none());
+    assert!(sample(cores(), vec![]).is_none());
+    assert!(sample(vec![opp_cpu(0,41,0)], vec![table()]).is_none());
+    assert!(sample((0..5).map(|i| opp_cpu(i,41,500)).collect(), vec![table()]).is_none());
+    let mut bin = pt();
+    bin.props.push(("opp-supported-hw", u(1)));
+    for points in [vec![], vec![bin], vec![pt(), pt()], vec![opp_point(0, 50)], vec![opp_point(u64::MAX, 1)],
+        vec![pt(), opp_point(1_000_000_001, 100_000)], vec![pt(), opp_point(2_000_000_000, 1)],
+        vec![node("opp", &[("opp-hz",u(10))],vec![])],
+        (1..=17).map(|freq| opp_point(freq * 1000, 100)).collect()] {
+        assert!(sample(cores(), vec![opp_table(41, true, points)]).is_none());
+    }
+}
+
+#[test]
+fn full_width_cpu_map_projects_threads_after_boot_cpu_reorder() {
+    let cores = (0..32).map(|i| opp_cpu(i, 41, 500)).collect();
+    let threads = |a, b| node("core0", &[], vec![node("thread0", &[("cpu", u(a))], vec![]),
+                                               node("thread1", &[("cpu", u(b))], vec![])]);
+    let map = node("cpu-map", &[], vec![node("cluster0", &[], vec![threads(1, 32), threads(2, 3)])]);
+    let t = topo_of(cpus_node(1, Some(map), cores), 31).unwrap();
+    assert_eq!(t.map.cluster_members(1), 0x8000_0007);
+    assert_eq!(t.siblings(0), 2);
+    assert_eq!(t.siblings(1), 1);
+    assert_eq!(t.siblings(3), 4);
+    assert_eq!(t.siblings(31), 0);
+    assert_eq!(t.siblings(99), 0);
+    assert!(topo_of(cpus_node(1, None, vec![cpu("cpu@0", 1, u(0), &[]), cpu("cpu@1", 1, u(1), &[])]), 0).is_none());
 }
 
 #[test]

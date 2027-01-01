@@ -137,6 +137,10 @@ pub const FB_FLAG_FB_OWNED: u32 = 1 << 1;
 /// `fb_flags` 位：可见面是 BltOnly GOP（写缓冲不自动上屏，只有 guifbd 的
 /// TRANSFER 能上屏）。
 pub const FB_FLAG_FB_IS_BLT_ONLY: u32 = 1 << 2;
+/// `fb_flags` 位（v4.1，add-only）：`fb_hz` 来自 **显示键**（`opt/berry/display` 的 `@Hz`），
+/// 是面板节拍真值；**未置位 = bootloader 回落 60**（无键时 `fb_hz()` 的默认——GOP 不报刷新率），
+/// 内核不得把它当真值压制 form 声明的面板能力。老 BerryBoot 不写此位（=回落语义，零漂）。
+pub const FB_FLAG_FB_HZ_FROM_KEY: u32 = 1 << 3;
 
 /// `boot_face` 取值。
 pub const BOOT_FACE_SPLASH: u32 = 0;

@@ -409,7 +409,11 @@ fn blk_op(d: &Dma, regs: &mut VirtioMmio, typ: u32, sector: u64, wr_data: Option
         }
         old.wrapping_add(1)
     };
-    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, 4096) != 0 {
+    // 仅写驱动独占的前半（desc + avail = `[0..used_off)`），绝不覆写设备独占的
+    // used 环（`[used_off..4096)`）——旧 4096B 整页写每次都把 `used.idx` 抹回 0，
+    // 第 65,536 次 I/O（`expect = 0xFFFF.wrapping_add(1) == 0`）会当场误判完成、
+    // 读到未落盘的 `status=0xff` 并 `trap()` 杀掉整个块设备驱动。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, d.lay.used_off) != 0 {
         trap();
     }
     // 发布屏障（publish() 调用方契约）：此前一切 Normal 写（缓冲页 + ring
@@ -560,12 +564,17 @@ fn main() {
         let iob: &[u8; 544] = &*core::ptr::addr_of!(IOB);
         lba0_table_type(&iob[vio::BLK_HDR_SZ..vio::BLK_HDR_SZ + SECTOR_SZ])
     };
+    let prod_form = std::env::var_os("BERRY_PROD_FORM").is_some();
     if let Some(t) = table_type {
         // 有表：不要求 LBA0 印章，LBA1（或任何扇区）都不写——保护分区表与首分区引导扇区。
         println!(
             "vblk: LBA0 带 MBR 分区表（槽 type={:#04x}），跳过 LBA1 自验写",
             t
         );
+    } else if prod_form {
+        // 生产态挂入未格式化或损坏的外部数据盘时，绝不能 self-trap 炸掉 vblk 导致
+        // svcmgr 级联丢输入设备——照常进入常驻服务，由 fsmgr 拒挂并体面回落 RAM-only。
+        println!("vblk: LBA0 无 MBR（prod 态跳过冒烟印章与 LBA1 写自验，按原盘常驻服务）");
     } else {
         // SAFETY: 单线程，读回数据在 IOB[16..]。
         let got: &[u8] = unsafe {
@@ -627,7 +636,7 @@ fn serve_nodev() -> ! {
     let _ = berry_boot_event(0, STAGE_SYS_VBLK, 0);
     let mut msg = [0u8; 256];
     let mut rep = [0u8; 1];
-    let mut hs = [0 as Handle; 6];
+    let mut hs = [0 as Handle; 8];
     loop {
         let mut nb = msg.len();
         let mut nh = hs.len();
@@ -697,7 +706,7 @@ fn serve_with(cap: u64, mut op: impl FnMut(u64, &mut [u8; SECTOR_SZ], bool) -> b
     // 随行 handle 收口容量 6（协议定值 1；= CHAN_HND_MAX 上限——T-1 起
     // 4→6；富余 = 多带面走 nh!=1 → ST_BAD 拒——若按 1 收，多带消息
     // -EINVAL 会误入链断 trap 杀服务）。
-    let mut hs = [0 as Handle; 6];
+    let mut hs = [0 as Handle; 8];
     loop {
         let mut nb = msg.len();
         let mut nh = hs.len();

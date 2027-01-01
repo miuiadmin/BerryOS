@@ -71,6 +71,13 @@ jobs:
           python3 -B tools/test-desktop-boundary.py
           python3 -B tools/docs-audit.py --self-test
           python3 -B tools/docs-audit.py --check
+          python3 -B tools/check-bap-all.py --self-test
+          python3 -B tools/e2e/runner.py --self-test
+          python3 -B tools/e2e/suite_pkg.py --self-test
+          python3 -B tools/e2e/suite_perf.py --self-test
+          python3 -B tools/e2e/suite_soak.py --self-test
+          python3 -B tools/e2e/matrix_compat.py --self-test
+          python3 -B tools/e2e/run_all.py --self-test
 
       - name: 工具链地板（与本地同一脚本）
         run: bash tools/floor-check.sh

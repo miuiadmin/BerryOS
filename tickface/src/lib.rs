@@ -298,6 +298,10 @@ pub struct CStateDesc {
     pub min_residency_ns: u64,
     /// 该状态的稳态功耗估计（mW）。
     pub power_mw: u32,
+    /// 进该状态要发给固件的 PSCI `power_state`（原格式）：DT 表 = `arm,psci-suspend-param` 原值；
+    /// 缺省 ARM 阶梯 = 按深度合成的原格式 power_state（C1 0 / C2 0x4000_0000 核 power down / C3 0x4000_0001 簇 power down，与 `psface::cstate_power_state` 同值）；
+    /// 0 = 未给——消费方按深度合成回退（零漂移）。
+    pub psci_param: u32,
 }
 
 /// 默认 4 级 ARM64 C-State 阶梯（由浅到深单调排列）：
@@ -311,29 +315,171 @@ pub const DEFAULT_ARM_CSTATES: [CStateDesc; 4] = [
         exit_lat_ns: 1_000,
         min_residency_ns: 0,
         power_mw: 500,
+        psci_param: 0,
     },
     // C1: Core Retention
     CStateDesc {
         exit_lat_ns: 20_000,
         min_residency_ns: 80_000,
         power_mw: 200,
+        psci_param: 0,
     },
     // C2: Core Off
     CStateDesc {
         exit_lat_ns: 150_000,
         min_residency_ns: 600_000,
         power_mw: 50,
+        psci_param: 0x4000_0000,
     },
     // C3: Cluster Off
     CStateDesc {
         exit_lat_ns: 600_000,
         min_residency_ns: 2_500_000,
         power_mw: 10,
+        psci_param: 0x4000_0001,
     },
 ];
 
-/// TEO 区间桶数（与 4 级 ARM C-State 阶梯对齐）。
-pub const TEO_BINS: usize = 4;
+// ── K3 刀 3-1：cstate 表可替换（DT `cpu-idle-states` 解析后注册；缺省 = 上面的 ARM 表） ────
+// `&'static [CStateDesc]` 是胖指针（ptr + len）——stable 没暴露 `metadata()`，但**切片的
+// metadata 就是 len**，能拆成 `AtomicPtr<CStateDesc>` + `AtomicUsize`。注册写 LEN 先、PTR 后
+//（Release）；读 PTR 先（Acquire）——PTR 非空 ⇒ LEN 已就绪。`null` = 缺省表。
+// 注册期单核上下文恰一次；运行期只读。表项数上限 [`CSTATES_MAX`]（栈上不要——切片只在 static）。
+pub const CSTATES_MAX: usize = 8;
+
+static CSTATES_PTR: core::sync::atomic::AtomicPtr<CStateDesc> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CSTATES_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 注册 cstate 表（启动期、单核、恰一次）。`None` = 注销回缺省。返 `false` = 已有表拒覆盖
+/// 或表长 0 / 超 [`CSTATES_MAX`] / 不是 `CStateDesc` 的升序（exit_lat 必须单调——TEO 的二分
+/// 依赖它）。
+pub fn register_cstates(table: Option<&'static [CStateDesc]>) -> bool {
+    let Some(t) = table else {
+        CSTATES_PTR.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
+        return true;
+    };
+    if t.is_empty() || t.len() > CSTATES_MAX {
+        return false;
+    }
+    if t.windows(2).any(|w| w[0].exit_lat_ns >= w[1].exit_lat_ns) {
+        return false;
+    }
+    if !CSTATES_PTR.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        return false;
+    }
+    CSTATES_LEN.store(t.len(), core::sync::atomic::Ordering::Release);
+    CSTATES_PTR.store(t.as_ptr() as *mut CStateDesc, core::sync::atomic::Ordering::Release);
+    true
+}
+
+/// 当前生效的 cstate 表——注册表或缺省。整段只读，调用方不持有跨帧。
+pub fn active_cstates() -> &'static [CStateDesc] {
+    let p = CSTATES_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if p.is_null() {
+        return &DEFAULT_ARM_CSTATES;
+    }
+    let n = CSTATES_LEN.load(core::sync::atomic::Ordering::Acquire);
+    // 安全性：只由 register_cstates 写入 &'static [CStateDesc] 的 ptr+len；运行期不改不释放。
+    unsafe { core::slice::from_raw_parts(p, n) }
+}
+
+// ── 按簇分份（per-cluster）空闲表：真 big.LITTLE 常按簇给不同 `cpu-idle-states` ──────────────
+// 全局单表（上面）保留为"缺省/启动核"份；这里最多 [`CSTATES_CLUSTERS_MAX`] 份带 CPU 掩码的簇表。
+// `active_cstates_for(cpu)` 先找掩码含该核的簇表，没有就落回全局——既有调用方零漂移。注册纪律同全局：
+// 掩码非零、与已注册簇不重叠、有空槽、表严格升序；注销按掩码精确匹配。
+pub const CSTATES_CLUSTERS_MAX: usize = 4;
+
+struct ClusterTable {
+    mask: core::sync::atomic::AtomicU32,
+    ptr: core::sync::atomic::AtomicPtr<CStateDesc>,
+    len: core::sync::atomic::AtomicUsize,
+}
+
+const fn cluster_table_zero() -> ClusterTable {
+    ClusterTable {
+        mask: core::sync::atomic::AtomicU32::new(0),
+        ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        len: core::sync::atomic::AtomicUsize::new(0),
+    }
+}
+
+// 非 Copy 的原子结构不能 `[x; N]` 重复——显式列 4 份，编译期钉与 CSTATES_CLUSTERS_MAX 一致。
+static CLUSTER_TABLES: [ClusterTable; 4] =
+    [cluster_table_zero(), cluster_table_zero(), cluster_table_zero(), cluster_table_zero()];
+const _: () = assert!(CSTATES_CLUSTERS_MAX == 4);
+
+fn cstates_table_ok(t: &[CStateDesc]) -> bool {
+    !t.is_empty() && t.len() <= CSTATES_MAX && !t.windows(2).any(|w| w[0].exit_lat_ns >= w[1].exit_lat_ns)
+}
+
+/// 注册/注销按簇的空闲表：`Some(table)` 注册到掩码 `mask`（返 false = 掩码 0 / 表坏 / 与已注册簇重叠 /
+/// 无空槽）；`None` 注销该掩码（返 false = 没找到）。启动期单写者；运行期只读。
+pub fn register_cstates_for(mask: u32, table: Option<&'static [CStateDesc]>) -> bool {
+    use core::sync::atomic::Ordering;
+    if mask == 0 {
+        return false;
+    }
+    if let Some(t) = table {
+        if !cstates_table_ok(t) {
+            return false;
+        }
+        for c in CLUSTER_TABLES.iter() {
+            if c.mask.load(Ordering::Acquire) & mask != 0 {
+                return false;
+            }
+        }
+        for c in CLUSTER_TABLES.iter() {
+            if c.mask.load(Ordering::Acquire) == 0 {
+                c.len.store(t.len(), Ordering::Release);
+                c.ptr.store(t.as_ptr() as *mut CStateDesc, Ordering::Release);
+                c.mask.store(mask, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    } else {
+        for c in CLUSTER_TABLES.iter() {
+            if c.mask.load(Ordering::Acquire) == mask {
+                c.mask.store(0, Ordering::Release);
+                c.ptr.store(core::ptr::null_mut(), Ordering::Release);
+                c.len.store(0, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 本核生效的空闲表：掩码含 `cpu` 的簇表（Acquire 序：掩码最后 Release 写、最先读，非零 ⇒ ptr/len 就绪），
+/// 否则全局表/缺省。
+pub fn active_cstates_for(cpu: usize) -> &'static [CStateDesc] {
+    use core::sync::atomic::Ordering;
+    if cpu < 32 {
+        let bit = 1u32 << cpu;
+        for c in CLUSTER_TABLES.iter() {
+            if c.mask.load(Ordering::Acquire) & bit != 0 {
+                let p = c.ptr.load(Ordering::Acquire);
+                let n = c.len.load(Ordering::Acquire);
+                if !p.is_null() && n > 0 {
+                    // 安全性：只由 register_cstates_for 写入 &'static [CStateDesc] 的 ptr+len；不改不释放。
+                    return unsafe { core::slice::from_raw_parts(p, n) };
+                }
+            }
+        }
+    }
+    active_cstates()
+}
+
+/// ktest 读面：已注册的簇表数。
+pub fn cstates_clusters() -> usize {
+    use core::sync::atomic::Ordering;
+    CLUSTER_TABLES.iter().filter(|c| c.mask.load(Ordering::Acquire) != 0).count()
+}
+
+/// TEO 区间桶数 = 注册表上限 [`CSTATES_MAX`]（K3 刀 2b 后按状态分桶）：到点/早醒直方图与
+/// C-state 一一对应，下探才不会把"只到过第 5 档"的历史当成"第 6 档也到过"。表短时高桶恒零——
+/// ≤4 档表的行为与旧 4 桶版逐位一致（钉板：`teo_*` 全组）。
+pub const TEO_BINS: usize = CSTATES_MAX;
 /// Menu 混合预测器的最近实测睡眠时长环形缓冲槽数。
 pub const TEO_HISTORY_LEN: usize = 8;
 
@@ -342,8 +488,8 @@ const TEO_DECAY_SHIFT: u32 = 3;
 /// 单次唤醒脉冲增量（稳态不动点 ~512，远低于 `u16::MAX` 且高于量化底噪）。
 const TEO_PULSE: u16 = 64;
 
-/// 将睡眠时长（ns）映射到 `[0, TEO_BINS)` 区间桶索引：取满足
-/// `states[i].min_residency_ns <= dur_ns` 的最深状态索引（钳位到 `TEO_BINS`）。
+/// 将睡眠时长（ns）映射到 `[0, min(states.len(), TEO_BINS))` 区间桶索引：取满足
+/// `states[i].min_residency_ns <= dur_ns` 的最深状态索引（桶 = 状态序；钳位只是防御）。
 #[inline]
 const fn duration_to_bin(states: &[CStateDesc], dur_ns: u64) -> usize {
     let limit = if states.len() < TEO_BINS {
@@ -364,7 +510,7 @@ const fn duration_to_bin(states: &[CStateDesc], dur_ns: u64) -> usize {
 
 /// TEO / Menu 混合空闲 C-State 预测器（`#![no_std]`、零浮点、零分配）。
 ///
-/// 结合 Linux TEO（Timer Events Oriented）的 4 桶指数衰减非定时中断拦截计数，
+/// 结合 Linux TEO（Timer Events Oriented）的按状态分桶指数衰减非定时中断拦截计数，
 /// 与 Menu 风格的 8 槽最近实测睡眠时长环形缓冲：
 /// - 定时唤醒占优时，直接信任 `next_timer_ns` 选出满足 `exit_lat_ns <= lat_constraint_ns`
 ///   与 `min_residency_ns <= next_timer_ns` 的最深 C-State；
@@ -382,6 +528,8 @@ pub struct TeoIdleGovernor {
     ring_idx: u8,
     /// 已填入的有效环槽数（`0..=TEO_HISTORY_LEN`）。
     ring_count: u8,
+    // 与时间环同槽覆盖；短定时器按期完成并不是下一次长睡眠的中断样本。
+    early_irq: u8,
 }
 
 impl TeoIdleGovernor {
@@ -393,6 +541,7 @@ impl TeoIdleGovernor {
             recent_ns: [0; TEO_HISTORY_LEN],
             ring_idx: 0,
             ring_count: 0,
+            early_irq: 0,
         }
     }
 
@@ -432,6 +581,10 @@ impl TeoIdleGovernor {
             self.hits[meas_bin] = self.hits[meas_bin].saturating_add(TEO_PULSE);
         }
 
+        const _: () = assert!(TEO_HISTORY_LEN <= u8::BITS as usize);
+        let bit = 1u8 << self.ring_idx;
+        self.early_irq &= !bit;
+        if non_timer_irq && measured_ns < expected_timer_ns { self.early_irq |= bit; }
         self.recent_ns[self.ring_idx as usize] = measured_ns;
         self.ring_idx = (self.ring_idx + 1) % (TEO_HISTORY_LEN as u8);
         if (self.ring_count as usize) < TEO_HISTORY_LEN {
@@ -451,7 +604,7 @@ impl TeoIdleGovernor {
         self.hits
     }
 
-    /// 计算最近实测睡眠环中所有严格短于 `ceiling_ns` 的样本整数均值（u128 防溢）。
+    /// 只统计发生过提前中断且短于当前定时距离的样本；正常定时仍推进时间环。
     fn recent_short_avg_ns(&self, ceiling_ns: u64) -> Option<u64> {
         let n = (self.ring_count as usize).min(TEO_HISTORY_LEN);
         let mut sum: u128 = 0;
@@ -459,7 +612,7 @@ impl TeoIdleGovernor {
         let mut i = 0;
         while i < n {
             let v = self.recent_ns[i];
-            if v < ceiling_ns {
+            if self.early_irq & (1 << i) != 0 && v < ceiling_ns {
                 sum += v as u128;
                 count += 1;
             }
@@ -1119,6 +1272,94 @@ mod tests {
         assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, 50_000_000, u64::MAX), 3);
     }
 
+    /// 8 档表（WFI + 7 层，驻留/退出/功耗单调）。
+    const EIGHT: [CStateDesc; 8] = [
+        CStateDesc { exit_lat_ns: 1_000, min_residency_ns: 0, power_mw: 500, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 20_000, min_residency_ns: 80_000, power_mw: 200, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 150_000, min_residency_ns: 600_000, power_mw: 50, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 600_000, min_residency_ns: 2_500_000, power_mw: 10, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 1_000_000, min_residency_ns: 8_000_000, power_mw: 5, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 2_000_000, min_residency_ns: 20_000_000, power_mw: 3, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 5_000_000, min_residency_ns: 60_000_000, power_mw: 2, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 10_000_000, min_residency_ns: 200_000_000, power_mw: 1, psci_param: 0 },
+    ];
+
+    /// 按状态分桶：历史只到过第 5 档（10 ms 到点 ×8）、又有浅层早醒（100 µs ×4）——30 ms 定时器
+    /// 不得越过证据直取第 6 档：从定时器桶（5）下探到有到点证据的桶（4），驻留帽到
+    /// `states[5].min_residency − 1` → 选 4。4 桶时 30 ms 与 10 ms 同桶（3），"到点率 ≥ 早醒"
+    /// 直接信定时器 → 5（越过证据一档——Linux TEO 的下探语义要求按状态分桶）。
+    #[test]
+    fn cluster_cstates_register_lookup_and_unregister() {
+        // 本进程的簇表静态：用本测试独占的掩码 0b0011_0000 / 0b1100_0000，不与别人撞；结束注销。
+        const A: [CStateDesc; 2] = [
+            CStateDesc { exit_lat_ns: 1_000, min_residency_ns: 0, power_mw: 500, psci_param: 0 },
+            CStateDesc { exit_lat_ns: 50_000, min_residency_ns: 200_000, power_mw: 100, psci_param: 0 },
+        ];
+        const B: [CStateDesc; 3] = [
+            CStateDesc { exit_lat_ns: 1_000, min_residency_ns: 0, power_mw: 800, psci_param: 0 },
+            CStateDesc { exit_lat_ns: 80_000, min_residency_ns: 300_000, power_mw: 300, psci_param: 0 },
+            CStateDesc { exit_lat_ns: 400_000, min_residency_ns: 1_500_000, power_mw: 50, psci_param: 0 },
+        ];
+        let (before, global) = (cstates_clusters(), active_cstates() as *const [CStateDesc]);
+        assert!(register_cstates_for(0b0011_0000, Some(&A)));
+        assert!(register_cstates_for(0b1100_0000, Some(&B)));
+        // 重叠掩码拒；掩码 0 拒；坏表拒。
+        assert!(!register_cstates_for(0b0110_0000, Some(&A)), "与已注册簇重叠");
+        assert!(!register_cstyles_for_zero(), "掩码 0");
+        assert!(!register_cstates_for(0b0000_1111, Some(&[])), "空表");
+        assert_eq!(cstates_clusters(), before + 2);
+        // 查表：按核落簇；簇外落全局。
+        assert_eq!(active_cstates_for(4).len(), 2);
+        assert_eq!(active_cstates_for(5).len(), 2);
+        assert_eq!(active_cstates_for(6).len(), 3);
+        assert_eq!(active_cstates_for(7).len(), 3);
+        assert_eq!(active_cstates_for(0) as *const [CStateDesc], global, "簇外 = 全局表");
+        assert_eq!(active_cstates_for(40) as *const [CStateDesc], global, "越界核号 = 全局表");
+        // 注销按掩码精确匹配；没找到返 false。
+        assert!(register_cstates_for(0b0011_0000, None));
+        assert_eq!(active_cstates_for(4) as *const [CStateDesc], global);
+        assert!(!register_cstates_for(0b0011_0000, None), "二次注销");
+        assert!(register_cstates_for(0b1100_0000, None));
+        assert_eq!(cstates_clusters(), before);
+        // 坏表（非升序）拒。
+        assert!(!register_cstates_for(0b0011_0000, Some(&UNORDERED_TABLE)), "非升序拒");
+    }
+
+    fn register_cstyles_for_zero() -> bool {
+        register_cstates_for(0, Some(&[CStateDesc { exit_lat_ns: 1, min_residency_ns: 0, power_mw: 1, psci_param: 0 }]))
+    }
+
+    const UNORDERED_TABLE: [CStateDesc; 2] = [
+        CStateDesc { exit_lat_ns: 50_000, min_residency_ns: 0, power_mw: 500, psci_param: 0 },
+        CStateDesc { exit_lat_ns: 1_000, min_residency_ns: 0, power_mw: 100, psci_param: 0 },
+    ];
+
+    #[test]
+    fn teo_bins_follow_state_count_not_four() {
+        let mut gov = TeoIdleGovernor::new();
+        for _ in 0..4 {
+            gov.record_wake(&EIGHT, 100_000, 10_000_000, true);
+        }
+        for _ in 0..8 {
+            gov.record_wake(&EIGHT, 10_000_000, 10_000_000, false);
+        }
+        assert_eq!(gov.select_cstate(&EIGHT, 30_000_000, u64::MAX), 4);
+    }
+
+    /// K3 刀 2b 后注册表可带 1..=8 档（DT `cpu-idle-states`）——钉板：8 档表的第 5..8 档真能被选中
+    /// （定时器主导路径直接信 `next_timer_ns`，`select_cstate` 扫全表；退出延迟约束照常拦）。
+    #[test]
+    fn teo_deep_states_beyond_four_are_reachable() {
+        let gov = TeoIdleGovernor::new();
+        assert_eq!(gov.select_cstate(&EIGHT, 3_000_000, u64::MAX), 3, "四档以内行为不变");
+        assert_eq!(gov.select_cstate(&EIGHT, 10_000_000, u64::MAX), 4, "第五档须可达");
+        assert_eq!(gov.select_cstate(&EIGHT, 30_000_000, u64::MAX), 5);
+        assert_eq!(gov.select_cstate(&EIGHT, 70_000_000, u64::MAX), 6);
+        assert_eq!(gov.select_cstate(&EIGHT, 300_000_000, u64::MAX), 7, "最深档须可达");
+        // 退出延迟约束照常拦深档。
+        assert_eq!(gov.select_cstate(&EIGHT, 300_000_000, 4_000_000), 5);
+    }
+
     #[test]
     fn teo_latency_constraint_respect() {
         // 下一次定时很远（50ms，足以进 C3），但 QoS 延迟约束逐档截断最深状态。
@@ -1146,6 +1387,21 @@ mod tests {
         }
         assert!(gov.intercept_bins()[0] > 0);
         assert_eq!(gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer, u64::MAX), 0);
+    }
+
+    #[test]
+    fn teo_short_scheduled_ticks_do_not_imply_an_irq_storm() {
+        let mut g = TeoIdleGovernor::new();
+        let states = &DEFAULT_ARM_CSTATES;
+        for _ in 0..4 {
+            g.record_wake(states, 120_000, 10_000_000, true);
+            g.record_wake(states, 5_000, 5_000, false);
+        }
+        assert_eq!(g.predicted_residency_ns(states, 10_000_000), 120_000);
+        assert_eq!(g.select_cstate(states, 10_000_000, u64::MAX), 1);
+        // 八次正常定时唤醒覆盖整个历史环后，不得残留过期的短样本。
+        for _ in 0..8 { g.record_wake(states, 5_000, 5_000, false); }
+        assert!(g.predicted_residency_ns(states, 10_000_000) >= 80_000);
     }
 
     #[test]

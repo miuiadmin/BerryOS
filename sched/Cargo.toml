@@ -8,12 +8,16 @@ license = "Apache-2.0"
 name = "berry_sched"
 path = "src/lib.rs"
 
-# 依赖 HAL（TaskContext/switch）+ alloc。仅 aarch64-unknown-none 构建（HAL 有 ARM
-# global_asm，不在 host 测）；调度逻辑正确性靠 QEMU demo（Step 3/6）+ ktest 验证。
+# 依赖 HAL（TaskContext/switch）+ alloc。HAL 经**分派壳 berry-halface 重命名为
+# `hal`**（P7-x7：跨架构接线的接缝——aarch64 臂 = berry-hal-aarch64，x86_64 臂 =
+# berry-hal-x86_64，源码只写 `hal::`，两臂同形同名面见 .agents/notes/hal-face-inventory.md）。aarch64
+# HAL 有 ARM global_asm，不在 host 测；调度逻辑正确性靠 QEMU demo（Step 3/6）+
+# ktest 验证。x86_64 臂已补齐当前 berry-sched 的生命周期、idle/PSCI 能力与 tick
+# 边界面；APIC/SMP 深化按独立刀推进。
 # W3-Q2：等待匹配谓词单源在 berry-wqmatch（host 可测纯面——本 crate 只
 # aarch64 可编，谓词语义回归面此前 host 不可达）；此处消费即唯一事实源。
 [dependencies]
-berry-hal-aarch64 = { path = "../arch/aarch64" }
+hal = { package = "berry-halface", path = "../halface" }
 berry-wqmatch = { path = "../wqmatch" }
 # W3-Q12：环游标与扫描序不变量纯函数面（出选过滤/带内 EEVDF 比较/游标
 # 前移律/走查步数帽——host 可测钉板，纯值域投影）。HELD_FROZEN/
@@ -91,4 +95,7 @@ berry-tierface = { path = "../tierface" }
 
 [features]
 # G3-3 lockdep：透传 HAL feature（检测器/链栈在 HAL 侧 SmpCpu per-CPU 区）。
-lockdep = ["berry-hal-aarch64/lockdep"]
+lockdep = ["hal/lockdep"]
+# 刀 15 抓手：运行队列 len/环一致性检查（link_back/unlink 后走环数点比对，不一致打印现场）。
+# 只在复现 x86 BSP idle_loop 的计数/环不同步时开——O(n) 走环，不进默认镜像。
+rq-check = []

@@ -1,8 +1,7 @@
 //! 任务（内核线程）对象 + 状态。
 
 use alloc::boxed::Box;
-use berry_hal_aarch64 as hal;
-use berry_hal_aarch64::task::TaskContext;
+use hal::task::TaskContext;
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64};
@@ -318,7 +317,7 @@ pub struct Task {
     /// 与首因码律单源 `berry_reapface::DeferKill`；sched 只存取。
     pub kill: berry_reapface::DeferKill,
     /// S19 切换护栏（Scheduler v2.0 Wave 0）：任务是否在某个核上持有硬件上下文/
-    /// 内核栈的原子标志。切出侧经 [`berry_hal_aarch64::task::context_switch_release`]
+    /// 内核栈的原子标志。切出侧经 [`hal::task::context_switch_release`]
     /// 在保存完 `prev` 末寄存器后以 `stlrb wzr, [x3]`（Release）清零，确保对核
     /// 仅在 `prev` 完整保存上下文并离栈后才可认领该任务。
     pub on_cpu: AtomicBool,
@@ -367,6 +366,15 @@ pub struct Task {
     pub intent_since: u64,
     /// 借入消息携带的链累计持有时长（纳秒；转发快照累加自己持有段）。
     pub intent_acc: u64,
+    /// K4 刀 1：AI 负载阶段类（`SchedAttr.phase`——0 None / 1 Compute / 2 MemoryBound / 3 IoBound /
+    /// 4 Display）。与 intent 正交：intent 说"多急"、phase 说"在做什么"。消费：`place()` 对
+    /// MemoryBound 反 LLC 亲和（多 LLC 机器上分散 KV-cache 扫描）；IoBound 放宽 timer slack。
+    pub phase: u8,
+    /// CPU 亲和掩码（bit i = 可在 CPU i；0 = 无约束）。生效位 `SA_FLAG_AFFINITY`（wire v2）。
+    /// **硬约束**：`place()` spread 分支 / 唤醒选核 / 偷取目标三处与 online ∩ 候选取交集；
+    /// 候选全空时回退 mask 内最闲核——亲和是约束，EAS/LLC 是偏好。`spread=false` 任务恒
+    /// CPU0（亲和位忽略——与 ttbr0==0 内核任务同律）。syscall 入口校验 mask ∩ online 非空。
+    pub affinity: u32,
     /// Wave 2CJ：per-task timer slack 覆写位（0x63 timer_set 三元组的
     /// slack 槽）。`u64::MAX` = 未覆写（走全局帽/intent 表）；有限值 =
     /// 本任务下一次睡眠的显式 slack 帽（LATE-only——zx_timer_set 形
@@ -468,6 +476,8 @@ pub struct Task {
     // ---- Scheduler v2.1：每任务物理能耗归因、生产唤醒延迟时间戳与 FrameToken 跨代句柄 ----
     /// 每任务累计物理 CPU 能耗归因（微焦耳 μJ，Relaxed 纯原子统计）。
     pub energy_uj: AtomicU64,
+    /// 分母为固定系统计数器频率；单写者为当前运行核，随任务迁移。
+    pub(crate) energy_remainder: u64,
     /// 最近一次唤醒时刻 CNTVCT（0 = 无在途戳；`note_switch` 切入时原子 `swap(0)`
     /// 计算真实 wake-to-run 延迟并写入生产级 `hdr::record_wake_lat_ns`）。
     pub wake_ts_vct: AtomicU64,
@@ -657,6 +667,8 @@ impl Task {
             intent_hop: 0,
             intent_since: 0,
             intent_acc: 0,
+            phase: 0,
+            affinity: 0,
             // Wave 2CJ：per-task timer slack 覆写位（0x63 timer_set 三元组
             // 的 slack 槽）。`u64::MAX` = 未覆写（走全局帽/intent 表）；
             // 有限值 = 本任务下一次睡眠的显式 slack 帽（LATE-only——
@@ -696,6 +708,7 @@ impl Task {
             misfit_up: AtomicBool::new(false),
             // Scheduler v2.1：每任务物理能耗归因、生产唤醒延迟与 FrameToken 跨代句柄默认值。
             energy_uj: AtomicU64::new(0),
+            energy_remainder: 0,
             wake_ts_vct: AtomicU64::new(0),
             wake_wait_ticks: AtomicU64::new(0),
             wake_run_ticks: AtomicU64::new(0),

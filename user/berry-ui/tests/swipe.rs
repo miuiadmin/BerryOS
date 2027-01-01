@@ -228,6 +228,79 @@ fn cancel_springs_back_without_flip() {
     assert_eq!(page0_x(&ui, &pager), 0);
 }
 
+/// pager 的拖拽流同样按起始节点隔离：另一节点的 Move/End/Cancel 不得串入、不得翻页；
+/// owner 自己的 Cancel 照常回弹。
+#[test]
+fn foreign_drag_stream_cannot_hijack_pager_gesture() {
+    let (mut ui, mut pager, _track) = pager3();
+    let p0 = pager.page_node(0).unwrap();
+    assert!(drag_start(&mut pager, &mut ui, p0, 50));
+    assert!(drag_move(&mut pager, &mut ui, p0, 5));
+    let foreign = pager.page_node(1).unwrap(); // 另一页：不是本次 DragStart 的 owner
+    assert!(!pager.on_msg(&mut ui, &Msg::DragMove { node: foreign, x: 500, y: 50, resampled: false }), "foreign Move 不串流");
+    assert!(!pager.on_msg(&mut ui, &Msg::DragEnd { node: foreign, vx: -600, vy: 0 }), "foreign End 不翻页");
+    assert!(!pager.on_msg(&mut ui, &Msg::Cancel { node: foreign }), "foreign Cancel 不回弹");
+    assert_eq!(pager.page(), 0);
+    assert!(pager.on_msg(&mut ui, &Msg::Cancel { node: p0 }), "owner Cancel 回弹");
+    settle(&mut pager, &mut ui, 100_000_000);
+    assert_eq!(page0_x(&ui, &pager), 0);
+}
+
+#[test]
+fn same_width_pane_change_retires_the_old_drag_and_flight() {
+    use berry_ui::sdk::{DisplayArea, DisplayFeature::FoldX, PanePreference::At};
+    let mut ui = Ui::<64>::new(200, 100);
+    let pane = |x| DisplayArea::new(&[FoldX(100)], At { x, y: 50 }).unwrap();
+    ui.set_display_area(pane(30));
+    let mut pager = SwipePager::new(3);
+    let root = ui.root();
+    let track = pager.attach(&mut ui, root).unwrap();
+    ui.layout();
+    assert!(drag_start(&mut pager, &mut ui, track, 80));
+    assert!(drag_move(&mut pager, &mut ui, track, 20));
+    ui.set_display_area(pane(150));
+    assert_eq!(ui.viewport(), (100, 100));
+    assert!(!drag_end(&mut pager, &mut ui, track, -900), "stale drag crossed hinge");
+    ui.layout();
+    assert_eq!((pager.page(), page0_x(&ui, &pager)), (0, 100));
+    assert!(drag_start(&mut pager, &mut ui, track, 150));
+    assert!(drag_move(&mut pager, &mut ui, track, 120));
+    assert!(drag_end(&mut pager, &mut ui, track, -900));
+    assert!(pager.tick(&mut ui, 10));
+    ui.set_display_area(pane(150));
+    assert!(!pager.sync_viewport(&mut ui).unwrap());
+    assert!(pager.next_wakeup().is_some());
+    ui.set_viewport(200, 90);
+    assert!(pager.tick(&mut ui, 20));
+    assert_eq!(pager.next_wakeup(), None);
+    assert_eq!(pager.page(), 1);
+}
+
+#[test]
+fn rubber_band_grab_does_not_apply_resistance_twice() {
+    let (mut ui, mut pager, track) = pager3();
+    for (page, from, to) in [(0, 30, 90), (2, 90, 30)] {
+        pager.snap_to(&mut ui, page);
+        assert!(drag_start(&mut pager, &mut ui, track, from));
+        assert!(drag_move(&mut pager, &mut ui, track, to));
+        assert!(drag_end(&mut pager, &mut ui, track, 0));
+        pager.tick(&mut ui, 10);
+        let x = page0_x(&ui, &pager);
+        assert!(drag_start(&mut pager, &mut ui, track, 50));
+        assert!(drag_move(&mut pager, &mut ui, track, 50));
+        assert_eq!(page0_x(&ui, &pager), x, "re-grab must preserve the drawn pixel");
+        assert!(drag_move(&mut pager, &mut ui, track, if page == 0 { 54 } else { 46 }));
+        assert_eq!(page0_x(&ui, &pager), x + if page == 0 { 2 } else { -2 });
+    }
+}
+
+#[test]
+fn reselecting_the_current_page_is_paint_free() {
+    let (mut ui, mut pager, _) = pager3();
+    pager.snap_to(&mut ui, 0);
+    assert!(ui.damage().is_empty(), "stationary dots should not invalidate");
+}
+
 #[test]
 fn mid_snap_grab_rebases_from_current_offset() {
     // 吸附途中抓回：中断动画、跟手基准 = 现行视觉 ox（非静止位）。
@@ -400,6 +473,51 @@ fn release_to_page1(pager: &mut SwipePager, ui: &mut Ui<64>, track: berry_ui::No
 }
 
 #[test]
+fn single_pixel_rebound_skips_unchanged_samples_in_both_directions() {
+    for (x, sign) in [(49, -1), (52, 1)] {
+        let (mut ui, mut pager, track) = pager3();
+        ui.set_vsync(0, 0);
+        assert!(drag_start(&mut pager, &mut ui, track, 50));
+        assert!(drag_move(&mut pager, &mut ui, track, x));
+        assert_eq!(page0_x(&ui, &pager), sign);
+        assert!(drag_end(&mut pager, &mut ui, track, 0));
+        pager.tick(&mut ui, 0);
+        let due = pager.next_wakeup().unwrap();
+        if sign < 0 {
+            assert!(due > 230_000_000 && due < SNAP_DUR_NS, "late positive step: {due}");
+            pager.tick(&mut ui, due - 1);
+            assert_eq!(page0_x(&ui, &pager), -1);
+        } else {
+            // 正向单像素回弹会被 `anim::eased_deadline` 提前到首个整数变化点；
+            // 不再要求恰等一整帧，只钉在有效采样窗内且非零。
+            assert!(due > 0 && due < SNAP_DUR_NS, "early positive step: {due}");
+        }
+        pager.tick(&mut ui, due);
+        assert_eq!(page0_x(&ui, &pager), 0);
+        assert_eq!(pager.next_wakeup(), Some(SNAP_DUR_NS));
+        pager.tick(&mut ui, SNAP_DUR_NS);
+        assert_eq!(pager.next_wakeup(), None);
+    }
+}
+
+#[test]
+fn late_pager_tick_does_not_rewind_paint_or_deadline() {
+    let (mut ui, mut pager, track) = pager3();
+    ui.set_vsync(0, 0);
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    pager.tick(&mut ui, 0);
+    pager.tick(&mut ui, 120_000_000);
+    let x = page0_x(&ui, &pager);
+    let due = pager.next_wakeup();
+    assert!(pager.tick(&mut ui, 40_000_000));
+    assert_eq!(page0_x(&ui, &pager), x);
+    assert_eq!(pager.next_wakeup(), due);
+    pager.tick(&mut ui, 240_000_000);
+    assert_eq!(pager.next_wakeup(), None);
+    assert_eq!(page0_x(&ui, &pager), -100);
+}
+
+#[test]
 fn snap_default_quadout_zero_change() {
     // 默认档行为零变化：velocity 非零（-600）仍走 QuadOut 240ms 定长
     // 时间线——起拍持 from、中点值级（Q16.16 定点 interp 单源钉板：
@@ -416,6 +534,52 @@ fn snap_default_quadout_zero_change() {
     assert!(pager.tick(&mut ui, t0 + SNAP_DUR_NS), "完成帧");
     assert_eq!(page0_x(&ui, &pager), -100, "QuadOut 240ms 终点精确");
     assert!(!pager.tick(&mut ui, t0 + SNAP_DUR_NS + 1), "吸附毕再 tick 零开销");
+}
+
+#[test]
+fn extreme_release_cannot_escape_the_selected_page_or_repaint_unchanged_offsets() {
+    for (vx, target) in [(i32::MIN, -100), (i32::MAX, 0), (-12_000, -100)] {
+        let (mut ui, mut pager, track) = pager3();
+        pager.set_snap_mode(SnapMode::VelocitySpring);
+        assert!(drag_start(&mut pager, &mut ui, track, 50));
+        assert!(drag_move(&mut pager, &mut ui, track, 20));
+        assert!(drag_end(&mut pager, &mut ui, track, vx));
+        ui.drain_damage();
+        assert!(pager.tick(&mut ui, 0));
+        assert!(ui.damage().is_empty(), "same transform must not damage the page strip");
+        let mut last = -30;
+        for step in 1..=150 {
+            if !pager.tick(&mut ui, step * SPRING_FRAME_NS) { break; }
+            let x = page0_x(&ui, &pager);
+            assert!((last.min(target)..=last.max(target)).contains(&x), "vx={vx} x={x}");
+            last = x;
+        }
+        assert_eq!(last, target);
+        assert!(pager.next_wakeup().is_none());
+        ui.invalidate(track).unwrap();
+        ui.set_offset(track, target, 0).unwrap();
+        assert!(!ui.damage().is_empty());
+    }
+}
+
+#[test]
+fn spring_snap_keeps_the_tightest_system_deadline() {
+    use berry_gfx::tier::{EffectsTier, MotionCeiling};
+    let (mut ui, mut pager, track) = pager3();
+    ui.set_motion_policy(berry_ui::MotionPolicy { duration_permille: 2000, ..ui.motion_policy() });
+    pager.set_snap_mode(SnapMode::VelocitySpring);
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    pager.tick(&mut ui, 0);
+    ui.set_system_motion_ceiling(Some(MotionCeiling { tier: EffectsTier::E3SpringFluid, fps_cap: 30, blur: false }));
+    let end = ui.motion_budget().transition_cap_ns;
+    assert_eq!(end, 380_000_000);
+    pager.tick(&mut ui, end - 10_000_000);
+    assert_eq!(pager.next_wakeup(), Some(end));
+    ui.set_system_motion_ceiling(None);
+    assert!(pager.tick(&mut ui, end));
+    assert_eq!(page0_x(&ui, &pager), -100);
+    assert_eq!(pager.next_wakeup(), None);
+    assert!(!pager.tick(&mut ui, end + 1));
 }
 
 #[test]
@@ -554,7 +718,81 @@ fn snap_paint_no_throttle_light_viewport() {
     assert!(page0_x(&ui, &pager) < x0, "轻域窗内拍照常落画");
 }
 
-// —— 重新挂接（vp_w 字段注：视窗变更后需重 attach）的三面 ——
+#[test]
+fn safe_width_reanchors_live_pages_and_rejects_cutout_starts() {
+    let (mut ui, mut pager, track) = pager3();
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    assert!(pager.tick(&mut ui, 1));
+    assert!(pager.next_wakeup().is_some());
+    let page = pager.page_node(1).unwrap();
+    let wm = berry_guiproto::WmInsets {
+        cutout_left: 11, cutout_right: 16, nav_bottom: 10, ime_bottom: 30,
+        ..berry_guiproto::WM_INSETS_ZERO
+    };
+    ui.set_insets(wm.into());
+    assert_eq!(ui.viewport(), (73, 70));
+    assert!(pager.tick(&mut ui, 2));
+    ui.layout();
+    assert_eq!(pager.next_wakeup(), None);
+    assert_eq!(pager.page(), 1);
+    assert_eq!(pager.page_node(1), Some(page));
+    assert_eq!((ui.bounds(page).unwrap().x, ui.bounds(page).unwrap().w), (11, 73));
+    assert_eq!(page0_x(&ui, &pager), 11 - 73);
+    assert!(!drag_start(&mut pager, &mut ui, track, 10));
+    assert!(!drag_start(&mut pager, &mut ui, track, 84));
+    assert!(drag_start(&mut pager, &mut ui, track, 50));
+    ui.set_viewport(256, 120);
+    assert!(pager.sync_viewport(&mut ui).unwrap());
+    assert!(!drag_end(&mut pager, &mut ui, track, -600));
+    ui.layout();
+    assert_eq!(ui.bounds(page).unwrap().x, 11);
+    assert_eq!(ui.bounds(page).unwrap().w, 229);
+}
+
+#[test]
+fn full_frame_owns_throttle_and_reduce_motion_bypasses_window() {
+    let mut ui = Ui::<64>::new(1080, 1920);
+    ui.set_insets(berry_ui::Insets { bottom: 800, ..berry_ui::Insets::ZERO });
+    assert_eq!(ui.viewport(), (1080, 1120)); // 内容低于高像素域，实际光栅面仍是 1080p
+    let root = ui.root();
+    let mut pager = SwipePager::new(3);
+    let track = pager.attach(&mut ui, root).unwrap();
+    ui.layout();
+    release_to_page1(&mut pager, &mut ui, track, -600);
+    assert!(pager.tick(&mut ui, 1));
+    let x = page0_x(&ui, &pager);
+    let due = 1 + berry_ui::swipe::SNAP_PAINT_MIN_NS;
+    assert_eq!(pager.next_wakeup(), Some(due));
+    assert!(pager.tick(&mut ui, 16_000_001));
+    assert_eq!(pager.next_wakeup(), Some(due));
+    assert_eq!(page0_x(&ui, &pager), x);
+    ui.set_motion_policy(berry_ui::MotionPolicy { reduce_motion: true, ..ui.motion_policy() });
+    assert!(pager.tick(&mut ui, 17_000_001));
+    assert_eq!(page0_x(&ui, &pager), -1080);
+    assert_eq!(pager.next_wakeup(), None);
+    pager.set_snap_mode(SnapMode::VelocitySpring);
+    assert!(drag_start(&mut pager, &mut ui, track, 50));
+    assert!(drag_move(&mut pager, &mut ui, track, 20));
+    assert_eq!(page0_x(&ui, &pager), -1110);
+    assert!(drag_end(&mut pager, &mut ui, track, i32::MIN));
+    assert_eq!(page0_x(&ui, &pager), -2160);
+    assert_eq!(pager.next_wakeup(), None);
+}
+
+#[test]
+fn partial_dot_row_is_rolled_back_on_every_failed_attach() {
+    let mut ui = Ui::<8>::new(100, 100); // 根 + 7，最后一个圆点失败
+    let root = ui.root();
+    let mut pager = SwipePager::new(3);
+    for _ in 0..3 {
+        assert_eq!(pager.attach(&mut ui, root), Err(UiError::NodeFull));
+    }
+    for _ in 0..7 {
+        ui.add(root, rect_spec(1, 1)).unwrap();
+    }
+}
+
+// —— 显式重新挂接（区别于保留页码的 sync_viewport）——
 
 /// 重新挂接把 pager 当新建的处理：页回 0、吸附与拖拽状态清空。attach 建的圆点亮的是
 /// 第 0 个、ox 也归 0，`page()` 必须与屏上一致——此前页号留在旧值：屏上是第 0 页、
@@ -629,6 +867,10 @@ fn reattach_that_fails_midway_leaves_the_pager_on_the_old_group() {
     let page0_node = pager.page_node(0).unwrap();
 
     assert_eq!(pager.attach(&mut ui, root), Err(UiError::NodeFull), "第二组建树中途满");
+    for _ in 0..4 {
+        ui.add(root, rect_spec(1, 1)).expect("失败的候选组须归还全部 4 个槽");
+    }
+    assert_eq!(ui.add(root, rect_spec(1, 1)), Err(UiError::NodeFull));
     assert_eq!(pager.page(), 1, "页号不动");
     assert_eq!(pager.page_node(0), Some(page0_node), "页容器仍是旧组的那一个");
 

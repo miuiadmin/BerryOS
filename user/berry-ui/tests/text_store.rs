@@ -12,7 +12,7 @@ use berry_gfx::font::FontSize;
 use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
 use berry_gfx::queue::Queue;
 use berry_text::font::Font;
-use berry_ui::desc::{ButtonProps, ButtonStyle, ColProps, EditProps, InputKind, InputProps, Props, TextBuf, TextProps, TextStyle, ViewKind, ViewSpec};
+use berry_ui::desc::{ButtonProps, ButtonStyle, ColProps, EditProps, InputKind, InputProps, Props, RectProps, TextBuf, TextProps, TextStyle, ViewKind, ViewSpec};
 use berry_ui::layout::CrossAlign;
 use berry_ui::{TextScratch, UiMain, vector::VectorText};
 
@@ -117,6 +117,33 @@ fn kinds(dl: &DisplayList<'_>) -> Vec<&'static str> {
 /// 命令表里文字命令的条数。
 fn text_cmds(dl: &DisplayList<'_>) -> usize {
     dl.iter().filter(|c| matches!(c, Cmd::FillMask { .. } | Cmd::FillMasks { .. })).count()
+}
+
+#[test]
+fn mixed_scene_second_frame_matches_first_once_glyphs_cached() {
+    // 文字 + 按钮（Filled 底 + 位图标签）+ 矩形混合。首帧收集字形，次帧字形
+    // 已缓存——两帧的命令种类序列、文字命令数、矩形命令数必须逐项一致。
+    // 收集遍若跳过非文字编码，落笔遍的命令不受影响；本测即钉板。
+    let mut ui = scene(&[(FontSize::S16x32, "Berry Type AV"), (FontSize::S8x16, "Settings 文件")], 3);
+    let root = ui.root();
+    ui.add(root, vspec(ViewKind::Rect, Props::Rect(RectProps { bg: Color { r: 0x30, g: 0x60, b: 0x90 }, w: Some(80), h: Some(40), radius: 0 }))).unwrap();
+    ui.layout();
+    let (bytes, records) = store(64 * 1024, 256);
+    let mut b = bytes;
+    let mut r = records;
+    let scr = glyph_scratch();
+    let (fb1, dl1) = shot(&mut ui, scr, stored(&mut b, &mut r));
+    let (k1, t1, r1) = (kinds(&dl1), text_cmds(&dl1), kinds(&dl1).iter().filter(|k| **k == "rect").count());
+    drop(dl1);
+    let (fb2, dl2) = shot(&mut ui, scr, stored(&mut b, &mut r));
+    assert_eq!(k1, kinds(&dl2), "second frame command kinds must match first");
+    assert_eq!(t1, text_cmds(&dl2));
+    assert_eq!(fb1, fb2, "second frame pixels must match first");
+    // 非文字命令确实在场（否则本测没有覆盖收集遍跳过的那部分）：三个按钮的
+    // Filled 圆角底归 "other"，外加一条 "rect"。
+    let other1 = k1.iter().filter(|k| **k == "other").count();
+    assert!(r1 >= 1 && other1 >= 3, "need non-text cmds for contrast: kinds={k1:?}");
+    assert!(t1 >= 2, "need text cmds for contrast");
 }
 
 /// 命令表里由作画暂存区承载的文字蒙版字节（`FillMask`——整段并图的整行蒙版，或

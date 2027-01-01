@@ -12,19 +12,13 @@
 //! → 出窗即投递 pending SGI → 必然推进 → 无环（§A112 反例 = 等待落在包络
 //! 锁内，此处结构性规避）。
 //!
-//! ## 回执形态（§3.3）：per-核单调计数
+//! ## 回执形态：每目标核独立请求票
 //!
-//! 回执 = 每核 `ACKS[core]` 单调计数（收端 handler 本地失效完成后自增），
-//! 发端广播前快照对核计数、等待「严格大于快照」。等价于位图清位，但兼作
-//! 观测面（probe/ktest 可读）。双核阻塞式发送形态下的恰一归因（§3.3 裁决）：
-//! 双核 Others 单发送者单在飞——对核计数只会因**本核发出**的 SGI #2 投递
-//! 而增（他人不向我们发 Others 之外的形态），快照后首个增量 ⇔ 本轮失效完成。
-//!
-//! ## v1 粒度裁决
-//!
-//! 收端 = **本地全量失效**（`vmalle1` 非 IS，无请求槽）——任意并发/合并
-//! 广播下恒正确（每次投递 ⇔ 一次全量清）。按号精确（请求槽 + 分代）= v2
-//! 优化；发端 PT 锁窗内自己的 `tlbi aside1is` 已按号失效本核视角。
+//! 每个发送核保存自己在每个目标核上的票号。目标核在失效前 Acquire 读已发票号，
+//! 本地全量失效及屏障之后只确认读到的那一代。期间新到的请求留给下一次处理。
+//! 实际失效批次仍用于诊断，但不再参与放行；不同发送者可共享一次失效。
+//! 回绕比较窗口小于 2^31，票号零有效。下线提交与读位图到投递之间的窗口互斥。
+//! 发端自身的 PT 锁窗内按号失效与收端全量失效分开记。
 //!
 //! ## S-4 4-3：ASID 回卷 quiesce（代数 + 锁外驱动）
 //!
@@ -44,9 +38,8 @@
 //! 并发回卷）时各自 SVC 窗 PSTATE.I=1 自旋、互收不到对方 SGI #2 → 互等。
 //! 帧归还刀（4b3a6afc，2026-11-22）审查抓出本节原注「本刀只记录不修」
 //! 与实情不符——该刀令 Vmar::Drop 在 idle/yield flush 语境广播，对飞面
-//! 扩大——同批把 F0-3 自解接线落在本文件：`broadcast` 置对核
-//! `REQ_PENDING`，`wait_pending` 循环首见本核 `REQ_PENDING` 即当场本地
-//! 全量失效并推进 `ACKS`（见两处行注）。残余 = 对核满载荷下的自服务
+//! 扩大——`broadcast` 向目标邮箱发布，本核 `wait_pending` 每轮先主动处理
+//! 自己的邮箱，完成本核全量失效、推进已完成票号。残余 = 对核满载荷下的自服务
 //! 延迟面；探针归 4-4。**注（验证场勘正，2026-11-24 遗漏审计清偿）**：
 //! 原注「真验证场 = smoke-smp 相 6 双核 churn」指错相——相 5 为单发送者
 //! 形态（master 独占 unmap，写者在 CPU1 不广播），相 6、7、8 不触广播；
@@ -64,17 +57,14 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Lock Model #62 Wave 2L：升级为 16 核 64B 缓存行对齐的全核 TLB shootdown 协议，
-/// 彻底消除：①原 `MAX_CORES=2` 在 >=4 核 SMP 上的越界 panic 与漏刷 CPU 2..15 严重安全隐患；
-/// ②原 10 张紧凑数组间的跨核伪共享；③原 `ack > snap` 在 `2^32` 次回绕后的永久楔死缺陷。
+/// 位图和等待矩阵的宽度使用同一 HAL 上限，支持稀疏逻辑核号。
 const MAX_CORES: usize = crate::smp::MAX_CPUS_V2;
 
 /// 64B 缓存行对齐的单核 TLB shootdown 控制块（每核独占独立缓存行，零跨核伪共享）。
 #[repr(C, align(64))]
 struct CoreTlbSlot {
-    acks: AtomicU32,
+    mailbox: berry_lkface::TlbMailbox,
     pending: AtomicBool,
-    req_pending: AtomicBool,
     waiting: AtomicBool,
     roll_pending: AtomicBool,
     duel_ctx: AtomicBool,
@@ -87,9 +77,8 @@ struct CoreTlbSlot {
 impl CoreTlbSlot {
     const fn new() -> Self {
         Self {
-            acks: AtomicU32::new(0),
+            mailbox: berry_lkface::TlbMailbox::new(),
             pending: AtomicBool::new(false),
-            req_pending: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             roll_pending: AtomicBool::new(false),
             duel_ctx: AtomicBool::new(false),
@@ -104,8 +93,51 @@ impl CoreTlbSlot {
 const _: () = assert!(core::mem::align_of::<CoreTlbSlot>() == 64);
 
 static CORES: [CoreTlbSlot; MAX_CORES] = [const { CoreTlbSlot::new() }; MAX_CORES];
+const _: () = assert!(core::mem::size_of::<CoreTlbSlot>() == 64);
 
-/// 每发起核对各目标核的回执快照矩阵（独立 64B 缓存行对齐行，支持 16 核并发广播）。
+// 并发发布者共享门，只覆盖在线快照、发票和投递，不跨越等待点。下线方已持
+// 结构锁，故只尝试一次；独占后在屏蔽窗内只做原子状态提交，绝不等回执或取锁。
+const OFFLINING: u32 = u32::MAX;
+static POSTERS: AtomicU32 = AtomicU32::new(0);
+struct Posting;
+impl Posting {
+    fn begin() -> Self {
+        let mut n = POSTERS.load(Ordering::Relaxed);
+        loop {
+            if n == OFFLINING {
+                core::hint::spin_loop();
+                n = POSTERS.load(Ordering::Relaxed);
+                continue;
+            }
+            match POSTERS.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return Self,
+                Err(actual) => n = actual,
+            }
+        }
+    }
+}
+impl Drop for Posting {
+    fn drop(&mut self) { POSTERS.fetch_sub(1, Ordering::Release); }
+}
+
+pub(crate) fn try_offline(cpu: usize, commit: impl FnOnce() -> bool) -> bool {
+    let Some(slot) = CORES.get(cpu) else { return false };
+    let flags = crate::irq_save();
+    crate::disable_irq();
+    let mut changed = false;
+    if POSTERS.compare_exchange(0, OFFLINING, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        changed = !slot.mailbox.pending()
+            && !slot.pending.load(Ordering::Acquire)
+            && !slot.roll_pending.load(Ordering::Acquire)
+            && !slot.waiting.load(Ordering::Acquire)
+            && commit();
+        POSTERS.store(0, Ordering::Release);
+    }
+    crate::irq_restore(flags);
+    changed
+}
+
+/// 每发起核对各目标核的回执快照矩阵（独立 64B 缓存行对齐行，支持 32 核并发广播）。
 #[repr(C, align(64))]
 struct SnapRow([AtomicU32; MAX_CORES]);
 
@@ -117,15 +149,13 @@ impl SnapRow {
 
 static PEND_SNAPS: [SnapRow; MAX_CORES] = [const { SnapRow::new() }; MAX_CORES];
 
-/// 在线核位图（缺省 `0b11` 对齐双核 QEMU 零漂移；CPU 2..15 上线或参战时自动置位）。
-static ONLINE_MASK: AtomicU32 = AtomicU32::new(0b11);
-
-/// 注册逻辑核 `cpu` 上线参与全核 TLB shootdown（支持 0..16）。
+/// 注册逻辑核 `cpu` 上线参与全核 TLB shootdown。
+///
+/// 在线核位图由 `smp` HAL 统一维护；此包装保留既有 tlbshoot 可测接口，
+/// 避免调用方因真源迁移而改变。
 #[inline]
 pub fn register_cpu_online(cpu: usize) {
-    if cpu < MAX_CORES {
-        ONLINE_MASK.fetch_or(1u32 << cpu, Ordering::Release);
-    }
+    crate::smp::register_cpu_online(cpu);
 }
 
 /// SGI #2 实发送计数（等价镜：单核相恒 0——短路路径不增）。
@@ -140,7 +170,7 @@ const DUEL_SYNC_SPINS: u32 = 400_000_000;
 /// 回卷代数（aspace ASID 锁窗内 bump——每回卷 +1；代数序 = 取号序）。
 static ROLL_GEN: AtomicU32 = AtomicU32::new(0);
 
-/// 已 quiesce（全核回执等毕）的最高代数（单调只升——fetch_max）。
+/// 已完成全核失效的代数；按模 2^32 半周期推进。
 static QUIESCED_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// W3-Q108（03 号机会一 1b/5a）：dispatch 尾合并闩位常量与分诊读——
@@ -168,31 +198,18 @@ pub(crate) fn exit_latch_read() -> u8 {
     crate::smp::exit_latch_slot().map_or(0, |l| l.load(Ordering::Acquire))
 }
 
-/// 收端半边（trap.rs SGI #2 臂调）：本地全量失效照旧无条件做；回执只认在席的
-/// 请求——请求位在，回执计数才自增（支持 16 核，零越界）。
-///
-/// 回执绑请求（2026-12-08 smp-sched 道巡检）：原先无条件失效再回执。对飞自解
-/// （[`wait_pending`] 里自己刷、自己回执）之后，那一发 SGI 还残留在 GIC 里，解蔽后
-/// 被取到时会多发一次回执——而等待方只判「acks 动过」。同源同号的下一发 SGI 又会并进
-/// 这一发：新的拆页请求被旧回执销账，发起方以为对核已经失效，对核却还没针对那一笔写
-/// 失效过，可能已经重新缓存了旧映射。请求位由发起方先于发送置起、只在这里或自解处
-/// 消费，所以「取到 SGI 而请求位不在」只可能是已经清过的那一发。
-///
-/// 失效为什么不跟着请求位走：并进来的那一发 SGI 说不清是替谁来的——多个发起方
-/// （三核以上）的请求共用这一位请求，后到的请求位被先到的那次处理顺手清掉，它的
-/// 那一笔写还要靠这次失效盖住。多发一次失效无害，少发一次有窗。
+/// 本核 SGI #2 和关中断自解共用同一条失效链。只确认失效前可见的请求。
+#[inline]
+fn service_local(me: usize) -> bool {
+    // SAFETY: 仅由本核执行；本地全量 TLBI + DSB + ISB 在回执之前完成。
+    CORES[me].mailbox.service(|| unsafe { crate::mmu::flush_local_all() })
+}
+
 pub(crate) fn irq_ack() {
     let me = crate::smp::cpu_id();
-    if me >= MAX_CORES {
+    if me >= MAX_CORES || !service_local(me) {
+        // 重复中断或对飞自解残留：保留防御性失效，不推进任何完成线。
         unsafe { crate::mmu::flush_local_all() };
-        return;
-    }
-    register_cpu_online(me);
-    let had_request = CORES[me].req_pending.swap(false, Ordering::AcqRel);
-    // SAFETY: 本核 TLB 失效——IRQ 上下文，无共享结构触达。
-    unsafe { crate::mmu::flush_local_all() };
-    if had_request {
-        CORES[me].acks.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -203,14 +220,14 @@ pub(crate) fn probe_shoot_others() {
     if me >= MAX_CORES {
         return;
     }
-    register_cpu_online(me);
-    let targets = ONLINE_MASK.load(Ordering::Acquire) & !(1u32 << me);
+    let _posting = Posting::begin();
+    let targets = crate::smp::online_cpu_mask() & !(1u32 << me);
     let mut m = targets;
     while m != 0 {
         let t = m.trailing_zeros() as usize;
         m &= m - 1;
         if t < MAX_CORES {
-            CORES[t].req_pending.store(true, Ordering::Release);
+            CORES[t].mailbox.publish();
         }
     }
     // 置请求 → 发送不可重排（同 broadcast）。
@@ -227,7 +244,7 @@ pub(crate) fn send_others() {
     TX.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 发端广播原语（支持 2..16 核全在线核位图快照 + 通知；单核短路零开销）。
+/// 发端广播原语（支持 2..32 核全在线核位图快照 + 通知；单核短路零开销）。
 pub fn broadcast() {
     if !crate::smp::par_enabled() {
         return;
@@ -236,8 +253,8 @@ pub fn broadcast() {
     if me >= MAX_CORES {
         return;
     }
-    register_cpu_online(me);
-    let targets = ONLINE_MASK.load(Ordering::Acquire) & !(1u32 << me);
+    let _posting = Posting::begin();
+    let targets = crate::smp::online_cpu_mask() & !(1u32 << me);
     if targets == 0 {
         return;
     }
@@ -246,12 +263,11 @@ pub fn broadcast() {
         let t = m.trailing_zeros() as usize;
         m &= m - 1;
         if t < MAX_CORES {
-            let snap = CORES[t].acks.load(Ordering::Acquire);
-            PEND_SNAPS[me].0[t].store(snap, Ordering::Relaxed);
-            CORES[t].req_pending.store(true, Ordering::Release);
+            let ticket = CORES[t].mailbox.publish();
+            PEND_SNAPS[me].0[t].store(ticket, Ordering::Relaxed);
         }
     }
-    CORES[me].pend_mask.store(targets, Ordering::Relaxed);
+    CORES[me].pend_mask.fetch_or(targets, Ordering::Relaxed);
     CORES[me].pending.store(true, Ordering::Release);
     latch_set(LATCH_TLB);
     // 快照/置位 → 发送不可重排（SeqCst 栅）。
@@ -259,7 +275,7 @@ pub fn broadcast() {
     send_others();
 }
 
-/// 闩等待（per-CPU，支持 2..16 核与 `u32` 回绕安全回执校验；调用点必须零锁持有）。
+/// 闩等待（per-CPU，支持 2..32 核与 `u32` 回绕安全回执校验；调用点必须零锁持有）。
 fn wait_pending(me: usize) {
     if me >= MAX_CORES {
         return;
@@ -267,19 +283,13 @@ fn wait_pending(me: usize) {
     let mut remaining = CORES[me].pend_mask.load(Ordering::Relaxed);
     CORES[me].waiting.store(true, Ordering::Release);
     let mut spins: u32 = 0;
-    let mut duel_self = false;
     if CORES[me].duel_ctx.load(Ordering::Acquire) {
-        duel_self = CORES[me].req_pending.load(Ordering::Acquire);
         let t = if me < 2 { 1 - me } else { 0 };
         duel_rendezvous(me, t);
     }
     loop {
-        // F0-3 多核对飞自解：若任一远端核同时向本核发起 shootdown，当场刷新本地 TLB 并推进 acks[me]。
-        let pending = CORES[me].req_pending.swap(false, Ordering::AcqRel) || duel_self;
-        duel_self = false;
-        if pending {
-            // SAFETY: 零锁上下文刷新本核本地 TLB。
-            unsafe { crate::mmu::flush_local_all() };
+        // IRQ 屏蔽时内联消费本核邮箱。接收快照在失效之前，过晚的发布留给下次消费。
+        if service_local(me) {
             CORES[me].self_resolve.fetch_add(1, Ordering::Relaxed);
             // 若任一待等目标核亦在等待环内，归类为对飞自解。
             let mut wm = remaining;
@@ -291,17 +301,15 @@ fn wait_pending(me: usize) {
                     break;
                 }
             }
-            CORES[me].acks.fetch_add(1, Ordering::Release);
         }
-        // 逐位清除已回执的目标核（Wave 2L：`wrapping_sub(snap) != 0` 免疫 `u32` 回绕）。
+        // 不把其他发送者较早发出的请求所产生的回执当作自己的完成。
         let mut check = remaining;
         while check != 0 {
             let t = check.trailing_zeros() as usize;
             check &= check - 1;
             if t < MAX_CORES {
-                let snap = PEND_SNAPS[me].0[t].load(Ordering::Relaxed);
-                let cur = CORES[t].acks.load(Ordering::Acquire);
-                if cur.wrapping_sub(snap) != 0 {
+                let ticket = PEND_SNAPS[me].0[t].load(Ordering::Relaxed);
+                if CORES[t].mailbox.covered(ticket) {
                     remaining &= !(1u32 << t);
                 }
             } else {
@@ -368,15 +376,24 @@ pub fn test_inline_consume_once() -> bool {
     if me >= MAX_CORES {
         return false;
     }
-    let before = CORES[me].acks.load(Ordering::Acquire);
-    CORES[me].req_pending.store(true, Ordering::Release);
-    if CORES[me].req_pending.swap(false, Ordering::AcqRel) {
-        // SAFETY: 本核本地 TLB 刷新。
-        unsafe { crate::mmu::flush_local_all() };
-        CORES[me].acks.fetch_add(1, Ordering::Release);
+    let inbox = &CORES[me].mailbox;
+    let before = inbox.ack_count();
+    {
+        let _posting = Posting::begin();
+        assert!(!try_offline(me, || panic!("offline during publication")));
     }
-    CORES[me].acks.load(Ordering::Acquire) == before.wrapping_add(1)
-        && !CORES[me].req_pending.load(Ordering::Acquire)
+    let first = inbox.publish();
+    assert!(!try_offline(me, || panic!("offline before flush")));
+    let mut second = first;
+    let processed = inbox.service(|| {
+        // SAFETY: boot 单核屏蔽窗，真实 TLBI 后、回执前注入下一笔。
+        unsafe { crate::mmu::flush_local_all() };
+        second = inbox.publish();
+    });
+    processed && inbox.covered(first) && !inbox.covered(second) && inbox.pending()
+        && service_local(me) && inbox.covered(second) && !service_local(me)
+        && inbox.ack_count() == before.wrapping_add(2) && !inbox.pending()
+        && try_offline(me, || true)
 }
 
 // ---- S-4 4-3：ASID 回卷 quiesce ----
@@ -386,9 +403,10 @@ pub fn roll_gen_bump() {
 }
 
 pub fn roll_quiesce_arm() {
+    let generation = ROLL_GEN.load(Ordering::Acquire);
     crate::flush_all_asid();
     if !crate::smp::par_enabled() {
-        QUIESCED_GEN.fetch_max(ROLL_GEN.load(Ordering::Acquire), Ordering::Release);
+        berry_lkface::advance_generation(&QUIESCED_GEN, generation);
         return;
     }
     let me = crate::smp::cpu_id();
@@ -407,11 +425,12 @@ pub fn roll_quiesce_check() {
     if exit_latch_read() & LATCH_ROLL == 0 && !CORES[me].roll_pending.load(Ordering::Acquire) {
         return;
     }
-    while QUIESCED_GEN.load(Ordering::Acquire) < ROLL_GEN.load(Ordering::Acquire) {
+    loop {
         let g = ROLL_GEN.load(Ordering::Acquire);
+        if !berry_lkface::is_newer(g, QUIESCED_GEN.load(Ordering::Acquire)) { break; }
         broadcast();
         sched_exit_check();
-        QUIESCED_GEN.fetch_max(g, Ordering::Release);
+        berry_lkface::advance_generation(&QUIESCED_GEN, g);
     }
     CORES[me].roll_pending.store(false, Ordering::Release);
     latch_clear(LATCH_ROLL);
@@ -430,9 +449,9 @@ pub(crate) fn exit_checks() {
     }
 }
 
-/// 指定核回执计数（支持 16 核，越界返 0）。
+/// 指定核回执计数（支持 32 核，越界返 0）。
 pub fn ack_count(core: usize) -> u32 {
-    CORES.get(core).map_or(0, |c| c.acks.load(Ordering::Acquire))
+    CORES.get(core).map_or(0, |c| c.mailbox.ack_count())
 }
 
 /// SGI #2 实发送计数（等价镜实证项：单核相恒 0）。
@@ -440,7 +459,7 @@ pub fn tx_count() -> u32 {
     TX.load(Ordering::Relaxed)
 }
 
-/// 指定核 `(自解次数, 对飞自解次数)`（支持 16 核，越界返 `(0, 0)`）。
+/// 指定核 `(自解次数, 对飞自解次数)`（支持 32 核，越界返 `(0, 0)`）。
 pub fn self_resolve_count(core: usize) -> (u32, u32) {
     CORES.get(core).map_or((0, 0), |c| {
         (

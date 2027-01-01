@@ -36,12 +36,29 @@ pub const ENV_SYMBOLS_VA: &[u8] = b"BERRY_SYMBOLS_VA";
 pub const ENV_SYMBOLS_LEN: &[u8] = b"BERRY_SYMBOLS_LEN";
 /// 符号包的大小帽：现役约 53 千字节；超帽说明条目不是符号包，不装。
 pub const SYMBOLS_MAX: u64 = 64 << 10;
+/// 系统盘里的等宽矢量字库条目名（`tools/genmonofont.py` 产物）。
+pub const MONO_ENTRY: &[u8] = b"font/NotoSansMono-Regular.ttf";
+/// 等宽字库的大小帽：现役约 51 千字节；超帽不装。
+pub const MONO_MAX: u64 = 512 << 10;
+/// 系统资产目录页在子进程里的映射地址（十进制）：指向共享只读 VMO 里的 `BRYAST01` 目录页，
+/// 一次公布主字库、等宽字库、符号包及后续扩展资产（避免每添一份资产就增两行环境变量撑破 256B 帽）。
+pub const ENV_ASSETS_VA: &[u8] = b"BERRY_ASSETS_VA";
+/// 资产目录头魔数与版本（8B 魔数 + u32 版本 + u32 条目数 + N × 24B 条目）。
+pub const ASSETS_MAGIC: &[u8; 8] = b"BRYAST01";
+pub const ASSETS_VERSION: u32 = 1;
+pub const ASSET_FONT_SANS: u32 = 1;
+pub const ASSET_FONT_MONO: u32 = 2;
+pub const ASSET_FONT_SERIF: u32 = 3;
+pub const ASSET_FONT_FALLBACK: u32 = 4;
+pub const ASSET_SYMBOLS: u32 = 5;
+/// 资产目录编码缓冲上限（16B 头 + 最多 8 × 24B 条目 = 208B ≤ 256B）。
+pub const ASSETS_DIR_BUF: usize = 256;
 
 const PAGE: u64 = 4096;
 /// 一行 `KEY=VALUE` 的静态拼装缓冲。
 const LINE: usize = 40;
-/// 环境变量的行数帽：字库两行、符号包两行、生产形旗一行。
-const LINES: usize = 5;
+/// 环境变量的行数帽：字库两行、符号包两行、资产目录地址一行、生产形旗一行。
+const LINES: usize = 6;
 
 static mut ENV_LINES: [[u8; LINE]; LINES] = [[0; LINE]; LINES];
 static mut ENV_SLICES: [&'static [u8]; LINES] = [&[]; LINES];
@@ -54,29 +71,78 @@ pub fn map_len(len: u64) -> Option<u64> {
     Some(len.checked_add(PAGE - 1)? & !(PAGE - 1))
 }
 
-/// 一枚系统资产 VMO 装了什么：字库在前；符号包有就接在字库页取整之后。
+/// 一枚系统资产 VMO 装了什么：主字库在前，符号包、等宽字库与可选的资产目录页依次页对齐接续。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gift {
-    /// 字库文件的长度（在 VMO 的偏移 0 起）。
+    /// 主字库文件的长度（在 VMO 的偏移 0 起）。
     pub font_len: u64,
     /// 系统符号包在 VMO 里的偏移（页对齐）与文件长度；`None` = 这枚 VMO 里没有它。
     pub symbols: Option<(u64, u64)>,
+    /// 系统等宽字库在 VMO 里的偏移（页对齐）与文件长度；`None` = 这枚 VMO 里没有它。
+    pub mono: Option<(u64, u64)>,
+    /// `BRYAST01` 资产目录页在 VMO 里的偏移（页对齐、占 1 页）；`None` = 仅旧变量兼容形。
+    pub dir_off: Option<u64>,
 }
 
 impl Gift {
     /// VMO 的页取整总长（也就是映进子进程的窗口幅）。
     pub fn vmo_len(&self) -> u64 {
-        let font_pages = map_len(self.font_len).unwrap_or(PAGE);
-        match self.symbols {
-            // 长度已由 `plan` 限过幅（不超过 64 KiB），页取整不会溢出。
-            Some((off, len)) => off + ((len + PAGE - 1) & !(PAGE - 1)),
-            None => font_pages,
+        if let Some(off) = self.dir_off {
+            return off + PAGE;
         }
+        let font_pages = map_len(self.font_len).unwrap_or(PAGE);
+        let mut end = font_pages;
+        if let Some((off, len)) = self.symbols {
+            end = off + ((len + PAGE - 1) & !(PAGE - 1));
+        }
+        if let Some((off, len)) = self.mono {
+            end = off + ((len + PAGE - 1) & !(PAGE - 1));
+        }
+        end
     }
 
     /// 符号包在子进程里的映射地址（页对齐：接在字库那一段的后面）。
     pub fn symbols_va(&self) -> Option<u64> {
         self.symbols.map(|(off, _)| FONT_VA + off)
+    }
+
+    /// 等宽字库在子进程里的映射地址（页对齐）。
+    pub fn mono_va(&self) -> Option<u64> {
+        self.mono.map(|(off, _)| FONT_VA + off)
+    }
+
+    /// 资产目录页在子进程里的映射地址（页对齐）。
+    pub fn assets_va(&self) -> Option<u64> {
+        self.dir_off.map(|off| FONT_VA + off)
+    }
+
+    /// 编码 `BRYAST01` 资产目录二进制（16B 头 + 每项 24B），返回写入字节数。
+    pub fn encode_dir(&self, dst: &mut [u8; ASSETS_DIR_BUF]) -> usize {
+        dst.fill(0);
+        let mut count = 0u32;
+        let mut pos = 16usize;
+        let mut push = |kind: u32, va: u64, len: u64| {
+            if pos + 24 > dst.len() {
+                return;
+            }
+            dst[pos..pos + 4].copy_from_slice(&kind.to_le_bytes());
+            dst[pos + 4..pos + 8].copy_from_slice(&0u32.to_le_bytes());
+            dst[pos + 8..pos + 16].copy_from_slice(&va.to_le_bytes());
+            dst[pos + 16..pos + 24].copy_from_slice(&len.to_le_bytes());
+            pos += 24;
+            count += 1;
+        };
+        push(ASSET_FONT_SANS, FONT_VA, self.font_len);
+        if let Some((off, len)) = self.mono {
+            push(ASSET_FONT_MONO, FONT_VA + off, len);
+        }
+        if let Some((off, len)) = self.symbols {
+            push(ASSET_SYMBOLS, FONT_VA + off, len);
+        }
+        dst[0..8].copy_from_slice(ASSETS_MAGIC);
+        dst[8..12].copy_from_slice(&ASSETS_VERSION.to_le_bytes());
+        dst[12..16].copy_from_slice(&count.to_le_bytes());
+        pos
     }
 
     /// 随进程规格发给子进程的环境变量（现役调用方——不带生产形旗）：恒
@@ -104,6 +170,9 @@ impl Gift {
             if let Some(len) = self.symbols.map(|(_, len)| len) {
                 push(ENV_SYMBOLS_VA, self.symbols_va().unwrap_or(0));
                 push(ENV_SYMBOLS_LEN, len);
+            }
+            if let Some(ava) = self.assets_va() {
+                push(ENV_ASSETS_VA, ava);
             }
             if prod_form {
                 push(ENV_PROD_FORM, 1);
@@ -143,13 +212,37 @@ pub fn prod_form_lines() -> &'static [&'static [u8]] {
 
 /// 规划一枚系统资产 VMO。字库长度必须合法（否则 `None`——字库不是生存面，造不出就不映
 /// 射）；符号包长度不合法（零、超帽）就当系统盘里没有它，字库照给。
+/// 旧二参形态保留（无等宽、无目录页，兼容既有调用与单测）。
 pub fn plan(font_len: u64, symbols_len: Option<u64>) -> Option<Gift> {
     let font_pages = map_len(font_len)?;
     let symbols = match symbols_len {
         Some(len) if len != 0 && len <= SYMBOLS_MAX => Some((font_pages, len)),
         _ => None,
     };
-    Some(Gift { font_len, symbols })
+    Some(Gift { font_len, symbols, mono: None, dir_off: None })
+}
+
+/// 规划完整系统资产 VMO：主字库 + 可选符号包 + 可选等宽字库 + 末页 `BRYAST01` 资产目录。
+/// 主字库长度必须合法；其余条目缺席或超帽则单项跳过、其余资产照给。
+pub fn plan_all(font_len: u64, symbols_len: Option<u64>, mono_len: Option<u64>) -> Option<Gift> {
+    let mut cursor = map_len(font_len)?;
+    let symbols = match symbols_len {
+        Some(len) if len != 0 && len <= SYMBOLS_MAX => {
+            let off = cursor;
+            cursor = cursor.checked_add((len + PAGE - 1) & !(PAGE - 1))?;
+            Some((off, len))
+        }
+        _ => None,
+    };
+    let mono = match mono_len {
+        Some(len) if len != 0 && len <= MONO_MAX => {
+            let off = cursor;
+            cursor = cursor.checked_add((len + PAGE - 1) & !(PAGE - 1))?;
+            Some((off, len))
+        }
+        _ => None,
+    };
+    Some(Gift { font_len, symbols, mono, dir_off: Some(cursor) })
 }
 
 /// 一行拼成 `KEY=VALUE`，返长度；缓冲其余部分清零。缓冲不够返零（调用方丢掉这一行）。
@@ -238,6 +331,7 @@ mod tests {
         assert!(lines[2..].iter().all(|l| l.is_empty()));
         prod_form_line_comes_last_only_when_requested();
         prod_form_lines_alone_is_exactly_one_line();
+        plan_all_encodes_directory_and_env_line();
     }
 
     // —— 开机双模式 §9（任务书 V6）：生产形旗一行只在生产形出现，排在资产行之后 ——
@@ -263,6 +357,38 @@ mod tests {
         assert_eq!(lines.len(), LINES);
         assert_eq!(lines[0], b"BERRY_PROD_FORM=1");
         assert!(lines[1..].iter().all(|l| l.is_empty()));
+    }
+
+    fn plan_all_encodes_directory_and_env_line() {
+        let mono_len = 51_132u64;
+        let g = plan_all(FONT, Some(SYMBOLS), Some(mono_len)).unwrap();
+        assert_eq!(g.symbols, Some((1_671_168, SYMBOLS)));
+        let mono_off = 1_671_168 + 57_344;
+        assert_eq!(g.mono, Some((mono_off, mono_len)));
+        let dir_off = mono_off + 53_248;
+        assert_eq!(g.dir_off, Some(dir_off));
+        assert_eq!(g.vmo_len(), dir_off + 4096);
+        assert_eq!(g.assets_va(), Some(FONT_VA + dir_off));
+        assert_eq!(g.mono_va(), Some(FONT_VA + mono_off));
+
+        let mut buf = [0u8; ASSETS_DIR_BUF];
+        let n = g.encode_dir(&mut buf);
+        assert_eq!(n, 16 + 3 * 24);
+        assert_eq!(&buf[0..8], ASSETS_MAGIC);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), ASSETS_VERSION);
+        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), ASSET_FONT_SANS);
+        assert_eq!(u64::from_le_bytes(buf[24..32].try_into().unwrap()), FONT_VA);
+        assert_eq!(u64::from_le_bytes(buf[32..40].try_into().unwrap()), FONT);
+        assert_eq!(u32::from_le_bytes(buf[40..44].try_into().unwrap()), ASSET_FONT_MONO);
+        assert_eq!(u64::from_le_bytes(buf[48..56].try_into().unwrap()), FONT_VA + mono_off);
+        assert_eq!(u64::from_le_bytes(buf[56..64].try_into().unwrap()), mono_len);
+        assert_eq!(u32::from_le_bytes(buf[64..68].try_into().unwrap()), ASSET_SYMBOLS);
+
+        let lines = g.env_lines_with(true);
+        assert_eq!(lines[0], b"BERRY_FONT_VA=1392508928");
+        assert_eq!(lines[4], b"BERRY_ASSETS_VA=1394290688");
+        assert_eq!(lines[5], b"BERRY_PROD_FORM=1");
     }
 
     #[test]

@@ -49,7 +49,10 @@ pub const SCHED_ATTR_SIZE: usize = 56;
 pub const SCHED_ATTR_MAX: usize = 256;
 /// 内核已知的 flags 位全集（低 8 位——bit0 weight … bit7 budget；高位未
 /// 在本 ABI 版本定义，置位 → EINVAL 而非 ENOTSUP：调用方可通过清零修复）。
-pub const SA_F_KNOWN: u16 = 0x00FF;
+/// 已知 flags 位——K4 刀 1 加 bit 8（PHASE）；亲和刀加 bit 9（AFFINITY，wire v2）。
+pub const SA_F_KNOWN: u16 = 0x03FF;
+/// wire v2 布局长（[`SCHED_ATTR_SIZE`] = v1 下界不变——老程序零漂）。
+pub const SCHED_ATTR_V2_SIZE: usize = berry_polface::SCHED_ATTR_V2_SIZE;
 /// S5 admission 全局利用率上限（Q12 定点：1.0 − 0.05 reserve = 0.95 → 3891）。
 pub const DL_UTIL_MAX_Q12: u64 = 3891;
 
@@ -74,6 +77,7 @@ pub use berry_polface::{
     SA_FLAG_FREEZE_CLOCK as SA_F_FREEZE_CLOCK, SA_FLAG_FREEZE_READY as SA_F_FREEZE_READY,
     SA_FLAG_INTENT as SA_F_INTENT, SA_FLAG_POLICY as SA_F_POLICY,
     SA_FLAG_RESERVE as SA_F_RESERVE, SA_FLAG_WEIGHT as SA_F_WEIGHT,
+    SA_FLAG_PHASE as SA_F_PHASE, SA_FLAG_AFFINITY as SA_F_AFFINITY, SA_PHASE_MAX,
 };
 
 // ---------------------------------------------------------------------------
@@ -128,7 +132,20 @@ pub fn sa_check(buf: &[u8], cur_u: u64) -> Result<(SchedAttr, usize), SaError> {
         return Err(SaError::InvalidArg);
     }
     // 前向兼容：size > 内核布局时尾部必须全零（Linux sched_attr 同款）。
-    if size > SCHED_ATTR_SIZE && buf[SCHED_ATTR_SIZE..size].iter().any(|&b| b != 0) {
+    // v2（亲和）：56..60 = affinity，60..64 保留恒 0。size < 64 时 affinity 恒 0（尾零律覆盖
+    // 整个 v1 后区段）；size ≥ 64 时 affinity 可非零但须有 SA_F_AFFINITY 位，且 [60..size) 仍须全零。
+    let affinity = if size >= SCHED_ATTR_V2_SIZE {
+        u32::from_le_bytes(buf[56..60].try_into().unwrap())
+    } else {
+        0
+    };
+    // `enumerate` 的 i 是相对 SCHED_ATTR_SIZE 的偏移：affinity 区段 = 偏移 0..4。
+    if size > SCHED_ATTR_SIZE
+        && buf[SCHED_ATTR_SIZE..size]
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b != 0 && !(size >= SCHED_ATTR_V2_SIZE && i < 4))
+    {
         return Err(SaError::E2big);
     }
     let version = u16::from_le_bytes([buf[4], buf[5]]);
@@ -141,18 +158,30 @@ pub fn sa_check(buf: &[u8], cur_u: u64) -> Result<(SchedAttr, usize), SaError> {
         policy: buf[12],
         intent: buf[13],
         freeze_clock: buf[14],
+        phase: buf[15],
         min_ns: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
         max_ns: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
         deadline_ns: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
         budget_ns: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
         period_ns: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
+        affinity,
     };
     // reserved0 与未知 flags：保留字段错 = EINVAL（不是 NOT_SUPPORTED——
     // 调用方可通过清零修复；高 flags 位未在本 ABI 版本定义）。
-    if buf[15] != 0 || a.flags & !SA_F_KNOWN != 0 {
+    // K4 刀 1：字节 15 从 reserved0 激活为 phase——无 SA_F_PHASE 位时仍须为 0（老程序兼容）
+    if (buf[15] != 0 && a.flags & SA_F_PHASE == 0) || a.flags & !SA_F_KNOWN != 0 {
+        return Err(SaError::InvalidArg);
+    }
+    // 亲和（wire v2）：字段非零须有位、有位须非零（空 mask 无意义）——phase 同律。
+    if (a.affinity != 0 && a.flags & SA_F_AFFINITY == 0)
+        || (a.flags & SA_F_AFFINITY != 0 && a.affinity == 0)
+    {
         return Err(SaError::InvalidArg);
     }
     if a.flags & SA_F_WEIGHT != 0 && (a.weight == 0 || a.weight > 10000) {
+        return Err(SaError::InvalidArg);
+    }
+    if a.flags & SA_F_PHASE != 0 && a.phase > SA_PHASE_MAX {
         return Err(SaError::InvalidArg);
     }
     if a.flags & SA_F_INTENT != 0 && a.intent > 0x05 {
@@ -218,6 +247,46 @@ pub fn sa_check_with_credit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 亲和（wire v2）判定律：v1 56B 不带 affinity（恒 0）；v2 64B 的 [56..60) = affinity、
+    /// [60..64) 保留恒 0；字段非零须有位、有位须非零；size ∈ (56,64) 的尾零律照旧；
+    /// v2 程序 size=64 但 affinity 无位 → EINVAL；size > 64 时 [60..size) 非零 → E2BIG。
+    #[test]
+    fn affinity_v2_wire_laws() {
+        let mk_v2 = |flags: u16, affinity: u32| -> Vec<u8> {
+            let mut b = mk(1, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            b.resize(SCHED_ATTR_V2_SIZE, 0);
+            b[0..4].copy_from_slice(&(SCHED_ATTR_V2_SIZE as u32).to_le_bytes());
+            b[56..60].copy_from_slice(&affinity.to_le_bytes());
+            b
+        };
+        // v1 老程序：56B，无 affinity 字段——attr.affinity 恒 0，接受。
+        let (a, _) = sa_check(&mk(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 0).unwrap();
+        assert_eq!(a.affinity, 0, "v1 不带亲和");
+        // v2 合法：有位有值。
+        let (a, _) = sa_check(&mk_v2(SA_F_AFFINITY, 0b1010), 0).unwrap();
+        assert_eq!(a.affinity, 0b1010);
+        // v2 size 但无位、字段非零 → EINVAL（phase 同律）。
+        assert_eq!(sa_check(&mk_v2(0, 0b1), 0), Err(SaError::InvalidArg));
+        // v2 有位、字段零 → EINVAL（空 mask 无意义）。
+        assert_eq!(sa_check(&mk_v2(SA_F_AFFINITY, 0), 0), Err(SaError::InvalidArg));
+        // v2 保留区 [60..64) 非零 → E2BIG。
+        let mut bad = mk_v2(SA_F_AFFINITY, 0b1);
+        bad[62] = 1;
+        assert_eq!(sa_check(&bad, 0), Err(SaError::E2big));
+        // size=60（> v1 且 < v2）：尾零律要求 [56..60) 全零——affinity 不能在此形下非零。
+        let mut short = mk_v2(SA_F_AFFINITY, 0b1);
+        short.truncate(60);
+        short[0..4].copy_from_slice(&(60u32).to_le_bytes());
+        assert_eq!(sa_check(&short, 0), Err(SaError::E2big));
+        // size=60 尾全零、无位 → 接受（纯 v1 语义的前向兼容形）。
+        let mut ok60 = mk(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        ok60.resize(60, 0);
+        ok60[0..4].copy_from_slice(&(60u32).to_le_bytes());
+        assert!(sa_check(&ok60, 0).is_ok());
+        // bit9 进已知域；bit10 仍未知 → EINVAL。
+        assert_eq!(sa_check(&mk_v2(1 << 10, 0), 0), Err(SaError::InvalidArg));
+    }
 
     /// 构造 56B attr：version=1 默认，字段按参填（其余零）。
     fn mk(version: u16, flags: u16, weight: u32, policy: u8, intent: u8,
@@ -321,14 +390,23 @@ mod tests {
     /// V3-a：reserved0 非零 → EINVAL；flags 高位（bit8+）→ EINVAL。
     #[test]
     fn v3a_reserved_and_unknown_flags() {
+        // K4 刀 1：字节 15 激活为 phase——**无 SA_F_PHASE 位**时非零仍拒（老形态兼容律）
         let mut b = base_ok();
         b[15] = 1;
         assert_eq!(sa_check(&b, 0), Err(SaError::InvalidArg),
-            "reserved0 非零须拒");
+            "字节 15 无 PHASE 位非零须拒");
+        // 有位 + 合法 phase 须过；phase > 4 拒
+        let mut b1 = base_ok();
+        b1[6..8].copy_from_slice(&(SA_F_POLICY | SA_F_PHASE).to_le_bytes());
+        b1[15] = berry_polface::SA_PHASE_MEMORY_BOUND;
+        assert!(sa_check(&b1, 0).is_ok(), "有位 phase=2 须过");
+        let mut b1b = b1;
+        b1b[15] = berry_polface::SA_PHASE_MAX + 1;
+        assert_eq!(sa_check(&b1b, 0), Err(SaError::InvalidArg), "phase=5 须拒");
         let mut b2 = base_ok();
-        b2[6..8].copy_from_slice(&(SA_F_POLICY | 0x0100).to_le_bytes());
+        b2[6..8].copy_from_slice(&(SA_F_POLICY | 0x0200).to_le_bytes());
         assert_eq!(sa_check(&b2, 0), Err(SaError::InvalidArg),
-            "flags bit8 未定义须拒");
+            "flags bit9 未定义须拒");
         // 恰低 8 位全置（0xFF 已知位全集）+ 各域合法 → 过。
         let b3 = mk(1, 0x00FF & !(SA_F_RESERVE | SA_F_DEADLINE | SA_F_FREEZE_READY),
                     100, 3, 3, 1, 0, 0, 0, 1_000_000, 2_000_000);
@@ -579,10 +657,10 @@ mod tests {
     #[test]
     fn v12b_flag_alias_same_source() {
         assert_eq!(SA_F_WEIGHT, berry_polface::SA_FLAG_WEIGHT);
-        assert_eq!(SA_F_KNOWN, 0x00FF);
+        assert_eq!(SA_F_KNOWN, 0x03FF, "K4 刀 1：bit8 PHASE；亲和刀：bit9 AFFINITY 进已知域");
         assert_eq!(SA_F_KNOWN, SA_F_WEIGHT | SA_F_INTENT | SA_F_POLICY
             | SA_F_FREEZE_CLOCK | SA_F_FREEZE_READY | SA_F_RESERVE
-            | SA_F_DEADLINE | SA_F_BUDGET);
+            | SA_F_DEADLINE | SA_F_BUDGET | SA_F_PHASE | SA_F_AFFINITY);
     }
 
     /// V12-c：sa_check 判序 ABI 面——version 门在尾零门之后：size>56 尾非零

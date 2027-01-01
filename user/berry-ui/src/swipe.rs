@@ -102,7 +102,7 @@ enum Snap {
         start_ns: Option<u64>,
         dur_ns: u64,
     },
-    Spring(SpringProp),
+    Spring { prop: SpringProp },
 }
 
 /// 分页控制器（§6 冻结状态私有——「page 状态 + 动画簿记」）。
@@ -114,13 +114,16 @@ pub struct SwipePager {
     track: NodeId,
     pages: [Option<NodeId>; SWIPE_PAGES_MAX as usize],
     dots: [Option<NodeId>; SWIPE_PAGES_MAX as usize],
-    /// attach 时取的页宽（= viewport 宽；viewport 变更后需重 attach——
-    /// v1 挂账：offset 基准与页宽冻结在建树时）。
+    /// 最近一次挂接或 sync_viewport 时的可用内容宽度。
     vp_w: u32,
+    pane: crate::damage::RectI, // 宽度相同也可能已移到铰链另一边。
     /// track 现行 ox 镜像（唯一写者 = 本控制器；`Ui` 无 ox 读面，跟手
     /// base 与页域判定取此镜像，免新增引擎 getter）。
     ox: i32,
     dragging: bool,
+    /// 当前拖拽流的起始命中节点：Move/End/Cancel 必须回到同一节点（与 ScrollController
+    /// 的 `gesture_node` 同律——嵌套 pager/多指交错不串流）。
+    gesture_node: Option<NodeId>,
     /// 起拖时 ox（跟手 delta 基准）。
     base_ox: i32,
     /// 起拖点 x（位移判据基准；wire u32 → i32 饱和）。
@@ -135,6 +138,8 @@ pub struct SwipePager {
     /// 与吸附首帧无缝衔接）。跟手 DragMove 的 apply_ox 不更新本锚——
     /// 跟手是输入驱动域（响应优先），不入动画节流账。
     snap_paint_ns: Option<u64>,
+    /// 控制器不在 Ui 的动画表里；节流拍即使零 damage 也能约到下一次落画。
+    snap_wake_ns: u64,
     /// 松手吸附档（默认 [`SnapMode::QuadOut`]——行为零变化）。
     snap_mode: SnapMode,
 }
@@ -155,13 +160,16 @@ impl SwipePager {
             pages: [None; SWIPE_PAGES_MAX as usize],
             dots: [None; SWIPE_PAGES_MAX as usize],
             vp_w: 0,
+            pane: crate::damage::RECTI_ZERO,
             ox: 0,
             dragging: false,
+            gesture_node: None,
             base_ox: 0,
             drag_x0: 0,
             drag_last_x: 0,
             snap: None,
             snap_paint_ns: None,
+            snap_wake_ns: 0,
             snap_mode: SnapMode::QuadOut,
         }
     }
@@ -183,6 +191,22 @@ impl SwipePager {
         ui: &mut Ui<N>,
         parent: NodeId,
     ) -> Result<NodeId, UiError> {
+        let mut roots = [None; 2];
+        let result = self.attach_group(ui, parent, &mut roots);
+        if result.is_err() {
+            for id in roots.into_iter().rev().flatten() {
+                let _ = ui.remove(id);
+            }
+        }
+        result
+    }
+
+    fn attach_group<const N: usize>(
+        &mut self,
+        ui: &mut Ui<N>,
+        parent: NodeId,
+        roots: &mut [Option<NodeId>; 2],
+    ) -> Result<NodeId, UiError> {
         let (vp_w, _vp_h) = ui.viewport();
         let track = ui.add(
             parent,
@@ -197,6 +221,7 @@ impl SwipePager {
                 }),
             },
         )?;
+        roots[0] = Some(track);
         let mut pages = [None; SWIPE_PAGES_MAX as usize];
         for i in 0..self.page_count {
             let p = ui.add(
@@ -227,6 +252,7 @@ impl SwipePager {
                 }),
             },
         )?;
+        roots[1] = Some(dot_row);
         let mut dots = [None; SWIPE_PAGES_MAX as usize];
         for i in 0..self.page_count {
             let d = ui.add(
@@ -247,6 +273,7 @@ impl SwipePager {
         // 整组建成了才落账：建树中途失败（NodeFull）时 pager 原样不动——重新挂接
         // 失败的 pager 仍指着旧的一组，页号与偏移镜像不破。
         self.vp_w = vp_w;
+        self.pane = ui.display_rect();
         self.track = track;
         self.pages = pages;
         self.dots = dots;
@@ -260,6 +287,50 @@ impl SwipePager {
         self.snap_paint_ns = None;
         self.attached = true;
         Ok(track)
+    }
+
+    /// 吸附的下一次落画期限。0 表示尚未起拍；已落位或手指接管后撤销期限。
+    pub fn next_wakeup(&self) -> Option<u64> {
+        self.snap.as_ref().map(|_| self.snap_wake_ns)
+    }
+
+    /// 分区平移、高度或宽度变化时重新锚定到已选页；几何相同的重复通知不打断手势。
+    /// 先校验所有句柄，再只改 Row/Col 的宽；旧坐标系的惯性和拖动不跨屏续跑。
+    pub fn sync_viewport<const N: usize>(&mut self, ui: &mut Ui<N>) -> Result<bool, UiError> {
+        let w = ui.viewport().0;
+        let pane = ui.display_rect();
+        if !self.attached || (w == self.vp_w && pane == self.pane) {
+            return Ok(false);
+        }
+        let mut row = match ui.nodes[ui.slot_of(self.track)?].as_ref().map(|n| n.props) {
+            Some(Props::Row(r)) => r,
+            _ => return Err(UiError::NodeBad),
+        };
+        let pages = &self.pages[..self.page_count as usize];
+        for &page in pages {
+            if ui.kind_of(page.ok_or(UiError::NodeBad)?)? != ViewKind::Col {
+                return Err(UiError::NodeBad);
+            }
+        }
+        if w == self.vp_w {
+            // 只换原点或高度：无需重写整排页面属性，仍需终结旧坐标下的拖动和吸附。
+            self.pane = pane;
+            self.snap_to(ui, self.page);
+            return Ok(true);
+        }
+        row.w = Some(w);
+        ui.set_props(self.track, Props::Row(row))?;
+        for &id in pages.iter().flatten() {
+            let Some(Props::Col(mut col)) = ui.nodes[ui.slot_of(id)?].as_ref().map(|n| n.props) else {
+                return Err(UiError::NodeBad);
+            };
+            col.w = Some(w);
+            ui.set_props(id, Props::Col(col))?;
+        }
+        self.vp_w = w;
+        self.pane = pane;
+        self.snap_to(ui, self.page);
+        Ok(true)
     }
 
     /// 当前页（0 基；吸附途中 = 已裁定的目标页——`page()` 即时反映翻页
@@ -297,53 +368,57 @@ impl SwipePager {
     /// + page_count×页宽——由 ox 镜像重建 base，吸附途中判定仍准）；
     /// 纵拖（axis Y）不认（归 app）。
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &Msg) -> bool {
-        if !self.attached {
+        if !self.attached || self.sync_viewport(ui).is_err() {
             return false;
         }
         match msg {
-            Msg::DragStart { axis, x, y, .. } => {
+            Msg::DragStart { node, axis, x, y, .. } => {
                 if *axis != Axis::X {
                     return false; // 纵拖 = pager 域外（页带横滚）
                 }
                 if !self.in_page_strip(ui, *x, *y) {
                     return false;
                 }
+                if let Some(owner) = self.gesture_node {
+                    if owner != *node {
+                        return false;
+                    }
+                }
                 // 吸附途中抓回：中断动画，跟手基准 = 现行 ox 镜像。
                 self.snap = None;
                 self.dragging = true;
+                self.gesture_node = Some(*node);
                 self.base_ox = self.ox;
                 let sx = u32_sat_i32(*x);
                 self.drag_x0 = sx;
                 self.drag_last_x = sx;
                 true
             }
-            Msg::DragMove { x, .. } => {
-                if !self.dragging {
+            Msg::DragMove { node, x, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.drag_last_x = u32_sat_i32(*x);
                 let dx = self.drag_last_x - self.drag_x0;
-                let mut ox = self.base_ox + dx;
-                // 橡皮筋 ×0.5（§7.4）：越界侧 excess/2——首页 ox>0 /
-                // 末页 ox<min_ox。
-                let min_ox = self.page_ofs(self.page_count - 1);
-                if ox > 0 {
-                    ox = ox / 2;
-                }
-                if ox < min_ox {
-                    ox = min_ox + (ox - min_ox) / 2;
-                }
-                self.apply_ox(ui, ox);
+                // 抓回时 base_ox 已经是施加阻尼后的屏幕位置。先映回无阻尼坐标，
+                // 加上手指位移后只压缩一次。宽中间量避免极端页宽/位移溢出。
+                let min = i64::from(self.page_ofs(self.page_count - 1));
+                let base = i64::from(self.base_ox);
+                let raw = base + (base - base.clamp(min, 0)) + i64::from(dx);
+                let edge = raw.clamp(min, 0);
+                let ox = edge + (raw - edge) / 2;
+                self.apply_ox(ui, ox.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
                 true
             }
-            Msg::DragEnd { vx, .. } => {
-                if !self.dragging {
+            Msg::DragEnd { node, vx, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 let dx = self.drag_last_x - self.drag_x0;
                 // 翻页三判据（§7.4）：速度向优先 → 位移 40% → 回弹。
-                let target = if vx.abs() >= FLIP_VEL_PX_S {
+                let target = if vx.unsigned_abs() >= FLIP_VEL_PX_S as u32 {
                     if *vx > 0 { self.page.saturating_sub(1) } else { self.next_page() }
                 } else if dx.abs() > flip_threshold(self.vp_w) {
                     if dx < 0 { self.next_page() } else { self.page.saturating_sub(1) }
@@ -353,12 +428,13 @@ impl SwipePager {
                 self.begin_snap(ui, target, *vx);
                 true
             }
-            Msg::Cancel { .. } => {
-                if !self.dragging {
+            Msg::Cancel { node } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 // 取消 = 回弹吸附当前页（无翻页裁定、无速度面——QuadOut）。
                 self.dragging = false;
+                self.gesture_node = None;
                 self.begin_snap(ui, self.page, 0);
                 true
             }
@@ -380,44 +456,75 @@ impl SwipePager {
     /// set_offset（零 damage → embedder 跳过帧零光栅零 RPC），开窗拍
     /// 按当时刻取值一次落画；完成拍豁免（终点精确落位不迟滞）。节流
     /// 拍仍返 true——tick 契约「无吸附 → false」下吸附在飞即 true：
-    /// wake-on-true 形消费者（photos）靠它每拍唤醒全帧兜底不冻；落画
-    /// 节流背撑形消费者（berry-appshell pump，常量同源锚各异）按开窗
-    /// 拍收画。
+    /// 宿主应合并 next_wakeup 与其他期限，实际提交看 damage。不要据此
+    /// 调用 Ui::wake，否则空脏区会被强制扩大成全帧。
     pub fn tick<const N: usize>(&mut self, ui: &mut Ui<N>, now_ns: u64) -> bool {
-        // 节流窗预判（snap 活着才有意义——无吸附的 None 早退在下方
-        // match；像素域判定放窗内才做——低像素域/窗外零额外开销）。
-        let throttled = match self.snap_paint_ns {
-            Some(t) => now_ns.saturating_sub(t) < SNAP_PAINT_MIN_NS && heavy_viewport(ui),
-            None => false,
-        };
+        match self.sync_viewport(ui) {
+            Ok(true) => return true,
+            Err(_) => {
+                self.snap = None;
+                self.dragging = false;
+                return false;
+            }
+            Ok(false) => {}
+        }
+        if self.snap.is_none() {
+            return false;
+        }
+        if ui.kind_of(self.track).is_err() {
+            self.snap = None;
+            return false;
+        }
+        let budget = ui.motion_budget();
+        let period = ui.vsync().0;
+        let interval = ui.snap_interval_ns();
+        let now_ns = self.snap_paint_ns.map_or(now_ns, |last| last.max(now_ns));
+        let throttled = self.snap_paint_ns.is_some_and(|t| now_ns - t < interval || now_ns == t);
+        let deadline;
         let (v, done) = match &mut self.snap {
             None => return false,
             Some(Snap::QuadOut { from, to, start_ns, dur_ns }) => {
-                let start = match *start_ns {
-                    Some(t) => t,
-                    None => {
-                        *start_ns = Some(now_ns);
-                        *dur_ns = crate::step::quantize_duration_ns(SNAP_DUR_NS, ui.vsync().0);
-                        now_ns
-                    }
-                };
-                let dur = if *dur_ns == 0 { SNAP_DUR_NS } else { *dur_ns };
-                let elapsed = now_ns.saturating_sub(start);
-                if elapsed >= dur {
+                let start = *start_ns.get_or_insert_with(|| {
+                    *dur_ns = budget.transition_ns(SNAP_DUR_NS, period);
+                    now_ns
+                });
+                // 不延长在飞时间线；降档/关闭动效时即使处于节流窗也要提交终帧。
+                *dur_ns = (*dur_ns).min(budget.transition_cap_ns);
+                deadline = start.saturating_add(*dur_ns);
+                if !budget.enabled || now_ns >= deadline {
                     (*to, true)
                 } else {
-                    (anim::interp(Easing::QuadOut, *from, *to, elapsed, dur), false)
+                    (anim::interp(Easing::QuadOut, *from, *to, now_ns.saturating_sub(start), *dur_ns), false)
                 }
             }
-            Some(Snap::Spring(sp)) => {
-                let v = sp.step(now_ns);
+            Some(Snap::Spring { prop: sp }) => {
+                let v = sp.step_budgeted(now_ns, budget);
+                deadline = sp.deadline(budget).unwrap_or(u64::MAX);
                 (v, sp.done())
             }
         };
+        // 其他事件提前叫醒宿主时，同值采样不能重新开启限帧窗，否则会推迟下一像素。
+        let quiet = self.snap_paint_ns.is_some() && v == self.ox
+            && matches!(self.snap, Some(Snap::QuadOut { .. }));
         if done {
             self.snap = None;
+        } else {
+            let anchor = if throttled || quiet { self.snap_paint_ns.unwrap_or(now_ns) } else { now_ns };
+            let due = anchor.saturating_add(ui.motion_interval_ns()).max(now_ns).min(deadline);
+            self.snap_wake_ns = due;
+            // 以即将显示的整数位置为准。若受节流遮住了一次实际变化，仍按开窗拍补画。
+            if due < deadline && (!throttled || quiet) {
+                if let Some(Snap::QuadOut { from, to, start_ns: Some(start_ns), dur_ns }) = &self.snap {
+                    let curve = anim::Anim {
+                        node: self.track, prop: AnimProp::OffsetX, from: *from, to: *to,
+                        start_ns: *start_ns, dur_ns: *dur_ns, easing: Easing::QuadOut,
+                    };
+                    self.snap_wake_ns = anim::eased_deadline(&curve, now_ns, due - now_ns, v, deadline)
+                        .unwrap_or(due);
+                }
+            }
         }
-        if throttled && !done {
+        if (throttled || quiet) && !done {
             // 节流拍到此为止：动画态已推进（Spring 积分已步；QuadOut 纯
             // 时间函数无态可推），本拍不落画——ox 镜像与引擎同留在上次
             // 落画位（镜像 = 屏上真相——吸附途中抓回的跟手基准不漂），
@@ -433,7 +540,7 @@ impl SwipePager {
 
     /// 页 p 的静止 ox（页带左起 base：页 0 → 0，页 p → -p×页宽）。
     fn page_ofs(&self, p: u8) -> i32 {
-        -((p as i32) * (self.vp_w as i32))
+        -u32_sat_i32(self.vp_w.saturating_mul(u32::from(p)))
     }
 
     /// 下一页（末页饱和）。
@@ -461,20 +568,26 @@ impl SwipePager {
         self.page = target_page;
         self.update_dots(ui);
         let to = self.page_ofs(target_page);
-        if self.ox == to {
-            self.snap = None; // 已在位（零位移松手）：免动画
+        self.snap_wake_ns = 0;
+        let budget = ui.motion_budget();
+        if self.ox == to || !budget.enabled {
+            self.snap = None;
+            if self.ox != to {
+                self.apply_ox(ui, to);
+            }
             return;
         }
         self.snap = Some(match self.snap_mode {
             SnapMode::QuadOut => Snap::QuadOut { from: self.ox, to, start_ns: None, dur_ns: 0 },
-            SnapMode::VelocitySpring if vx != 0 => Snap::Spring(SpringProp::new(
-                self.track,
-                AnimProp::OffsetX,
-                self.ox,
-                to,
-                vx,
-                SpringPreset::Smooth, // 近临界档——OH springMotion 翻页气质
-            )),
+            SnapMode::VelocitySpring if vx != 0 && budget.springs => {
+                // Smooth 的临界角频率为 12/s。仅承接朝向目标的速度，且不超过 ω×距离；
+                // 屏幕边缘反向甩动时从静止回弹，不把反向动量继续送到屏外。
+                let bound = to.saturating_sub(self.ox).saturating_mul(12);
+                let velocity = vx.clamp(bound.min(0), bound.max(0));
+                let mut prop = SpringProp::new(self.track, AnimProp::OffsetX, self.ox, to, velocity, SpringPreset::Smooth);
+                prop.tighten(budget);
+                Snap::Spring { prop }
+            }
             SnapMode::VelocitySpring => {
                 Snap::QuadOut { from: self.ox, to, start_ns: None, dur_ns: 0 } // 零速回落
             }
@@ -486,10 +599,11 @@ impl SwipePager {
         for i in 0..self.page_count as usize {
             let Some(d) = self.dots[i] else { continue };
             let bg = if i == self.page as usize { DOT_ON } else { DOT_OFF };
-            let _ = ui.set_props(
-                d,
-                Props::Rect(RectProps { bg, w: Some(DOT_SIZE), h: None, radius: DOT_RADIUS }),
-            );
+            let wanted = Props::Rect(RectProps { bg, w: Some(DOT_SIZE), h: None, radius: DOT_RADIUS });
+            let Ok(index) = ui.slot_of(d) else { continue };
+            if ui.nodes[index].as_ref().is_some_and(|n| n.props != wanted) {
+                let _ = ui.set_props(d, wanted);
+            }
         }
     }
 
@@ -501,7 +615,11 @@ impl SwipePager {
         let base = b.x as i64 - self.ox as i64;
         let px = x as i64;
         let py = y as i64;
-        px >= base
+        let ins = ui.insets();
+        let (w, h) = ui.viewport();
+        x >= ins.left && x - ins.left < w
+            && y >= ins.top && y - ins.top < h
+            && px >= base
             && px < base + (self.page_count as i64) * (self.vp_w as i64)
             && py >= b.y as i64
             && py < b.y as i64 + b.h.max(0) as i64
@@ -510,17 +628,7 @@ impl SwipePager {
 
 /// 翻页位移阈：40% 页宽（i32 整数——`w*2/5`，严格 > 判定在上文）。
 fn flip_threshold(vp_w: u32) -> i32 {
-    (vp_w as i32 * 2) / 5
-}
-
-/// 高像素软渲染域判定（B2/B2b 域门）：渲染域 w*h 超
-/// [`crate::frame::SOFT_RENDER_HEAVY_PX`]（阈值单源在 frame.rs，票面
-/// 封顶与落画节流两帽共司）。1088×1920 = 2.09M px 在域；
-/// 480×1000 = 0.48M px、host 单测小视口（100×100 等）不在——行为
-/// 零扰动。
-fn heavy_viewport<const N: usize>(ui: &Ui<N>) -> bool {
-    let (w, h) = ui.viewport();
-    (w as u64) * (h as u64) > crate::frame::SOFT_RENDER_HEAVY_PX
+    (u64::from(vp_w) * 2 / 5) as i32
 }
 
 /// wire u32 → i32 饱和（§0 坐标铁律——同 `hit::u32_to_i32_sat` 口径，

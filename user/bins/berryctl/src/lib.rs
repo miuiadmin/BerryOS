@@ -13,7 +13,8 @@ use berry_tierface::{
     classify, derive_policies, HardwareCaps, RuntimePressure, ShellKind,
 };
 use berry_sys::{
-    procstat_hdr_read, procstat_row_read, ring_seg_read, rings_hdr_read, ProcStatHdrV1, ProcStatRecV1,
+    procstat_hdr_read, procstat_row_read, proc_phase_of, ring_seg_read, rings_hdr_read, ProcStatHdrV1,
+    ProcStatRecV1, PROC_STATE_MASK,
     RingSegV1, RingsHdrV1, RING_FAMILY_SWITCH, SwitchRec, WakeRec,
 };
 
@@ -213,8 +214,21 @@ pub fn procstat_parse(buf: &[u8]) -> Result<(ProcStatHdrV1, Vec<ProcStatRecV1>),
 
 /// state 序数 → 字符串（0=Ready/1=Running/2=Blocked/3=Exited〔结构性不出现〕——域外诚实标
 /// Unknown 不 panic）。
+/// 状态名——**先掩低 4 位**（高 4 位是 K4 phase；不掩的话 phase≥1 的行会显示 Unknown）。
+/// AI 负载阶段名（`ProcStatRecV1.state` 高 4 位——K4 刀 1 遥测投影）。
+pub fn procstat_phase_name(state_byte: u8) -> &'static str {
+    match proc_phase_of(state_byte) {
+        0 => "None",
+        1 => "Compute",
+        2 => "MemoryBound",
+        3 => "IoBound",
+        4 => "Display",
+        _ => "Unknown",
+    }
+}
+
 pub fn procstat_state_name(s: u8) -> &'static str {
-    match s {
+    match s & PROC_STATE_MASK {
         0 => "Ready",
         1 => "Running",
         2 => "Blocked",
@@ -373,6 +387,26 @@ pub fn render_all_forms(json: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // ── K4 刀 1 遥测：state 字节高 4 位 = phase——state_name 必须掩码 ───────────────
+    #[test]
+    fn procstat_state_name_masks_phase_and_phase_name_decodes() {
+        use super::{procstat_state_name, procstat_phase_name};
+        // v1 形态
+        for (st, name) in [(0u8, "Ready"), (1, "Running"), (2, "Blocked"), (3, "Exited")] {
+            assert_eq!(procstat_state_name(st), name);
+        }
+        // 带 phase（高 4 位）：state_name 仍正确（掩码）；phase_name 解高 4 位
+        assert_eq!(procstat_state_name(0x21), "Running", "Running + MemoryBound");
+        assert_eq!(procstat_phase_name(0x21), "MemoryBound");
+        assert_eq!(procstat_phase_name(0x10), "Compute");
+        assert_eq!(procstat_phase_name(0x30), "IoBound");
+        assert_eq!(procstat_phase_name(0x40), "Display");
+        assert_eq!(procstat_phase_name(0x00), "None");
+        assert_eq!(procstat_phase_name(0xF0), "Unknown", "5+ 不在面");
+        assert_eq!(procstat_state_name(0x0F), "Unknown", "state 15 不在面");
+    }
+
     use super::*;
 
     // 夹具照 telface 钉板的字节布局手装（不借它的 *_write——测试自己照规范

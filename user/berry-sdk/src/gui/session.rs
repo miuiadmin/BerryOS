@@ -13,8 +13,12 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use berry_appwin::AppWin;
+use berry_gfx::cmd::{CommandEncoder, GlyphPos, Rect as GfxRect, MaskRef};
 use berry_gfx::color::{TextureDesc, TextureFormat};
+use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
+use berry_gfx::queue::Queue;
 use berry_guiproto as gp;
+use berry_ui::UiMain;
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_handle_close,
     berry_handle_duplicate, berry_object_wait_many, berry_object_wait_one, berry_thread_sleep,
@@ -24,6 +28,16 @@ use berry_sys::{
 };
 
 use crate::gui::{classify_event, InputItem, PhaseError, PresentSeq};
+pub use crate::gui::{AppConfig, BandRect, FontPolicy, FramePass, WaitArm, WaitSource};
+
+/// 堆置一份 `'static` 界面树：`UiMain::init_in_place` 的安全封装（应用侧免 `unsafe`）。
+/// 常驻无回收语义（每进程一次；与旧 `Box::leak(Box::new(UiMain::new(...)))` 同形）。
+pub fn new_ui_main(viewport_w: u32, viewport_h: u32) -> &'static mut UiMain {
+    let mut slot = Box::<UiMain>::new_uninit();
+    UiMain::init_in_place(&mut slot, viewport_w, viewport_h);
+    // SAFETY: `init_in_place` 已初始化全部字段。
+    unsafe { Box::leak(slot.assume_init()) }
+}
 
 pub use berry_appwin::{exit, text_arena, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
 pub use berry_appwin::{Geom, Poll};
@@ -53,6 +67,54 @@ pub struct FrameDone {
     pub credits: u8,
     pub present_seq: u32,
     pub presented_ns: u64,
+}
+
+/// `Gui::poll_frame_done` 的非阻塞步进结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramePoll {
+    /// 收到呈现回执（已过 `FRAME_PRESENTED` 断言并推进相位）。
+    Done(FrameDone),
+    /// 回执尚未到达。
+    Pending,
+    /// 显示服务答 `ST_BUSY`：调用方稍后重新 [`Gui::begin_frame_callback`]。
+    Busy,
+    /// 非法状态字节。
+    Bad(u8),
+}
+
+/// [`UiSession::begin_present`] 的返回值：已完成渲染与 SUBMIT、已发出 `FRAME_CALLBACK`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeginPresent {
+    /// 本次提交的帧令牌。
+    pub token: u32,
+    /// 本帧走整帧清屏。
+    pub full: bool,
+    /// 本帧帧率提示（Hz）。
+    pub rate_hint_hz: u8,
+    /// 期望呈现时刻（ns）。
+    pub expected_present_ns: u64,
+}
+
+/// 一帧的呈现结果（[`UiSession::render_and_present`] 返回值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePresent {
+    /// 本帧确实渲染出了内容（damage 非空）。
+    pub drew: bool,
+    /// 走的是整帧清屏提交流程。
+    pub full: bool,
+    /// 跑完了 `Submit → FrameCallback → Release` 闭环。
+    pub presented: bool,
+    /// 呈现回执（未提交时为 `None`）。
+    pub done: Option<FrameDone>,
+    /// 本帧帧率提示（跳过帧为 0）。
+    pub rate_hint_hz: u8,
+}
+
+impl FramePresent {
+    /// 跳过帧（无损伤 / 窗被收起，未提交）。
+    pub const fn skipped() -> Self {
+        Self { drew: false, full: false, presented: false, done: None, rate_hint_hz: 0 }
+    }
 }
 
 /// 一轮输入批拉的结果。
@@ -109,6 +171,8 @@ pub enum GuiError {
     Vote(u8),
     Wait(u8),
     Phase(PhaseError),
+    /// 软件栅格化提交失败。
+    Raster,
 }
 
 impl From<PhaseError> for GuiError {
@@ -141,6 +205,7 @@ impl GuiError {
             GuiError::Vote(_) => "vote",
             GuiError::Wait(_) => "wait",
             GuiError::Phase(_) => "present phase",
+            GuiError::Raster => "raster submit",
         }
     }
 }
@@ -231,6 +296,16 @@ fn host_send_on(hi: Handle, req: &[u8], what: &'static str) -> bool {
 /// 系统字库字节（拉起方映射进本进程的私有字库）。
 pub fn font_bytes() -> Option<&'static [u8]> {
     berry_libc::io::system_font_bytes()
+}
+
+/// 系统共享只读资产包（Sans / Mono / Serif 矢量字库与系统符号包）。
+pub fn system_assets() -> berry_libc::io::SystemAssets {
+    berry_libc::io::system_assets()
+}
+
+/// 系统等宽矢量字库字节（来自 `BRYAST01` 资产目录；缺席返 `None`）。
+pub fn mono_font_bytes() -> Option<&'static [u8]> {
+    berry_libc::io::system_mono_font_bytes()
 }
 
 /// 系统符号包字节（与字库同一枚只读 VMO）。
@@ -338,7 +413,7 @@ fn rpc_round(
 }
 
 /// `ST_BUSY` 步进：100ms 让出 CPU，总帽 [`BUSY_RETRY_CAP_NS`]（`cap_dl` = 调用点局部帽位，0 = 首次起算）。
-fn busy_step(what: &'static str, cap_dl: &mut u64) -> Result<(), GuiError> {
+pub fn busy_step(what: &'static str, cap_dl: &mut u64) -> Result<(), GuiError> {
     if *cap_dl == 0 {
         *cap_dl = now() + BUSY_RETRY_CAP_NS;
         eprintln!("gui: {what}");
@@ -547,6 +622,11 @@ impl Gui {
         gp::density(w as u32, h as u32)
     }
 
+    /// 显示档位（大档 / 紧凑档；按显示尺寸判，字体档与紧凑几何用）。
+    pub fn big_tier(&self) -> bool {
+        self.win.big_tier()
+    }
+
     /// 有效矩形 `(x, y, w, h)`（整屏坐标系；应用在其内排版与命中）。
     pub fn eff(&self) -> Geom {
         self.win.eff()
@@ -640,24 +720,49 @@ impl Gui {
     /// 空闲等待：WM 应答通道、在途的输入通道、窗事件通道任一可读或到期即返；超时是常态
     /// （`Ok`），其余错码以 [`GuiError::Wait`] 回传。
     pub fn wait(&self, deadline_ns: u64) -> Result<(), GuiError> {
-        let mut hs = [self.hw, 0 as Handle, 0 as Handle];
-        let ss = [SIGNAL_READABLE, SIGNAL_READABLE, SIGNAL_READABLE];
+        self.wait_with(deadline_ns, &[]).map(|_| ())
+    }
+
+    /// 空闲等待（可扩展）：除内部的 WM 应答通道、在途输入通道与窗事件通道外，把 `arms`
+    /// 的句柄与信号位一并并入同一轮 `wait_many`（最多 16 路，含内部通道）。
+    /// 返回最先命中的来源；到期或零截止轮询无事件返回 [`WaitSource::Timeout`]。
+    pub fn wait_with(&self, deadline_ns: u64, arms: &[WaitArm]) -> Result<WaitSource, GuiError> {
+        const WAIT_MAX: usize = 16;
+        let mut hs = [0 as Handle; WAIT_MAX];
+        let mut ss = [SIGNAL_READABLE; WAIT_MAX];
         let mut n = 1usize;
+        hs[0] = self.hw;
+        let mut input_slot: Option<usize> = None;
         if self.input.hi != 0 && self.input.pending {
+            input_slot = Some(n);
             hs[n] = self.input.hi;
             n += 1;
         }
+        let mut evt_slot: Option<usize> = None;
         if self.win.evt() != 0 {
+            evt_slot = Some(n);
             hs[n] = self.win.evt();
+            n += 1;
+        }
+        let base = n;
+        for arm in arms.iter() {
+            if n >= WAIT_MAX {
+                break;
+            }
+            hs[n] = arm.handle;
+            ss[n] = arm.signal;
             n += 1;
         }
         let mut idx = 0usize;
         let mut obs = 0u64;
         let wst = berry_object_wait_many(hs.as_ptr(), ss.as_ptr(), n, deadline_ns, &mut idx, &mut obs);
-        if wst != 0 && wst != BERRY_ERR_TIMEDOUT {
+        if wst == BERRY_ERR_TIMEDOUT || wst == BERRY_ERR_AGAIN {
+            return Ok(WaitSource::Timeout);
+        }
+        if wst != 0 {
             return Err(GuiError::Wait(wst as u8));
         }
-        Ok(())
+        Ok(crate::gui::wait_source_for(idx, input_slot, evt_slot, base))
     }
 
     // ---------- 输入 ----------
@@ -743,6 +848,15 @@ impl Gui {
         Ok((desc, &mut *self.fb))
     }
 
+    /// 窗内像素直写视图（自绘 Canvas / 相机取景器 / 游戏）：按行写 XRGB8888，
+    /// 写完后用 [`UiSession::present_direct`] 或 [`Gui::submit`] 提交。
+    pub fn frame_view(&mut self) -> Result<crate::gui::FrameView<'_>, GuiError> {
+        let (vw, vh) = self.win.viewport();
+        let stride = self.stride;
+        crate::gui::FrameView::new(&mut *self.fb, vw as usize, vh as usize, stride, 0)
+            .ok_or(GuiError::Vmo("frame view"))
+    }
+
     /// `Submit`：整帧（`k == 0`）用窗矩形一条；随行帧 VMO 别名，`ST_BUSY` 步进；返回帧令牌。
     pub fn submit(
         &mut self,
@@ -802,6 +916,45 @@ impl Gui {
 
     /// `FrameCallback`：等这一帧的呈现回执；非 `FRAME_PRESENTED` 即错。
     pub fn frame_callback(&mut self, token: u32) -> Result<FrameDone, GuiError> {
+        self.begin_frame_callback(token)?;
+        self.wait_frame_callback(token)
+    }
+
+    /// 等已经由 [`Gui::begin_frame_callback`] 发出的 `FrameCallback` 回执
+    /// （`ST_BUSY` 时重发请求）；非 `FRAME_PRESENTED` 即错。
+    pub fn wait_frame_callback(&mut self, token: u32) -> Result<FrameDone, GuiError> {
+        let mut busy_dl = 0u64;
+        let mut recv_dl = 0u64;
+        loop {
+            match self.poll_frame_done()? {
+                FramePoll::Done(d) => return Ok(d),
+                FramePoll::Busy => {
+                    busy_step("frame callback busy（present 单飞让位重试）", &mut busy_dl)?;
+                    self.begin_frame_callback(token)?;
+                    recv_dl = 0;
+                }
+                FramePoll::Pending => {
+                    if recv_dl == 0 {
+                        recv_dl = now() + RPC_CAP_NS;
+                    }
+                    let mut obs = 0u64;
+                    let wst = berry_object_wait_one(self.hw, SIGNAL_READABLE, recv_dl, &mut obs);
+                    if wst == BERRY_ERR_TIMEDOUT {
+                        return Err(GuiError::Rpc(RPC_ERR_TIMEOUT));
+                    }
+                    if wst != 0 {
+                        return Err(GuiError::Rpc(wst as u8));
+                    }
+                    recv_dl = 0;
+                }
+                FramePoll::Bad(st) => return Err(GuiError::FrameDone(st)),
+            }
+        }
+    }
+
+    /// 发出 `FrameCallback` 请求（非阻塞等待回执；`-EBUSY` 满队自等 WRITABLE）。
+    /// 分步呈现用：常规应用直接用 [`Gui::frame_callback`]。
+    pub fn begin_frame_callback(&mut self, token: u32) -> Result<(), GuiError> {
         let m = match gp::encode_present_req(
             &mut self.req,
             &gp::PresentReq::FrameCallback { frame_token: token },
@@ -809,29 +962,48 @@ impl Gui {
             Some(m) => m,
             None => return Err(GuiError::Encode("frame callback encode")),
         };
-        let mut busy_dl = 0u64;
-        let done = loop {
-            let (n, _) = rpc(self.hw, &self.req[..m], &[], &mut self.rep, &mut self.rhs);
-            take_rpc_err()?;
-            if let Some(d) = gp::parse_frame_done_rep(&self.rep[..n]) {
-                break d;
-            }
-            if n == 1 && self.rep[0] == gp::ST_BUSY {
-                busy_step("frame callback busy（present 单飞让位重试）", &mut busy_dl)?;
-                continue;
-            }
-            return Err(GuiError::FrameDone(self.rep[0]));
-        };
-        if done.status != gp::FRAME_PRESENTED {
-            return Err(GuiError::NotPresented(done.status));
+        rpc_send_round(self.hw, &self.req[..m], &[]).map_err(GuiError::Rpc)
+    }
+
+    /// 非阻塞收一帧 `FrameCallback` 回执：`Done` 即校验 `FRAME_PRESENTED` 并推进相位。
+    pub fn poll_frame_done(&mut self) -> Result<FramePoll, GuiError> {
+        let mut nb = self.rep.len();
+        let mut nh = self.rhs.len();
+        let s = berry_channel_recv(
+            self.hw,
+            self.rep.as_mut_ptr(),
+            &mut nb,
+            self.rhs.as_mut_ptr(),
+            &mut nh,
+        );
+        if s == BERRY_ERR_AGAIN {
+            return Ok(FramePoll::Pending);
         }
-        self.seq.frame_done(done.credits)?;
-        Ok(FrameDone {
-            status: done.status,
-            credits: done.credits,
-            present_seq: done.present_seq,
-            presented_ns: done.presented_ns,
-        })
+        if s != 0 {
+            return Err(GuiError::Rpc(s as u8));
+        }
+        if nb == 0 {
+            return Err(GuiError::Rpc(RPC_ERR_EMPTY));
+        }
+        if let Some(done) = gp::parse_frame_done_rep(&self.rep[..nb]) {
+            let _ = close_handles(&self.rhs[..nh]);
+            if done.status != gp::FRAME_PRESENTED {
+                return Err(GuiError::NotPresented(done.status));
+            }
+            self.seq.frame_done(done.credits)?;
+            return Ok(FramePoll::Done(FrameDone {
+                status: done.status,
+                credits: done.credits,
+                present_seq: done.present_seq,
+                presented_ns: done.presented_ns,
+            }));
+        }
+        let _ = close_handles(&self.rhs[..nh]);
+        if nb == 1 && self.rep[0] == gp::ST_BUSY {
+            Ok(FramePoll::Busy)
+        } else {
+            Ok(FramePoll::Bad(self.rep[0]))
+        }
     }
 
     /// `ReleaseWait`：归还别名即关（在途 ≤ 1 的结构性背压），相位回 `Idle`。
@@ -890,5 +1062,441 @@ impl Gui {
     /// 当前送帧相位（诊断面；相位迁移由三步方法内部执法）。
     pub fn phase(&self) -> crate::gui::Phase {
         self.seq.phase()
+    }
+}
+
+/// 开箱即用的 GUI 会话（原子化可配置）：
+///
+/// `UiSession::open(AppConfig::new("app"))` 一行完成过去每个图形应用都要手抄的全部仪式——
+/// 建窗、`UiMain` 堆初始化、系统共享矢量字库（Sans / Mono / Serif + 缺字自动回落）与
+/// 符号包装配、安全区 / 样式 / 密度同步、字形存储区与落笔暂存区、vsync 起振。
+/// 常规应用随后只需 `ui` 建树 + `render_and_present`；高级应用仍可随时取 `split_mut`
+/// 的底层 [`Gui`] / [`UiMain`]、用 [`Self::begin_present`] 分步交错事件，或
+/// [`Self::frame_view`] 直接写像素。
+pub struct UiSession {
+    gui: Gui,
+    ui: &'static mut UiMain,
+    cfg: AppConfig,
+    glyph_scratch: &'static mut [GlyphPos],
+    text_bytes: &'static mut [u8],
+    text_records: &'static mut [MaskRef],
+    last_vote: Option<VoteHint>,
+    presented: u64,
+    force_full: bool,
+    parked: bool,
+    text_fb: u64,
+    insets_dirty: bool,
+}
+
+impl UiSession {
+    /// 开箱建会话：窗、界面树、系统字体与符号包、安全区与样式、字形暂存区一次落定。
+    pub fn open(cfg: AppConfig) -> Result<Self, GuiError> {
+        let ink = AppWin::bar_ink_bits(cfg.light_bar_ink);
+        let gui = Gui::open_edge_to_edge(ink)?;
+        let (vw, vh) = gui.viewport();
+        let ui: &'static mut UiMain = new_ui_main(vw, vh);
+        static TEXT_METRICS: berry_ui::ProportionalTextMetrics = berry_ui::ProportionalTextMetrics;
+        ui.set_text_metrics(&TEXT_METRICS);
+
+        // —— 系统共享矢量字库开箱装配（Sans=0 / Mono=1 / Serif=2，多脸自动回落） ——
+        let assets = berry_libc::io::system_assets();
+        if cfg.font_policy == FontPolicy::System {
+            let sans = cfg.primary_font.or(assets.sans);
+            if let Some(bytes) = sans {
+                let ok = berry_ui::vector::install_system(
+                    ui,
+                    bytes,
+                    assets.mono,
+                    assets.serif,
+                    cfg.custom_fonts,
+                    0,
+                );
+                if ok {
+                    eprintln!("{}: vector font ok bytes={}", cfg.tag, bytes.len());
+                } else {
+                    eprintln!("{}: vector font bad", cfg.tag);
+                }
+            }
+        }
+        if cfg.symbols {
+            if let Some(pack) = assets.symbols {
+                let _ = ui.set_symbol_pack(pack);
+            }
+        }
+        if cfg.font_family != berry_ui::tokens::FontFamily::Sans {
+            let _ = ui.set_font_family(cfg.font_family);
+        }
+
+        // —— 界面样式 / 安全区 / 手指闲散（开箱即对齐系统真值） ——
+        let style = gui.style();
+        if cfg.auto_style {
+            let _ = ui.apply_style(&style);
+        } else {
+            ui.set_radius_scale(style.radius_permille);
+        }
+        if cfg.auto_insets {
+            ui.set_insets(gui.insets().into());
+        }
+        let slop = cfg
+            .drag_slop_px
+            .unwrap_or_else(|| berry_ui::drag_slop_px_for(gui.big_tier()));
+        ui.set_drag_slop_px(slop);
+
+        // —— 字形存储区 / 落笔清单 / 字形暂存区 ——
+        let text_bytes = text_arena().unwrap_or(&mut []);
+        let text_records = berry_ui::vector::records();
+        let scratch_n = cfg.glyph_scratch.max(1);
+        let glyph_scratch: &'static mut [GlyphPos] =
+            Box::leak(vec![GlyphPos { ch: 0, x: 0, y: 0 }; scratch_n].into_boxed_slice());
+
+        if cfg.vsync_ns != 0 {
+            ui.set_vsync(cfg.vsync_ns, 0);
+        }
+        ui.wake(now());
+
+        Ok(Self {
+            gui,
+            ui,
+            cfg,
+            glyph_scratch,
+            text_bytes,
+            text_records,
+            last_vote: None,
+            presented: 0,
+            force_full: false,
+            parked: false,
+            text_fb: 0,
+            insets_dirty: false,
+        })
+    }
+
+    /// 界面树（`&mut`）。
+    pub fn ui(&mut self) -> &mut UiMain {
+        &mut *self.ui
+    }
+
+    /// 界面树（只读）。
+    pub fn ui_ref(&self) -> &UiMain {
+        &*self.ui
+    }
+
+    /// 底层窗口/呈现会话（`&mut`）。
+    pub fn gui(&mut self) -> &mut Gui {
+        &mut self.gui
+    }
+
+    /// 底层窗口/呈现会话（只读）。
+    pub fn gui_ref(&self) -> &Gui {
+        &self.gui
+    }
+
+    /// 一次性拆出 `(&mut Gui, &mut UiMain)`——自定义输入分发 / 直写像素 / 底层步进用。
+    pub fn split_mut(&mut self) -> (&mut Gui, &mut UiMain) {
+        (&mut self.gui, &mut *self.ui)
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.cfg
+    }
+
+    pub fn viewport(&self) -> (u32, u32) {
+        self.gui.viewport()
+    }
+
+    pub fn big_tier(&self) -> bool {
+        self.gui.big_tier()
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    /// 已经完成呈现闭环的帧数（首帧后 == 1）。
+    pub fn presented_count(&self) -> u64 {
+        self.presented
+    }
+
+    /// 通知引擎起振。
+    pub fn wake(&mut self, t_now: u64) {
+        self.ui.wake(t_now);
+    }
+
+    /// 改整帧清屏底色（主题换档等运行期场景；下一次整帧提交生效）。
+    pub fn set_clear_color(&mut self, r: u8, g: u8, b: u8) {
+        self.cfg.clear_color = (r, g, b);
+    }
+
+    /// 空闲等待（等价 `Gui::wait`）。
+    pub fn wait(&self, deadline_ns: u64) -> Result<(), GuiError> {
+        self.gui.wait(deadline_ns)
+    }
+
+    /// 收起期等待（属主事件通道 / 表变更 / 兜底拍）。
+    pub fn wait_hidden(&self, deadline_ns: u64) -> Result<(), u8> {
+        self.gui.wait_hidden(deadline_ns)
+    }
+
+    /// 本轮 `poll_window` 是否更新过系统安全区（消费后清零）。需要按新安全区重算页内布局
+    /// （如顶留白）的应用在 `Poll::Alive` / `Poll::Shown` 后查它。
+    pub fn take_insets_changed(&mut self) -> bool {
+        core::mem::replace(&mut self.insets_dirty, false)
+    }
+
+    /// 自动接管系统安全区：交给界面库并记「变了」。
+    fn take_insets_if_due(&mut self) {
+        if !self.cfg.auto_insets {
+            return;
+        }
+        if let Some(ins) = self.gui.take_insets() {
+            let next: berry_ui::Insets = ins.into();
+            if next != self.ui.insets() {
+                self.insets_dirty = true;
+            }
+            self.ui.set_insets(next);
+            self.ui.wake(now());
+        }
+    }
+
+    /// 轮询窗事件并自动维护安全区、样式与收起/露出状态：
+    /// `Alive` 且安全区更新 → 自动 `ui.set_insets` + wake；`Hidden` → 停帧；`Shown` → 标整帧；
+    /// `Style` → `auto_style` 时 `ui.apply_style`（否则同步圆角系数）。返回原事件供应用处理退出等。
+    pub fn poll_window(&mut self, t_now: u64) -> Result<Poll, GuiError> {
+        let p = self.gui.poll(t_now)?;
+        match p {
+            Poll::Alive => {
+                self.take_insets_if_due();
+            }
+            Poll::Hidden => {
+                self.parked = true;
+            }
+            Poll::Shown => {
+                self.take_insets_if_due();
+                self.parked = false;
+                self.force_full = true;
+                let _ = self.ui.drain_damage();
+                self.ui.wake(now());
+            }
+            Poll::Style(style) => {
+                if self.cfg.auto_style {
+                    let _ = self.ui.apply_style(&style);
+                } else if self.cfg.follow_radius {
+                    self.ui.set_radius_scale(style.radius_permille);
+                }
+            }
+            _ => {}
+        }
+        Ok(p)
+    }
+
+    /// 收一轮输入：指针帧先自动推进 `UiMain` 输入环，再把每条已分类事件（指针 / 键盘）
+    /// 交给 `on_item(&mut UiMain, item)` 做应用侧消费（键盘输入框 `key_input`、轻触追踪等）。
+    pub fn pump_input(&mut self, mut on_item: impl FnMut(&mut UiMain, InputItem)) -> InputPoll {
+        let tag = self.cfg.tag;
+        let mut pointer_err = None;
+        let Self { gui, ui, .. } = self;
+        let st = gui.poll_input(|item| {
+            if let InputItem::Pointer { phase, pointer_id, x, y, ts_ns, buttons, pressure } = item {
+                let pe = berry_ui::hit::PtrEvent::from_wire(
+                    phase, pointer_id, x, y, ts_ns, buttons, pressure,
+                );
+                if let Err(e) = ui.push_pointer(pe) {
+                    pointer_err = Some(e);
+                }
+            }
+            on_item(&mut **ui, item);
+        });
+        if let Some(e) = pointer_err {
+            eprintln!("{tag}: input push err={e:?}");
+        }
+        st
+    }
+
+    /// 空闲等待（可扩展）：自动带上 WM / 输入 / 窗事件通道，并并入 `arms` 的外部句柄。
+    pub fn wait_with(&self, deadline_ns: u64, arms: &[WaitArm]) -> Result<WaitSource, GuiError> {
+        self.gui.wait_with(deadline_ns, arms)
+    }
+
+    /// 默认空闲截止时刻：`min(ui.next_wakeup(), now + cap_ns)`；收起期取检查周期。
+    pub fn next_deadline(&self, cap_ns: u64) -> u64 {
+        let t = now();
+        let cap = t + cap_ns;
+        if self.parked {
+            (t + CHECK_PERIOD_NS).min(cap)
+        } else {
+            self.ui.next_wakeup().map_or(cap, |w| w.min(cap))
+        }
+    }
+
+    /// 渲染并推进到 SUBMIT 完成、`FRAME_CALLBACK` 已发出；返回 `None` = 本轮无损伤或窗被收起。
+    /// 需要在等回执期间继续收割子进程 / 键盘的应用用本函数 + [`Self::poll_frame_done`] +
+    /// [`Self::finish_present`] 自己交错；常规应用直接用 [`Self::render_and_present`]。
+    pub fn begin_present(
+        &mut self,
+        t_now: u64,
+        pass: FramePass,
+    ) -> Result<Option<BeginPresent>, GuiError> {
+        let mut enc = CommandEncoder::new();
+        let out = {
+            let scratch: &mut [GlyphPos] = &mut *self.glyph_scratch;
+            let text_bytes: &mut [u8] = &mut *self.text_bytes;
+            let text_records: &mut [MaskRef] = &mut *self.text_records;
+            self.ui.render_text_frame(
+                t_now,
+                scratch,
+                berry_ui::TextScratch { bytes: text_bytes, glyphs: text_records },
+                &mut enc,
+            )
+        };
+        let fallbacks = self.ui.text_tally().fallbacks;
+        if fallbacks != self.text_fb {
+            self.text_fb = fallbacks;
+            eprintln!("{}: text bitmap fallback n={}", self.cfg.tag, fallbacks);
+        }
+        if !out.drew || self.parked {
+            return Ok(None);
+        }
+        let dmg = out.damage;
+        let band = match pass {
+            FramePass::ClearBand(b) if !b.is_empty() => Some(b),
+            _ => None,
+        };
+        let full = matches!(pass, FramePass::Full)
+            || self.force_full
+            || self.presented == 0
+            || dmg.full
+            || dmg.count == 0;
+        let (cr, cg, cb) = self.cfg.clear_color;
+        let dl = enc.finish();
+        let (desc, fb) = self.gui.frame_texture()?;
+        let result = if full {
+            Queue::new().submit(&dl, fb, &desc, &PassDescriptor::clear(cr, cg, cb))
+        } else if let Some(b) = band {
+            let rect = GfxRect::new(b.x, b.y, b.w, b.h);
+            let load = LoadOp::Clear { r: cr, g: cg, b: cb };
+            Queue::new().submit(
+                &dl,
+                fb,
+                &desc,
+                &PassDescriptor::new(load, StoreOp::Store, Some(rect)),
+            )
+        } else {
+            dmg.raster_incremental(&dl, fb, &desc, false)
+        };
+        if result.is_err() {
+            return Err(GuiError::Raster);
+        }
+        let mut rects = zero_screen_rects();
+        let k = if full {
+            0usize
+        } else if let Some(b) = band {
+            let one = [gp::Rect {
+                x: b.x.max(0) as u32,
+                y: b.y.max(0) as u32,
+                w: b.w.max(0) as u32,
+                h: b.h.max(0) as u32,
+            }];
+            self.gui.to_screen(&one, 1, &mut rects)
+        } else {
+            self.gui.to_screen(&dmg.rects, dmg.count as usize, &mut rects)
+        };
+        let token = self.gui.submit(&rects, k, out.rate_hint_hz, out.expected_present_ns)?;
+        self.ui.note_submitted();
+        self.gui.begin_frame_callback(token)?;
+        if full {
+            self.force_full = false;
+        }
+        Ok(Some(BeginPresent {
+            token,
+            full,
+            rate_hint_hz: out.rate_hint_hz,
+            expected_present_ns: out.expected_present_ns,
+        }))
+    }
+
+    /// 非阻塞收一帧呈现回执（配合 [`Self::begin_present`] / [`Self::wait_with`] 的分步交错）。
+    pub fn poll_frame_done(&mut self) -> Result<FramePoll, GuiError> {
+        self.gui.poll_frame_done()
+    }
+
+    /// 重新发出 `FrameCallback`（`FramePoll::Busy` 让步重试用）。
+    pub fn begin_frame_callback(&mut self, token: u32) -> Result<(), GuiError> {
+        self.gui.begin_frame_callback(token)
+    }
+
+    /// 收尾一帧：记呈现回执 + `RELEASE` + 自动帧率投票。
+    pub fn finish_present(&mut self, done: FrameDone) -> Result<(), GuiError> {
+        let frame_seq = (self.ui.telemetry().frames() - 1) as u32;
+        self.ui.note_presented(frame_seq, now(), done.status, done.credits);
+        self.gui.release()?;
+        self.presented += 1;
+        self.vote_if_due()
+    }
+
+    /// 一步到位：渲染 → 栅格化 → SUBMIT → 等回执 → RELEASE → 帧率投票。
+    pub fn render_and_present(
+        &mut self,
+        t_now: u64,
+        pass: FramePass,
+    ) -> Result<FramePresent, GuiError> {
+        let Some(begun) = self.begin_present(t_now, pass)? else {
+            self.vote_if_due()?;
+            return Ok(FramePresent::skipped());
+        };
+        let done = self.gui.wait_frame_callback(begun.token)?;
+        self.finish_present(done)?;
+        Ok(FramePresent {
+            drew: true,
+            full: begun.full,
+            presented: true,
+            done: Some(done),
+            rate_hint_hz: begun.rate_hint_hz,
+        })
+    }
+
+    /// 自绘像素逃生舱：直接拿窗内 `FrameView` 写 XRGB8888（不经过界面树）。
+    pub fn frame_view(&mut self) -> Result<crate::gui::FrameView<'_>, GuiError> {
+        self.gui.frame_view()
+    }
+
+    /// 直接提交当前帧缓冲（调用方已通过 [`Self::frame_view`] 写像素）。
+    /// `damage = None` 提交整窗；`Some(band)` 只提交该窗内矩形。
+    pub fn present_direct(&mut self, damage: Option<BandRect>) -> Result<FrameDone, GuiError> {
+        let mut rects = zero_screen_rects();
+        let k = match damage {
+            None => 0usize,
+            Some(b) => {
+                let one = [gp::Rect {
+                    x: b.x.max(0) as u32,
+                    y: b.y.max(0) as u32,
+                    w: b.w.max(0) as u32,
+                    h: b.h.max(0) as u32,
+                }];
+                self.gui.to_screen(&one, 1, &mut rects)
+            }
+        };
+        let token = self.gui.submit(&rects, k, 60, now())?;
+        let done = self.gui.frame_callback(token)?;
+        self.gui.release()?;
+        Ok(done)
+    }
+
+    /// 票面变化时才发帧率投票（分步呈现路径在跳过帧后也调用本函数）。
+    pub fn vote_if_due(&mut self) -> Result<(), GuiError> {
+        if !self.cfg.auto_vote || self.parked {
+            return Ok(());
+        }
+        let ballot = self.ui.vote_hint();
+        let hint = VoteHint {
+            sticky: ballot.sticky,
+            scene: ballot.scene,
+            min_hz: ballot.min_hz,
+            max_hz: ballot.max_hz,
+            preferred_hz: ballot.preferred_hz,
+        };
+        if self.last_vote != Some(hint) {
+            self.gui.vote(hint)?;
+            self.last_vote = Some(hint);
+        }
+        Ok(())
     }
 }

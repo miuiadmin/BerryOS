@@ -724,6 +724,8 @@ fn procstat_json_cmd() {
         out.push_str(&r.name_id.to_string());
         out.push_str(",\"state\":\"");
         out.push_str(berryctl::procstat_state_name(r.state));
+        out.push_str("\",\"phase\":\"");
+        out.push_str(berryctl::procstat_phase_name(r.state));
         out.push_str("\",\"kern\":");
         out.push_str(if r.kern != 0 { "true" } else { "false" });
         out.push_str(",\"home_cpu\":");
@@ -845,7 +847,7 @@ fn desktop_cmd(action: &str) {
     };
     let _ = s;
     let mut rep = [0u8; 64];
-    let mut hh = [0 as Handle; 4];
+    let mut hh = [0 as Handle; 8];
     let mut nb = rep.len();
     let mut nh = hh.len();
     let r = loop {
@@ -1015,7 +1017,7 @@ fn main() {
     let nb;
     loop {
         let mut n = rep.len();
-        let mut hh = [0 as Handle; 6];
+        let mut hh = [0 as Handle; 8];
         let mut nh = hh.len();
         let s = berry_channel_recv(h, rep.as_mut_ptr(), &mut n, hh.as_mut_ptr(), &mut nh);
         if s == 0 {

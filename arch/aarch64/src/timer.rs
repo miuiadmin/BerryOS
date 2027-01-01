@@ -422,7 +422,21 @@ pub unsafe fn disable() {
 /// arm / rearm 二分：授片 arm = 调度侧自武装（park_recheck 出选真任务时
 /// `arm_slice`，≠ rearm）；rearm = 本处去活电平铁序（电平触发 CNTV 先重编
 /// 程 CVAL 再 EOIR，否则 EOIR 后线仍高立即重投）。
+/// 每核 CNTV 中断触发数（切片 11 副核空闲退避的证据面）。sched 的 `note_tick` 在
+/// `!par_enabled() && me != 0` 时早退，bringup 后、PAR gate 前的空闲窗口里 AP 的 tick
+/// 不计数——退避证据要在 HAL 入口数，不依赖 sched 的参与门。
+static FIRES: [core::sync::atomic::AtomicU64; crate::smp::MAX_CPUS_V2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::smp::MAX_CPUS_V2];
+
+pub fn cpu_fires(cpu: usize) -> u64 {
+    if cpu >= crate::smp::MAX_CPUS_V2 {
+        return 0;
+    }
+    FIRES[cpu].load(Ordering::Relaxed)
+}
+
 pub fn handle() {
+    FIRES[crate::smp::cpu_id().min(crate::smp::MAX_CPUS_V2 - 1)].fetch_add(1, Ordering::Relaxed);
     // SAFETY: IRQ 上下文、单核无并发。返回值（是否写过 CVAL）不消费——
     // 入口 CVAL 刚过期，这里恒为写臂。
     unsafe { arm_slice() };

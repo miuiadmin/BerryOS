@@ -3,7 +3,6 @@
 use crate::runqueue::{Runqueue, Topo};
 use crate::task::{Task, TaskState};
 use berry_clfface as clf;
-use berry_hal_aarch64 as hal;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -47,7 +46,7 @@ pub fn uclamp_floor() -> u32 {
 ///   link/unlink 的入/出账按档位消歧，改档不重登 = 账本下溢回绕；
 ///   off-ring 样本零重登——ktest LOADGEN 的空环打底 tick 先例）。
 #[inline]
-fn classify_unspecified_tick(t: &mut Task, rq: &mut Runqueue) {
+fn classify_unspecified_tick(t: &mut Task, rq: &Runqueue) {
     if t.intent_declared != crate::intent::INTENT_UNSPECIFIED {
         return;
     }
@@ -57,6 +56,12 @@ fn classify_unspecified_tick(t: &mut Task, rq: &mut Runqueue) {
     if intent == crate::intent::INTENT_UNSPECIFIED {
         return;
     }
+    // density_reclass 使用单写者记账。IRQ 中只有真的要改档才争用 RQ，
+    // 失败时一个字段也不改，下拍仍是 UNSPECIFIED，按最新统计重试。
+    let held = if hal::smp::par_enabled() {
+        let Some(phys) = crate::sched::try_rq_lock() else { return };
+        Some(phys)
+    } else { None };
     let in_ring = t.rq_prev.get().is_some();
     let before = band_of(t);
     t.intent_declared = intent;
@@ -70,6 +75,7 @@ fn classify_unspecified_tick(t: &mut Task, rq: &mut Runqueue) {
         rq.density_reclass(before, after);
     }
     crate::intent::apply_uclamp(t, t.intent_effective);
+    if let Some(phys) = held { crate::sched::try_rq_unlock(phys); }
 }
 
 /// 任务的现役带 id（`class_of_task` 单源派生；unit = 0）——
@@ -320,9 +326,9 @@ fn update_v2_signals(t: &mut Task, cpu: usize, _delta_vct: u64, now_vct: u64) ->
         t.amu_last = sample;
     }
 
-    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
-    let cap_eff = hal::smp::cpu_effective_capacity(cpu as u32);
-    let freq_scale = hal::smp::cpu_freq_scale(cpu as u32);
+    let (cap_orig, thermal_pressure, freq_scale) = crate::sched::cpu_perf_snapshot(cpu);
+    let cap_eff = crate::dvfs::PlacementLimits::running(cpu, cap_orig,
+        berry_balface::effective_capacity(cap_orig, thermal_pressure));
     // Wave 2AF：热压力由 DVFS 热频率帽派生，同一份降频已体现在
     // freq_scale；运行记账只折一次（cap_eff 仍用于下面的适配判定）。
     let scale = berry_peltface::run_scale_thermal_once(cap_orig, freq_scale);
@@ -360,10 +366,7 @@ fn update_v2_signals(t: &mut Task, cpu: usize, _delta_vct: u64, now_vct: u64) ->
 fn account_v21_running(t: &mut Task, cpu: usize, delta: u64, now: u64) {
     let demand = t.effective_demand();
     let uclamp_min = t.effective_uclamp_min();
-    let uj = crate::dvfs::account_energy_uj(cpu, delta, hal::timer::cntfrq(), demand);
-    if uj > 0 {
-        t.energy_uj.fetch_add(uj, Ordering::Relaxed);
-    }
+    crate::dvfs::charge_running(t, cpu, delta, demand);
     crate::dvfs::dvfs_evaluate_cpu(
         cpu,
         demand,
@@ -408,12 +411,9 @@ pub(crate) fn note_switch_out_v2(prev: &mut Task, cpu: usize, now_vct: u64) {
         }
     }
     prev.amu_last = hal::amu::AmuSample::default();
-    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
+    let (cap_orig, _thermal_pressure, freq_scale) = crate::sched::cpu_perf_snapshot(cpu);
     // Wave 2AF：热限频只折一次——频率尺度已含降频量。
-    let scale = berry_peltface::run_scale_thermal_once(
-        cap_orig,
-        hal::smp::cpu_freq_scale(cpu as u32),
-    );
+    let scale = berry_peltface::run_scale_thermal_once(cap_orig, freq_scale);
     prev.util.on_preempt(hal::timer::ticks_to_ns(now_vct), scale);
 }
 
@@ -425,12 +425,9 @@ pub(crate) fn note_switch_in_v2(next: &mut Task, cpu: usize, now_vct: u64) {
         return;
     }
     next.amu_last = hal::amu::read_sample().unwrap_or_default();
-    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
+    let (cap_orig, _thermal_pressure, freq_scale) = crate::sched::cpu_perf_snapshot(cpu);
     // Wave 2AF：热限频只折一次——频率尺度已含降频量。
-    let scale = berry_peltface::run_scale_thermal_once(
-        cap_orig,
-        hal::smp::cpu_freq_scale(cpu as u32),
-    );
+    let scale = berry_peltface::run_scale_thermal_once(cap_orig, freq_scale);
     next.util.on_running(hal::timer::ticks_to_ns(now_vct), scale);
 
     // Wave 2AQ：短突发不等 tick——切换上核即刻刷新本域频率/热压/DSU。
@@ -480,7 +477,7 @@ fn slice_delta_for_task(t: &Task, delta: u64, scale: u32) -> u64 {
 /// 维持 `ring_check` 精确守恒）、`util_accumulate` 与 `util_tick_window`；
 /// 不触发 tick-only 副作用（不重臂 VD、不置 `HELD_THROTTLE`、不扫带限流）。
 /// `IDLE_TASK` 仅推进 `last_vct` 并翻窗，不累计运行时间与 `vruntime`。
-pub(crate) fn account_switch_out(t: &mut Task, rq: &mut Runqueue) {
+pub(crate) fn account_switch_out(t: &mut Task, rq: &Runqueue) {
     let now = hal::timer::cntvct();
     // SAFETY: 调用侧在 IRQ 屏蔽窗内（yield_now / block_current 包络）；
     // per-CPU last_vct 槽与 Fair::tick 同写面（本核独占写）。
@@ -603,8 +600,10 @@ fn dl_refill(t: &mut Task, now: u64) {
     t.slice_left = sl;
 }
 
-impl SchedClass for Fair {
-    fn enqueue(&self, t: &mut Task, rq: &mut Runqueue) {
+// 公开 SchedClass 的旧签名供独占的本地队列兼容使用。生产队列允许对核
+// 读原子计数及竞争内嵌锁，故内部只传共享句柄；链接和 Cell 仍由 RQ 窗保护。
+impl Fair {
+    fn enqueue_on(&self, t: &mut Task, rq: &Runqueue) {
         t.state = TaskState::Ready;
         // 新/醒任务不得带着睡眠期攒下的 lag 回场：抬到当前平均虚拟时间。
         let avg = avg_vruntime(rq).unwrap_or(0);
@@ -621,7 +620,7 @@ impl SchedClass for Fair {
         // per-CPU 队列路由化回归——判词全文 → 子案 §9.5「义务①除名判词」。
     }
 
-    fn dequeue(&self, t: &mut Task, rq: &mut Runqueue) {
+    fn dequeue_on(&self, t: &mut Task, rq: &Runqueue) {
         // SAFETY: t 在本 runqueue 上（或已 Exited——unlink 幂等）。
         unsafe { rq.unlink(NonNull::from(&mut *t)) };
         let handle = t
@@ -635,6 +634,14 @@ impl SchedClass for Fair {
         }
         t.state = TaskState::Exited;
     }
+
+}
+
+impl SchedClass for Fair {
+    fn enqueue(&self, t: &mut Task, rq: &mut Runqueue) { self.enqueue_on(t, rq) }
+    fn dequeue(&self, t: &mut Task, rq: &mut Runqueue) { self.dequeue_on(t, rq) }
+    fn tick(&self, t: &mut Task, rq: &mut Runqueue) { self.tick_on(t, rq) }
+    fn priority(&self) -> i32 { 0 }
 
     fn pick_next(&self, rq: &Runqueue, _topo: &Topo) -> Option<&mut Task> {
         // S5-c lazy unthrottle：周期到的冻结 deadline 任务——解冻 + 重臂
@@ -654,7 +661,10 @@ impl SchedClass for Fair {
         Some(t)
     }
 
-    fn tick(&self, t: &mut Task, rq: &mut Runqueue) {
+}
+
+impl Fair {
+    fn tick_on(&self, t: &mut Task, rq: &Runqueue) {
         // 周期数记账（2b-4）：按 CNTVCT 增量递减时间片；同时按权重累加
         // 虚拟运行时间（EEVDF 记账）。片耗尽时重算虚拟截止期。
         let now = hal::timer::cntvct();
@@ -746,10 +756,6 @@ impl SchedClass for Fair {
         ) {
             t.held_locks |= crate::task::HELD_THROTTLE;
         }
-    }
-
-    fn priority(&self) -> i32 {
-        0
     }
 }
 
@@ -1283,7 +1289,12 @@ impl SchedClass for FairBand {
     fn pick_next(&self, rq: &Runqueue, topo: &Topo) -> Option<&mut Task> {
         Fair.pick_next(rq, topo)
     }
-    fn tick(&self, t: &mut Task, rq: &mut Runqueue) {
+    fn tick(&self, t: &mut Task, rq: &mut Runqueue) { self.tick_on(t, rq) }
+    fn priority(&self) -> i32 { Fair.priority() }
+}
+
+impl FairBand {
+    fn tick_on(&self, t: &mut Task, rq: &Runqueue) {
         // tick 入口单读 now（04 号审计机会四②（2026-11-17）——带 tick
         // 路径四次 CNTVCT 读归二）：带面三消费点（delta 预读 / 自翻期 /
         // 记账剪辑）共用一份时间戳；`Fair::tick` 委托内的 last_vct 基准读
@@ -1303,7 +1314,7 @@ impl SchedClass for FairBand {
         // OBS-01：per-band runtime 累积（delta 口径同上；unit Fair 路径
         // 零触碰——unit 任务零漂移纪律）。
         crate::stats::note_runtime(self.band_id, delta);
-        Fair.tick(t, rq);
+        Fair.tick_on(t, rq);
         // ① quantum 差异化：片耗尽 VD 重臂走带参数（grant = 本带
         // quantum / weight = 带包络——Fair.tick 的全局重臂被覆写；门与
         // Fair.tick 同款 fair_rearm_vd）。
@@ -1336,9 +1347,6 @@ impl SchedClass for FairBand {
                 crate::sched::try_rq_unlock(phys);
             }
         }
-    }
-    fn priority(&self) -> i32 {
-        Fair.priority()
     }
 }
 
@@ -1373,31 +1381,32 @@ pub enum TaskClass {
     Band(FairBand),
 }
 
+impl TaskClass {
+    // 带任务的出入环与 unit 相同，只有 tick 使用带参数。匹配穷尽以免后续加类漏分派。
+    pub(crate) fn enqueue_on(&self, t: &mut Task, rq: &Runqueue) {
+        match self { Self::Unit | Self::Band(_) => Fair.enqueue_on(t, rq) }
+    }
+    pub(crate) fn dequeue_on(&self, t: &mut Task, rq: &Runqueue) {
+        match self { Self::Unit | Self::Band(_) => Fair.dequeue_on(t, rq) }
+    }
+    pub(crate) fn tick_on(&self, t: &mut Task, rq: &Runqueue) {
+        match self {
+            Self::Unit => Fair.tick_on(t, rq),
+            Self::Band(b) => b.tick_on(t, rq),
+        }
+    }
+}
+
 impl SchedClass for TaskClass {
-    fn enqueue(&self, t: &mut Task, rq: &mut Runqueue) {
-        match self {
-            TaskClass::Unit => Fair.enqueue(t, rq),
-            TaskClass::Band(b) => b.enqueue(t, rq),
-        }
-    }
-    fn dequeue(&self, t: &mut Task, rq: &mut Runqueue) {
-        match self {
-            TaskClass::Unit => Fair.dequeue(t, rq),
-            TaskClass::Band(b) => b.dequeue(t, rq),
-        }
-    }
+    fn enqueue(&self, t: &mut Task, rq: &mut Runqueue) { self.enqueue_on(t, rq) }
+    fn dequeue(&self, t: &mut Task, rq: &mut Runqueue) { self.dequeue_on(t, rq) }
     fn pick_next(&self, rq: &Runqueue, topo: &Topo) -> Option<&mut Task> {
         match self {
             TaskClass::Unit => Fair.pick_next(rq, topo),
             TaskClass::Band(b) => b.pick_next(rq, topo),
         }
     }
-    fn tick(&self, t: &mut Task, rq: &mut Runqueue) {
-        match self {
-            TaskClass::Unit => Fair.tick(t, rq),
-            TaskClass::Band(b) => b.tick(t, rq),
-        }
-    }
+    fn tick(&self, t: &mut Task, rq: &mut Runqueue) { self.tick_on(t, rq) }
     fn priority(&self) -> i32 {
         match self {
             TaskClass::Unit => Fair.priority(),

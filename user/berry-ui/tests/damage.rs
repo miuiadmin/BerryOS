@@ -18,6 +18,72 @@ fn r(x: u32, y: u32, w: u32, h: u32) -> Rect {
     Rect { x, y, w, h }
 }
 
+#[test]
+fn split_panes_match_full_frame_for_scaled_images_and_rounded_overlays() {
+    use berry_gfx::{cmd::{CommandEncoder, ImageSrc, Rect as Clip},
+        color::{TextureDesc, TextureFormat}, pass::PassDescriptor, queue::Queue};
+    let src = [0xff13579b, 0x7788ee33, 0xff10043c, 0x5f779944];
+    let mut enc = CommandEncoder::new();
+    let tint = Color { r: 170, g: 99, b: 23 };
+    enc.push_clip(Clip::new(2, 1, 92, 45)).unwrap();
+    enc.draw_image(ImageSrc::SmoothArgb { sw: 2, sh: 2, dw: 102, dh: 55, px: &src },
+                   -3, -4, tint, None).unwrap();
+    enc.push_clip(Clip::new(0, 4, 96, 40)).unwrap();
+    enc.set_alpha(159).unwrap();
+    enc.fill_rect_rounded_a(Clip::new(1, 2, 94, 44), 11, tint, 173).unwrap();
+    enc.pop_clip().unwrap();
+    enc.pop_clip().unwrap();
+    let dl = enc.finish();
+    let mut damage = DamageSet::new();
+    damage.add(r(80, 0, 16, 48));
+    damage.add(r(0, 0, 16, 48));
+    for ink in [false, true] {
+        let desc = if ink { TextureDesc::new_alpha(96, 48, 400, TextureFormat::Rgbx) }
+            else { TextureDesc::new(96, 48, 400, TextureFormat::Rgbx) }.unwrap();
+        let mut sparse = [0x44; 400 * 48];
+        let mut reference = sparse;
+        if ink { Queue::new().submit_clear_transparent(&dl, &mut reference, &desc, None).unwrap(); }
+        else { Queue::new().submit(&dl, &mut reference, &desc, &PassDescriptor::load()).unwrap(); }
+        damage.raster_incremental(&dl, &mut sparse, &desc, ink).unwrap();
+        for (at, &v) in sparse.iter().enumerate() {
+            let x = at % 400 / 4;
+            let expected = if x < 16 || (80..96).contains(&x) { reference[at] } else { 0x44 };
+            assert_eq!(v, expected, "byte {at}, transparent={ink}");
+        }
+    }
+}
+
+#[test]
+fn sparse_sdk_checks_wire_ranges_before_writing_either_pane() {
+    use berry_gfx::{cmd::{CommandEncoder, Rect as Clip}, color::{TextureDesc, TextureFormat}, queue::SubmitError};
+    let desc = TextureDesc::new(96, 32, 400, TextureFormat::Rgbx).unwrap();
+    let mut enc = CommandEncoder::new();
+    enc.fill_rect(Clip::new(0, 0, 96, 32), Color { r: 1, g: 2, b: 3 }).unwrap();
+    let dl = enc.finish();
+    let original = [0x55; 400 * 32];
+    let mut fb = original;
+    let mut d = DamageSet::new();
+    d.raster_incremental(&dl, &mut fb, &desc, false).unwrap();
+    assert_eq!(fb, original);
+    d.add(r(0, 0, 4, 32));
+    d.add(r(92, 0, 4, 32));
+    for (case, mut broken) in [d; 3].into_iter().enumerate() {
+        match case {
+            0 => broken.rects[1].x = u32::MAX,
+            1 => broken.count = u8::MAX,
+            _ => broken.add_full(),
+        }
+        assert_eq!(broken.raster_incremental(&dl, &mut fb, &desc, true), Err(SubmitError::BadDirtyRect));
+        assert_eq!(fb, original);
+    }
+    d.raster_incremental(&dl, &mut fb, &desc, false).unwrap();
+    for row in fb.chunks_exact(400) {
+        assert_ne!(row[0], 0x55);
+        assert_ne!(row[368], 0x55);
+        assert!(row[16..368].iter().chain(&row[384..]).all(|&v| v == 0x55));
+    }
+}
+
 // ---------- RectI：构造收口与坐标三套换算 ----------
 
 #[test]
@@ -191,6 +257,25 @@ fn damage_set_merges_in_add_and_drops_zero_area() {
     assert!(d.is_empty());
     assert_eq!(d.envelope(), None);
     assert_eq!(d.union_px(), 0);
+}
+
+#[test]
+fn parent_repaint_reclaims_all_covered_child_slots() {
+    let mut d = eight_unmergeable();
+    d.add(r(0, 0, 144, 4));
+    assert_eq!(d.count, 1);
+    assert_eq!(d.union_px(), 576);
+    assert_eq!(d.adds, 9);
+    d.add(r(80, 1, 2, 2));
+    assert_eq!((d.count, d.adds), (1, 10));
+    assert!(!d.full);
+}
+
+#[test]
+fn saturated_envelope_must_not_lose_the_last_column() {
+    let a = r(0, 0, u32::MAX, 4);
+    let b = r(u32::MAX, 0, 1, 4);
+    assert_eq!(try_merge(&a, &b), None);
 }
 
 #[test]

@@ -32,6 +32,12 @@ QEMU   := "qemu-system-aarch64"
 ACCEL := `a="${ACCEL:-auto}"; case "$a" in ""|auto) if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then echo hvf; elif [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] && [ -e /dev/kvm ]; then echo kvm; else echo tcg; fi ;; hvf|kvm|tcg) echo "$a" ;; *) printf 'just: ACCEL must be auto|hvf|kvm|tcg (got %s)\n' "$a" >&2; exit 2 ;; esac`
 ACCELFW := if ACCEL == "tcg" { "" } else { "-fw_cfg name=opt/berry/accel,string=" + ACCEL }
 HVFN   := if ACCEL == "hvf" { "-fw_cfg name=opt/berry/noktest,string=1" } else { "" }
+# K3 形态注入（2026-12）：`opt/berry/form` = "<kind>:<w>x<h>:<hz>"——watch/phone/tablet/desktop +
+# 主面板 vp 宽高 + 刷新率。内核 boot 读到 → `commit_caps_override` 填 `has_display/shell_kind/
+# primary_width_vp/panel_max_hz`（tierface `ScreenTier`/`ShellKind` 据此活——之前真机恒 headless）。
+# 空 = 不注（headless 缺省）。`just run FORM=tablet:1600x2560:90`。
+FORM   := ""
+FORMN  := if FORM == "" { "" } else { "-fw_cfg name=opt/berry/form,string=" + FORM }
 MACH   := "-machine virt -cpu " + (if ACCEL == "tcg" { "cortex-a72" } else { "host" }) + " -m 128M -nographic -accel " + ACCEL + (if ACCELFW == "" { "" } else { " " + ACCELFW }) + (if HVFN == "" { "" } else { " " + HVFN })
 ACCELNOTE := if ACCEL == "hvf" { "echo 'just: hvf 下跳过开机 ktest（FPSIMD 对拍门控）——要看完整 TCG ktest 用 ACCEL=tcg' >&2; " } else if ACCEL == "kvm" { "echo 'just: kvm 下注入 guest accel 键（仅 FPSR 对拍门控）——要看完整 TCG ktest 用 ACCEL=tcg' >&2; " } else { "" }
 
@@ -52,13 +58,15 @@ default: run
 # echo/talker/thrchild/dpgp 平像进 user/userbins/，pass 2 svcmgr 才 include_bytes!
 # 内嵌（单遍 workspace 无编排保证，鸡生蛋只能拆两刀）。--max 墙：子程序
 # 4096（2 页映射 [0x1000,0x3000) 里首页装镜像、次页是栈——越页即吃栈）；
-# svcmgr 196608 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
+# svcmgr 212992 = UserProcess::build 的 D3 帽（A7-4 段② 64→128KiB 同步抬
 # ——libc 信号面并入后平像 69.6KB 超 64KiB 旧帽；CP-08 再抬 128→160KiB——
 # PM 预拉 arm 落段 + pager 钉位 0x1E000→0x28000 同值双改；2026-11-29 字体
 # 图标线与九刀收口线并入后再抬 160→176KiB、钉位上移到 0x2C000；2026-12-04
 # 活应用名额四提到六把余量用到只剩 336 字节，调度域小刀四把的 svcmgr 面再长
 # 415 字节，再抬 176→192KiB、钉位上移到 0x30000，内核
-# USER_CODE_MAX 同步对齐成 48 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
+# USER_CODE_MAX 同步对齐成 48 页；2026-12 第四次：HEAD 即链接不过（.bss 终点
+# 0x30F07 超旧钉 0x30000 ≈3.8KB），再抬 192→208KiB、钉位 0x30000→0x34000、
+# USER_CODE_MAX 52 页；平像恰满帽零余量 by design）；T-1 thrchild 16384（4 页墙
 # ——t2 栈 2048B 内嵌 .bss 与代码共页，平像恰 1 页；镜像最大 4 页时 svcmgr
 # 映射窗 [0x1000,0x7000) 的主栈区仍余 2 页）；G4-2 dpgp 8192（2 页墙——零
 # 句柄受验子像 1 页）。内核侧产物 kernel/src/userbins/
@@ -425,7 +433,7 @@ build-user:
         ../kernel/src/userbins/abuser.bin --max 4096
     "$ELF2FLAT" \
         cargo-target/aarch64-unknown-none/release/svcmgr \
-        ../kernel/src/userbins/svcmgr.bin --max 196608
+        ../kernel/src/userbins/svcmgr.bin --max 212992
     # G-eco-c/d + app-0：rootfs.cpio（hello + stdhello + hexyl + bsh + fail + bench1 + fsmgr + vprobe + vblk + vnet ELF 本体——装载走
     # svcmgr 流式 cpio/ELF 链，非 include_bytes 内嵌；产物在仓库根 =
     # `run-rootfs` 既有约定；条目按名排序 = 确定性输出。app-0 起加
@@ -644,7 +652,7 @@ run: build
     set -e
     set -o pipefail
     mkdir -p out/logs
-    {{ACCELNOTE}}{{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
+    {{ACCELNOTE}}{{QEMU}} {{MACH}} {{ if DEMO == "" { "" } else { "-fw_cfg name=opt/berry/demo-face,string=" + DEMO } }} {{FORMN}} -kernel {{KERNEL}} 2>&1 | tee "out/logs/run-$(date +%s).log"
 
 # virtualization=on：强制起始 EL2，测 boot.asm 的 EL2→EL1 eret 降级。期望输出: 21BerryOS boot
 run-el2: build
@@ -848,7 +856,61 @@ host := `{ command -v "${HOME}/.cargo/bin/rustc" >/dev/null 2>&1 && "${HOME}/.ca
 check-contributor-links:
     python3 tools/check-contributor-links.py
 
+# guest 应用编译门：user/bins 每个 crate 按它**实际发布的目标**过 cargo check——
+# no_std 组走 aarch64-unknown-none（user 工作区一次），musl-std 组逐 crate 走
+# aarch64-unknown-linux-musl。host 下游清单从不编 guest 目标：`Insets` 加 hinge
+# 字段时 7 个 guest 应用编不过而无人察觉（见脚本头注）。
+check-guest-apps:
+    tools/check-guest-apps.sh
+
+# x86_64 HAL host harness：显式覆盖根 workspace 的 bare-metal build.target，
+# 让生命周期/拓扑/性能画像/APIC 纯面在宿主机真实执行。生产 x86_64 仍由
+# `build-x86` 的 `x86_64-unknown-none` 检查；这里不把 none target 误当 std
+# test harness，也不留下 cargo target 产物。
+test-x86-hal-host:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    td=$(mktemp -d "${TMPDIR:-/tmp}/berry-x86-hal-host.XXXXXX")
+    trap 'rm -rf -- "$td"' EXIT
+    CARGO_TARGET_DIR="$td/target" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 \
+        cargo test --manifest-path arch/x86_64-hal/Cargo.toml --lib --target "{{host}}"
+
+# x86 QEMU 探针矩阵（`tools/probe-x86-smp.py`：拓扑/时基/boost/caps/偷取全部证据门）。
+# 四跑：pvh-smp 与 pvh-smp,x86-hpet 各跑默认 5 配置 + 扩展 12 配置（HPET 接管的 tickless
+# 分支 `TIMEBASE2 src=hpet` 只有带 feature 的 ELF 才触发——此前零入口、只能手跑；HPET
+# 是生产 feature（`bsp-idle-loop` 依赖它），众核/SMT 拓扑下的 HPET 时基也要进矩阵）。不进 `test-host`（QEMU 跑 ~10 分钟，与快速宿主测分层）。单作业 + 独立
+# target，正常退出和信号中断都回收；`PROBE_X86_FAIL_LOG=1` 的失败日志由探针落
+# /private/tmp/probe-x86-fail-*.log（探针自己不清，便于事后看现场——看完 rm）。
+probe-x86:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    td=$(mktemp -d "${TMPDIR:-/tmp}/berry-probe-x86.XXXXXX")
+    trap 'rm -rf -- "${td:?}"' EXIT
+    trap 'exit 130' HUP INT TERM
+    export CARGO_TARGET_DIR="$td/target" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 RUSTC_WRAPPER=""
+    for feats in pvh-smp pvh-smp,x86-hpet; do
+        (cd arch/x86_64 && cargo build --locked --release --target x86_64-unknown-none --features "$feats")
+        elf="$td/target/x86_64-unknown-none/release/berry-x86"
+        python3 -B tools/probe-x86-smp.py "$elf"
+        python3 -B tools/probe-x86-smp.py --extended "$elf"
+    done
+
+# Launcher 真树与手势、分区、动效回归。测试入口不链接客体 CRT；保留独立
+# 小工作区锁文件，限制并行度与调试产物，正常退出和信号中断都回收 target。
+test-launcher-host:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    td=$(mktemp -d "${TMPDIR:-/tmp}/berry-launcher-host.XXXXXX")
+    trap 'rm -rf -- "${td:?}"' EXIT
+    trap 'exit 130' HUP INT TERM
+    CARGO_TARGET_DIR="$td/target" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 \
+        CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 RUST_MIN_STACK=8388608 \
+        cargo test --locked --manifest-path user/bins/berry-launcher/Cargo.toml \
+        --bin berry-launcher --target "{{host}}" -- --test-threads=2
+
 test-host: check-contributor-links
+    just test-x86-hal-host
+    just test-launcher-host
     # Host-only input decoder tests: do not link the bare-metal HAL on the host.
     mkdir -p target-cargo
     rustc --edition 2021 --test kernel/host/hid_test.rs -o target-cargo/hid_test
@@ -867,7 +929,7 @@ test-host: check-contributor-links
     # Rust 件漏接无门可咬）——按「包名」对账补入；此后新 crate 必须同刀接线。
     # berry-sched 不接：它依赖裸机 berry-hal-aarch64，宿主机不可编（Darwin 上
     # Mach-O 段名与 x18 保留寄存器非法），其测试只属目标机 ktest 面。
-    cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
+    cargo nextest run -p berry-aokface -p berry-asidface -p berry-balface -p berry-bandface -p berry-billface -p berry-bpface -p berry-chanface -p berry-dmface -p berry-dpgface -p berry-dtbface -p berry-emface -p berry-evface -p berry-frzface -p berry-fwcfgface -p berry-hal-x86_64 -p berry-hdlface -p berry-hdrface -p berry-heapface -p berry-hofface -p berry-intface -p berry-iprofile -p berry-itally -p berry-lkface -p berry-memface -p berry-mm -p berry-numface -p berry-peltface -p berry-piface -p berry-polface -p berry-progface -p berry-psface -p berry-reapface -p berry-ringface -p berry-safeck -p berry-sliceface -p berry-soc-qcom-sdm660 -p berry-svcface -p berry-susface -p berry-telface -p berry-tickface -p berry-tierface -p berry-trapface -p berry-utrace -p berry-vmarface -p berry-vmoledger -p berry-vslotface -p berry-wakeface -p berry-wqmatch -p berry-wsrcface --target {{host}}
     # user 子工作区一次调用（76 包；白名单避开 berry-libc host 编译雷）
     cargo nextest run --manifest-path user/Cargo.toml -p berry-a11y -p berry-aiproto -p berry-amgrad -p berry-anrwatch -p berry-appproto -p berry-appshell -p berry-argv -p berry-bidi -p berry-blkproto -p berry-bootlog -p berry-bootprogress -p berry-cas -p berry-cbox -p berry-clockadj -p berry-complete -p berry-crdt -p berry-crypto -p berry-delta -p berry-driver -p berry-fatfs -p berry-fbcon -p berry-fsclient -p berry-fsproto -p berry-fstree -p berry-gfx -p berry-gpuproto -p berry-guiproto -p berry-hal -p berry-hnsw -p berry-i18n -p berry-jobs -p berry-keystore -p berry-jsonmask -p berry-kvpool -p berry-layout -p berry-lex -p berry-lifecycle -p berry-loader -p berry-locale -p berry-manifest -p berry-mmap -p berry-netdproto -p berry-netproto -p berry-npuproto -p berry-pack -p berry-partition -p berry-pkgstage -p berry-pkgtx -p berry-poll -p berry-prefs -p berry-psproto -p berry-pwproto -p berry-recmenu -p berry-rspproto -p berry-rtc -p berry-shrink -p berry-signal -p berry-snapcore -p berry-spawngeo -p berry-storeproto -p berry-strmem -p berry-svcctl -p berry-tcp -p berry-tensor -p berry-termio -p berry-text -p berry-tls -p berry-tzdb -p berry-ucd -p berry-ui -p berry-unwind -p berry-vdsoface -p berry-verify -p berry-vqvec -p berry-wakeflood -p berry-watchdog -p berry-winplan --target {{host}}
     # 独立 manifest（按原 -p/--lib/--locked 分组保真）
@@ -2117,6 +2179,12 @@ test-host: check-contributor-links
     # 可变轴表与提示表不在）、字重、族名与内名；零依赖。字源的钉子与 --check
     # 同上。文件的指纹、覆盖面与解析由 berry-text 的守卫测试 font_fallback 盯。
     python3 tools/genfontfallback.py --selftest
+    # 系统等宽字库的生成器自检（2026-12-11 终端矢量字体）：在册产物
+    # NotoSansMono-Regular.ttf 的钉板——字节数、sha256、TTF 表目录/upem、Latin 与
+    # 制表符/块元素/几何形状覆盖面、ASCII 严格等宽度（600/1000 em）；字源是
+    # google/fonts 同提交的 NotoSansMono[wdth,wght].ttf（不入库），--check <字源>
+    # 重烘才逐字节比。文件的指纹、覆盖面与解析由 berry-text 的守卫测试 font_mono 盯。
+    python3 tools/genmonofont.py --selftest
     # i18n-a11y §二 条款 3 首刀（2026-11-29 文字栈数据面刀）：genucd 门禁自检
     # ——Unicode 字符数据库属性表的生成器（user/berry-ucd/tables/*.bin 与
     # src/tables.rs，源是入库原包 UCD-18.0.0.zip）此前零守卫：不读原包，
@@ -2583,6 +2651,7 @@ test-host: check-contributor-links
     # 门禁先咬到自己与 sync-public 两件未接线。改 tools/ 新增自检 /
     # justfile test-host 面必跑（本行即自证）。
     python3 tools/smoke-frame-link.py --self-test
+    python3 tools/smoke-form-ready-matrix.py --selftest
     python3 tools/selftest_guard.py --selftest
     python3 tools/selftest_guard.py
     # 轮 06 watch 壳契约 v2（2026-12-18）：v1 自证式断言根治——电源/堆档
@@ -3010,8 +3079,9 @@ probe-aitk: build
     {{BASH}} tools/boot-probes.sh aitk "{{KERNEL}}"
 
 # V-4 img-boot 独立冒烟（M-G1 关卡；smoke-x86 同款形态——不并入主 smoke，
-# ARM64 五跑零扰动，M-G1 收官时另裁升第六跑）。零 -kernel / 零 fw_cfg：AAVMF
-# 挂 berryos.img 自举全链——EFI 十段恰一次 + 接续 src=handoff + 裸相 32 +
+# ARM64 五跑零扰动，M-G1 收官时另裁升第六跑）。零 -kernel；AAVMF 挂
+# berryos.img 自举（EFI 发布盘默认生产形态；本门显式 `opt/berry/ktest=1`
+# 强制测试形态以守 ktest/演示舰队标记面）——EFI 十段恰一次 + 接续 src=handoff + 裸相 32 +
 # EFI 路生态（随 smoke-image.sh ECO 单源，现 52）+ kfile/init 字节对拍 + 金丝雀严格递增 + RX 注入 + 注入后
 # 活性复验。镜像/固件路径经参注入（单一事实源——smoke-x86 先例）。已挂 CI
 #（ci.yml 步：Ubuntu 侧经 AAVMF_CODE/AAVMF_VARS 环境变量覆盖 brew 默认路径）。
@@ -3142,6 +3212,81 @@ gui-prod-smoke *ARGS:
         set -- "$@" --keep-log
     fi
     exec python3 tools/gui-prod-smoke.py "$@"
+
+# e2e-selftest：黑盒 E2E 框架零 QEMU 自检（健康哨兵、软件包坏包与冻结账本、宏观性能、混沌压测、兼容矩阵与总控编排）。
+e2e-selftest:
+    python3 -B tools/e2e/runner.py --self-test
+    python3 -B tools/check-bap-all.py --self-test
+    python3 -B tools/e2e/suite_pkg.py --self-test
+    python3 -B tools/e2e/suite_perf.py --self-test
+    python3 -B tools/e2e/suite_soak.py --self-test
+    python3 -B tools/e2e/matrix_compat.py --self-test
+    python3 -B tools/e2e/run_all.py --self-test
+
+# check-bap-all：全量已构建 .bap 软件包静态规范门禁（manifest / SHA256SUMS / ELF64 / rootfs.cpio 对账）。
+check-bap-all *ARGS:
+    python3 -B tools/check-bap-all.py {{ARGS}}
+
+# e2e-pkg：软件包（.bap）端到端测试套件（P1 全量静态 / P2 五类坏包静检 / P3 真核故障隔离与验签准入 / P4 第三方 SDK 现编现启 / P5 历史冻结旧包兼容）。
+e2e-pkg *ARGS:
+    #!/bin/sh
+    set -eu
+    set --
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/suite_pkg.py "$@"
+
+# perf-e2e：宏观性能与内存/进程泄漏斜率回归门禁（冷启分段 / 应用首帧 P50/P95 / 丢帧计数 / free+ps 泄漏斜率 / 滚动基线）。
+perf-e2e *ARGS:
+    #!/bin/sh
+    set -eu
+    set -- --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/suite_perf.py "$@"
+
+# soak-e2e：低配多核可复现种子混沌长稳压测（默认 256M RAM + 2 核 + 15 分钟；失败留完整证据包与 --seed 复现脚本）。
+soak-e2e *ARGS:
+    #!/bin/sh
+    set -eu
+    set -- --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/suite_soak.py "$@"
+
+# e2e-compat：正交兼容性矩阵（C1~C9：多核/低内存/多分辨率/ramfb 回退/POSIX CLI/原生加速/CLI 镜像/x86 OVMF）。
+e2e-compat *ARGS:
+    #!/bin/sh
+    set -eu
+    set -- --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/matrix_compat.py "$@"
+
+# e2e-all：四轨全量一键质量验证总控（--profile quick|full|release，输出统一 SUMMARY.md + summary.json）。
+e2e-all *ARGS:
+    #!/bin/sh
+    set -eu
+    set -- --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/run_all.py "$@"
+
+# e2e-prod：生产镜像黑盒用户旅程 E2E（J1 开机写盘重启持久化 / J2 全量桌面应用巡检 / J3 多应用切换与快打）。
+# 用法：`just e2e-prod` 或 `just e2e-prod --journeys J1 --display 1080x1920@60 --accel hvf`
+e2e-prod *ARGS:
+    #!/bin/sh
+    set -eu
+    set -- --code "{{AAVMF_CODE}}"
+    for a in {{ARGS}}; do
+        [ "$a" = -- ] || set -- "$@" "$a"
+    done
+    exec python3 -B tools/e2e/runner.py "$@"
 
 # ---------- V-0a BerryBoot（EFI 骨架；VM 草案 §V-0，AAVMF 引导链）----------
 # 独立小工作区（同 x86_64 模式——根 workspace 不含本目录；构建必须显式

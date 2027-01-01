@@ -60,6 +60,7 @@ struct L3Table([u64; PTES_PER_TABLE]);
 // boot.asm 先清 .bss.boot（__boot_bss_*）；静态零初始化 → NOLOAD 低半段。
 // 2b-2 低半退役后，这些表经 phys_to_virt(pa==va) 访问，规则不变。
 #[link_section = ".bss.boot"]
+#[no_mangle]
 static mut BOOT_L1: L1Table = L1Table([0; PTES_PER_TABLE]);
 /// L1[0]：低区（设备 MMIO，`[0, 1GiB)`）。
 #[link_section = ".bss.boot"]
@@ -226,6 +227,14 @@ pub unsafe extern "C" fn build_boot_pt(alt: usize) {
     }
     // 表写入对页表遍历可见。
     dsb_ish();
+}
+
+/// K3 刀 3-3 件 2：身份表 `BOOT_L1` 的 PA（低半 VMA==PA 取址——PSCI 唤醒入口 `berry_psci_resume`
+/// 过桥开 MMU 用；只从低半 asm `bl`）。高半 Rust 直取低半符号越 ADRP ±4GB，所以留在这个段里。
+#[no_mangle]
+#[link_section = ".text.boot"]
+extern "C" fn boot_l1_pa() -> u64 {
+    (&raw const BOOT_L1) as u64
 }
 
 #[no_mangle]
@@ -577,12 +586,12 @@ pub(crate) unsafe fn flush_all_asid() {
 /// S-4 收端本地全量失效（SGI #2 handler 专用，tlbshoot::irq_ack 调）：非 IS
 /// `vmalle1`——发端 SGI 已按核定向（Others 排自核），收端只清自己的 TLB、
 /// 不再广播。含 global 项（`aside1` 家族按号失效够不着 global）。`dsb ish`
-/// 保证失效完成先于回执计数对发端可观（回执序的排序边）；随后 eret 回中断
-/// 前无需 isb——TLB 已清 + dsb 收口，走查自然取新项。v1 收端粒度 = 全量
-/// （无请求槽）；按号精确（请求槽 + 分代）= v2 优化。
+/// 保证失效完成先于回执可见。自解不经过 eret，显式 ISB 同步两条路径。
 pub(crate) unsafe fn flush_local_all() {
+    dsb_ish();
     asm!("tlbi vmalle1", options(nostack, preserves_flags));
     dsb_ish();
+    asm!("isb", options(nostack, preserves_flags));
 }
 
 // ---- W3-Q104（03 号分派审计机会五 5b）：SYSCALLS 派发表固化 RO ----

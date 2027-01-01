@@ -3,7 +3,7 @@ id = "FILES"
 version = "0.1.0"
 entry = "bin/files"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

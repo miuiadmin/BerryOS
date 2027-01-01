@@ -797,7 +797,7 @@ pub use berry_polface::SchedAttr;
 // SA_FLAG_* 逐名 re-export（不全引 import——FREEZE_CLOCK/RESERVE 在本
 // crate 无消费点，全引成 unused import 告警）。
 pub use berry_polface::{SA_FLAG_WEIGHT, SA_FLAG_INTENT, SA_FLAG_POLICY,
-    SA_FLAG_FREEZE_READY, SA_FLAG_DEADLINE, SA_FLAG_BUDGET};
+    SA_FLAG_FREEZE_READY, SA_FLAG_DEADLINE, SA_FLAG_BUDGET, SA_FLAG_AFFINITY, SA_FLAG_PHASE};
 
 /// 线程 = 挂在某 Process 下的执行流描述。`process_start` 前不进调度器。
 pub struct Thread {

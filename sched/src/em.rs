@@ -15,8 +15,9 @@
 //!
 //! 并发纪律（同 [`crate::band::BANDS`]）：`static mut` 写面只经 `&raw
 //! mut`/`&raw const` 裸指针（不立引用）；注册 = boot/ktest 期单写者
-//! （boot DAIF 屏蔽窗内、IRQ 未开），读面发布序收口——先写表、后置
-//! `EM_VALID`（Release），读者 Acquire 载入真值后才见表。表已入册
+//! boot DAIF 屏蔽窗内、IRQ 未开），读面发布序收口——注册新表时先撤销旧域
+//! `EM_VALID`，再清理 DVFS 派生状态和写入表，最后 Release 发布有效位；读者
+//! Acquire 载入真值后才见完整表。表已入册
 //! `tools/writable_globals.txt`（scheduler 组）。
 //!
 //! W3-Q14：表形状（`EmPoint`/`EmDomain`/常量）与拒收判据/装配/极值律
@@ -24,7 +25,6 @@
 //! 发布序机械，判定面消费 emface 纯函数（零第二实现——`PI_MAX_HOPS`
 //! 迁 `berry-piface` 同款纪律）。
 
-use berry_hal_aarch64 as hal;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // ---- 形状数据结构 + 判定律（单源 = berry-emface；此处 re-export 供
@@ -97,8 +97,11 @@ pub fn em_register_with_ext(
     };
     // Wave 2I 加固：重注册已有域前先 Release 下线 `EM_VALID[domain]` 并插入写栅栏，
     // 防止并发读者在表改写窗内见到半新半旧的 `EmDomain` / `ClusterPowerExt` 对。
+    let old_mask = em_domain_summary_by_idx(domain).map_or(0, |row| row.0);
     EM_VALID[domain].store(false, Ordering::Release);
     core::sync::atomic::fence(Ordering::Release);
+    // 旧域下线后清除按域频率和 DSU 派生缓存；频率帽与累计能耗账本保持不变。
+    crate::dvfs::invalidate_em_domain(domain, old_mask | cpu_mask);
     // SAFETY: boot/ktest 期 IRQ 屏蔽窗内单写者（同 BANDS 契约）；裸指针
     // 写不立引用。拒收路径已全 early-return，此处必为受理写。
     unsafe {
@@ -144,8 +147,9 @@ pub fn em_domain_ext(domain: usize) -> Option<ClusterPowerExt> {
     Some(unsafe { (*(&raw const EM_TABLE)).ext[domain] })
 }
 
-/// 按域最高容量推断能效层级（`ClusterPowerExt::ZERO` 时的物理算力回退启发式）：
-/// `<= 400 -> Little(0)`，`<= 700 -> Mid(1)`，`<= 920 -> Big(2)`，其余 `Prime(3)`。
+/// 按域**有效容量**（`min(EM 满频 cap, 首核 cpu_capacity)`，刀 e）推断能效层级（`ext.tier_explicit`
+/// 为假时的物理算力回退启发式；刀 g 阈值对齐 MIDR 表）：`<= 460 -> Little(0)`（A35/A53/A55/A510），
+/// `<= 700 -> Mid(1)`，`<= 920 -> Big(2)`（A72/A75/A73），其余 `Prime(3)`。
 #[inline]
 pub const fn tier_from_max_cap(max_cap: u32) -> u32 {
     berry_emface::tier_from_max_cap(max_cap) as u32
@@ -189,12 +193,12 @@ pub fn em_is_symmetric() -> bool {
 /// 相交的有效域，自动忽略 `ktest::EM`（`1 << 31`）与 `ktest::OVERUTIL`
 /// （`0b100`）在双核 QEMU 上遗留的死掩码域，确保 `em_is_symmetric_online(2)`
 /// 在双核 QEMU ktest 后恒保持 `true`。
-pub fn em_is_symmetric_online(nr_cpus: usize) -> bool {
-    let online_mask = if nr_cpus >= 32 {
-        0xFFFF_FFFF
-    } else {
-        (1u32 << nr_cpus) - 1
-    };
+pub fn em_is_symmetric_online(_nr_cpus: usize) -> bool {
+    em_is_symmetric_mask(crate::sched::online_cpu_mask())
+}
+
+/// 使用决策开始时的掩码；域中其它离线或排空 CPU 不参与。
+pub(crate) fn em_is_symmetric_mask(online_mask: u32) -> bool {
     let mut ref_cap: Option<u32> = None;
     for d in 0..EM_DOMAINS_MAX {
         if !em_valid(d) {
@@ -227,8 +231,9 @@ pub fn em_is_symmetric_online(nr_cpus: usize) -> bool {
 }
 
 /// 按域下标轻量级查询域摘要 `(cpu_mask, max_freq_khz, max_cap, tier_hint)`（零整表栈拷贝）。
-/// 若注册了非零 [`ClusterPowerExt`] 则 `tier_hint = ext.tier as u32`；否则按 [`tier_from_max_cap`]
-/// 物理算力启发式回退。未注册或越界返回 `None`。
+/// 若 `ext.tier_explicit` 则 `tier_hint = ext.tier as u32`；否则按
+/// `tier_from_max_cap(min(EM 满频 cap, 域内首核 cpu_capacity))`——K2 刀 e：与 EAS 对
+/// EM cap / cpu cap 取 `min()` 同律（见 [`em_register_qemu_virt`] 头注）。未注册或越界返回 `None`。
 pub fn em_domain_summary_by_idx(domain: usize) -> Option<(u32, u32, u32, u32)> {
     if !em_valid(domain) {
         return None;
@@ -249,10 +254,19 @@ pub fn em_domain_summary_by_idx(domain: usize) -> Option<(u32, u32, u32, u32)> {
         let ext = (&raw const (*reg).ext[domain]).read();
         (cpu_mask, fmax, cmax, ext)
     };
-    let tier_hint = if ext != ClusterPowerExt::ZERO {
+    // 域分档：显式 ext 优先（`tier_explicit`——DT 给了层级的真机路径；刀 f：零元数据的显式 Little
+    // 不再被当缺席）；否则取「EM 满频 cap × 首核 MIDR/DT 容量」的小者（K2 刀 e，第四次——前三次
+    // 回滚见设计草案 §2.4c）：
+    // - 占位 EM（满频 1024）在大小核板上不再把小核域抬成 Prime——首核真值 431/750 胜出；
+    // - `test_dvfs_domain_state` 的「换表 = 换 tier」（d2[..1] 212 → Little）仍成立——EM 更小时 EM 胜出；
+    // - ktest 显式 1024 对称前提 + QEMU 占位表 → 仍是 Prime（17 处 TIER_PRIME 帽断言不动）。
+    // 首核 = mask 最低位：域内 OPP 同源 → 各核满频同质 → 一核代表全域；mask 非零由 em_shape_ok 保证。
+    let tier_hint = if ext.tier_explicit {
         ext.tier as u32
     } else {
-        tier_from_max_cap(max_cap)
+        let first_cpu = cpu_mask.trailing_zeros();
+        let cpu_cap = hal::smp::cpu_capacity(first_cpu);
+        tier_from_max_cap(max_cap.min(cpu_cap))
     };
     Some((cpu_mask, max_freq_khz, max_cap, tier_hint))
 }
@@ -330,12 +344,110 @@ pub fn em_opp_power_for_freq(domain: usize, freq_khz: u32) -> u32 {
     }
 }
 
+pub use berry_emface::pm::{Sample as PmSample, SAMPLE_BYTES as PM_SAMPLE_BYTES,
+    SampleV2 as PmSampleV2, SAMPLE_V2_BYTES as PM_SAMPLE_V2_BYTES,
+    SampleV3 as PmSampleV3, SAMPLE_V3_BYTES as PM_SAMPLE_V3_BYTES};
+
+/// 低频控制面：在一份位图上采集 EM 和占空比。生命周期变化或表不完整时
+/// 放弃整拍；下次 PM 轮询再取，不将未知的处理器误报成空闲。
+pub fn pm_sample() -> Option<PmSample> {
+    pm_sample_v2().map(|v| v.base)
+}
+
+/// v2 在同一组 epoch 复核内合并访存压力；排空或掉线的逻辑线程不向 PM 留票。
+pub fn pm_sample_v2() -> Option<PmSampleV2> {
+    let mut stall_q10 = 0;
+    let online = crate::sched::schedulable_cpu_mask();
+    let mut out = PmSample { online, ..PmSample::default() };
+    let mut epochs = [0u64; berry_em::MAX_CPUS_V2];
+    let mut bits = online;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        epochs[cpu] = crate::sched::cpu_phase_epoch(cpu);
+        stall_q10 = stall_q10.max(crate::dvfs::cpu_stall_q10(cpu));
+        out.duty[cpu] = crate::util::cpu_util(cpu);
+    }
+    for (idx, slot) in out.domains.iter_mut().enumerate() {
+        let Some((mask, max_khz, capacity, tier)) = em_domain_summary_by_idx(idx) else { continue };
+        let mask = mask & online;
+        if mask != 0 {
+            let min_khz = em_domain(idx)?.points[0].freq_khz;
+            *slot = berry_emface::pm::Domain { mask, tier, capacity, min_khz, max_khz };
+        }
+    }
+    let mut bits = online;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if epochs[cpu] != crate::sched::cpu_phase_epoch(cpu) { return None; }
+    }
+    (online == crate::sched::schedulable_cpu_mask() && out.valid())
+        .then_some(PmSampleV2 { base: out, stall_q10 })
+}
+
+/// 0x83/13：v2 + K3/K4 读面尾——最忙加速器 util、登记槽数、生效 cstate 表长、PSCI CPU_SUSPEND
+/// 门、FreqDriver 在席。v2 为 None 时整体 None（加速器/cstate 信息不单独成立——它们是 PM
+/// 快照的附属）。
+pub fn pm_sample_v3() -> Option<PmSampleV3> {
+    let v2 = pm_sample_v2()?;
+    let accel = crate::accel::snapshot_telemetry();
+    Some(PmSampleV3 {
+        v2,
+        accel_max_q12: accel.0,
+        accel_n: accel.1 as u8,
+        cstates_n: berry_tickface::active_cstates().len() as u8,
+        cpu_suspend: hal::psci::cpu_suspend_ok() as u8,
+        freq_driver: crate::dvfs::freq_driver_present() as u8,
+    })
+}
+
+/// 同一决策只向每个活跃核采样一次。压力判断、EAS 评分及其回退复用同一份快照。
+pub(crate) struct CpuLoads {
+    pub(crate) khz: [u32; EM_DOMAINS_MAX],
+    pub(crate) mask: u32,
+    pub(crate) caps: [u32; berry_em::MAX_CPUS_V2],
+    pub(crate) work: [u32; berry_em::MAX_CPUS_V2],
+    pub(crate) duty: [u32; berry_em::MAX_CPUS_V2],
+}
+
+impl CpuLoads {
+    pub(crate) fn sample(mask: u32) -> Self {
+        let limits = crate::dvfs::PlacementLimits::sample(mask);
+        Self::sample_with_limits(mask, &limits)
+    }
+
+    pub(crate) fn sample_with_limits(mask: u32, limits: &crate::dvfs::PlacementLimits) -> Self {
+        let mut out = Self {
+            khz: limits.khz,
+            mask,
+            caps: [0; berry_em::MAX_CPUS_V2],
+            work: [0; berry_em::MAX_CPUS_V2],
+            duty: [0; berry_em::MAX_CPUS_V2],
+        };
+        let mut bits = mask;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (orig, heat, freq) = crate::sched::cpu_perf_snapshot(cpu);
+            let available = berry_balface::effective_capacity(orig, heat);
+            out.caps[cpu] = limits.bound(cpu, orig, available);
+            let scale = berry_peltface::run_scale_thermal_once(orig, freq);
+            out.duty[cpu] = crate::util::cpu_util(cpu);
+            out.work[cpu] = berry_peltface::invariant_cpu_util(out.duty[cpu], scale);
+        }
+        out
+    }
+}
+
+const _: () = assert!(berry_em::MAX_CPUS_V2 == 32 && hal::smp::MAX_CPUS_V2 == 32);
+
 /// Scheduler v2.0 内核侧 EAS v2 选核入口（零堆分配、全整数定点）：
 ///
 /// 聚合已注册 EM 域与伴生 [`ClusterPowerExt`]，将 [`berry_peltface::MicroarchClass`]
 /// 映射为 [`berry_em::MicroarchHint`]，从 [`crate::util::cpu_util`] 与
 /// [`hal::smp::cpu_effective_capacity`] 填充 `utils`/`cap_eff` 快照，调用单源
-/// [`berry_em::eas_pick_cpu_v2`]。候选域先按 [`crate::sched::online_cpu_mask`]
+/// [`berry_em::eas_pick_cpu_v2`]。候选域先按 [`crate::sched::schedulable_cpu_mask`]
 /// 裁剪——纯离线域不进评分集；无已注册在线域时返回 `None`。
 #[allow(clippy::too_many_arguments)]
 pub fn eas_pick_v2_kernel(
@@ -348,9 +460,27 @@ pub fn eas_pick_v2_kernel(
     prev_cpu: usize,
     cpu_idle_mask: u32,
 ) -> Option<usize> {
-    let online_mask = crate::sched::online_cpu_mask();
+    let loads = CpuLoads::sample(crate::sched::schedulable_cpu_mask());
+    eas_pick_sampled(&loads, task_util, uclamp_min, uclamp_max, microarch,
+                     latency_sensitive, epp_perf, prev_cpu, cpu_idle_mask)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eas_pick_sampled(
+    loads: &CpuLoads,
+    task_util: u32,
+    uclamp_min: u32,
+    uclamp_max: u32,
+    microarch: berry_peltface::MicroarchClass,
+    latency_sensitive: bool,
+    epp_perf: bool,
+    prev_cpu: usize,
+    cpu_idle_mask: u32,
+) -> Option<usize> {
+    let online_mask = loads.mask;
     let mut domains = [EmDomain::EMPTY; EM_DOMAINS_MAX];
     let mut ext = [ClusterPowerExt::ZERO; EM_DOMAINS_MAX];
+    let mut ceilings = [u32::MAX; EM_DOMAINS_MAX];
     let mut ndom = 0usize;
     let mut mask_union = 0u32;
     for d in 0..EM_DOMAINS_MAX {
@@ -361,7 +491,11 @@ pub fn eas_pick_v2_kernel(
             if live == 0 {
                 continue;
             }
-            domains[ndom] = dom;
+            // 只把当前在线子域交给 EAS，防止离线位进入 valid_mask/能耗扫描。
+            let mut live_dom = dom;
+            live_dom.cpu_mask = live;
+            ceilings[ndom] = loads.khz[d];
+            domains[ndom] = live_dom;
             ext[ndom] = em_domain_ext(d).unwrap_or(ClusterPowerExt::ZERO);
             mask_union |= live;
             ndom += 1;
@@ -371,23 +505,7 @@ pub fn eas_pick_v2_kernel(
         return None;
     }
 
-    let nr_cpus = (32 - mask_union.leading_zeros() as usize).min(crate::sched::nr_online_cpus());
-    let mut utils = [0u32; berry_em::MAX_CPUS_V2];
-    let mut cap_eff = [0u32; berry_em::MAX_CPUS_V2];
-    for c in 0..nr_cpus {
-        let cap_orig = hal::smp::cpu_capacity(c as u32);
-        let eff = hal::smp::cpu_effective_capacity(c as u32);
-        // Wave 2AF：热压力由频率帽派生，运行尺度只折一次（cap_eff
-        // 仍用于放置/适配判断）。
-        let scale = berry_peltface::run_scale_thermal_once(
-            cap_orig,
-            hal::smp::cpu_freq_scale(c as u32),
-        );
-        // 将每核占空比 EWMA 折算为频/容不变利用率，与 cap_eff / task_util 同尺度对齐。
-        utils[c] = berry_peltface::invariant_cpu_util(crate::util::cpu_util(c), scale);
-        cap_eff[c] = eff;
-    }
-
+    let nr_cpus = (32 - mask_union.leading_zeros()) as usize;
     let hint = match microarch {
         berry_peltface::MicroarchClass::Unknown => berry_em::MicroarchHint::Unknown,
         berry_peltface::MicroarchClass::Balanced => berry_em::MicroarchHint::Balanced,
@@ -398,8 +516,8 @@ pub fn eas_pick_v2_kernel(
     let ctx = berry_em::EasPickV2Ctx {
         domains: &domains[..ndom],
         ext: &ext[..ndom],
-        utils: &utils[..nr_cpus],
-        cap_eff: &cap_eff[..nr_cpus],
+        utils: &loads.work[..nr_cpus],
+        cap_eff: &loads.caps[..nr_cpus],
         cpu_idle_mask,
         task_util,
         uclamp_min,
@@ -415,7 +533,7 @@ pub fn eas_pick_v2_kernel(
     // 域能耗底景（score_candidate 内不剔除——housekeeping 负载真实
     // 抬 OPP，只挡「把新任务放上去」这一件事）。
     let reserved_mask = crate::sched::topo_reserved_mask();
-    berry_em::eas_pick_cpu_v2_reserved(&ctx, reserved_mask)
+    berry_em::eas_pick_cpu_v2_limited(&ctx, reserved_mask, &ceilings[..ndom])
 }
 
 /// 最高频点容量（overutilized 阈值/选核的容量基准——升序不变量下尾点
@@ -491,11 +609,37 @@ pub fn em_min_power(domain: usize) -> u32 {
     }
 }
 
-/// QEMU virt 默认表：单域 CPU0-31、三点 250M/500M/1G（TCG 对称核建模
-/// 不了大小核——§7「仿真不对称」的真机前占位形态：容量按频点缩放、
-/// 功耗随频超线性，只验机制不验收益）。Wave 2CF 起掩码全域 32 位——
-/// 离线核由消费面（`online_cpu_mask` / `nr_online_cpus`）裁剪，16 核
-/// QEMU 上 CPU16..31 不进评分集。
+/// 清空启动自测试留下的所有域。设备描述不完整时允许保持无模型；
+/// PM_SAMPLE 会返回 EAGAIN，不把 QEMU 占位数据写成物理设备的频率票。
+///
+/// # Safety
+/// 仅在 boot IRQ 屏蔽、无并发读者且所有 ktest 都已退场时使用。
+pub unsafe fn boot_clear() {
+    for (d, valid) in EM_VALID.iter().enumerate() {
+        let old_mask = em_domain_summary_by_idx(d).map_or(0, |row| row.0);
+        valid.store(false, Ordering::Release);
+        crate::dvfs::invalidate_em_domain(d, old_mask);
+    }
+}
+
+/// 仅用于启动单域 virt 的默认表。其余域全部清空。
+///
+/// # Safety
+/// 同 [`boot_clear`]。绝不热替换运行中的表。
+pub unsafe fn boot_qemu_virt() {
+    unsafe { boot_clear() };
+    assert!(em_register_qemu_virt(), "EM：QEMU virt 默认表注册");
+    assert!(em_is_symmetric());
+    assert!(EM_VALID.iter().skip(1).all(|slot| !slot.load(Ordering::Acquire)));
+}
+
+/// 仅替换 QEMU 频率域 0（CPU0..31，250/500/1000 MHz）。其余域不动。
+/// 这是用于验证机制的对称核占位表，不是实测性能或功耗数据。
+/// QEMU virt 缺省 EM 表——满频容量**仍编 1024**：它是频点相对基准与 BPM1 `Domain.capacity` 的
+/// 占位，不再是域分档的唯一依据。域 tier 走 `em_domain_summary_by_idx` 的
+/// `tier_from_max_cap(min(EM cap, 首核 cpu_capacity))`（K2 刀 e）：ktest 显式 1024 对称前提下
+/// 仍是 Prime（17 处 `TIER_PRIME` 帽断言不动）；真机 boot 的 A72 主核（MIDR 750）→ Big，不再假 Prime。
+/// EAS 对 EM cap 与 cpu_cap 取 `min()`——MIDR 真值（刀 d）在 EAS/tier/classify/DVFS 档位路径全生效。
 pub fn em_register_qemu_virt() -> bool {
     em_register(
         0,

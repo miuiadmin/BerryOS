@@ -9,7 +9,7 @@
 //!   切片短于帽、地板高于深度、放锁三臂的先后。
 //!
 //! 唯一一处拿第二实现当 oracle 的是 v1 ↔ v2 桥接对拍：两边各自独立成文，
-//! HAL 现役消费的是 v1。
+//! AArch64 HAL 运行时使用 v2，v1 仍保留兼容性对照。
 
 use core::cmp::Ordering;
 use core::marker::PhantomData;
@@ -948,42 +948,44 @@ fn tlb_roll_gen_quiesce_survive_u32_wraparound() {
     assert!(!st.needs_quiesce());
 }
 
-/// **已知缺陷的复现（修复后去掉 `ignore`）**：`poll_wait_step` 的放行条件是「目标核的
-/// 应答计数越过了我发布之前拍的快照」，它不等于「目标核在我发布之后刷过 TLB」。
-///
-/// 夹具把目标核的处理例程拆成两步：先刷本核 TLB（计一次），再调 `irq_ack` 应答——
-/// 这是唯一讲得通的次序（先应答后刷除更糟）。两次击落之间只要撞上例程的这两步：
-/// 请求 B 在「刷除之后、应答之前」发布，例程的应答消费掉的正是 B 的待处理位，B 被
-/// 放行时它的页表改动还没被目标核看见过。测试的断言是击落的本义——放行之前，每个
-/// 目标核自发布以来至少刷过一次。
-///
-/// 修法要换代数（每核累计请求数 / 应答数，发送者拿累计请求数当票、等应答数追上），
-/// 待处理位加计数器的形状里发送者分不出应答属于哪一次请求。见
-/// `.agents/notes/proposed/2026-12-07-tlb-shootdown-release-soundness.md`。
+/// 在 A 的失效与回执之间发布 B；A 可立即放行，B 须等到下一次真实失效。
 #[test]
-#[ignore = "已知缺陷：放行条件不保证目标核在发布之后刷过 TLB（见 proposed/2026-12-07-tlb-shootdown-release-soundness.md）"]
-fn tlb_release_requires_a_flush_after_publish_known_defect() {
+fn tlb_release_requires_a_flush_after_publish() {
     let st = TlbShootdownState::<3>::new(false);
-    let mut flushes0: u64 = 0; // 目标核 0 的累计 TLB 刷除次数
-
-    // 请求 A：核 1 → 核 0。
-    let (_snaps_a, _mask_a) = st.begin_broadcast(1, 0b001);
-    // 核 0 的例程处理 A，上半：刷除已做，还没应答。
-    flushes0 += 1;
-    // 请求 B 恰在此刻发布：核 2 已改好页表，要等核 0 刷过。
-    let (snaps_b, mask_b) = st.begin_broadcast(2, 0b001);
-    let flushes_at_publish = flushes0;
-    // 例程下半：核 0 应答——消费掉的是 B 的待处理位。
-    st.irq_ack(0);
+    let mut flushes = 0;
+    let a = st.begin_broadcast(1, 0b001);
+    let mut b = None;
+    assert!(st.mailboxes[0].service(|| {
+        flushes += 1;
+        b = Some(st.begin_broadcast(2, 0b001));
+    }));
+    let (tickets, mask) = b.unwrap();
+    assert_eq!(flushes, 1);
+    assert!(st.poll_wait_step(1, &a.0, a.1).0);
+    assert!(st.is_req_pending(0));
+    assert!(!st.poll_wait_step(2, &tickets, mask).0, "旧回执不得释放 B");
+    assert!(st.mailboxes[0].service(|| flushes += 1));
+    assert_eq!(flushes, 2);
+    assert!(st.poll_wait_step(2, &tickets, mask).0);
     assert!(!st.is_req_pending(0));
-    // B 的等待：
-    let (all_acked, _) = st.poll_wait_step(2, &snaps_b, mask_b);
-    assert!(all_acked, "状态机放行了 B");
-    // 击落的本义：放行之前，目标核自 B 发布以来刷过。
-    assert!(
-        flushes0 > flushes_at_publish,
-        "B 被放行时核 0 自 B 发布以来一次刷除都没做（累计 {flushes0}）"
-    );
+    st.irq_ack(0);
+    assert_eq!(st.ack_count(0), 2, "旧中断不产生新回执");
+}
+
+#[test]
+fn tlb_ticket_wrap_and_batched_cover() {
+    let mailbox = TlbMailbox::new();
+    use core::sync::atomic::Ordering::Relaxed;
+    mailbox.issued.store(u32::MAX - 1, Relaxed);
+    mailbox.complete.store(u32::MAX - 1, Relaxed);
+    let first = mailbox.publish();
+    let second = mailbox.publish();
+    assert_eq!((first, second), (u32::MAX, 0));
+    assert!(!mailbox.covered(first) && !mailbox.covered(second));
+    assert!(mailbox.service(|| {}));
+    assert!(mailbox.covered(first) && mailbox.covered(second));
+    assert_eq!(mailbox.ack_count(), 1, "一次全量失效覆盖已发布的两票");
+    assert!(!mailbox.covered(mailbox.publish()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,19 +1032,19 @@ fn tlb_out_of_range_cpu_indices_are_tolerated() {
     assert_eq!(st.poll_wait_step(64, &snaps64, 0), (true, false));
 }
 
-/// 快照拍的是各目标「当时的」应答计数。原先没有测试验过快照的内容——全新状态里应答
-/// 计数全 0，快照循环整段跳过也照样绿，而那等于一发布就放行。目标的应答计数先走几步
-/// 再发布：新请求被应答之前不许放行，各目标都应答过这一次才放行。
+/// 先建立不同的发布基线；所有目标都完成本轮的票才可放行。
 #[test]
-fn tlb_snapshot_takes_current_ack_counters() {
+fn tlb_broadcast_takes_per_target_tickets() {
     let st = TlbShootdownState::<4>::new(false);
+    st.begin_broadcast(0, 0b1110);
     st.irq_ack(1);
+    st.begin_broadcast(0, 0b0010);
     st.irq_ack(1);
     st.irq_ack(2);
     st.irq_ack(3);
     let (snaps, mask) = st.begin_broadcast(0, 0xF);
     assert_eq!(mask, 0b1110);
-    assert_eq!(snaps, [0, 2, 1, 1], "快照 = 发布时各目标的应答计数");
+    assert_eq!(snaps, [0, 3, 2, 2], "每个目标独立发号，不共用发送者代数");
     assert_eq!(
         st.poll_wait_step(0, &snaps, mask),
         (false, false),

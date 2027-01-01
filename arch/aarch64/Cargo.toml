@@ -14,6 +14,12 @@ path = "src/lib.rs"
 lockdep = []
 
 [dependencies]
+# 有效算力算式单源（effective_capacity：cap_orig==0 哨兵 / 热压饱和减 /
+# 保底 64 且小核保底取自身）——本 crate smp.rs `cpu_effective_capacity`
+# 只留表读壳；算式 host 钉板在 balface（纯 no_std lib，零依赖传染）。
+# balface 同时是 berry-sched 的代际 token / 放置律单源，同 crate 收口调度
+# 侧策略算术，防 HAL 与 sched 两处手写漂移。
+berry-balface = { path = "../../balface" }
 # W3-Q36：lockdep 检查面纯函数单源（rank 七类全序表 + check_acquire 三检
 # 判序/check_release 两臂/check_irq_exit 配平判 + CLASS_*/DEPTH_MAX 常量）
 # ——本 crate lockdep.rs 消费（检查面 re-export；链槽寻址/记账/violation

@@ -13,19 +13,16 @@
 //! 累进 [`util_accumulate`]（**非 idle 门**：`IDLE_TASK` 上的 tick 不计——
 //! idle 时间是低 util 信号本身，不是运行时间）；窗口翻转检查同点
 //! [`util_tick_window`]（idle tick 也翻窗——空窗折叠低 util 样本，EWMA 随
-//! 空闲衰减）。tickless 深睡期无 tick = 无折叠，醒后首窗 elapsed 摊大、
-//! busy 占比被 idle 稀释 → 自然落底（idle 路径无需专门翻窗）。
+//! 空闲衰减）。无 tick 的 WFI 期间，跨核读面从冻结的入睡快照投影；
+//! 唤醒后本核按同一公式结算，读取者不改写账本，也不增加唤醒源。
 //!
-//! 并发纪律：per-CPU 槽（Wave 2BF 起全域槽宽升 16——同 [`crate::runqueue::Topo::capacity`]
-//! / `berry-balface::PERCPU_SLOTS` 定长数组口径；现役双核直索引零漂移），本核 IRQ 上下文单写者 + 跨核读者（PM/遥测）——纯原子
-//! 静态（无 `static mut`，不入 `tools/writable_globals.txt` 册）；Relaxed
-//! 全序（统计信号无序角色，同 `sched.rs::LB_TICKS` 先例——`IRQ_TICKS` 已于 2026-11-17 机会三退役）。
+//! 并发纪律：每核一个缓存行，本核关 IRQ 单写、PM/遥测与选核跨核读。
+//! 普通统计用 Relaxed，WFI 快照与退出结算经 Release/Acquire 发布。
 //!
 //! W3-Q14：EWMA 常量与窗口折叠/翻窗判序/overutil 阈值判定律单源已迁
 //! `berry-emface`（host 可测钉板）；本模块保留 per-CPU 原子槽机械，
 //! 判定面消费 emface 纯函数（零第二实现）。
 
-use berry_hal_aarch64 as hal;
 use berry_emface::{ewma_fold_multi, overutil_judgment, window_state, WinState};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -44,6 +41,9 @@ struct CpuUtilSlot {
     accum: AtomicU64,
     /// 窗口起点（VCT cycles；0 = 未开窗——首调翻窗即置位）。
     window_start: AtomicU64,
+    // 与忙态账本分离。idle_start 非零仅在 owner 屏蔽 IRQ 等待期间有效。
+    idle_start: AtomicU64,
+    idle_base: AtomicU32,
 }
 
 impl CpuUtilSlot {
@@ -52,6 +52,8 @@ impl CpuUtilSlot {
             ewma: AtomicU32::new(0),
             accum: AtomicU64::new(0),
             window_start: AtomicU64::new(0),
+            idle_start: AtomicU64::new(0),
+            idle_base: AtomicU32::new(0),
         }
     }
 }
@@ -123,14 +125,145 @@ pub fn util_tick_window(cpu: usize, now: u64) {
     }
 }
 
-/// PM 消费面：读当前 EWMA（0..=1024——与 `Topo::capacity` / EM capacity
-/// 同尺度可直接除；未启/越界 → 0）。`f ≈ util × fmax / capacity` 的
-/// util 侧唯一读出口（PM 环 v1.3 形态留 §11，本面先行）。
+/// 活跃核不读时钟。停表者从最后一次已结算的窗口起点投影，重复查询不会复利衰减。
+#[inline]
 pub fn cpu_util(cpu: usize) -> u32 {
-    if cpu >= UTIL_NR_CPU {
-        return 0;
+    CPU_UTIL.get(cpu).map_or(0, |slot| slot.read_at(hal::timer::cntvct))
+}
+
+impl CpuUtilSlot {
+    fn begin_wait(&self) {
+        let base = self.ewma.load(Ordering::Relaxed);
+        let start = self.window_start.load(Ordering::Relaxed);
+        // 入睡前的 prepare_wait 已将实际运行账结清；否则不把未结账时间当空闲。
+        if base == 0 || start == 0 || self.accum.load(Ordering::Relaxed) != 0 { return; }
+        self.idle_base.store(base, Ordering::Release);
+        self.idle_start.store(start, Ordering::Release);
     }
-    CPU_UTIL[cpu].ewma.load(Ordering::Relaxed)
+
+    #[inline]
+    fn read_at(&self, clock: impl FnOnce() -> u64) -> u32 {
+        let start = self.idle_start.load(Ordering::Acquire);
+        if start == 0 { return self.ewma.load(Ordering::Relaxed); }
+        let base = self.idle_base.load(Ordering::Acquire);
+        let elapsed = clock().saturating_sub(start);
+        let window = util_window_vct();
+        let estimate = if window == 0 || elapsed < window { base }
+            else { ewma_fold_multi(0, elapsed, window, base) };
+        // 采样间隙可能已经醒来甚至再次入睡。不给远核写入，不循环等待。
+        if self.idle_start.load(Ordering::Acquire) == start { estimate }
+        else { self.ewma.load(Ordering::Relaxed) }
+    }
+}
+
+/// 有运行账才提前结清短片段；纯空闲重查保留窗口，避免每次 IRQ 都扣一窗。
+#[inline]
+pub(crate) fn prepare_wait(cpu: usize) {
+    prepare_wait_at(cpu, hal::timer::cntvct());
+}
+
+fn prepare_wait_at(cpu: usize, now: u64) {
+    let Some(slot) = CPU_UTIL.get(cpu) else { return };
+    if slot.accum.load(Ordering::Relaxed) == 0 {
+        util_tick_window(cpu, now);
+    } else {
+        fold_at(slot, now);
+    }
+}
+
+/// 单次 masked-WFI。只在真实等待期间开放跨核投影，唤醒先结账、后开放 IRQ。
+/// # Safety
+/// 已初始化本核槽，IRQ 屏蔽，当前为 idle 或副核 park，且本核是唯一写者。
+/// K3 刀 3-2：`depth` = TEO 选的 cstate 级。0 = wfi；≥1 且 PSCI `CPU_SUSPEND` 可用时
+/// 走 `psci::cpu_suspend_hvc(power_state, entry_pa)`（真机深睡）。**刀 3-2b 分岔**：standby 态
+///（depth 1 retention，state_type 0）按 PSCI 返调用者——不需要 entry stub，真调；power down 态
+///（depth ≥ 2）要从 `entry_pa`（PA、MMU 关）续——刀 3-3 的 entry stub 未装（`entry_pa == 0`）
+/// 时退化 wfi。TCG 下 `cpu_suspend_ok()` 实测 true：standby 调用的 QEMU 语义由 ktest
+/// `test_idle_wait_psci_gate` 钉（返 0 = 当 WFI 处理、续到调用者）。
+#[inline]
+pub unsafe fn idle_wait(depth: usize) -> u64 {
+    let cpu = hal::smp::cpu_id();
+    let slot = &CPU_UTIL[cpu];
+    slot.begin_wait();
+    let suspended = if depth > 0 && hal::psci::cpu_suspend_ok() {
+        // power_state 来源：本核簇表里该档的 `psci_param`（DT 的 arm,psci-suspend-param 原值——固件认它），
+        // 表没给（0/越界）才按深度合成（缺省 ARM 阶梯的合成值与此同值——零漂移）。
+        let table = berry_tickface::active_cstates_for(cpu);
+        let dt_ps = table.get(depth).filter(|s| s.psci_param != 0).map(|s| u64::from(s.psci_param));
+        match dt_ps.or_else(|| hal::psci::cstate_power_state(depth)) {
+            // K3 刀 3-2b：standby 态（state_type 0）按 PSCI 保上下文、唤醒后**返调用者**——不需要
+            // 入口 stub，现在就真调（depth 1 retention）。rc != 0（固件拒/不支持）在这里续、下面照旧 wfi。
+            Some(ps) if hal::psci::power_state_is_standby(ps) => hal::psci::cpu_suspend_hvc(ps, 0) == 0,
+            // power down 态要从 entry（PA、MMU 关）续——走刀 3-3 的完整序列（GICR 存/握手/簇清点 →
+            // 带上下文的 CPU_SUSPEND → 握回/恢复）；entry 未装（pa == 0，门关）时退化 wfi。
+            Some(ps) => {
+                let pa = hal::psci::suspend_entry_pa();
+                pa != 0 && hal::psci::cpu_suspend_pd(ps, pa) == 0
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    // PSCI CPU_SUSPEND 成功返回就代表本次等待已经完成（standby 保上下文，
+    // power-down 从 entry 恢复）；只有能力缺席或固件拒绝时才退回 WFI。
+    // 旧代码无条件再 WFI，会把已经完成的唤醒变成第二次睡眠。
+    if !suspended {
+        // 回落按深度：x86 真机门开 → MONITOR/MWAIT hint 态（C2/C3）；否则（aarch64 全部 / x86
+        // VM）→ wfi 钩子。深度 0/1 在两架构都等于无深度的 wfi。
+        hal::wfi_depth(depth);
+    }
+    let now = hal::timer::cntvct();
+    if slot.idle_start.load(Ordering::Relaxed) != 0 {
+        util_tick_window(cpu, now);
+        slot.idle_start.store(0, Ordering::Release);
+    }
+    now
+}
+
+/// 启动单写窗内以确定时间戳模拟远端读与唤醒交错，测试后恢复空槽。
+pub fn idle_projection_kt() {
+    assert!(!hal::smp::par_enabled());
+    let cpu = UTIL_NR_CPU - 1;
+    let slot = &CPU_UTIL[cpu];
+    let w = util_window_vct();
+    let start = 1 + 32 * w;
+    util_reset(cpu);
+    util_tick_window(cpu, 1);
+    for n in 1..=32 { util_accumulate(cpu, w); util_tick_window(cpu, 1 + n * w); }
+    let base = cpu_util(cpu);
+    assert!(base > 900);
+    assert_eq!(slot.read_at(|| panic!("busy clock read")), base);
+    slot.begin_wait();
+    assert_eq!(slot.read_at(|| start - 1), base);
+    assert_eq!(slot.read_at(|| start + w - 1), base);
+    for n in [1, 8, 8, 64] {
+        assert_eq!(slot.read_at(|| start + n*w), ewma_fold_multi(0, n*w, w, base));
+        assert_eq!(slot.ewma.load(Ordering::Relaxed), base);
+    }
+    let wake = start + 8*w;
+    let expected = slot.read_at(|| wake);
+    assert!(expected < 400);
+    let raced = slot.read_at(|| {
+        util_tick_window(cpu, wake);
+        slot.idle_start.store(0, Ordering::Release);
+        start + 64*w
+    });
+    assert_eq!((raced, cpu_util(cpu)), (expected, expected));
+    // 密集的空闲重查不代表 63 个采样窗口，更不能在 WFI 返回后重复衰减。
+    for part in 1..64 {
+        prepare_wait_at(cpu, wake + w * part / 64);
+        assert_eq!(cpu_util(cpu), expected);
+    }
+    prepare_wait_at(cpu, wake + w);
+    let after = ewma_fold_multi(0, w, w, expected);
+    assert_eq!(cpu_util(cpu), after);
+    let wake = wake + w;
+    let expected = after;
+    util_accumulate(cpu, w);
+    util_tick_window(cpu, wake + w);
+    assert!(cpu_util(cpu) > expected);
+    util_reset(cpu);
 }
 
 // ---- overutilized 判定（v1.3 §7 预研建议⑤「overutilized 回退」）----
@@ -176,37 +309,19 @@ pub fn util_reset(cpu: usize) {
         return;
     }
     let slot = &CPU_UTIL[cpu];
+    slot.idle_start.store(0, Ordering::Release);
     slot.ewma.store(0, Ordering::Relaxed);
     slot.accum.store(0, Ordering::Relaxed);
     slot.window_start.store(0, Ordering::Relaxed);
 }
 
-/// park 入口按多窗口几何衰减折窗（SMP-01 + NEW-P0-3：parked 核 util 冻结
-/// 喂跨核读者）。
-///
-/// 缺口（双核形态实测推演，代码面定谳）：深 park（mask CNTV）后本核
-/// **无 tick** = [`util_tick_window`] 的折叠永不发生——EWMA 冻结在最后
-/// 一次 tick 时的值。跨核读者面两处受害：
-/// - [`crate::util::any_overutilized`]（EAS 全域回退门）：核忙至
-///   util>819 后其任务全部退出/阻塞 → 深 park → 冻结值使全域恒判
-///   overutil → `policy::placement_hint` 恒 0、`eas_place` 恒 None
-///   ——EAS 选核整域死亡，直到该核再跑任务（结构性可能永不）；
-/// - `crate::sched::eas_place` 的 utils 快照：冻结虚高/虚低都让对核
-///   spawn 的能量选核失真。
-///
-/// 修法 = 本核 park 入口（[`crate::sched::park_recheck`] 门后 + CPU0
-/// `idle_loop` SMP 分支皆空臂）无条件折窗：accum 取走真值（park 前
-/// 片段若有运行账如实入 raw），elapsed = 距上次翻窗实差——数学面与
-/// [`util_tick_window`] 的 Fold 分支同源（[`ewma_fold_multi`] 单源），
-/// 跨多窗长眠时一步按 `(7/8)^steps` 衰减，单步空闲无量化死区，单调向 0 收敛；
-/// 从未开窗（util 恒 0）零动作。
-/// 调用契约：本核 IRQ 屏蔽窗内（park 环天然满足）；只触本核槽。
+/// 显式强制结清一个片段（包括不足一窗的纯空闲片段）。仅供单写者与启动自测；
+/// 实际等待环用 prepare_wait，避免空闲中断频率成为 EWMA 的时基。
 pub fn util_idle_fold(cpu: usize) {
-    if cpu >= UTIL_NR_CPU {
-        return;
-    }
-    let now = hal::timer::cntvct();
-    let slot = &CPU_UTIL[cpu];
+    if let Some(slot) = CPU_UTIL.get(cpu) { fold_at(slot, hal::timer::cntvct()); }
+}
+
+fn fold_at(slot: &CpuUtilSlot, now: u64) {
     let start = slot.window_start.load(Ordering::Relaxed);
     if start == 0 || now <= start {
         return; // 未开窗（util 恒 0 无冻结面）/ 计数回绕防御（window_state 同款）

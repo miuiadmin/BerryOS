@@ -6,31 +6,16 @@ name = "berry-term"
 version = "0.2.0"
 edition = "2021"
 
-# GUI 终端应用（TERMINAL）——settings/files 同链第三件真 GUI app：黑底
-# 行环（每行 64B，行环容量随视口）+ 持久子 bsh 哑终端（2026-11-17 终端刀：本地
-# 第二编辑器退役——键盘任意字节透传子 stdin，显示单源 = 子回显字节经
-# berry-termio TermCore 解释器；子退出自动 respawn + 三击熔断）。链与
-# 形态 = settings 镜像（musl std + berry-libc shim + CRT0 链接种子 +
-# berry-ld 链，构建行见 justfile build-user 的 RUSTFLAGS 形）；wm 门控
-# 走 wm_present_h()（fs+ui 礼物布局——files 先例，wm_cli_h 的 GIFT_H[0]
-# 位对 wants_fs 程序承载 rootfs VMO，不可用）。
-#
-# 与 settings 五件差异：+ berry-exec（spawn_rootfs_elf/cpio_find/
-# channel_pair——子 bsh 拉起与管道面，bsh/guifbd/svcmgr 同依赖）
-# + berry-termio（哑终端显示核纯面——行环/尾段/回显字节解释器/软换行/
-# 视图计算，host 单测护栏在彼侧 crate）。
+# GUI 终端应用（TERMINAL）——berry-sdk 开箱会话（UiSession）第一件重消费方：
+# 建窗 / 系统共享等宽矢量字库（Sans/Mono/Serif + 缺字自动回落）/ 符号包 / 安全区与样式 /
+# 字形存储区 / 行带清底提交全部由 berry-sdk 承载；子进程与通道原语经 berry-sdk::process。
+# 本应用只保留哑终端显示核（berry-termio 纯面）与子 bsh 监督。
 license = "Apache-2.0"
 
 [workspace]
 
 [dependencies]
-berry-libc = { path = "../../berry-libc" }
-berry-sys = { path = "../../berry-sys" }
-berry-exec = { path = "../../berry-exec" }
-berry-appwin = { path = "../../berry-appwin" }
-berry-guiproto = { path = "../../berry-guiproto" }
-berry-ui = { path = "../../berry-ui" }
-berry-gfx = { path = "../../berry-gfx" }
+berry-sdk = { path = "../../berry-sdk" }
 berry-termio = { path = "../../berry-termio" }
 
 [profile.release]

@@ -65,6 +65,250 @@ impl SharedPixels {
 
 use core::cmp::min;
 
+use berry_ui::tokens::FontFamily;
+
+/// 字体供给策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FontPolicy {
+    /// 开箱即用：自动装配系统共享的 Sans / Mono / Serif 矢量字库与符号包，
+    /// 单节点或整树按 [`FontFamily`] 自由切换并自动回落缺字（如终端 Mono 混排中文）。
+    #[default]
+    System,
+    /// 显式关闭矢量文字引擎，全部文字走点阵回退（调试或极简场景）。
+    BitmapOnly,
+}
+
+/// 窗内坐标的局部矩形（行带清底、局部提交用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BandRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl BandRect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+/// 一帧的提交策略（可插拔渲染提交）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FramePass {
+    /// 默认：按引擎 damage 自动决定整帧清底或增量栅格化（常规应用无需关心）。
+    #[default]
+    Auto,
+    /// 强制整帧清屏后全量重绘。
+    Full,
+    /// 局部行带清底重绘：先以窗内坐标 `band` 为写区清 `clear_color`，再重放命令表（终端行带等）。
+    ClearBand(BandRect),
+}
+
+/// 外部等待臂：把子进程通道 / 管道 / 终止事件等句柄并入 SDK 的同一轮等待。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitArm {
+    /// 内核对象句柄。
+    pub handle: u32,
+    /// 等待的信号位（如 `SIGNAL_READABLE` / `SIGNAL_WRITABLE` / `SIGNAL_TERMINATED`）。
+    pub signal: u64,
+}
+
+impl WaitArm {
+    pub const fn new(handle: u32, signal: u64) -> Self {
+        Self { handle, signal }
+    }
+
+    pub const fn readable(handle: u32) -> Self {
+        Self { handle, signal: berry_sys::SIGNAL_READABLE }
+    }
+
+    pub const fn writable(handle: u32) -> Self {
+        Self { handle, signal: berry_sys::SIGNAL_WRITABLE }
+    }
+
+    pub const fn terminated(handle: u32) -> Self {
+        Self { handle, signal: berry_sys::SIGNAL_TERMINATED }
+    }
+}
+
+/// 一轮等待命中的来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitSource {
+    /// WM 应答通道可读。
+    Wm,
+    /// 输入通道可读。
+    Input,
+    /// 窗属主事件通道可读。
+    WindowEvent,
+    /// 外部等待臂命中，下标对应传入的 `arms` 切片。
+    External(usize),
+    /// 截止时间到期（或零截止轮询无事发生）。
+    Timeout,
+}
+
+/// 把 `wait_many` 的命中下标换算成 [`WaitSource`]（纯面）：内部通道槽位依次为
+/// WM（0）、输入（`input_slot`）、窗事件（`evt_slot`），外部臂自 `base` 起顺序排。
+pub fn wait_source_for(
+    idx: usize,
+    input_slot: Option<usize>,
+    evt_slot: Option<usize>,
+    base: usize,
+) -> WaitSource {
+    if idx == 0 {
+        WaitSource::Wm
+    } else if Some(idx) == input_slot {
+        WaitSource::Input
+    } else if Some(idx) == evt_slot {
+        WaitSource::WindowEvent
+    } else if idx >= base {
+        WaitSource::External(idx - base)
+    } else {
+        WaitSource::Wm
+    }
+}
+
+/// GUI 会话开箱配置：`UiSession::open(AppConfig::new("app"))` 一行拿到整套原子能力——
+/// 建窗、矢量字体（Sans/Mono/Serif + 自动回落）、符号包、安全区与样式同步、字形存储区、
+/// 帧渲染/局部清底/提交/投票。每一项都可用链式 `with_*` 覆写；不满足时仍可取底层
+/// [`Gui`] / [`ui::UiMain`] 自己接管。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppConfig {
+    /// 诊断行前缀（小写字母，如 `"terminal"` 产出 `terminal: vector font ok bytes=...`）。
+    pub tag: &'static str,
+    /// 默认字体族（Sans / Mono / Serif）。终端应设 [`FontFamily::Mono`]。
+    pub font_family: FontFamily,
+    /// 字体供给策略（系统共享矢量字库 / 仅点阵）。
+    pub font_policy: FontPolicy,
+    /// 覆写 0 号主字库字节（`None` = 使用系统共享主字库 `BerrySansSC-Regular.otf`）。
+    pub primary_font: Option<&'static [u8]>,
+    /// 附加自定义字体脸（落 `FACE_CUSTOM_BASE..` 槽位，可与系统字体同树混排）。
+    pub custom_fonts: &'static [&'static [u8]],
+    /// 是否安装系统符号包（默认 true）。
+    pub symbols: bool,
+    /// 整帧清屏底色（默认纯黑）。
+    pub clear_color: (u8, u8, u8),
+    /// 系统栏浅墨（默认 true：深底浅字）。
+    pub light_bar_ink: bool,
+    /// vsync 周期（ns；默认 16_666_666 ≈ 60Hz）。
+    pub vsync_ns: u64,
+    /// 启动与运行期把系统安全区自动交给界面库（默认 true）。
+    pub auto_insets: bool,
+    /// 启动与运行期自动应用 WM 样式（密度 / 字号比例 / 圆角 / 主题档，默认 true）。
+    pub auto_style: bool,
+    /// `auto_style == false` 时仍随 WM 样式广播自动跟圆角系数（默认 true；自管全样式的应用可关）。
+    pub follow_radius: bool,
+    /// 手指闲散像素（`None` = 按显示档位自动取）。
+    pub drag_slop_px: Option<i32>,
+    /// 自动发送帧率投票（默认 true）。
+    pub auto_vote: bool,
+    /// 字形暂存区容量（`GlyphPos` 个数；默认 1024，终端按行环上界给）。
+    pub glyph_scratch: usize,
+}
+
+impl AppConfig {
+    /// 以诊断前缀建默认配置：系统矢量字体（Sans 默认）、符号包、黑底、60Hz。
+    pub const fn new(tag: &'static str) -> Self {
+        Self {
+            tag,
+            font_family: FontFamily::Sans,
+            font_policy: FontPolicy::System,
+            primary_font: None,
+            custom_fonts: &[],
+            symbols: true,
+            clear_color: (0, 0, 0),
+            light_bar_ink: true,
+            vsync_ns: 16_666_666,
+            auto_insets: true,
+            auto_style: true,
+            follow_radius: true,
+            drag_slop_px: None,
+            auto_vote: true,
+            glyph_scratch: 1024,
+        }
+    }
+
+    pub const fn with_font_family(mut self, family: FontFamily) -> Self {
+        self.font_family = family;
+        self
+    }
+
+    pub const fn with_font_policy(mut self, policy: FontPolicy) -> Self {
+        self.font_policy = policy;
+        self
+    }
+
+    pub const fn with_primary_font(mut self, bytes: &'static [u8]) -> Self {
+        self.primary_font = Some(bytes);
+        self
+    }
+
+    pub const fn with_custom_fonts(mut self, fonts: &'static [&'static [u8]]) -> Self {
+        self.custom_fonts = fonts;
+        self
+    }
+
+    pub const fn with_symbols(mut self, on: bool) -> Self {
+        self.symbols = on;
+        self
+    }
+
+    pub const fn with_clear_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.clear_color = (r, g, b);
+        self
+    }
+
+    pub const fn with_light_bar_ink(mut self, on: bool) -> Self {
+        self.light_bar_ink = on;
+        self
+    }
+
+    pub const fn with_vsync_ns(mut self, ns: u64) -> Self {
+        self.vsync_ns = ns;
+        self
+    }
+
+    pub const fn with_auto_insets(mut self, on: bool) -> Self {
+        self.auto_insets = on;
+        self
+    }
+
+    pub const fn with_auto_style(mut self, on: bool) -> Self {
+        self.auto_style = on;
+        self
+    }
+
+    pub const fn with_follow_radius(mut self, on: bool) -> Self {
+        self.follow_radius = on;
+        self
+    }
+
+    pub const fn with_drag_slop_px(mut self, px: i32) -> Self {
+        self.drag_slop_px = Some(px);
+        self
+    }
+
+    pub const fn with_auto_vote(mut self, on: bool) -> Self {
+        self.auto_vote = on;
+        self
+    }
+
+    pub const fn with_glyph_scratch(mut self, n: usize) -> Self {
+        self.glyph_scratch = n;
+        self
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self::new("app")
+    }
+}
+
 /// 窗内坐标的整数矩形（桥自有；与 wire 层矩形的互操作留在 SDK 内部胶水）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Area {
@@ -461,5 +705,63 @@ mod tests {
         s.frame_done(0).unwrap();
         s.released().unwrap();
         assert_eq!(s.begin_submit().unwrap(), PresentSeq::FIRST_BUFFER_ID, "回绕跳过 0");
+    }
+
+    #[test]
+    fn app_config_defaults_and_builders_are_out_of_the_box() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.tag, "app");
+        assert_eq!(cfg.font_family, FontFamily::Sans);
+        assert_eq!(cfg.font_policy, FontPolicy::System);
+        assert!(cfg.symbols);
+        assert_eq!(cfg.clear_color, (0, 0, 0));
+        assert!(cfg.auto_insets && cfg.auto_style && cfg.follow_radius && cfg.auto_vote);
+        assert!(!cfg.with_follow_radius(false).follow_radius);
+        assert_eq!(cfg.glyph_scratch, 1024);
+
+        // 终端式配置：一行切 Mono，所有字段可覆写。
+        let term = AppConfig::new("terminal")
+            .with_font_family(FontFamily::Mono)
+            .with_clear_color(1, 2, 3)
+            .with_light_bar_ink(false)
+            .with_glyph_scratch(8256)
+            .with_auto_vote(false);
+        assert_eq!(term.tag, "terminal");
+        assert_eq!(term.font_family, FontFamily::Mono);
+        assert_eq!(term.clear_color, (1, 2, 3));
+        assert!(!term.light_bar_ink);
+        assert_eq!(term.glyph_scratch, 8256);
+        assert!(!term.auto_vote);
+
+        let bitmap = AppConfig::new("dbg").with_font_policy(FontPolicy::BitmapOnly).with_symbols(false);
+        assert_eq!(bitmap.font_policy, FontPolicy::BitmapOnly);
+        assert!(!bitmap.symbols);
+    }
+
+    #[test]
+    fn wait_arm_and_frame_pass_pure_contracts() {
+        let a = WaitArm::readable(7);
+        let b = WaitArm::writable(9);
+        let c = WaitArm::terminated(11);
+        assert_eq!(a, WaitArm::new(7, berry_sys::SIGNAL_READABLE));
+        assert_eq!(b.signal, berry_sys::SIGNAL_WRITABLE);
+        assert_eq!(c.signal, berry_sys::SIGNAL_TERMINATED);
+        assert_eq!(WaitSource::External(2), WaitSource::External(2));
+        assert_ne!(WaitSource::Wm, WaitSource::Timeout);
+
+        let band = BandRect::new(12, 40, 64, 32);
+        assert!(!band.is_empty());
+        assert!(BandRect::new(0, 0, 0, 10).is_empty());
+        assert_eq!(FramePass::default(), FramePass::Auto);
+        assert_eq!(FramePass::ClearBand(band), FramePass::ClearBand(band));
+
+        // wait_many 命中下标 → WaitSource：内部 3 槽（WM/输入/窗事件）+ 外部臂 2 路。
+        assert_eq!(wait_source_for(0, Some(1), Some(2), 3), WaitSource::Wm);
+        assert_eq!(wait_source_for(1, Some(1), Some(2), 3), WaitSource::Input);
+        assert_eq!(wait_source_for(2, Some(1), Some(2), 3), WaitSource::WindowEvent);
+        assert_eq!(wait_source_for(3, Some(1), Some(2), 3), WaitSource::External(0));
+        assert_eq!(wait_source_for(4, Some(1), Some(2), 3), WaitSource::External(1));
+        // 输入在途未挂（None）时槽位只余 WM + 窗事件 + 外部臂。
+        assert_eq!(wait_source_for(2, None, None, 2), WaitSource::External(0));
     }
 }

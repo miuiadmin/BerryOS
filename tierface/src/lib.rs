@@ -74,6 +74,31 @@ pub const GPU_TDR_TIMEOUT_MS: u16 = 50;
 pub const GPU_FALLBACK_DEADLINE_MS: u16 = 60;
 /// 手表切入 Power Reserve 纯表盘保底档的电量门槛（`<= 5%`）。
 pub const POWER_RESERVE_PCT_WATCH: u8 = 5;
+/// 手机电池态储备阈值（%）：低于即 `in_power_reserve`——slack 收紧、缓存上限降、动效档封顶。
+/// 平板/笔记本（P3）电池容量大、续航长，阈值略低；市电（P0）永不触发。
+pub const POWER_RESERVE_PCT_PHONE: u8 = 15;
+pub const POWER_RESERVE_PCT_LARGE: u8 = 10;
+
+/// 电源储备派生（K3 电源闭环——"该省电时省电"的内核侧自动面）：显式 `power_reserve`
+/// 优先；否则按物理供电身份 + 电量：手表 ≤5%（`POWER_RESERVE_PCT_WATCH`）/ 手机 ≤15% /
+/// 大电池 ≤10% / 市电不触发。**未插电才看电量**——边充边用到 10% 不该进储备（插着电就是
+/// 不缺电）。`apply_runtime_pressure` 与 `motion_ceiling` 同源——之前两处各自写手表律，
+/// 手机/平板的电量对 SchedPolicy 零影响（拔线 10% 策略不变，直到有人手置 `power_reserve`）。
+pub const fn derive_power_reserve(power: PowerTier, pressure: &RuntimePressure) -> bool {
+    if pressure.power_reserve {
+        return true;
+    }
+    if pressure.on_ac_power {
+        return false;
+    }
+    let pct = if pressure.battery_pct > 100 { 100 } else { pressure.battery_pct };
+    match power {
+        PowerTier::P1MicroBattery => pct <= POWER_RESERVE_PCT_WATCH,
+        PowerTier::P2MobileBattery => pct <= POWER_RESERVE_PCT_PHONE,
+        PowerTier::P3LargeBattery => pct <= POWER_RESERVE_PCT_LARGE,
+        PowerTier::P0MainsServer => false,
+    }
+}
 /// 手机低电省电门槛（`<= 15%`）。
 pub const LOW_BATTERY_PCT_MOBILE: u8 = 15;
 /// 平板/笔记本低电省电门槛（`<= 20%`）。
@@ -229,6 +254,38 @@ pub enum ShellKind {
 }
 
 impl ShellKind {
+    /// G5 刀 3：从硬件推形态（规格里的 `FormFactor`——`ShellKind` 本体就是它，不另造枚举）。
+    ///
+    /// 规则：
+    /// 1. 无显示 / vp 宽 0 → `None`（headless 没有形态）；
+    /// 2. 壳**已声明**（`caps.shell_kind` 非 `None`）→ 直接信——手表壳、平板横屏 1280vp
+    ///    这类靠 vp 宽分不出来的，壳最清楚；
+    /// 3. 未声明 → 按 vp 宽分桶（与 [`classify_breakpoint`] 同阈值）：<600 Phone、<840 Tablet、
+    ///    ≥840 看 power——市电（P0MainsServer）→ Desktop，电池 → Tablet（大屏平板/笔记本——
+    ///    笔记本和桌面靠电源分不开时归 Tablet，它更接近"大触摸屏"的交互模型）。
+    ///
+    /// 和 `classify_screen` 的关系：那个推 `ScreenTier`（渲染分级），这个推形态（交互
+    /// 模型——决定默认布局/任务栏/窗口装饰）。大部分时候一一对应，`Expanded + Tablet`
+    /// 那行是同一个"壳声明优先"律。
+    pub const fn infer(caps: &HardwareCaps) -> Self {
+        let declared = ShellKind::from_u8(caps.shell_kind);
+        if !caps.has_display || caps.primary_width_vp == 0 {
+            return ShellKind::None;
+        }
+        if !matches!(declared, ShellKind::None) {
+            return declared;
+        }
+        if caps.primary_width_vp < 600 {
+            ShellKind::Phone
+        } else if caps.primary_width_vp < 840 {
+            ShellKind::Tablet
+        } else if matches!(caps.power_kind, PowerTier::P0MainsServer) {
+            ShellKind::Desktop
+        } else {
+            ShellKind::Tablet
+        }
+    }
+
     /// 从原始 `u8` 解码，越界值保守回落为 [`ShellKind::None`]。
     #[inline]
     pub const fn from_u8(raw: u8) -> Self {
@@ -362,6 +419,86 @@ impl HardwareCaps {
             _pad1: 0,
         }
     }
+
+    /// fw_cfg `opt/berry/form` 字符串的纯解析半——**两架构单源**（aarch64 `form_from_fwcfg`
+    /// 与 x86 的 fw_cfg 读面共用；ktest 钉板在 kernel 侧与 host 侧各一份同律）。
+    ///
+    /// 格式：`<kind>:<W>x<H>:<hz>[:<gpu>[:<power>]]`——`kind ∈ {watch,phone,tablet,desktop}`
+    /// → `ShellKind`；`WxH` 像素（`primary_width_vp` 取短边——竖向持握；横屏形态由 Launcher
+    /// 自己转）；`hz ∈ 1..=1000`；可选 `gpu ∈ 0..=4`、`power ∈ 0..=3`（0 = 不覆盖）。多余字段
+    /// 拒；任何一段畸形 → `None`（调用方回"无覆盖"，零漂）。尾换行/NUL/空白剥壳。
+    pub fn parse_form_str(s: &str) -> Option<HardwareCaps> {
+        let mut it = s.trim_end_matches(['\n', '\0', ' ']).split(':');
+        let kind = it.next()?;
+        let dims = it.next()?;
+        let hz: u16 = it.next()?.trim().parse().ok()?;
+        let gpu: u8 = match it.next() {
+            None => 0,
+            Some(g) => g.trim().parse().ok()?,
+        };
+        let power: u8 = match it.next() {
+            None => 0,
+            Some(p) => p.trim().parse().ok()?,
+        };
+        if it.next().is_some() {
+            return None; // 多余字段拒
+        }
+        if gpu > 4 || power > 3 {
+            return None;
+        }
+        let (w, h) = dims.split_once('x')?;
+        let w: u32 = w.trim().parse().ok()?;
+        let h: u32 = h.trim().parse().ok()?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || hz == 0 || hz > 1000 {
+            return None;
+        }
+        let shell = match kind {
+            "watch" => ShellKind::Watch as u8,
+            "phone" => ShellKind::Phone as u8,
+            "tablet" => ShellKind::Tablet as u8,
+            "desktop" => ShellKind::Desktop as u8,
+            _ => return None,
+        };
+        let mut ov = HardwareCaps::zeroed();
+        ov.has_display = true;
+        ov.shell_kind = shell;
+        ov.primary_width_vp = w.min(h);
+        ov.panel_max_hz = hz;
+        if gpu != 0 {
+            ov.gpu_kind = GpuTier::from_u8(gpu)?;
+        }
+        if power != 0 {
+            ov.power_kind = PowerTier::from_u8(power)?;
+        }
+        Some(ov)
+    }
+}
+
+impl GpuTier {
+    /// 序数还原（`0..=4`；越界 → `None`——`parse_form_str` 的畸形拒面）。
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => GpuTier::G0None,
+            1 => GpuTier::G1SwRaster,
+            2 => GpuTier::G2EntryGpu,
+            3 => GpuTier::G3MidGpu,
+            4 => GpuTier::G4FlagshipGpu,
+            _ => return None,
+        })
+    }
+}
+
+impl PowerTier {
+    /// 序数还原（`0..=3`；越界 → `None`）。
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => PowerTier::P0MainsServer,
+            1 => PowerTier::P1MicroBattery,
+            2 => PowerTier::P2MobileBattery,
+            3 => PowerTier::P3LargeBattery,
+            _ => return None,
+        })
+    }
 }
 
 /// 运行期滤波稳定后的压力与无障碍输入快照（`apply_runtime_pressure` 的压力参数）。
@@ -417,6 +554,45 @@ impl Default for RuntimePressure {
     }
 }
 
+/// 系统允许的动效上限，不代表本窗口后端具备相应能力。只携带三项执行限制；
+/// 不向 UI 发布电量、温度、任务、设备标识、时间戳或策略世代。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionCeiling {
+    pub tier: EffectsTier,
+    pub fps_cap: u16,
+    pub blur: bool,
+}
+
+impl MotionCeiling {
+    /// v1: [31:24] 格式号，[23:12] 保留零，[11] 可模糊，[10:8] E0..E4，[7:0] 0..240 Hz。
+    /// 页内全零表示没有发布过；它不同于已经发布的零动效 / 屏幕关闭。
+    pub const fn to_word(self) -> u32 {
+        (1 << 24) | ((self.blur as u32) << 11) | ((self.tier as u32) << 8)
+            | min_u16(self.fps_cap, 240) as u32
+    }
+
+    pub const fn from_word(word: u32) -> Option<Self> {
+        if (word >> 12) != (1 << 12) || (word & 0xff) > 240 { return None; }
+        let tier = match (word >> 8) & 7 {
+            0 => EffectsTier::E0None,
+            1 => EffectsTier::E1InstantCut,
+            2 => EffectsTier::E2SimpleFadeSlide,
+            3 => EffectsTier::E3SpringFluid,
+            4 => EffectsTier::E4LiquidGlassOptical,
+            _ => return None,
+        };
+        Some(Self { tier, fps_cap: (word & 255) as u16, blur: word & (1 << 11) != 0 })
+    }
+}
+/// 转场时间上限由系统和各渲染后端共用。
+pub const fn transition_cap_ms(tier: EffectsTier) -> u16 {
+    match tier {
+        EffectsTier::E0None | EffectsTier::E1InstantCut => 0,
+        EffectsTier::E2SimpleFadeSlide => 150,
+        EffectsTier::E3SpringFluid | EffectsTier::E4LiquidGlassOptical => 380,
+    }
+}
+
 /// 六端执行回执（0x83 op=10 TIER_RECEIPT 的出参结构；24B）。
 ///
 /// 一次 `PRESSURE_COMMIT`（op=8）在内核完成「同代 HardwareCaps × RuntimePressure
@@ -455,8 +631,17 @@ pub struct TierReceipt {
     pub freeze_bg_strict: u8,
     /// 压力作用后是否激进深睡。
     pub sched_deep_idle: u8,
-    /// 尾部保留（add-only 兼容预留，恒 0）。
+    /// 低字节 = **形态**（`ShellKind` 1 Watch / 2 Phone / 3 Tablet / 4 Desktop；0 = 未声明）——
+    /// 内核→壳的形态通道（G5"形态决定默认布局/任务栏/窗口装饰"据此）。高字节仍保留恒 0。
+    /// v1 时整字段恒 0 → 老消费方读 0 = 未声明，语义不变。
     pub _rsv: u16,
+}
+
+impl TierReceipt {
+    /// 形态（`_rsv` 低字节）。
+    pub const fn shell_kind(&self) -> u8 {
+        (self._rsv & 0xFF) as u8
+    }
 }
 
 impl TierReceipt {
@@ -878,6 +1063,9 @@ const fn classify_power_from_energy(energy_mwh: u32) -> PowerTier {
     }
 }
 
+/// C3HighMulti 的容量门：对称 8–16 核且大核 ≥ 700（A57/A72/A73 级；A76 基准 1024）。
+pub const C3_MIN_CAPACITY: u16 = 700;
+
 #[inline]
 const fn classify_cpu(caps: &HardwareCaps, power: PowerTier) -> CpuSchedTier {
     let n = caps.nr_cpus;
@@ -889,7 +1077,12 @@ const fn classify_cpu(caps: &HardwareCaps, power: PowerTier) -> CpuSchedTier {
         CpuSchedTier::C0LowSingle
     } else if n > 16 {
         CpuSchedTier::C4ServerManycore
-    } else if n >= 8 && caps.is_symmetric_domains && cap >= 900 {
+    } else if n >= 8 && caps.is_symmetric_domains && cap >= C3_MIN_CAPACITY {
+        // 阈值 700（K2 刀 d 后纠）：MIDR 真容量让 A57/A72 = 750——之前所有 QEMU 都是假 1024，
+        // `>= 900` 把"8 核 A72 对称车机/盒子"踢进 C2MobileHetero（名字就不对）。A53/A55
+        //（431/442）的 8 核盒子仍走 C2——容量低、保守。
+        // **电池态不降档**（K3 尝试后回滚）：`CpuSchedTier` 是静态能力档——"8 核平板 = C3"
+        // 是 profile_04 规格；拔线省电走 `RuntimePressure`（slack/深睡/频帽），不改能力标签。
         CpuSchedTier::C3HighMulti
     } else if !caps.is_symmetric_domains && n >= 4 {
         CpuSchedTier::C2MobileHetero
@@ -1146,8 +1339,10 @@ pub const fn apply_runtime_pressure(
     let battery_pct = if pressure.battery_pct > 100 { 100 } else { pressure.battery_pct };
     let is_watch = matches!(base.power, PowerTier::P1MicroBattery)
         || matches!(base.screen, ScreenTier::S1MicroWearable);
-    let in_power_reserve =
-        pressure.power_reserve || (is_watch && battery_pct <= POWER_RESERVE_PCT_WATCH);
+    // 储备派生单源（手表律 + 手机/平板电量律——见 `derive_power_reserve`）；is_watch 仍管
+    // 其它穿戴分支。
+    let in_power_reserve = is_watch && pressure.battery_pct <= POWER_RESERVE_PCT_WATCH
+        || derive_power_reserve(base.power, pressure);
 
     // 1. CPU 档位单调收缩（严格 <= base.cpu）
     let cpu_cap = if pressure.thermal_level >= THERMAL_EMERGENCY {
@@ -1187,7 +1382,40 @@ pub const fn apply_runtime_pressure(
     // 5. 协同象限重算
     let coupling = derive_compute_coupling(cpu, gpu);
 
-    // 6. 特效档位合成：EffectiveEffects = min(base, GPU_Cap, Screen_Cap, Thermal_Power_Cap, A11y_Cap)
+    let ceiling = motion_ceiling(base.power, &RuntimePressure { power_reserve: in_power_reserve, ..*pressure });
+    let effects = min_effects(
+        min_effects(base.effects, gpu_effects_cap(gpu)),
+        min_effects(screen_effects_cap(screen), ceiling.tier),
+    );
+    let mut effects_flags = base.effects_flags;
+    if pressure.reduce_motion {
+        effects_flags |= EFFECTS_FLAG_REDUCE_MOTION;
+    }
+    if pressure.reduce_transparency {
+        effects_flags |= EFFECTS_FLAG_REDUCE_TRANSPARENCY;
+    }
+    if !ceiling.blur || (effects as u8) <= EffectsTier::E2SimpleFadeSlide as u8 {
+        effects_flags |= EFFECTS_FLAG_NO_BLUR;
+    }
+    let max_refresh_hz = if matches!(screen, ScreenTier::S0Headless) || matches!(gpu, GpuTier::G0None) {
+        0
+    } else {
+        min_u16(base.max_refresh_hz, ceiling.fps_cap)
+    };
+    let max_cached_apps = cached_apps_cap(base, pressure, memory, in_power_reserve, battery_pct);
+    TierProfile {
+        cpu, memory, gpu, coupling, power: base.power, screen, effects, effects_flags,
+        max_refresh_hz, max_cached_apps, slice_hz: min_u16(base.slice_hz, default_slice_hz(cpu)),
+        _rsv: 0,
+    }
+}
+
+/// 仅系统压力施加的上限；不从 CPU 侧尚未探明的屏幕/GPU 推测用户窗口能力。
+/// 对没有上报供电型号的内核，以明确的低电量输入作为移动电源线索，
+/// 真实硬件投影则始终遵守已知的供电类型。穿戴设备的保底位由调用方补入。
+pub const fn motion_ceiling(power: PowerTier, pressure: &RuntimePressure) -> MotionCeiling {
+    let battery_pct = pressure.battery_pct;
+    let in_power_reserve = derive_power_reserve(power, pressure);
     let power_mode_cap = match pressure.power_mode {
         POWER_MODE_NORMAL => EffectsTier::E4LiquidGlassOptical,
         POWER_MODE_DIM => EffectsTier::E2SimpleFadeSlide,
@@ -1203,16 +1431,16 @@ pub const fn apply_runtime_pressure(
     };
     let battery_cap = if in_power_reserve {
         EffectsTier::E0None
-    } else if !pressure.on_ac_power && !matches!(base.power, PowerTier::P0MainsServer) {
+    } else if !pressure.on_ac_power && !matches!(power, PowerTier::P0MainsServer) {
         if battery_pct <= CRITICAL_SHUTDOWN_PCT {
             EffectsTier::E1InstantCut
-        } else if matches!(base.power, PowerTier::P1MicroBattery)
+        } else if matches!(power, PowerTier::P1MicroBattery)
             && battery_pct <= LOW_BATTERY_PCT_MOBILE
         {
             EffectsTier::E1InstantCut
         } else if battery_pct <= LOW_BATTERY_PCT_MOBILE {
             EffectsTier::E2SimpleFadeSlide
-        } else if matches!(base.power, PowerTier::P3LargeBattery)
+        } else if matches!(power, PowerTier::P3LargeBattery)
             && battery_pct <= LOW_BATTERY_PCT_LARGE
         {
             EffectsTier::E3SpringFluid
@@ -1240,8 +1468,11 @@ pub const fn apply_runtime_pressure(
         EffectsTier::E4LiquidGlassOptical
     };
 
-    let mut effects = min_effects(base.effects, gpu_effects_cap(gpu));
-    effects = min_effects(effects, screen_effects_cap(screen));
+    let mut effects = if pressure.gpu_fault_fallback {
+        gpu_effects_cap(GpuTier::G1SwRaster)
+    } else {
+        EffectsTier::E4LiquidGlassOptical
+    };
     effects = min_effects(effects, power_mode_cap);
     effects = min_effects(effects, thermal_cap);
     effects = min_effects(effects, battery_cap);
@@ -1249,25 +1480,9 @@ pub const fn apply_runtime_pressure(
     effects = min_effects(effects, wake_cap);
     effects = min_effects(effects, a11y_cap);
 
-    // 7. 无障碍与模糊覆盖标志位（单调并集）
-    let mut effects_flags = base.effects_flags;
-    if pressure.reduce_motion {
-        effects_flags |= EFFECTS_FLAG_REDUCE_MOTION;
-    }
-    if pressure.reduce_transparency {
-        effects_flags |= EFFECTS_FLAG_REDUCE_TRANSPARENCY | EFFECTS_FLAG_NO_BLUR;
-    }
-    if (effects as u8) <= (EffectsTier::E2SimpleFadeSlide as u8) {
-        effects_flags |= EFFECTS_FLAG_NO_BLUR;
-    }
-
-    // 8. 刷新率天花板单调收缩（严格 <= base.max_refresh_hz 且幂等）
+    let blur = !pressure.reduce_transparency && (effects as u8) > EffectsTier::E2SimpleFadeSlide as u8;
     let mut hz_cap: u16 = 240;
-    if matches!(screen, ScreenTier::S0Headless)
-        || matches!(gpu, GpuTier::G0None)
-        || pressure.power_mode >= POWER_MODE_OFF
-        || pressure.thermal_level >= THERMAL_EMERGENCY
-    {
+    if pressure.power_mode >= POWER_MODE_OFF || pressure.thermal_level >= THERMAL_EMERGENCY {
         hz_cap = 0;
     } else {
         if pressure.power_mode == POWER_MODE_AOD {
@@ -1286,7 +1501,7 @@ pub const fn apply_runtime_pressure(
         } else if pressure.thermal_level >= THERMAL_MODERATE {
             hz_cap = min_u16(hz_cap, 60);
         }
-        if !pressure.on_ac_power && !matches!(base.power, PowerTier::P0MainsServer) {
+        if !pressure.on_ac_power && !matches!(power, PowerTier::P0MainsServer) {
             if battery_pct <= POWER_RESERVE_PCT_WATCH {
                 hz_cap = min_u16(hz_cap, 30);
             } else if battery_pct <= LOW_BATTERY_PCT_MOBILE {
@@ -1297,9 +1512,14 @@ pub const fn apply_runtime_pressure(
             hz_cap = min_u16(hz_cap, 60);
         }
     }
-    let max_refresh_hz = min_u16(base.max_refresh_hz, hz_cap);
+    MotionCeiling { tier: effects, fps_cap: hz_cap, blur }
+}
 
-    // 9. 常驻缓存应用数上限单调收缩（严格 <= base.max_cached_apps 且幂等）
+const fn cached_apps_cap(
+    base: TierProfile, pressure: &RuntimePressure, memory: MemoryTier,
+    in_power_reserve: bool, battery_pct: u8,
+) -> u16 {
+    let screen = base.screen;
     let mut apps_cap = default_cached_apps(memory);
     if in_power_reserve || pressure.thermal_level >= THERMAL_CRITICAL {
         apps_cap = 0;
@@ -1327,25 +1547,7 @@ pub const fn apply_runtime_pressure(
             apps_cap = min_u16(apps_cap, 2);
         }
     }
-    let max_cached_apps = min_u16(base.max_cached_apps, apps_cap);
-
-    // 10. 调度时间片频率单调收缩
-    let slice_hz = min_u16(base.slice_hz, default_slice_hz(cpu));
-
-    TierProfile {
-        cpu,
-        memory,
-        gpu,
-        coupling,
-        power: base.power,
-        screen,
-        effects,
-        effects_flags,
-        max_refresh_hz,
-        max_cached_apps,
-        slice_hz,
-        _rsv: 0,
-    }
+    min_u16(base.max_cached_apps, apps_cap)
 }
 
 /// 按主显示能力分级，按当前窗口内容宽度判定断点；没有窗口度量时传主显示宽度。
@@ -1388,8 +1590,10 @@ const fn project_policies(
     let battery_pct = if pressure.battery_pct > 100 { 100 } else { pressure.battery_pct };
     let is_watch = matches!(eff.power, PowerTier::P1MicroBattery)
         || matches!(eff.screen, ScreenTier::S1MicroWearable);
-    let in_power_reserve =
-        pressure.power_reserve || (is_watch && battery_pct <= POWER_RESERVE_PCT_WATCH);
+    // 储备派生单源（手表律 + 手机/平板电量律——见 `derive_power_reserve`）；is_watch 仍管
+    // 其它穿戴分支。
+    let in_power_reserve = is_watch && pressure.battery_pct <= POWER_RESERVE_PCT_WATCH
+        || derive_power_reserve(profile.power, pressure);
     // 有屏保底沿用严格预算，但不以此推断外壳。
     let reserve_display = in_power_reserve && !matches!(eff.screen, ScreenTier::S0Headless);
     let screen_off = pressure.power_mode >= POWER_MODE_OFF;
@@ -1665,11 +1869,7 @@ const fn project_policies(
         EffectsTier::E2SimpleFadeSlide => 1,
         EffectsTier::E3SpringFluid | EffectsTier::E4LiquidGlassOptical => 2,
     };
-    let transition_duration_ms = match eff.effects {
-        EffectsTier::E0None | EffectsTier::E1InstantCut => 0,
-        EffectsTier::E2SimpleFadeSlide => 150,
-        EffectsTier::E3SpringFluid | EffectsTier::E4LiquidGlassOptical => 380,
-    };
+    let transition_duration_ms = transition_cap_ms(eff.effects);
     let effects = EffectsPolicy {
         tier: eff.effects,
         app_launch: anim_style,
@@ -1702,6 +1902,36 @@ const fn project_policies(
 mod tests {
     use super::*;
 
+    #[test]
+    fn motion_word_validates_format_and_bounds_every_device_plan() {
+        for bad in [0, 1, 2 << 24, (1 << 24) | 0x1000, (1 << 24) | 0x500, (1 << 24) | 241] {
+            assert!(MotionCeiling::from_word(bad).is_none());
+        }
+        for hw in [caps_server_headless(), caps_watch(), caps_sd660_phone(), caps_tablet(), caps_flagship_pc()] {
+            let base = classify(&hw);
+            for thermal_level in 0..=5 {
+                for power_mode in 0..=3 {
+                    for mem_pressure in 0..=3 {
+                        for battery_pct in [1, 5, 10, 100] {
+                            let p = RuntimePressure { thermal_level, power_mode, mem_pressure, battery_pct,
+                                ..RuntimePressure::nominal() };
+                            let fx = derive_policies(base, &p).effects;
+                            let c = motion_ceiling(base.power, &p);
+                            assert_eq!(MotionCeiling::from_word(c.to_word()), Some(c));
+                            assert!(fx.tier <= c.tier && fx.target_fps_cap <= c.fps_cap);
+                            if !c.blur { assert_eq!(fx.glass_passes, 0); }
+                            if power_mode == POWER_MODE_OFF { assert_eq!(c.to_word(), 1 << 24); }
+                        }
+                    }
+                }
+            }
+        }
+        let p = RuntimePressure::nominal();
+        let q = RuntimePressure { thermal_level: 1, battery_pct: 92, ..p };
+        assert_eq!(motion_ceiling(PowerTier::P2MobileBattery, &p).to_word(),
+                   motion_ceiling(PowerTier::P2MobileBattery, &q).to_word());
+    }
+
     fn caps_server_headless() -> HardwareCaps {
         HardwareCaps {
             nr_cpus: 32,
@@ -1719,6 +1949,71 @@ mod tests {
             panel_free_range: false,
             _pad1: 0,
         }
+    }
+
+    // ── G5 刀 3：ShellKind::infer——从硬件推形态 ─────────────────────────────────
+
+    fn caps_infer(shell: ShellKind, w: u32, power: PowerTier, display: bool) -> HardwareCaps {
+        HardwareCaps {
+            nr_cpus: 8,
+            max_cpu_capacity: 1024,
+            is_symmetric_domains: false,
+            gpu_kind: GpuTier::G2EntryGpu,
+            power_kind: power,
+            has_display: display,
+            shell_kind: shell as u8,
+            _pad0: 0,
+            ram_mib: 8192,
+            primary_width_vp: w,
+            battery_energy_mwh: 20_000,
+            panel_max_hz: 120,
+            panel_free_range: true,
+            _pad1: 0,
+        }
+    }
+
+    #[test]
+    fn shell_kind_infer_by_width_when_undeclared() {
+        let f = |w: u32, p: PowerTier| ShellKind::infer(&caps_infer(ShellKind::None, w, p, true));
+        assert_eq!(f(0, PowerTier::P2MobileBattery), ShellKind::None, "vp 宽 0 = 无形态");
+        assert_eq!(f(360, PowerTier::P2MobileBattery), ShellKind::Phone, "<600 手机");
+        assert_eq!(f(599, PowerTier::P2MobileBattery), ShellKind::Phone);
+        assert_eq!(f(600, PowerTier::P3LargeBattery), ShellKind::Tablet, "≥600 平板（sw600dp）");
+        assert_eq!(f(839, PowerTier::P3LargeBattery), ShellKind::Tablet);
+        // ≥840：市电 → Desktop；电池 → Tablet
+        assert_eq!(f(840, PowerTier::P0MainsServer), ShellKind::Desktop, "市电大屏 = 桌面");
+        assert_eq!(f(1280, PowerTier::P3LargeBattery), ShellKind::Tablet, "电池大屏 = 大屏平板");
+        assert_eq!(f(1920, PowerTier::P0MainsServer), ShellKind::Desktop);
+    }
+
+    #[test]
+    fn shell_kind_infer_trusts_declaration_over_width() {
+        // 壳声明优先：横屏 1280vp 的平板壳不会被误判桌面；手表壳即使 vp 宽异常也信
+        assert_eq!(ShellKind::infer(&caps_infer(ShellKind::Tablet, 1280, PowerTier::P0MainsServer, true)), ShellKind::Tablet, "声明 Tablet 信——哪怕市电+1280");
+        assert_eq!(ShellKind::infer(&caps_infer(ShellKind::Phone, 900, PowerTier::P3LargeBattery, true)), ShellKind::Phone, "声明 Phone 信——哪怕 900vp");
+        assert_eq!(ShellKind::infer(&caps_infer(ShellKind::Watch, 400, PowerTier::P1MicroBattery, true)), ShellKind::Watch);
+        assert_eq!(ShellKind::infer(&caps_infer(ShellKind::Desktop, 600, PowerTier::P3LargeBattery, true)), ShellKind::Desktop, "声明 Desktop 信——哪怕 600vp");
+        // 但 headless 压过一切
+        assert_eq!(ShellKind::infer(&caps_infer(ShellKind::Phone, 400, PowerTier::P2MobileBattery, false)), ShellKind::None, "无显示 = None，声明也不算");
+    }
+
+    #[test]
+    fn shell_kind_infer_agrees_with_screen_tier_where_unambiguous() {
+        // 未声明时，infer 与 classify_screen 在 Compact/Medium/Expanded-市电 三段一致
+        for (w, p, sk, st) in [
+            (400u32, PowerTier::P2MobileBattery, ShellKind::Phone, ScreenTier::S2CompactHandheld),
+            (700, PowerTier::P3LargeBattery, ShellKind::Tablet, ScreenTier::S3MediumTablet),
+            (1000, PowerTier::P0MainsServer, ShellKind::Desktop, ScreenTier::S4LargeDesktop),
+        ] {
+            let c = caps_infer(ShellKind::None, w, p, true);
+            assert_eq!(ShellKind::infer(&c), sk, "w={w}");
+            assert_eq!(classify(&c).screen, st, "w={w} 的 ScreenTier");
+        }
+        // 电池大屏：infer 说 Tablet，classify_screen 说 S4LargeDesktop——两者在此**不**一致，
+        // 是设计：渲染分级看像素域（1280vp 要桌面级的资源预算），形态看交互（还是触摸）。
+        let c = caps_infer(ShellKind::None, 1280, PowerTier::P3LargeBattery, true);
+        assert_eq!(ShellKind::infer(&c), ShellKind::Tablet);
+        assert_eq!(classify(&c).screen, ScreenTier::S4LargeDesktop, "渲染分级仍 S4");
     }
 
     fn caps_watch() -> HardwareCaps {
@@ -1899,6 +2194,81 @@ mod tests {
         assert_eq!(pol.effects.glass_passes, 1);
         assert!(pol.effects.spring_physics);
         assert!(!pol.effects.edge_refraction);
+    }
+
+    // ── K2 刀 d 后纠：MIDR 真容量（A72=750）下 C3 门要放水到 700 ─────────────────────
+    // ── K3 电源闭环：储备派生——手机/平板电量进 SchedPolicy（此前只有手表）──────────
+    #[test]
+    fn derive_power_reserve_by_power_tier_and_ac() {
+        let p = |pct: u8, ac: bool, force: bool| RuntimePressure {
+            battery_pct: pct, on_ac_power: ac, power_reserve: force, ..RuntimePressure::nominal()
+        };
+        // 市电永不触发（哪怕 0%——没有电池）
+        assert!(!derive_power_reserve(PowerTier::P0MainsServer, &p(0, false, false)));
+        // 手机：电池态 ≤15 触发，16 不触发；插电不触发（边充边用）
+        assert!(derive_power_reserve(PowerTier::P2MobileBattery, &p(15, false, false)));
+        assert!(!derive_power_reserve(PowerTier::P2MobileBattery, &p(16, false, false)));
+        assert!(!derive_power_reserve(PowerTier::P2MobileBattery, &p(5, true, false)));
+        // 大电池：≤10
+        assert!(derive_power_reserve(PowerTier::P3LargeBattery, &p(10, false, false)));
+        assert!(!derive_power_reserve(PowerTier::P3LargeBattery, &p(11, false, false)));
+        // 手表：≤5（旧律不变）
+        assert!(derive_power_reserve(PowerTier::P1MicroBattery, &p(5, false, false)));
+        assert!(!derive_power_reserve(PowerTier::P1MicroBattery, &p(6, false, false)));
+        // 显式位优先于一切（含市电）
+        assert!(derive_power_reserve(PowerTier::P0MainsServer, &p(100, true, true)));
+        // 钳 100：>100 当 100
+        assert!(!derive_power_reserve(PowerTier::P2MobileBattery, &p(200, false, false)));
+        // 端到端：手机 10% 电池态 → apply_runtime_pressure 的 in_power_reserve 生效（effects 封顶）
+        let phone = classify(&caps_sd660_phone());
+        let ok = apply_runtime_pressure(phone, &p(80, false, false));
+        let low = apply_runtime_pressure(phone, &p(10, false, false));
+        assert!(low.effects < ok.effects || low.max_cached_apps < ok.max_cached_apps,
+                "手机 10% 电池态须收紧 effects/缓存：ok={:?}/{} low={:?}/{}",
+                ok.effects, ok.max_cached_apps, low.effects, low.max_cached_apps);
+        let charging = apply_runtime_pressure(phone, &p(10, true, false));
+        assert_eq!(charging.effects as u8, ok.effects as u8, "插电 10% 不进储备");
+    }
+
+    #[test]
+    fn c3_gate_admits_real_a72_and_rejects_a53() {
+        let base = caps_tablet();
+        // 8 核对称 A72（MIDR 真容量 750）→ C3（之前 >= 900 踢进 C2MobileHetero）
+        // 本测钉容量门；电源钉市电（energy_mwh=0 让 power_kind 直达，不被 energy 分级覆盖）
+        let a72 = HardwareCaps { nr_cpus: 8, max_cpu_capacity: 750, is_symmetric_domains: true,
+                                 power_kind: PowerTier::P0MainsServer, battery_energy_mwh: 0, ..base };
+        assert_eq!(classify(&a72).cpu, CpuSchedTier::C3HighMulti, "8 核 A72 对称市电 = 高端平板/车机");
+        let a57 = HardwareCaps { max_cpu_capacity: 750, ..a72 };
+        assert_eq!(classify(&a57).cpu, CpuSchedTier::C3HighMulti);
+        // 8 核对称 A53（431）→ C2（低容量盒子——保守）
+        let a53 = HardwareCaps { max_cpu_capacity: 431, ..a72 };
+        assert_eq!(classify(&a53).cpu, CpuSchedTier::C2MobileHetero, "8×A53 盒子不冒充 C3");
+        // 边界 700/699
+        assert_eq!(classify(&HardwareCaps { max_cpu_capacity: 700, ..a72 }).cpu, CpuSchedTier::C3HighMulti);
+        assert_eq!(classify(&HardwareCaps { max_cpu_capacity: 699, ..a72 }).cpu, CpuSchedTier::C2MobileHetero);
+        assert_eq!(C3_MIN_CAPACITY, 700);
+        // 非对称 8 核（big.LITTLE）→ C2MobileHetero（名字对的那个）
+        let bl = HardwareCaps { is_symmetric_domains: false, ..a72 };
+        assert_eq!(classify(&bl).cpu, CpuSchedTier::C2MobileHetero);
+    }
+
+    #[test]
+    fn c3_gate_keeps_static_capacity_on_battery_power() {
+        let base = caps_tablet();
+        let a72 = HardwareCaps { nr_cpus: 8, max_cpu_capacity: 750, is_symmetric_domains: true, ..base };
+        assert_eq!(classify(&a72).cpu, CpuSchedTier::C3HighMulti, "市电 → C3");
+        for p in [PowerTier::P2MobileBattery, PowerTier::P3LargeBattery, PowerTier::P1MicroBattery] {
+            let on_batt = HardwareCaps { power_kind: p, ..a72 }; // energy_mwh=0：power_kind 直达
+            // CpuSchedTier is static capability; battery pressure changes
+            // runtime policy, not the hardware capacity label.
+            assert_eq!(classify(&on_batt).cpu, CpuSchedTier::C3HighMulti, "{p:?} 电池态仍保持静态 C3");
+        }
+        // 不对称 big.LITTLE 不受电源影响（本就 C2）；单核不受（C0）
+        let bl = HardwareCaps { is_symmetric_domains: false, ..a72 };
+        assert_eq!(classify(&HardwareCaps { power_kind: PowerTier::P2MobileBattery, ..bl }).cpu, CpuSchedTier::C2MobileHetero);
+        assert_eq!(classify(&HardwareCaps { nr_cpus: 1, power_kind: PowerTier::P2MobileBattery, ..a72 }).cpu, CpuSchedTier::C0LowSingle);
+        // 16 核以上 Manycore 不受（服务器无电池——但 DT 报了也不该升 C4→C2 之外）
+        assert_eq!(classify(&HardwareCaps { nr_cpus: 32, power_kind: PowerTier::P2MobileBattery, ..a72 }).cpu, CpuSchedTier::C4ServerManycore);
     }
 
     #[test]

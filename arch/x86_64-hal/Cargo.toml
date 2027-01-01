@@ -1,0 +1,24 @@
+[package]
+name = "berry-hal-x86_64"
+edition.workspace = true
+version.workspace = true
+license = "Apache-2.0"
+
+[lib]
+name = "berry_hal_x86_64"
+path = "src/lib.rs"
+
+# 依赖：仅 berry-balface（纯函数零依赖）——有效算力算式单源，与 aarch64 HAL
+# 同引（host 钉板在彼处）。其余为纯 Rust 静态面 + 常量（host 可测）；时钟/
+# 切换/IRQ/IPI 等架构面落地时再按需引入（PIT/APIC 寄存器臂留在 x86 内核 bin
+# 的 asm 侧，经函数指针/face 回接——不把 global_asm 拉进本 crate，保 host 可测）。
+[dependencies]
+berry-balface = { path = "../../balface" }
+# 控制台 face 的数制装配单源（uart_put_dec / uart_put_hex64——与 aarch64 HAL 同引）。
+berry-numface = { path = "../../numface" }
+# 时间 face 的纯算术单源（倒数乘-移对 / 片预算 / S-6 夹取 / 回绕窗增量——与 aarch64 HAL 同引）。
+berry-tickface = { path = "../../tickface" }
+# kern_lock 面的 SVC 清洁检与状态位常量单源（与 aarch64 HAL 同引；纯函数）。
+berry-svcface = { path = "../../svcface" }
+# TLB 击落回执邮箱（`TlbMailbox`——每目标核独立请求票，与 aarch64 tlbshoot 同源）。
+berry-lkface = { path = "../../lkface" }

@@ -19,12 +19,14 @@ extern crate alloc;
 
 pub mod band;
 pub mod class;
+pub mod accel;
 pub mod dvfs;
 pub mod em;
 pub mod frame_token;
 pub mod hdr;
 pub mod intent;
 pub mod oneshot;
+pub use berry_balface::parallel;
 pub mod policy;
 pub mod runqueue;
 pub mod sched;
@@ -47,17 +49,21 @@ pub use berry_balface::PERCPU_SLOTS;
 pub use berry_em::SchedProfileMode;
 pub use berry_peltface::MicroarchClass;
 pub use berry_tierface::{
-    ComputeCoupling, ComputePolicy, CpuSchedTier, GpuTier, HardwareCaps, RuntimePressure,
+    ComputeCoupling, ComputePolicy, CpuSchedTier, GpuTier, HardwareCaps, PowerTier, RuntimePressure,
     SchedPolicy, TierReceipt,
 };
 pub use tier::{
-    aggressive_deep_idle, ai_advisor_enabled, apply_runtime_pressure, eas_hetero_enabled,
+    aggressive_deep_idle, ai_advisor_enabled, apply_runtime_pressure, caps_nr_cpus_for_ktest, caps_ram_mib_for_ktest,
+    caps_shell_for_ktest, commit_caps_override, cpu_tier_of, eas_hetero_enabled,
     fair_band_strict_bg, idle_lat_constraint_ns, idle_lat_constraint_ns_of, idle_residency_scale,
     init as tier_init, prefer_tail_latency_guard, runtime_placement_bias, runtime_pressure,
-    runtime_pressure_reset, sched_policy_from_caps, sched_policy_from_caps_and_pressure,
+    runtime_pressure_reset, sched_policy_from_caps, sched_policy_from_caps_and_pressure, set_power_supply,
     sched_policy_with_pressure, set_runtime_pressure, slack_background_ns, slack_utility_ns,
     slice_hz, tier_receipt, timer_coalesce_enabled, IDLE_RESIDENCY_AGGRESSIVE_SCALE,
 };
+pub use accel::{accel_driver_present, cancel as accel_cancel, driver_util as accel_driver_util,
+    poll_completion, poll_completions, publish_completion, register_accel_driver, submit as accel_submit,
+    AccelCompletion, AccelDriverErased, AcceleratorDriver, ACCEL_COMPLETION_SLOTS, completion_drops};
 
 // Wave 2BA：跨 crate per-CPU 槽宽编译期同宽钉板——balface（runqueue/LB 面）、
 // emface（util/EWMA 面）、hdrface（延迟直方图面）三宽必须一致；任何一面
@@ -72,9 +78,11 @@ const _: () = assert!(
     "hdrface HDR_NR_CPU 须与 balface PERCPU_SLOTS 同宽"
 );
 pub use dvfs::{
-    applied_freq_khz, dvfs_snapshot, effective_freq_cap_khz, set_freq_cap, total_energy_uj,
-    DvfsSnapshot, CAP_SOURCES_MAX, CAP_SRC_PM, CAP_SRC_POWER, CAP_SRC_SCHED, CAP_SRC_THERMAL,
-    CAP_SRC_USER, DVFS_TIERS_MAX, TIER_BIG, TIER_LITTLE, TIER_MID, TIER_PRIME,
+    applied_freq_khz, cpu_stall_q10_for_ktest, dvfs_snapshot, dvfs_wake_boost, effective_freq_cap_khz, now_ns,
+    register_freq_driver, wake_boost_active, wake_boost_clear, wake_boost_until_for_ktest, set_wake_boost_until_for_ktest, wake_boost_window_for, wake_boost_window_ns, set_wake_boost_frame_ns, set_wake_boost_window_ns_direct,
+    runtime_pressure_factor, runtime_pressure_factor_for, set_freq_cap, total_energy_uj,
+    DvfsSnapshot, CAP_SOURCES_MAX, CAP_SRC_PM, WAKE_BOOST_NS, WAKE_BOOST_NS_MAX, WAKE_BOOST_NS_MIN, WAKE_BOOST_FRAMES, WAKE_BOOST_UTIL, CAP_SRC_POWER, CAP_SRC_SCHED, CAP_SRC_THERMAL,
+    CAP_SRC_USER, DVFS_TIERS_MAX, TIER_BIG, TIER_LITTLE, TIER_MID, TIER_PRIME, FreqDriver, FreqErased, NullDriver,
 };
 pub use em::{
     eas_pick_v2_kernel, em_domain, em_domain_ext, em_domain_for_cpu, em_is_symmetric,
@@ -111,8 +119,22 @@ pub use util::{
     util_tick_window, util_window_vct, EWMA_ALPHA_SHIFT, OVERUTIL_THRESHOLD, UTIL_NR_CPU,
     UTIL_WINDOW_HZ, UTIL_WINDOW_VCT_REF,
 };
+/// K3 刀 3-1：cstate 表注册面（kernel 经 sched 拿——不另开 tickface 依赖）。
+pub use berry_tickface::{
+    active_cstates, active_cstates_for, register_cstates, register_cstates_for, CStateDesc, CSTATES_CLUSTERS_MAX,
+    CSTATES_MAX, DEFAULT_ARM_CSTATES, TeoIdleGovernor,
+};
 pub use sched::{
-    block_current, boost_sleeper_uclamp, clear_current_timer_slack, cpu_last_cstate,
+     idle_enter_hook, set_idle_enter_hook, IdleHook,
+     PHASE_COMPUTE, PHASE_DISPLAY, PHASE_IO_BOUND, PHASE_MEMORY_BOUND, PHASE_NONE, BW_RELAXED_Q10, place_for_ktest, set_current_phase,
+     block_current, boost_sleeper_uclamp, clear_current_timer_slack, cpu_last_cstate,
+     sleep_alarm, sleepq_head_diag, rq_desc_diag, rq_len_consistency, timeout_batch_idle_kt,
+     online_cpu_mask, nr_online_cpus, schedulable_cpu_mask, reap_target_cpu_mask, plan_parallel,
+     cpu_phase, cpu_phase_epoch, publish_cpu_online, begin_cpu_offline, mark_cpu_quiesced,
+     finish_cpu_offline, republish_cpu_online, CpuDrainSnapshot, CpuOwnerAck, cpu_drain_snapshot, cpu_owner_ack, cpu_owner_ack_summary,
+     cpu_drain_quiescent, quiesce_cpu_if_drained, CpuDrainBlock, cpu_drain_block_reason,
+     CpuDrainMoveResult, drain_ready_tasks, steal_transit_pending_kt, steal_transit_token_kt,
+     migration_windows_kt, drain_ready_tasks_kt, try_steal_for_run_kt,
     current_aspace, current_pinned, current_policy_key, current_tag, current_task_name,
     exit_current, set_current_timer_slack, set_task_policy_key,
     exit_current_with, fast_wake_locked, revoke_current_aspace,
@@ -127,33 +149,34 @@ pub use sched::{
     lb_stats,
     eas_pick_place, eas_place, eas_wake_task_util,
     steal_band_rank, STEAL_RANK_COMPAT, STEAL_RANK_DEPRIOR, STEAL_RANK_PROTECT,
-    on_irq_tick, on_sgi_resched, park_recheck, pi_boost_recount, pi_derived_recount,
+    on_irq_tick, scheduler_tick_entry, scheduler_tick_entry_bare, on_sgi_resched, park_recheck, park_arm_probe_timer, park_idle_depth, park_idle_wake, park_idle_streak_ns, pi_boost_recount, pi_derived_recount,
     pi_recompute_needed,
     pi_rq_lock, pi_rq_unlock, preempt_checkpoint, preempt_checkpoint_hits, preempt_count, preempt_disable,
     preempt_enable, print_window_enter, print_window_exit,
     nearest_deadline, nearest_dl_throttle_wake, nearest_deadline_park, refresh_effective, reap_drain, reap_drain_bounded,
-    reapq_len, reapq_len_cpu, reapq_len_reaped, reapq_len_reaped_cpu, reapq_overflow_total, reapq_kicks,
-    reapq_push_kt, reapq_pending, departed_store, departed_flush, departed_flush_hook, throttle_yield_due,
+    reapq_len, reapq_len_cpu, reapq_len_reaped, reapq_len_reaped_cpu, reapq_epoch_cpu, reapq_overflow_total, reapq_kicks, reapq_kick_epoch_mismatch_total,
+    reapq_push_kt, reapq_drain_slot_kt, reapq_pending, departed_store, departed_store_kt, departed_take_kt, departed_flush, departed_flush_hook, throttle_yield_due,
     ReapPut,
     set_exit_hook, set_fleet_cpu, fleet_hits, set_lb_match, set_reap_post_hook, set_reap_pending_hook,
     set_sleep_pin_release_hook,
     set_current_sleep_pins, clear_current_sleep_pins, release_sleep_pins_of,
     set_klock_ops, klock_ops, set_sleepq_hook, sq_is_held, sq_lock, sq_unlock,
     set_switch_hook, set_wake_hook, sleepq_insert, note_switch_kt,
-    sleepq_insertable, sleepq_unlink, sleepq_check, current_set_kt, rq_insert_kt, rq_unlink_kt,
+    sleepq_insertable, sleepq_unlink, sleepq_check, current_set_kt, current_task_ptr, rq_insert_kt, rq_unlink_kt,
     assert_exit_hook_windows_closed_kt,
     // 多核延杀（延杀刀）：观测面与 ktest/探针口。
     KillPoint, kill_pending_total, kill_kicks, kill_harvests, kill_ckpt_counts, kill_tick_at_expiry, kill_stats_reset_kt,
     kill_mark_kt, kill_take_kt, kill_harvest_kt, kill_mark_ring_kt, kill_kick_kt, rq_link_kt,
     kill_flag_self_kt, held_bits_kt, rq_unlink_kt_at, steal_transit_set_kt,
     steal_transit_empty_kt, eligible_kt, yield_park_arms, yield_park_finalize_kt,
-    density_reclass_kt, dens_on_ring_walk_kt, dl_on_ring_walk_kt, spawn, spawn_as, spawn_as_spread, spawn_intent, spawn_user, spawn_user_env, spawn_with,
+     density_reclass_kt, dens_on_ring_walk_kt, dl_on_ring_walk_kt, eas_wake_pick_kt, place_kt, spawn, spawn_kernel_on_cpu, spawn_as, spawn_as_spread, spawn_intent, spawn_user, spawn_user_env, spawn_with,
     spawn_with_tag, switches, switches_tt, svc_window, set_reserved_cpu, reserved_cpu, thaw_by_pinned, thaw_by_thread, topo_llc_mask, topo_reserved_mask, topo_smp_online,
     topo_reset_kt,
     try_preempt, try_prepare_user, try_rq_lock, try_rq_unlock,
-    enqueue_prepared_user, try_spawn_user,
+     enqueue_prepared_user, enqueue_user_on_cpu, enqueue_user_routed, try_spawn_user,
     user_fault_exit,
     user_kills,
+    current_task_state_debug, TaskStateDebug,
     wake_gate_clear, wake_matching, wake_matching_locked, wake_stamp_take, yield_now, yield_now_keep_irq, KlockOps, SleepqHook, SwitchHook, SwitchKind,
     WakeHook, WAIT_ANY,
 };

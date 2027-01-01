@@ -21,6 +21,7 @@
 
 pub mod board;
 pub mod cpus;
+pub mod scmi;
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
 const FDT_BEGIN_NODE: u32 = 0x1;
@@ -71,20 +72,18 @@ const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
-/// 结构块走查器——[`find_initrd`] 与 [`root_child_prop`] 共用的唯一一份解析。
+/// 结构块走查器——[`find_initrd`] / [`root_child_prop`] / [`simple_battery`] 共用的唯一一份解析。
 ///
-/// 校验头、取结构块与字符串块，迭代到 `FDT_END`，把**根的直接子节点 `node`**
-/// （深度 2）内的每个属性交给 `visit(属性名, 结构块, 值偏移, 值长)`；`visit`
-/// 返回 `None` 即整次走查 `None`。节点之外的属性只推进偏移、不解析属性名。
-/// 畸形输入（坏魔数、越界偏移、截断、未知 token、深度下溢、节点内属性名偏移
-/// 无效）一律 `None`。
+/// 校验头、取结构块与字符串块，迭代到 `FDT_END`，把**根的全部直接子节点**（深度 2）内的
+/// 每个属性交给 `visit(节点名, 属性名, 结构块, 值偏移, 值长)`；`visit` 返回 `None` 即整次
+/// 走查 `None`。节点之外的属性只推进偏移、不解析属性名。畸形输入（坏魔数、越界偏移、
+/// 截断、未知 token、深度下溢、节点内属性名偏移无效）一律 `None`。
 ///
-/// `node` 为空切片 = **不按名筛**：根的全部直接子节点的属性都交 `visit`
-/// （[`root_child_has_compatible`] 的遍历形态——与按名走查同一份解析器，
-/// 判定律单源不分裂）。
-fn walk_root_child<F>(dtb: &[u8], node: &[u8], mut visit: F) -> Option<()>
+/// 节点名交给 `visit` 是给"节点名不固定、按 `compatible` 选节点"的读臂（[`simple_battery`]）；
+/// 按名筛的 [`walk_root_child`] 是它的一层薄包装——判定律单源不分裂。
+fn walk_root_children<F>(dtb: &[u8], mut visit: F) -> Option<()>
 where
-    F: FnMut(&[u8], &[u8], usize, usize) -> Option<()>,
+    F: FnMut(&[u8], &[u8], &[u8], usize, usize) -> Option<()>,
 {
     if rd32(dtb, 0)? != FDT_MAGIC { return None; }
     let totalsize = rd32(dtb, OFF_TOTALSIZE)? as usize;
@@ -99,6 +98,7 @@ where
     let mut off = off_struct;
     let mut depth = 0usize; // 根 BEGIN 后为 1；根的直接子节点为 2
     let mut in_node = false;
+    let mut cur_name: &[u8] = b"";
     loop {
         match rd32(dt, off)? {
             FDT_BEGIN_NODE => {
@@ -107,7 +107,8 @@ where
                 // 名字段（含 NUL）向上 4 对齐。
                 off = off.checked_add(align4(len))?;
                 depth += 1;
-                in_node = depth == 2 && (node.is_empty() || name == node);
+                in_node = depth == 2;
+                if in_node { cur_name = name; }
             }
             FDT_PROP => {
                 let len = rd32(dt, off.checked_add(4)?)? as usize;
@@ -116,7 +117,7 @@ where
                 off = data_off.checked_add(align4(len))?;
                 if in_node {
                     let (pname, _) = cstr_at(strings, nameoff)?;
-                    visit(pname, dt, data_off, len)?;
+                    visit(cur_name, pname, dt, data_off, len)?;
                 }
             }
             FDT_END_NODE => {
@@ -130,6 +131,24 @@ where
         }
     }
     Some(())
+}
+
+/// 根的直接子节点 `node` 的属性走查——[`walk_root_children`] 的按名筛薄包装。
+///
+/// `node` 为空切片 = **不按名筛**：根的全部直接子节点的属性都交 `visit(属性名, 结构块,
+/// 值偏移, 值长)`（[`root_child_has_compatible`] 的遍历形态）。只认深度 2——同名节点挂在
+/// 更深一层不计。
+fn walk_root_child<F>(dtb: &[u8], node: &[u8], mut visit: F) -> Option<()>
+where
+    F: FnMut(&[u8], &[u8], usize, usize) -> Option<()>,
+{
+    walk_root_children(dtb, |name, pname, dt, off, len| {
+        if node.is_empty() || name == node {
+            visit(pname, dt, off, len)
+        } else {
+            Some(())
+        }
+    })
 }
 
 /// 在合法 FDT 里找 `/chosen`（**根的直接子节点**）的 initrd 区间。
@@ -195,6 +214,111 @@ pub fn root_child_has_compatible(dtb: &[u8], want: &[u8]) -> Option<bool> {
         Some(())
     })?;
     Some(found)
+}
+
+/// Linux `simple-battery` 绑定的 `compatible` 串（`Documentation/devicetree/bindings/power/supply/simple-battery.yaml`）。
+pub const SIMPLE_BATTERY_COMPATIBLE: &[u8] = b"simple-battery";
+
+/// 根子节点里的 `simple-battery` 电池（K3 刀 2a：DT 描述 → 电源分型，无 fw_cfg 形态注入的真机路径）。
+///
+/// 节点名不限（`battery` / `bat` / `battery@0` 都认），`compatible` 串列表逐串精确含
+/// [`SIMPLE_BATTERY_COMPATIBLE`]（子串不算），首个命中节点胜；`status = "disabled"` 视无电池。
+/// 能量（mWh）：`energy-full-design-microwatt-hours` / 1000，否则
+/// `charge-full-design-microamp-hours × voltage-max-design-microvolt / 1e9`（µAh·µV = 1e-9 mWh，
+/// u64 中间量、超 u32 钳 `u32::MAX`）；两者都缺 = 有电池、容量未知 → `0`（消费侧按 `power_kind`
+/// 分型，不得当市电）。只认根直接子节点（深度 2——与 [`has_fw_cfg`] 同口径）。
+///
+/// 根下 `/psci` 节点的 `method`：`Some(true)` = `smc`、`Some(false)` = `hvc`；`None` = 无节点/无
+/// method/畸形（QEMU `-kernel` 路的 DT 没有它——conduit 钉 HVC）。真机 DT 按 ATF 所在异常级写：
+/// 固件在 EL3、内核在 EL2 → `smc`；内核在 EL1 → `hvc`。消费侧只拿它对拍当前钉死的 conduit。
+/// `/chosen/bootargs` 里是否含某个子串（内核命令行开关的真机来源——真板没有 fw_cfg）。
+/// 无 /chosen、无 bootargs、畸形、空针 → false。
+pub fn chosen_bootargs_has(dtb: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut hit = false;
+    let _ = walk_root_children(dtb, |node, pname, dt, off, len| {
+        if node == b"chosen" && pname == b"bootargs" {
+            if let Some(x) = dt.get(off..off.checked_add(len)?) {
+                hit |= x.windows(needle.len()).any(|w| w == needle);
+            }
+        }
+        Some(())
+    });
+    hit
+}
+
+pub fn psci_method_is_smc(dtb: &[u8]) -> Option<bool> {
+    let mut in_psci = false;
+    let mut out: Option<Option<bool>> = None;
+    walk_root_children(dtb, |node, pname, dt, off, len| {
+        let end = off.checked_add(len)?;
+        let value = dt.get(off..end)?;
+        if node == b"psci" {
+            in_psci = true;
+            if pname == b"method" && value.last() == Some(&0) && out.is_none() {
+                out = Some(match &value[..value.len() - 1] {
+                    b"smc" => Some(true),
+                    b"hvc" => Some(false),
+                    _ => None,
+                });
+            }
+        }
+        Some(())
+    })?;
+    if !in_psci {
+        return None;
+    }
+    out.flatten()
+}
+
+/// 返回：`None` = DTB 畸形（不可判定）；`Some(None)` = 无电池节点；`Some(Some(mwh))` = 有电池。
+pub fn simple_battery(dtb: &[u8]) -> Option<Option<u32>> {
+    // 两遍：先按 compatible 锁定节点名（节点名切片借自结构块，走查结束即失效——拷进定长缓冲），
+    // 再按名走一遍读能量属性（与属性书写顺序无关：compatible 可能在能量属性之后）。
+    let mut name_buf = [0u8; 64];
+    let mut name_len = 0usize;
+    let mut hit = false;
+    walk_root_children(dtb, |node, pname, dt, off, len| {
+        if hit || pname != b"compatible" || node.len() > name_buf.len() {
+            return Some(());
+        }
+        let end = off.checked_add(len)?;
+        let value = dt.get(off..end)?;
+        if value.split(|&b| b == 0).any(|s| s == SIMPLE_BATTERY_COMPATIBLE) {
+            name_buf[..node.len()].copy_from_slice(node);
+            name_len = node.len();
+            hit = true;
+        }
+        Some(())
+    })?;
+    if !hit {
+        return Some(None);
+    }
+    let (mut energy, mut charge, mut volt, mut disabled) = (None, None, None, false);
+    let take = |dt: &[u8], off: usize, len: usize| prop_u64(dt, off, len).map(|v| v.min(u64::from(u32::MAX)) as u32);
+    walk_root_child(dtb, &name_buf[..name_len], |pname, dt, off, len| {
+        match pname {
+            b"status" => {
+                disabled = !matches!(dt.get(off..off.checked_add(len)?), Some(b"okay\0" | b"ok\0"));
+            }
+            b"energy-full-design-microwatt-hours" => energy = take(dt, off, len),
+            b"charge-full-design-microamp-hours" => charge = take(dt, off, len),
+            b"voltage-max-design-microvolt" => volt = take(dt, off, len),
+            _ => {}
+        }
+        Some(())
+    })?;
+    if disabled {
+        return Some(None);
+    }
+    let mwh = match (energy, charge, volt) {
+        (Some(e), _, _) => e / 1000,
+        (None, Some(c), Some(v)) => ((u64::from(c) * u64::from(v)) / 1_000_000_000).min(u64::from(u32::MAX)) as u32,
+        _ => 0,
+    };
+    Some(Some(mwh))
 }
 
 /// QEMU virt fw_cfg 节点的 `compatible` 串（`hw/arm/virt.c` 定值——MMIO
@@ -700,12 +824,12 @@ pub const DTC_SAMPLE_TIMER_HZ: u64 = 62_500_000;
 pub const DTC_SAMPLE_INITRD: (u64, u64) = (0x4280_0000, 0x42C0_0000);
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ---- 测试脚手架：手工构 DTB（大端头 10×u32 + 结构块 + 字符串块）----
 
-    fn be32(v: u32) -> [u8; 4] {
+    pub(crate) fn be32(v: u32) -> [u8; 4] {
         v.to_be_bytes()
     }
 
@@ -833,6 +957,90 @@ mod tests {
         // 子串不算：`qemu,fw-cfg-foo` ≠ `qemu,fw-cfg`。
         let dtb = build_dtb_with_fwcfg(b"qemu,fw-cfg-foo\0");
         assert_eq!(has_fw_cfg(&dtb), Some(false));
+    }
+
+    /// 手搓根子节点 `name` 带 `compatible = "simple-battery"` + 给定能量属性的 FDT。
+    fn build_dtb_with_battery(name: &str, props: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut all = vec![("compatible", b"simple-battery\0".to_vec())];
+        all.extend_from_slice(props);
+        build_fdt(&[], &[(name, &all)])
+    }
+
+    #[test]
+    fn psci_method_from_root_node() {
+        let smc = build_fdt(&[], &[("psci", &[("method", b"smc\0".to_vec()), ("compatible", b"arm,psci-1.0\0".to_vec())])]);
+        assert_eq!(psci_method_is_smc(&smc), Some(true));
+        let hvc = build_fdt(&[], &[("psci", &[("compatible", b"arm,psci-1.0\0".to_vec()), ("method", b"hvc\0".to_vec())])]);
+        assert_eq!(psci_method_is_smc(&hvc), Some(false), "属性顺序无关");
+        let none = build_fdt(&[], &[]);
+        assert_eq!(psci_method_is_smc(&none), None, "无节点");
+        let bad = build_fdt(&[], &[("psci", &[("method", b"trap\0".to_vec())])]);
+        assert_eq!(psci_method_is_smc(&bad), None, "未知 method 当无");
+        assert_eq!(psci_method_is_smc(&[0u8; 64]), None, "畸形 DTB");
+    }
+
+    #[test]
+    fn simple_battery_energy_prop_and_charge_times_voltage() {
+        // energy-full-design-microwatt-hours：3.5 Wh 手机 → 3500 mWh（P2）。
+        let dtb = build_dtb_with_battery("battery", &[("energy-full-design-microwatt-hours", be32(3_500_000).to_vec())]);
+        assert_eq!(simple_battery(&dtb), Some(Some(3_500)));
+        // charge × voltage：3000 mAh × 4.4 V = 13200 mWh；节点名不限（battery@0）。
+        let dtb2 = build_dtb_with_battery(
+            "battery@0",
+            &[("charge-full-design-microamp-hours", be32(3_000_000).to_vec()),
+              ("voltage-max-design-microvolt", be32(4_400_000).to_vec())],
+        );
+        assert_eq!(simple_battery(&dtb2), Some(Some(13_200)));
+        // energy 优先于 charge×volt。
+        let dtb3 = build_dtb_with_battery(
+            "bat",
+            &[("energy-full-design-microwatt-hours", be32(1_500_000).to_vec()),
+              ("charge-full-design-microamp-hours", be32(3_000_000).to_vec()),
+              ("voltage-max-design-microvolt", be32(4_400_000).to_vec())],
+        );
+        assert_eq!(simple_battery(&dtb3), Some(Some(1_500)));
+        // 有电池、容量未知 → 0（不得当市电）。
+        let dtb4 = build_dtb_with_battery("battery", &[]);
+        assert_eq!(simple_battery(&dtb4), Some(Some(0)));
+        // 只有 charge 没有 voltage → 算不出 → 0。
+        let dtb5 = build_dtb_with_battery("battery", &[("charge-full-design-microamp-hours", be32(3_000_000).to_vec())]);
+        assert_eq!(simple_battery(&dtb5), Some(Some(0)));
+        // 8 字节大值钳 u32（不溢出、不 panic）。
+        let dtb6 = build_dtb_with_battery("battery", &[("energy-full-design-microwatt-hours", be64(u64::MAX).to_vec())]);
+        assert_eq!(simple_battery(&dtb6), Some(Some(u32::MAX / 1000)));
+    }
+
+    #[test]
+    fn simple_battery_absent_disabled_and_malformed() {
+        // 无电池节点：DTC 样件 / 只有别的根子节点（夹具的空字符串块落在 totalsize 上，走查器按畸形拒——
+        // 用一个无关子节点撑起字符串块）。
+        assert_eq!(simple_battery(DTC_SAMPLE_DTB), Some(None));
+        let no_bat = build_fdt(&[], &[("timer", &[("clock-frequency", be32(62_500_000).to_vec())])]);
+        assert_eq!(simple_battery(&no_bat), Some(None));
+        // 子串不算：`vendor,simple-battery-foo`。
+        let sub = build_fdt(&[], &[("battery", &[("compatible", b"vendor,simple-battery-foo\0".to_vec()),
+                                                    ("energy-full-design-microwatt-hours", be32(1).to_vec())])]);
+        assert_eq!(simple_battery(&sub), Some(None));
+        // status = "disabled" 视无电池。
+        let off = build_dtb_with_battery("battery", &[("status", b"disabled\0".to_vec()),
+                                                      ("energy-full-design-microwatt-hours", be32(3_500_000).to_vec())]);
+        assert_eq!(simple_battery(&off), Some(None));
+        // 兼容列表多串（首串不中、次串中）；status = "ok" 算在席。
+        let multi = build_fdt(&[], &[("bat", &[("compatible", b"vendor,cell\0simple-battery\0".to_vec()),
+                                               ("status", b"ok\0".to_vec()),
+                                               ("energy-full-design-microwatt-hours", be32(500_000).to_vec())])]);
+        assert_eq!(simple_battery(&multi), Some(Some(500)));
+        // 属性顺序无关：compatible 写在能量属性之后仍命中。
+        let reordered = build_fdt(&[], &[("battery", &[("energy-full-design-microwatt-hours", be32(2_000_000).to_vec()),
+                                                        ("compatible", b"simple-battery\0".to_vec())])]);
+        assert_eq!(simple_battery(&reordered), Some(Some(2_000)));
+        // 畸形：坏魔数 / 截断 → None（不可判定）。
+        assert_eq!(simple_battery(&[0u8; 64]), None);
+        let good = build_dtb_with_battery("battery", &[("energy-full-design-microwatt-hours", be32(1).to_vec())]);
+        assert_eq!(simple_battery(&good[..good.len() / 2]), None);
+        // 按名走查器包装不漂移：旧消费面（/chosen initrd、/timer clock-frequency）逐位不变。
+        assert_eq!(find_initrd(DTC_SAMPLE_DTB), Some(DTC_SAMPLE_INITRD));
+        assert_eq!(root_child_prop(DTC_SAMPLE_DTB, b"timer", b"clock-frequency"), Some(DTC_SAMPLE_TIMER_HZ));
     }
 
     #[test]
@@ -1245,6 +1453,18 @@ mod tests {
     // ---- 外部样件：dtc 产出的设备树（头字段序以规范为准；走查器与手搓夹具同错时这里红）----
 
     #[test]
+    fn chosen_bootargs_substring_switch() {
+        let dtb = build_fdt(&[], &[("chosen", &[("bootargs", b"console=ttyAMA0 berry,scmi-probe earlycon\0".to_vec())])]);
+        assert!(chosen_bootargs_has(&dtb, b"berry,scmi-probe"));
+        assert!(!chosen_bootargs_has(&dtb, b"berry,scmi-probe=0"), "只认子串，带值的是另一条");
+        assert!(!chosen_bootargs_has(&dtb, b"nosuch"));
+        let none = build_fdt(&[], &[("other", &[])]);
+        assert!(!chosen_bootargs_has(&none, b"berry,scmi-probe"), "无 /chosen");
+        assert!(!chosen_bootargs_has(&[0u8; 64], b"x"), "畸形");
+        assert!(!chosen_bootargs_has(&dtb, b""), "空针");
+    }
+
+    #[test]
     fn parses_dtc_produced_blob() {
         // 头按规范的偏移读得通：结构块与字符串块各自落界内。
         let off_struct = rd32(DTC_SAMPLE_DTB, OFF_DT_STRUCT).unwrap() as usize;
@@ -1273,7 +1493,7 @@ mod tests {
     // ---- find_memory_top（2026-12-03 小内存机：设备树 /memory 是无交接结构路的帧窗真值源）----
 
     /// 构一棵带根属性与多个根直接子节点（各带属性）的最小合法 FDT。
-    fn build_fdt<'a>(
+    pub(crate) fn build_fdt<'a>(
         root_props: &[(&'a str, Vec<u8>)],
         children: &[(&'a str, &[(&'a str, Vec<u8>)])],
     ) -> Vec<u8> {

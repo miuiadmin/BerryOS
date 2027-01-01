@@ -53,7 +53,6 @@
 use crate::class::{class_of_task, TaskClass};
 use crate::runqueue::Runqueue;
 use crate::task::{EppHint, Task};
-use berry_hal_aarch64 as hal;
 use berry_polface::RefCountHazardGate;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -775,23 +774,16 @@ fn task_band_id(t: &Task) -> u8 {
     }
 }
 
-/// band 覆盖撤销（[`apply`] 的查不到臂）：未绑、空表、哨兵键、未命中——这个
-/// 键已不在表里，覆盖随表撤销（整表换装后不再列出本键，走的正是这一臂）。
-/// 改档判据同命中臂：before/after 经 `class_of_task` 单源派生，改档才重登
-/// 密度账本。位为零（从未覆盖、或已撤销）一次字节判即返、零写入。
+/// 命中与撤销共用。class_of_task 只依赖 band_hint/intent_effective；本次
+/// apply 不改 intent，覆盖值相同就无需两次查类或重写任务。离环无账可重登。
 #[inline]
-fn revoke_band(task: &mut Task, rq: Option<&Runqueue>) {
-    if task.band_hint == 0 {
-        return;
-    }
+fn apply_band(task: &mut Task, band: u8, rq: Option<&Runqueue>) {
+    if task.band_hint == band { return; }
+    let Some(rq) = rq else { task.band_hint = band; return };
     let before = task_band_id(task);
-    task.band_hint = 0;
+    task.band_hint = band;
     let after = task_band_id(task);
-    if before != after {
-        if let Some(rq) = rq {
-            rq.density_reclass(before, after);
-        }
-    }
+    if before != after { rq.density_reclass(before, after); }
 }
 
 pub fn apply(task: &mut Task, rq: Option<&Runqueue>) {
@@ -815,12 +807,9 @@ pub fn apply(task: &mut Task, rq: Option<&Runqueue>) {
     };
     let Some(slot) = slot else {
         // 空表/哨兵键/未命中：不注入（零写入，同旧）；只撤 band 覆盖位。
-        revoke_band(task, rq);
+        apply_band(task, 0, rq);
         return;
     };
-    // CP-13 v3（Wave 2DC）：band 覆盖位的在环改档须重登密度账本——
-    // before/after 都经 class_of_task 单源派生（band_hint 优先于 intent）。
-    let before = task_band_id(task);
     // Wave 0 W0-7 实时调度护栏：AI 策略表严禁拉低或扰动 Deadline 类任务的有效优先级
     //（防止负权重击穿 PRIO_DEADLINE(1000) 翻转 is_deadline() 破坏 DL_ON_RING 与 EDF 序）。
     if !crate::class::is_deadline(task) {
@@ -844,13 +833,7 @@ pub fn apply(task: &mut Task, rq: Option<&Runqueue>) {
     }
     // CP-13 v3（Wave 2DC）：band 覆盖位——非零显式覆盖、零撤销（表换装
     // 即撤销；`class_of_task` 优先消费本位）。
-    task.band_hint = slot.band;
-    let after = task_band_id(task);
-    if before != after {
-        if let Some(rq) = rq {
-            rq.density_reclass(before, after);
-        }
-    }
+    apply_band(task, slot.band, rq);
 }
 
 /// 该任务当前绑定的夹紧权重（未绑/无表/空表 → 0）。[`crate::sched::
@@ -882,25 +865,32 @@ pub(crate) fn weight_of(task: &Task) -> i32 {
 /// 不变量 == 原占空比；降频小核上不是——算力 400、频率尺度 512 的核，占空比
 /// 326 的不变利用率只有 63。
 pub fn invariant_util(cpu: usize) -> u32 {
-    let cap = hal::smp::cpu_capacity(cpu as u32);
-    let ff = hal::smp::cpu_freq_scale(cpu as u32);
+    let (cap, _thermal_pressure, freq_scale) = crate::sched::cpu_perf_snapshot(cpu);
     berry_peltface::invariant_cpu_util(
         crate::util::cpu_util(cpu),
-        berry_peltface::run_scale_thermal_once(cap, ff),
+        berry_peltface::run_scale_thermal_once(cap, freq_scale),
     )
 }
 
 /// 全域 overutilized 的**不变利用率**形：任一核的不变利用率（[`invariant_util`]）
-/// 严格大于它所在域顶容量的 80%（`berry_emface::overutil_judgment`）即真。
+/// 严格大于它所在域顶容量与可用容量较小值的 80%（`berry_emface::overutil_judgment`）即真。
 /// [`placement_hint`] 的门控判据——与 spawn 放置决策面的 overutil 门
 /// （[`crate::sched::eas_pick_place`]，Wave 2AJ 起按不变利用率快照判）同律。
 /// 占空比直判的 [`crate::util::any_overutilized`] 会把降频小核上的高占空比
 /// 误报成饱和：hint 在这一道门就被清掉，`eas_place` 回 `None`，决策面那道按
 /// 不变利用率判的门根本走不到。
 pub fn any_overutilized_invariant() -> bool {
-    (0..crate::util::UTIL_NR_CPU).any(|cpu| {
-        berry_emface::overutil_judgment(invariant_util(cpu), crate::em::em_max_capacity_of_cpu(cpu))
-    })
+    let mut mask = crate::sched::schedulable_cpu_mask();
+    let loads = crate::em::CpuLoads::sample(mask);
+    while mask != 0 {
+        let cpu = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let cap = crate::em::em_max_capacity_of_cpu(cpu).min(loads.caps[cpu]);
+        if berry_emface::overutil_judgment(loads.work[cpu], cap) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 该 key 当前绑定的放置偏置（动作空间①：`调点调度-v1.3` §6 placement
@@ -921,26 +911,13 @@ pub fn any_overutilized_invariant() -> bool {
 /// 时能量感知选核整域让位。满频对称核上不变量 == 占空比，与原先的占空比
 /// 直判逐位一致。
 pub fn placement_hint(task_key: u64) -> u8 {
-    // overutilized 回退（v1.3 §7）：任一核超容量 80% → 放置 hint 失效
-    //（短路序 = 门控最前：饱和态下表查不查都无意义，热路径省一次快照读）。
-    // 按不变利用率判（Wave 2AJ 同律）——见 [`any_overutilized_invariant`]。
-    if any_overutilized_invariant() {
-        return 0; // 无意见（= 回退到无 hint 的默认行为）
-    }
-    let guard = active_snap_guard();
-    let snap: &Snap = guard.as_snap();
-    if snap.count == 0 {
-        return 0; // 未绑（哨兵）/空表：无意见
-    }
-    match lookup_o1(snap, task_key) {
-        Some(s) => s.placement,
-        None => 0, // 未命中/哨兵键（0 保留，lookup 早退）：无意见
-    }
+    let hint = placement_hint_ungated(task_key);
+    if hint != 0 && !any_overutilized_invariant() { hint } else { 0 }
 }
 
 /// [`placement_hint`] 的**非门控**读（overutil 让位律不在此面）：
-/// 同一张活跃快照的 O(1) 查表透传，去掉 any_overutilized 短路——
-/// 消费面唯一 = wake 重放（`crate::sched::eas_wake_replay`，SMP-01 F4 修）。
+/// 同一张活跃快照 O(1) 查表。spawn 的 `eas_place_online` 在取得域/工作量
+/// 后用该批快照判断过载，不为判门再向 HAL 加采一轮。
 ///
 /// 为什么 wake 面不吃 overutil 让位：spawn 放置是**能量判据**（饱和系统
 /// 里能量比较失真 → 让位负载均衡，Linux EAS 同律）；wake 重放是**负载

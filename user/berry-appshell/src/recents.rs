@@ -433,6 +433,27 @@ enum DragAxis {
     Vertical,
 }
 
+/// 转场起点和积分锚分开，零也是合法时刻。新手势重新起算；在途只收紧截止。
+#[derive(Debug, Clone, Copy)]
+struct TransitionClock { start: u64, last: u64, cap: u64 }
+
+impl TransitionClock {
+    fn new(now: u64) -> Self { Self { start: now, last: now, cap: u64::MAX } }
+
+    fn constrain(&mut self, b: berry_ui::MotionBudget) -> Option<u64> {
+        let cap = if b.enabled && b.springs { b.transition_cap_ns } else { 0 };
+        self.cap = self.cap.min(cap);
+        (self.cap != u64::MAX).then(|| self.start.saturating_add(self.cap))
+    }
+
+    fn advance(&mut self, now: u64, permille: u16) -> Option<f32> {
+        if now <= self.last { return None; }
+        let seconds = (now - self.last) as f32 * 1e-9;
+        self.last = now;
+        Some(if permille == 1000 { seconds } else { seconds * (1000.0 / permille.max(1) as f32) })
+    }
+}
+
 /// 切换器内部状态与弹簧（临界阻尼，支持打断接管）。
 #[derive(Debug, Clone)]
 pub struct SwitcherCtrl {
@@ -472,14 +493,16 @@ pub struct SwitcherCtrl {
     last_y: i32,
     last_ns: u64,
     drag_start_scroll: f32,
+    drag_start_y: f32,
     vx_px_s: f32,
     vy_px_s: f32,
-    last_tick_ns: u64,
+    clock: TransitionClock,
 }
 
 /// 弹簧固有角频率（rad/s；临界阻尼 zeta = 1.0，干脆无过冲）。
 const OMEGA_SCROLL: f32 = 16.0;
-const OMEGA_OPEN: f32 = 20.0;
+// 连续解在 1.5% 剩余距离时约为 6.17 / ω；保留约 1/3 秒的开关时长。
+const OMEGA_OPEN: f32 = 18.5;
 const OMEGA_DISMISS: f32 = 18.0;
 
 impl SwitcherCtrl {
@@ -510,9 +533,10 @@ impl SwitcherCtrl {
             last_y: 0,
             last_ns: 0,
             drag_start_scroll: 0.0,
+            drag_start_y: 0.0,
             vx_px_s: 0.0,
             vy_px_s: 0.0,
-            last_tick_ns: 0,
+            clock: TransitionClock::new(0),
         }
     }
 
@@ -537,7 +561,7 @@ impl SwitcherCtrl {
         self.zoom_full = None;
         self.dragging = false;
         self.axis = DragAxis::None;
-        self.last_tick_ns = now_ns;
+        self.clock = TransitionClock::new(now_ns);
     }
 
     /// 卡片被关掉后刷新总数并把滚动位置、命中矩形与在途收口目标同步夹回合法域。
@@ -710,8 +734,11 @@ impl SwitcherCtrl {
         self.vx_px_s = 0.0;
         self.vy_px_s = 0.0;
         if !self.dismiss_firing {
-            self.dismiss_idx = self.hit_card(vp, x, y);
-            self.dismiss_y = 0.0;
+            // 只接管命中的原卡，不能把旧卡回弹位移转交给新卡。
+            let hit = self.hit_card(vp, x, y);
+            if hit.is_none() || hit != self.dismiss_idx { self.dismiss_y = 0.0; }
+            self.dismiss_idx = hit;
+            self.drag_start_y = self.dismiss_y;
             self.dismiss_vel = 0.0;
             self.dismiss_target = 0.0;
         }
@@ -722,11 +749,12 @@ impl SwitcherCtrl {
         if !self.dragging {
             return;
         }
-        let dt_ns = now_ns.saturating_sub(self.last_ns);
+        if now_ns < self.last_ns { return; }
+        let dt_ns = now_ns - self.last_ns;
         if dt_ns > 0 {
             let dt = (dt_ns as f32) * 1e-9;
-            let inst_vx = (x - self.last_x) as f32 / dt;
-            let inst_vy = (y - self.last_y) as f32 / dt;
+            let inst_vx = x.saturating_sub(self.last_x) as f32 / dt;
+            let inst_vy = y.saturating_sub(self.last_y) as f32 / dt;
             // 轻度指数平滑，避免单点抖动误甩。
             self.vx_px_s = self.vx_px_s * 0.4 + inst_vx * 0.6;
             self.vy_px_s = self.vy_px_s * 0.4 + inst_vy * 0.6;
@@ -735,11 +763,11 @@ impl SwitcherCtrl {
         self.last_y = y;
         self.last_ns = now_ns;
 
-        let dx_tot = x - self.down_x;
-        let dy_tot = y - self.down_y;
+        let dx_tot = x.saturating_sub(self.down_x);
+        let dy_tot = y.saturating_sub(self.down_y);
         if self.axis == DragAxis::None {
-            if dx_tot.abs() > vp.slop || dy_tot.abs() > vp.slop {
-                self.axis = if dy_tot.abs() > dx_tot.abs() && self.dismiss_idx.is_some() && !self.dismiss_firing {
+            if dx_tot.saturating_abs() > vp.slop || dy_tot.saturating_abs() > vp.slop {
+                self.axis = if dy_tot.saturating_abs() > dx_tot.saturating_abs() && self.dismiss_idx.is_some() && !self.dismiss_firing {
                     DragAxis::Vertical
                 } else {
                     DragAxis::Horizontal
@@ -756,18 +784,17 @@ impl SwitcherCtrl {
                 }
                 let step_px = drag_step_px(vp, self.layout);
                 // 右滑 (dx > 0) 增大 scroll，把左侧旧卡拉进视野。
-                let raw = self.drag_start_scroll + (dx_tot as f32) / step_px;
+                let delta = (dx_tot as f32) / step_px;
                 let max_s = self.count.saturating_sub(1) as f32;
-                self.scroll = rubber_band(raw, 0.0, max_s);
+                self.scroll = drag_from_visible(self.drag_start_scroll, delta, max_s);
                 self.scroll_target = self.scroll;
             }
             DragAxis::Vertical => {
-                // 向上跟手 1:1，向下给 0.25 橡皮筋阻尼。
-                self.dismiss_y = if dy_tot <= 0 {
-                    dy_tot as f32
-                } else {
-                    (dy_tot as f32) * 0.25
-                };
+                // 还原为未压缩的手指坐标，再相加。跨过原位只对向下部分施加阻尼。
+                let start = self.drag_start_y;
+                let raw = if start > 0.0 { start * 4.0 } else { start };
+                let next = raw + dy_tot as f32;
+                self.dismiss_y = if next > 0.0 { next * 0.25 } else { next };
                 self.dismiss_target = self.dismiss_y;
             }
             DragAxis::None => {}
@@ -780,7 +807,7 @@ impl SwitcherCtrl {
             return None;
         }
         self.dragging = false;
-        self.last_tick_ns = now_ns;
+        self.clock = TransitionClock::new(now_ns);
         let max_s = self.count.saturating_sub(1) as f32;
 
         match self.axis {
@@ -788,11 +815,16 @@ impl SwitcherCtrl {
                 // 算作点击：命中的卡片起收口放大弹簧，空白处直接回桌面。
                 // 在飞的甩出动画不打断（打断且留着 dismiss_firing=true 会锁死后续上滑与返回键）；
                 // 点中正在甩出的那张卡本身忽略，不把死卡拉回展开。
+                // 先按抬手时的可见几何命中，再决定如何结束回弹。原卡从当前高度
+                // 进入放大，偏移随转场归零；不能先清零再用静止位置重新命中。
+                let hit = self.hit_card(vp, x, y);
                 if !self.dismiss_firing {
-                    self.dismiss_idx = None;
-                    self.dismiss_y = 0.0;
+                    if hit != self.dismiss_idx { self.dismiss_y = 0.0; }
+                    self.dismiss_target = 0.0;
+                    self.dismiss_vel = 0.0;
+                    self.clear_settled_dismiss();
                 }
-                if let Some(idx) = self.hit_card(vp, x, y) {
+                if let Some(idx) = hit {
                     if !(self.dismiss_firing && self.dismiss_idx == Some(idx)) {
                         self.focus_idx = idx;
                         self.scroll_target = idx as f32;
@@ -870,7 +902,7 @@ impl SwitcherCtrl {
         self.scroll_vel = 0.0;
         self.closing_to = Some(idx);
         self.open_target = 0.0;
-        self.last_tick_ns = now_ns;
+        self.clock = TransitionClock::new(now_ns);
         Some(idx)
     }
 
@@ -881,7 +913,7 @@ impl SwitcherCtrl {
         }
         self.dragging = false;
         self.axis = DragAxis::None;
-        self.last_tick_ns = now_ns;
+        self.clock = TransitionClock::new(now_ns);
         let max_s = self.count.saturating_sub(1) as f32;
         self.scroll_target = round_f32(self.scroll).clamp(0.0, max_s);
         if !self.dismiss_firing {
@@ -890,19 +922,49 @@ impl SwitcherCtrl {
         }
     }
 
-    /// 推进一拍弹簧，返回 `(画面脏了, 到点的终态动作)`。
-    pub fn tick(&mut self, now_ns: u64) -> (bool, Option<SwitcherAction>) {
-        if self.last_tick_ns == 0 || now_ns <= self.last_tick_ns {
-            self.last_tick_ns = now_ns;
+    /// 禁用惯性时直接应用目标值。仍使用常规终态动作顺序，不能用反复 tick 或假时间收口。
+    /// 跟手时保持真实位置；由宿主在候选树提交成功后再消费动作。
+    pub fn finish_motion(&mut self, now_ns: u64) -> (bool, Option<SwitcherAction>) {
+        self.clock.last = self.clock.last.max(now_ns);
+        if self.dragging {
             return (false, None);
         }
-        let dt = (now_ns - self.last_tick_ns) as f32 * 1e-9;
-        self.last_tick_ns = now_ns;
+        let dirty = self.scroll != self.scroll_target || self.open_t != self.open_target
+            || self.dismiss_idx.is_some() || self.closing_to.is_some();
+        self.scroll = self.scroll_target;
+        self.scroll_vel = 0.0;
+        self.open_t = self.open_target;
+        self.open_vel = 0.0;
+        self.dismiss_y = self.dismiss_target;
+        self.dismiss_vel = 0.0;
+        (dirty, self.take_settled_action())
+    }
+
+    /// 推进一拍弹簧，返回 `(画面脏了, 到点的终态动作)`。
+    pub fn tick(&mut self, now_ns: u64) -> (bool, Option<SwitcherAction>) {
+        self.tick_scaled(now_ns, 1000)
+    }
+
+    /// 只有自动运动约帧；跟手期间不设装饰性截止。
+    pub fn motion_deadline(&mut self, budget: berry_ui::MotionBudget) -> Option<u64> {
+        if !self.is_animating() { return None; }
+        self.clock.constrain(budget)
+    }
+
+    pub fn tick_budgeted(&mut self, now_ns: u64, budget: berry_ui::MotionBudget) -> (bool, Option<SwitcherAction>) {
+        if self.dragging { return (false, None); }
+        if !budget.springs || !budget.enabled || self.motion_deadline(budget).is_some_and(|d| now_ns >= d) {
+            return self.finish_motion(now_ns);
+        }
+        self.tick_scaled(now_ns, budget.duration_permille)
+    }
+
+    fn tick_scaled(&mut self, now_ns: u64, permille: u16) -> (bool, Option<SwitcherAction>) {
+        let Some(dt) = self.clock.advance(now_ns, permille) else { return (false, None) };
         if self.dragging {
             return (false, None);
         }
         let mut dirty = false;
-        let mut action = None;
 
         if (self.scroll - self.scroll_target).abs() > 0.002 || self.scroll_vel.abs() > 0.02 {
             advance_spring(&mut self.scroll, &mut self.scroll_vel, self.scroll_target, OMEGA_SCROLL, dt);
@@ -921,38 +983,42 @@ impl SwitcherCtrl {
             }
             dirty = true;
         }
+        if self.dismiss_idx.is_some()
+            && ((self.dismiss_y - self.dismiss_target).abs() > 0.5 || self.dismiss_vel.abs() > 5.0)
+        {
+            advance_spring(&mut self.dismiss_y, &mut self.dismiss_vel, self.dismiss_target, OMEGA_DISMISS, dt);
+            dirty = true;
+        }
+        (dirty, self.take_settled_action())
+    }
+
+    fn take_settled_action(&mut self) -> Option<SwitcherAction> {
         if let Some(idx) = self.dismiss_idx {
-            if (self.dismiss_y - self.dismiss_target).abs() > 0.5 || self.dismiss_vel.abs() > 5.0 {
-                advance_spring(&mut self.dismiss_y, &mut self.dismiss_vel, self.dismiss_target, OMEGA_DISMISS, dt);
-                dirty = true;
-            }
             if self.dismiss_firing && self.dismiss_y <= self.dismiss_target * 0.65 {
                 self.dismiss_firing = false;
                 self.dismiss_idx = None;
+                self.dismiss_target = 0.0;
                 self.dismiss_y = 0.0;
                 self.dismiss_vel = 0.0;
-                action = Some(SwitcherAction::Dismiss(idx));
-            } else if !self.dismiss_firing
-                && (self.dismiss_y - self.dismiss_target).abs() <= 0.5
-                && self.dismiss_vel.abs() <= 5.0
-            {
-                self.dismiss_idx = None;
-                self.dismiss_y = 0.0;
-                self.dismiss_vel = 0.0;
+                // 甩出优先；remove_card 会平移 closing_to，下一拍才可报 Select。
+                return Some(SwitcherAction::Dismiss(idx));
             }
+            self.clear_settled_dismiss();
         }
-        // 同拍只报一个终态动作：甩出优先，宿主 remove_card 同步平移 closing_to 后，下一拍再报 Select，
-        // 避免后者覆盖前者或带着移位前的旧下标触发。
-        if action.is_none() {
-            if let Some(idx) = self.closing_to {
-                if self.open_t <= 0.02 {
-                    self.open_t = 0.0;
-                    self.closing_to = None;
-                    action = Some(SwitcherAction::Select(idx));
+        if self.open_t <= 0.02 {
+            if let Some(idx) = self.closing_to.take() {
+                self.open_t = 0.0;
+                self.open_vel = 0.0;
+                if !self.dismiss_firing && self.dismiss_idx == Some(idx) {
+                    self.dismiss_idx = None;
+                    self.dismiss_y = 0.0;
+                    self.dismiss_vel = 0.0;
+                    self.dismiss_target = 0.0;
                 }
+                return Some(SwitcherAction::Select(idx));
             }
         }
-        (dirty, action)
+        None
     }
 }
 
@@ -964,7 +1030,7 @@ impl SwitcherCtrl {
 pub struct OpenZoom {
     t: f32,
     v: f32,
-    last_tick_ns: u64,
+    clock: TransitionClock,
     /// 假 = 放大（图标位 → 应用窗位）；真 = 收起（[`OpenZoom::reverse`]，应用窗位 → 图标位）。
     closing: bool,
 }
@@ -983,13 +1049,13 @@ pub const OPEN_HOLD_CAP_NS: u64 = 4_000_000_000;
 
 impl OpenZoom {
     pub fn new(now_ns: u64) -> Self {
-        Self { t: 0.0, v: 0.0, last_tick_ns: now_ns, closing: false }
+        Self { t: 0.0, v: 0.0, clock: TransitionClock::new(now_ns), closing: false }
     }
 
     /// 反向形（2026-12-05 关闭动效）：从应用窗位（进度 1）收向图标位（进度 0），同一支弹簧——
     /// 关应用是开应用的时间倒影，两条转场共用一个进度变量与一套摆位。
     pub fn reverse(now_ns: u64) -> Self {
-        Self { t: 1.0, v: 0.0, last_tick_ns: now_ns, closing: true }
+        Self { t: 1.0, v: 0.0, clock: TransitionClock::new(now_ns), closing: true }
     }
 
     /// 进度（0..=1）：放大从 0 走到 1，收起从 1 走到 0。
@@ -1011,16 +1077,35 @@ impl OpenZoom {
         self.closing
     }
 
+    /// 运行时撤销动效时立即落到正确端点；只在第一次改变画面时返回 true。
+    pub fn finish_motion(&mut self) -> bool {
+        if self.done() { return false; }
+        self.t = if self.closing { 0.0 } else { 1.0 };
+        self.v = 0.0;
+        true
+    }
+
     /// 推进一拍，返回画面脏了没有（时间没往前走 = 不脏）。
     pub fn tick(&mut self, now_ns: u64) -> bool {
-        if now_ns <= self.last_tick_ns {
-            return false;
+        self.tick_scaled(now_ns, 1000)
+    }
+
+    /// 只限制开关应用的装饰性阶段，启动后等首帧的时间另计。
+    pub fn motion_deadline(&mut self, budget: berry_ui::MotionBudget) -> Option<u64> {
+        if self.done() { return None; }
+        self.clock.constrain(budget)
+    }
+
+    pub fn tick_budgeted(&mut self, now_ns: u64, budget: berry_ui::MotionBudget) -> bool {
+        if !budget.springs || !budget.enabled || self.motion_deadline(budget).is_some_and(|d| now_ns >= d) {
+            return self.finish_motion();
         }
-        let dt = (now_ns - self.last_tick_ns) as f32 * 1e-9;
-        self.last_tick_ns = now_ns;
-        if self.done() {
-            return false;
-        }
+        self.tick_scaled(now_ns, budget.duration_permille)
+    }
+
+    fn tick_scaled(&mut self, now_ns: u64, permille: u16) -> bool {
+        if self.done() { return false; }
+        let Some(dt) = self.clock.advance(now_ns, permille) else { return false };
         let target = if self.closing { 0.0 } else { 1.0 };
         advance_spring(&mut self.t, &mut self.v, target, OMEGA_OPEN, dt);
         // 到了收口线就钉住：临界阻尼渐近目标，按切换器那套 0.4% 的停驻阈要五百多毫秒，
@@ -1070,28 +1155,42 @@ pub fn zoom_radius(from_r: u32, t: f32) -> u32 {
     ((from_r as f32 * (1.0 - t)) + 0.5) as u32
 }
 
-/// 把一段墙钟时间推进成弹簧步（2026-12-05）。半隐式欧拉在一步太大的步长下不稳（临界阻尼、角频率 20
-/// 时步长过 50 毫秒就发散；33 毫秒一步也已经比连续解慢一倍），所以按至多一个 60 赫兹帧（16.7 毫秒）
-/// 一步走完整段——60 赫兹一拍一步时与从前逐值相同。帧率低时动画照墙钟走完，不跟着掉帧变慢：上机实抓，
-/// 收起动效每帧要整幅缩放，一帧一百毫秒上下，原先一步至多走 33 毫秒，三百毫秒的弹簧拖成一秒多，有时
-/// 停在图标位上不收尾。一段至多按 250 毫秒算（长停顿之后不从远古追起）。
+/// 临界阻尼连续解：相同的时间区间不因面板刷新率、输入插帧或切档被切成不同轨迹。
+/// 保留单次 250ms 追赶上限；位置和速度一同推进，打断时保留动量。
 #[inline]
 fn advance_spring(x: &mut f32, v: &mut f32, target: f32, omega: f32, dt_total: f32) {
-    const STEP: f32 = 1.0 / 60.0;
-    let mut left = dt_total.min(0.25);
-    while left > 0.0 {
-        let dt = if left <= STEP { left } else { STEP };
-        step_spring(x, v, target, omega, dt);
-        left -= dt;
-    }
+    let dt = f64::from(dt_total.clamp(0.0, 0.25));
+    let w = f64::from(omega);
+    let displacement = f64::from(*x) - f64::from(target);
+    let velocity = f64::from(*v);
+    let drift = (velocity + w * displacement) * dt;
+    // no_std：对 z=ωdt/8 用 [4/4] Padé 近似 exp(-z)，三次平方还原。
+    // 三种预设均满足 0 <= z <= 0.625，固定成本，无追帧循环。
+    let z = w * dt * 0.125;
+    let zz = z * z;
+    let even = 1680.0 + zz * (180.0 + zz);
+    let odd = z * (840.0 + 20.0 * zz);
+    let decay = (even - odd) / (even + odd);
+    let decay = decay * decay;
+    let decay = decay * decay;
+    let decay = decay * decay;
+    *x = (f64::from(target) + (displacement + drift) * decay) as f32;
+    *v = ((velocity - w * drift) * decay) as f32;
 }
 
-/// 临界阻尼弹簧半隐式欧拉单步：`a = w^2*(target - x) - 2*w*v`。
-#[inline]
-fn step_spring(x: &mut f32, v: &mut f32, target: f32, omega: f32, dt: f32) {
-    let a = omega * omega * (target - *x) - 2.0 * omega * *v;
-    *v += a * dt;
-    *x += *v * dt;
+/// 重抓时起点已经是屏幕上的阻尼后位置，不能对它再做一次压缩。
+/// 外拉沿原曲线续接：R(u+d)-R(u)=d*q²/(1+1.8*d*q)，q=1-1.8*R(u)。
+/// 内拉按手指位移直接消除越界，越过另一端后才重新施阻尼。释放弹簧
+/// 可能越过橡皮筋渐近线，此时不做奇异的逆变换，也不把起点硬夹回边界。
+fn drag_from_visible(start: f32, delta: f32, max_s: f32) -> f32 {
+    let over = start - start.clamp(0.0, max_s);
+    if over == 0.0 { return rubber_band(start + delta, 0.0, max_s); }
+    if over * delta >= 0.0 {
+        let q = (1.0 - 1.8 * over.abs()).max(0.0);
+        return start + delta * q * q / (1.0 + 1.8 * delta.abs() * q);
+    }
+    if delta.abs() <= over.abs() { return start + delta; }
+    rubber_band(start + delta, 0.0, max_s)
 }
 
 /// 两端橡皮筋阻尼：落在 `[lo, hi]` 之内 1:1；越界按 `over / (1 + 1.8 * |over|)` 渐近压缩。
@@ -1159,6 +1258,65 @@ pub fn fit_card(pose_w: u32, pose_h: u32, card_w: u32, card_h: u32) -> (u32, u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_clock_scales_future_steps_and_never_extends_a_live_transition() {
+        let mut budget = berry_ui::Ui::<8>::new(360, 640).motion_budget();
+        budget.duration_permille = 2000;
+        budget.transition_cap_ns = 150_000_000;
+        for closing in [false, true] {
+            let mut z = if closing { OpenZoom::reverse(0) } else { OpenZoom::new(0) };
+            let mut reference = z.clone();
+            assert_eq!(z.motion_deadline(budget), Some(150_000_000));
+            z.tick_budgeted(40_000_000, budget);
+            reference.tick(20_000_000);
+            assert_eq!(z.progress(), reference.progress());
+            let mut fast = budget;
+            fast.duration_permille = 500;
+            fast.transition_cap_ns = u64::MAX;
+            assert_eq!(z.motion_deadline(fast), Some(150_000_000));
+            assert!(!z.tick_budgeted(30_000_000, fast));
+            z.tick_budgeted(60_000_000, fast);
+            reference.tick(60_000_000);
+            assert_eq!(z.progress(), reference.progress());
+            assert!(z.tick_budgeted(150_000_000, fast));
+            assert_eq!(z.progress(), if closing { 0.0 } else { 1.0 });
+            assert_eq!(z.motion_deadline(fast), None);
+            assert!(!z.tick_budgeted(150_000_001, fast));
+        }
+        let mut near_wrap = OpenZoom::new(u64::MAX - 10);
+        assert_eq!(near_wrap.motion_deadline(budget), Some(u64::MAX));
+        assert!(near_wrap.tick_budgeted(u64::MAX, budget) && near_wrap.done());
+    }
+
+    #[test]
+    fn switcher_does_not_replay_old_time_or_fire_selection_twice() {
+        let mut b = berry_ui::Ui::<8>::new(360, 640).motion_budget();
+        b.transition_cap_ns = 100_000_000;
+        let mut c = SwitcherCtrl::new(CardLayout::Stacked);
+        c.open(2, 0, true, 0);
+        assert!(c.tick_budgeted(20_000_000, b).0, "zero is a valid start");
+        let mut reference = c.clone();
+        assert_eq!(c.tick_budgeted(10_000_000, b), (false, None));
+        c.tick_budgeted(50_000_000, b);
+        reference.tick_budgeted(50_000_000, b);
+        assert_eq!(c.open_t, reference.open_t);
+        c.tick_budgeted(100_000_000, b);
+        assert!(c.is_settled());
+        c.on_down(&PHONE_VP, 540, 900, 110_000_000);
+        assert_eq!(c.motion_deadline(b), None);
+        c.on_move(&PHONE_VP, 640, 900, 120_000_000);
+        let pos = c.scroll;
+        c.on_move(&PHONE_VP, 240, 900, 115_000_000);
+        assert_eq!(c.scroll, pos);
+        assert_eq!(c.tick_budgeted(900_000_000, b), (false, None));
+        c.on_cancel(910_000_000);
+        c.tick_budgeted(1_010_000_000, b);
+        let idx = c.select_current(1_020_000_000).unwrap();
+        assert_eq!(c.motion_deadline(b), Some(1_120_000_000));
+        assert_eq!(c.tick_budgeted(1_120_000_000, b).1, Some(SwitcherAction::Select(idx)));
+        assert_eq!(c.tick_budgeted(1_120_000_001, b), (false, None));
+    }
 
     /// 3 倍屏的手机档：状态栏 39vp、导航带 45vp、标题行 89px（图标 71 加缝 18）。
     const PHONE_VP: SwitcherViewport = SwitcherViewport {
@@ -1503,6 +1661,52 @@ mod tests {
     }
 
     #[test]
+    fn edge_regrab_matches_continuous_pull_and_can_escape_extreme_fling() {
+        for max in [0.0, 1.0, 7.0] {
+            for sign in [-1.0, 1.0] {
+                let edge = if sign < 0.0 { 0.0 } else { max };
+                for i in 1..=128 {
+                    let raw = edge + sign * i as f32 / 32.0;
+                    let start = rubber_band(raw, 0.0, max);
+                    assert_eq!(drag_from_visible(start, 0.0, max), start);
+                    for d in [0.01, 0.1, 1.0] {
+                        let next = drag_from_visible(start, sign*d, max);
+                        assert!((next - rubber_band(raw + sign*d, 0.0, max)).abs() < 0.00001);
+                    }
+                }
+                let extreme = edge + sign * 0.8;
+                assert_eq!(drag_from_visible(extreme, sign * 0.1, max), extreme);
+                assert_eq!(drag_from_visible(extreme, -sign * 0.1, max), extreme - sign * 0.1);
+                let across = drag_from_visible(extreme, -sign * (max + 1.2), max);
+                assert!((across - rubber_band(max - edge - sign * 0.4, 0.0, max)).abs() < 0.00001);
+            }
+        }
+    }
+
+    #[test]
+    fn recents_regrab_preserves_edge_and_drag_direction() {
+        for layout in [CardLayout::Floating, CardLayout::Stacked] {
+            for (edge, direction) in [(0, -1), (2, 1)] {
+                let mut c = SwitcherCtrl::new(layout);
+                c.open(3, edge, false, 0);
+                c.on_down(&PHONE_VP, 540, 900, 1_000_000);
+                c.on_move(&PHONE_VP, 540 + direction * 320, 900, 60_000_000);
+                c.on_up(&PHONE_VP, 540 + direction * 320, 900, 65_000_000);
+                c.tick(81_000_000);
+                let grabbed = c.scroll;
+                assert!((grabbed - edge as f32) * direction as f32 > 0.0);
+                c.on_down(&PHONE_VP, 540, 900, 82_000_000);
+                let delta = direction * (PHONE_VP.slop + 1);
+                c.on_move(&PHONE_VP, 540 + delta, 900, 100_000_000);
+                assert!((c.scroll - grabbed) * direction as f32 > 0.0,
+                        "edge reversed {layout:?} {edge}: {grabbed} -> {}", c.scroll);
+                c.on_move(&PHONE_VP, 540, 900, 120_000_000);
+                assert!((c.scroll - grabbed).abs() < 0.00001);
+            }
+        }
+    }
+
+    #[test]
     fn drag_follows_rubber_bands_and_snaps_by_velocity() {
         let mut c = SwitcherCtrl::new(CardLayout::Floating);
         c.open(3, 0, false, 0);
@@ -1529,6 +1733,82 @@ mod tests {
             c.tick(t);
         }
         assert!((c.scroll - 1.0).abs() < 0.01, "snapped to 1: {}", c.scroll);
+    }
+
+    #[test]
+    fn tap_rebounding_visible_edge_selects_without_jump() {
+        for layout in [CardLayout::Floating, CardLayout::Stacked] {
+            for offset in [-100.0, 60.0] {
+                let mut c = SwitcherCtrl::new(layout);
+                c.open(1, 0, false, 0);
+                c.dismiss_idx = Some(0);
+                c.dismiss_y = offset;
+                let before = c.poses(&PHONE_VP).0[0];
+                let x = before.x + before.w as i32 / 2;
+                let y = if offset < 0.0 { before.header_y + 2 } else { before.y + before.h as i32 - 2 };
+                assert_eq!(c.hit_card(&PHONE_VP, x, y), Some(0));
+                c.on_down(&PHONE_VP, x, y, 10_000_000);
+                assert_eq!(c.on_up(&PHONE_VP, x, y, 30_000_000), None, "visible edge lost");
+                assert_eq!(c.poses(&PHONE_VP).0[0].y, before.y);
+                let mut selected = 0;
+                for i in 1..=60 {
+                    if let Some(action) = c.tick(30_000_000 + i * 16_000_000).1 {
+                        assert_eq!(action, SwitcherAction::Select(0));
+                        assert_eq!(c.dismiss_state(), (None, 0.0));
+                        selected += 1;
+                    }
+                }
+                assert_eq!(selected, 1);
+                assert!(!c.is_animating());
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_regrab_crosses_origin_without_transferring_displacement() {
+        let mut c = SwitcherCtrl::new(CardLayout::Floating);
+        c.open(3, 0, false, 0);
+        c.dismiss_idx = Some(0);
+        c.dismiss_y = -60.0;
+        c.on_down(&PHONE_VP, 540, 900, 1);
+        c.on_move(&PHONE_VP, 540, 1000, 20_000_000);
+        assert_eq!(c.dismiss_y, 10.0);
+        c.on_cancel(30_000_000);
+        c.on_down(&PHONE_VP, 540, 900, 40_000_000);
+        c.on_move(&PHONE_VP, 540, 800, 60_000_000);
+        assert_eq!(c.dismiss_y, -60.0);
+        c.on_cancel(70_000_000);
+        c.hit_rects[0] = Some((0, 0, 10, 10));
+        c.hit_rects[1] = Some((500, 600, 240, 480));
+        c.on_down(&PHONE_VP, 540, 900, 80_000_000);
+        assert_eq!(c.dismiss_idx, Some(1));
+        assert_eq!(c.dismiss_y, 0.0);
+    }
+
+    #[test]
+    fn vertical_regrab_keeps_visible_y_and_cancel_returns_to_rest() {
+        for layout in [CardLayout::Floating, CardLayout::Stacked] {
+            for delta in [-80, 120] {
+                let mut c = SwitcherCtrl::new(layout);
+                c.open(3, 0, false, 0);
+                c.on_down(&PHONE_VP, 540, 900, 1_000_000);
+                c.on_move(&PHONE_VP, 540, 900 + delta, 200_000_000);
+                assert_eq!(c.on_up(&PHONE_VP, 540, 900 + delta, 220_000_000), None);
+                c.tick(252_000_000);
+                let held = c.dismiss_y;
+                assert!(held.abs() > 10.0);
+                c.on_down(&PHONE_VP, 540, 900, 255_000_000);
+                assert_eq!(c.dismiss_y, held, "vertical regrab jumped");
+                c.on_move(&PHONE_VP, 540, 900 + delta, 400_000_000);
+                assert_eq!(c.dismiss_y, held + if delta < 0 { -80.0 } else { 30.0 });
+                c.on_move(&PHONE_VP, 540, 900, 450_000_000);
+                assert_eq!(c.dismiss_y, held);
+                c.on_cancel(460_000_000);
+                for i in 1..=60 { assert_eq!(c.tick(460_000_000 + i * 16_000_000).1, None); }
+                assert_eq!(c.dismiss_idx, None);
+                assert!(!c.is_animating());
+            }
+        }
     }
 
     #[test]
@@ -1610,8 +1890,69 @@ mod tests {
         assert!((c.open_t - 1.0).abs() < 0.01);
     }
 
+    #[test]
+    fn open_zoom_reduction_finishes_once_in_both_directions() {
+        for (mut z, endpoint) in [(OpenZoom::new(100), 1.0), (OpenZoom::reverse(100), 0.0)] {
+            assert!(z.tick(50_000_100));
+            assert!(!z.done());
+            assert!(z.finish_motion());
+            assert_eq!(z.progress(), endpoint);
+            assert!(z.done());
+            assert!(!z.finish_motion());
+            assert!(!z.tick(u64::MAX));
+        }
+    }
+
     /// 开应用放大：进度单调不越界、四百毫秒内走完；与切换器收口同一支弹簧（半程 ~100 毫秒）。
     /// 负例（宿主突变核过）：把收口线撤掉，这一条先红——五百多毫秒才停。
+    #[test]
+    fn critical_motion_matches_exponential_reference_with_initial_velocity() {
+        for omega in [OMEGA_OPEN, OMEGA_DISMISS, OMEGA_SCROLL] {
+            for (start, speed, target) in [(1.0, -7.0, 0.0), (-450.0, 750.0, 500.0), (0.0, -25.0, 0.0)] {
+                for ms in 0..=250 {
+                    let (mut x, mut v) = (start, speed);
+                    let dt = ms as f32 / 1000.0;
+                    advance_spring(&mut x, &mut v, target, omega, dt);
+                    let w = f64::from(omega);
+                    let t = f64::from(dt);
+                    let d = f64::from(start - target);
+                    let b = f64::from(speed) + w * d;
+                    let scale = (-w * t).exp();
+                    let expected = f64::from(target) + (d + b*t) * scale;
+                    let expected_v = (f64::from(speed) - w*b*t) * scale;
+                    assert!((f64::from(x) - expected).abs() < 0.0001);
+                    assert!((f64::from(v) - expected_v).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_and_cards_agree_at_equal_wall_times_across_refresh_rates() {
+        for closing in [false, true] {
+            for ns in [50_000_000u64, 100_000_000, 200_000_000, 250_000_000] {
+                let sample = |frames: u64| {
+                    let mut z = if closing { OpenZoom::reverse(0) } else { OpenZoom::new(0) };
+                    let mut cards = SwitcherCtrl::new(CardLayout::Stacked);
+                    cards.open(3, 0, true, 0);
+                    for i in 1..=frames {
+                        z.tick(ns*i/frames);
+                        cards.tick(ns*i/frames);
+                    }
+                    [z.progress(), cards.open_t]
+                };
+                let baseline = sample(1);
+                for frames in [3, 6, 9, 12, 24, 36] {
+                    let value = sample(frames);
+                    for j in 0..2 {
+                        assert!((value[j] - baseline[j]).abs() * 4096.0 < 0.25,
+                            "frame split drift {ns} {frames}: {value:?} vs {baseline:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn open_zoom_is_monotonic_and_settles_within_400ms() {
         let mut z = OpenZoom::new(1_000_000_000);
@@ -2008,6 +2349,33 @@ mod tests {
         assert_eq!(second, Some(SwitcherAction::Dismiss(target_idx)), "subsequent dismiss must still work");
         c.remove_card(target_idx);
         assert!(c.select_current(t).is_some(), "select_current must not be stuck behind zombie dismiss_firing");
+    }
+
+    #[test]
+    fn instant_finish_keeps_drag_and_delivers_dismiss_before_select_once() {
+        let mut c = SwitcherCtrl::new(CardLayout::Floating);
+        c.open(3, 0, true, 1);
+        assert_eq!(c.finish_motion(1), (true, None));
+        assert!(c.is_settled());
+        c.on_down(&PHONE_VP, 540, 900, 10_000_000);
+        c.on_move(&PHONE_VP, 540, 500, 50_000_000);
+        let held = c.dismiss_state();
+        assert!(held.1 < 0.0);
+        assert_eq!(c.finish_motion(51_000_000), (false, None));
+        assert_eq!(c.dismiss_state(), held);
+        assert!(c.is_dragging());
+        c.on_up(&PHONE_VP, 540, 400, 70_000_000);
+        let (poses, n) = c.poses(&PHONE_VP);
+        let p1 = card_of(&poses, n, 1);
+        let x = (p1.x + 20).max(5);
+        let y = p1.y + p1.h as i32 / 2;
+        c.on_down(&PHONE_VP, x, y, 80_000_000);
+        c.on_up(&PHONE_VP, x, y, 90_000_000);
+        assert_eq!(c.finish_motion(90_000_000), (true, Some(SwitcherAction::Dismiss(0))));
+        c.remove_card(0);
+        assert_eq!(c.finish_motion(90_000_000), (true, Some(SwitcherAction::Select(0))));
+        assert_eq!(c.finish_motion(90_000_000), (false, None));
+        assert!(!c.is_animating());
     }
 
     #[test]

@@ -341,7 +341,7 @@ fn button_press_darkens_and_restores() {
         .unwrap();
     ui.layout();
     // press_map 登记（trigger=visual=btn 自身）。
-    ui.set_press_map(&[(btn, btn)]).unwrap();
+    ui.replace_press_map(&[(btn, btn)]).unwrap();
     ui.drain_damage();
     ui.wake(0);
     // 常态：ACCENT 底。

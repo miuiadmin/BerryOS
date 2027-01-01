@@ -302,3 +302,60 @@ fn text_inline_limit_loud() {
     let ok: &[u8] = &[b'x'; berry_ui::TEXT_INLINE];
     assert!(ui.add(root, text_spec(ok)).is_ok());
 }
+
+/// `reparent` 与 `add` 同源的挂入约束：已满的 1×1 Grid 拒收第二个节点（此前能移进去，下次
+/// layout 撞 debug_assert）；带子树的节点不能挂到 TREE_DEPTH_MAX 之下（含子树高度）。
+#[test]
+fn reparent_respects_grid_capacity_and_depth_cap() {
+    use berry_ui::desc::{ColProps as CP, GridProps};
+    use berry_ui::layout::CrossAlign;
+    let mut ui = Ui::<128>::new(200, 200);
+    let root = ui.root();
+    let grid = ui
+        .add(
+            root,
+            ViewSpec { kind: ViewKind::Grid, key: 0, props: Props::Grid(GridProps { cols: 1, rows: 1, gap: 0, cross: CrossAlign::Stretch, w: None, h: None }) },
+        )
+        .unwrap();
+    let _a = ui.add(grid, rect_spec(Some(10), Some(10))).unwrap();
+    let loose = ui.add(root, rect_spec(Some(10), Some(10))).unwrap();
+    let err = ui.reparent(loose, grid).unwrap_err();
+    assert!(matches!(err, UiError::BadParent), "a full 1x1 Grid must refuse a second cell: {err:?}");
+    // Legal reparent still works: a 1x2 Grid has a free cell.
+    let grid2 = ui
+        .add(
+            root,
+            ViewSpec { kind: ViewKind::Grid, key: 0, props: Props::Grid(GridProps { cols: 1, rows: 2, gap: 0, cross: CrossAlign::Stretch, w: None, h: None }) },
+        )
+        .unwrap();
+    ui.reparent(loose, grid2).unwrap();
+    // Depth: a chain of TREE_DEPTH_MAX - 2 Cols under root, then a node with a 3-high subtree
+    // cannot be hung under the chain's leaf (chain + subtree > cap); a leaf node can.
+    let mut leaf = root;
+    for _ in 0..(berry_ui::TREE_DEPTH_MAX - 2) {
+        leaf = ui
+            .add(
+                leaf,
+                ViewSpec { kind: ViewKind::Col, key: 0, props: Props::Col(CP { gap: 0, w: None, h: None, cross: CrossAlign::Stretch }) },
+            )
+            .unwrap();
+    }
+    let sub_root = ui
+        .add(
+            root,
+            ViewSpec { kind: ViewKind::Col, key: 0, props: Props::Col(CP { gap: 0, w: None, h: None, cross: CrossAlign::Stretch }) },
+        )
+        .unwrap();
+    let mut sub_leaf = sub_root;
+    for _ in 0..2 {
+        sub_leaf = ui
+            .add(
+                sub_leaf,
+                ViewSpec { kind: ViewKind::Col, key: 0, props: Props::Col(CP { gap: 0, w: None, h: None, cross: CrossAlign::Stretch }) },
+            )
+            .unwrap();
+    }
+    let err = ui.reparent(sub_root, leaf).unwrap_err();
+    assert!(matches!(err, UiError::NodeBad), "subtree deeper than the cap is refused: {err:?}");
+    ui.reparent(sub_leaf, leaf).unwrap();
+}

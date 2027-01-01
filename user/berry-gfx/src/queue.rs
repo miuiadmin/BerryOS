@@ -36,6 +36,8 @@ use crate::raster;
 /// UI 树嵌套裁剪（Scroll 内 Refresh 等）常态 ≤ 3 层；8 = 两倍余量。
 /// 超帽 push 折 no-op（保守：保持现 clip 不再收窄——多画不少画）。
 const CLIP_STACK_MAX: usize = 8;
+/// 合成层栈帽——G4 刀 1b。每格 1 字节（进入层前的 `cur_alpha`）。
+const LAYER_STACK_MAX: usize = 4;
 
 /// submit 拒面（全部先验后写——见模块头）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub enum SubmitError {
 }
 
 /// 回放起始清屏模式（内部收口：`submit` 与透明清屏入口共用同一套先验与回放环）。
+#[derive(Clone, Copy)]
 enum ClearMode {
     Load,
     Opaque { r: u8, g: u8, b: u8 },
@@ -142,6 +145,81 @@ impl Queue {
         clear: ClearMode,
         dirty: Option<Rect>,
     ) -> Result<(), SubmitError> {
+        Self::validate(dl, target, desc, dirty)?;
+        Self::replay(dl, target, desc, clear, dirty);
+        Ok(())
+    }
+
+    /// 增量软光栅：最多 8 个脏区共用一次命令校验。分离的大块空白可跳过，
+    /// 普通面遇到目标读回、线段扫描、裁剪重叠或高重放成本时回放一次外接矩形。
+    /// 透明面清除和写入均限于脏区并集，含自复制时按命令顺序跨片执行。
+    pub fn submit_damage(
+        &mut self, dl: &DisplayList<'_>, target: &mut [u8], desc: &TextureDesc,
+        regions: &[Rect], transparent: bool,
+    ) -> Result<(), SubmitError> {
+        let mut clips = [Rect::new(0, 0, 0, 0); 8];
+        if regions.len() > clips.len() { return Err(SubmitError::BadDirtyRect); }
+        let clear = if transparent { ClearMode::Transparent } else { ClearMode::Load };
+        if let [single] = regions { return self.submit_inner(dl, target, desc, clear, Some(*single)); }
+        let frame = Rect::new(0, 0, desc.w() as i32, desc.h() as i32);
+        let mut n = 0;
+        let mut bounds = frame;
+        let mut pixels = 0u64;
+        let mut disjoint = true;
+        for region in regions {
+            if !region.is_valid() { return Err(SubmitError::BadDirtyRect); }
+            let Some(r) = region.intersect(&frame) else { continue };
+            if clips[..n].iter().any(|c| c.intersect(&r).is_some()) { disjoint = false; }
+            clips[n] = r;
+            // 已裁到纹理界，端点均可由 i32 表示。
+            if n == 0 { bounds = r; } else {
+                let x = bounds.x.min(r.x);
+                let y = bounds.y.min(r.y);
+                bounds = Rect::new(x, y, (bounds.x + bounds.w).max(r.x + r.w) - x,
+                    (bounds.y + bounds.h).max(r.y + r.h) - y);
+            }
+            pixels = pixels.saturating_add(r.w as u64 * r.h as u64);
+            n += 1;
+        }
+        let (reads_target, has_lines) = Self::validate(dl, target, desc, None)?;
+        if n == 0 { return Ok(()); }
+        let area = bounds.w as u64 * bounds.h as u64;
+        let saved = area.saturating_sub(pixels);
+        // 估算裁剪面积而非硬件耗时：空白占比至少 1/3，每额外回放每条命令省 16px。
+        // 透明面不能只清原脏区却重画整个包络，否则间隙旧字形会再次叠加。
+        // 不读回目标时，每片从透明底独立重建；交区先清再重画，不会累计混合。
+        // 连续平铺无空洞可一次清绘。含 Blit 的目标自复制仍需保持全局命令顺序。
+        if transparent && !reads_target {
+            if disjoint && area == pixels {
+                Self::replay(dl, target, desc, clear, Some(bounds));
+            } else {
+                for &clip in &clips[..n] { Self::replay(dl, target, desc, clear, Some(clip)); }
+            }
+            return Ok(());
+        }
+        if n == 1 || (!reads_target && !has_lines && disjoint && saved >= area.div_ceil(3)
+            && saved >= (n - 1) as u64 * (dl.len() as u64 + 1) * 16) {
+            for &clip in &clips[..n] { Self::replay(dl, target, desc, clear, Some(clip)); }
+        } else {
+            if transparent {
+                for clip in &clips[..n] { raster::clear_transparent(target, desc, clip); }
+            }
+            if transparent && n > 1 && !(disjoint && area == pixels) {
+                // 所有脏区已清零。只限制目的写区，源仍允许读取未变的旧像素。
+                let bands = DamageBands::new(&clips[..n]);
+                Self::commands(dl, target, desc, bounds, Some(&bands));
+            } else {
+                Self::replay(dl, target, desc, ClearMode::Load, Some(bounds));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(dl: &DisplayList<'_>, target: &[u8], desc: &TextureDesc, dirty: Option<Rect>)
+        -> Result<(bool, bool), SubmitError>
+    {
+        let mut reads_target = false;
+        let mut has_lines = false;
         // —— 先验后写：四道拒面（零半执行面）——
         // 第四拒面：check_buf 只可能返 BufferTooSmall（其余变体在
         // TextureDesc::new / new_alpha 构造期已拦，字段私有不可绕）。
@@ -155,7 +233,9 @@ impl Queue {
         }
         for (i, cmd) in dl.iter().enumerate() {
             match cmd {
+                Cmd::DrawLine { .. } => has_lines = true,
                 Cmd::Blit { src, .. } => {
+                    reads_target = true;
                     if !blit_src_in_frame(src, desc) {
                         return Err(SubmitError::BlitSrcOutOfBounds { index: i });
                     }
@@ -243,6 +323,10 @@ impl Queue {
             }
         }
 
+        Ok((reads_target, has_lines))
+    }
+
+    fn replay(dl: &DisplayList<'_>, target: &mut [u8], desc: &TextureDesc, clear: ClearMode, dirty: Option<Rect>) {
         // —— 屏障照跑：clip = 纹理界 ∩ dirty 区（None = 整帧）——
         let frame = Rect::new(0, 0, desc.w() as i32, desc.h() as i32);
         let base_clip = match dirty {
@@ -263,6 +347,11 @@ impl Queue {
             ClearMode::Load => {}
         }
 
+        Self::commands(dl, target, desc, base_clip, None);
+    }
+
+    fn commands(dl: &DisplayList<'_>, target: &mut [u8], desc: &TextureDesc,
+                base_clip: Rect, bands: Option<&DamageBands>) {
         // 逐命令回放（raster 内部逐像素裁到 clip）。波 2 横向原语④：
         // PushClip/PopClip 在本环维护**裁剪栈**——当前 clip = base ∩ 栈上
         // 诸 rect 的逐层交集（空交 = 零矩形，后续绘制结构性 no-op）；
@@ -274,11 +363,35 @@ impl Queue {
         // `SetAlpha` 改它，其余落笔命令带着它进光栅核（模块头）。
         let mut clip_stack = [Rect::new(0, 0, 0, 0); CLIP_STACK_MAX];
         let mut clip_depth = 0usize;
+        // 超帽 PushClip 折 no-op 的个数：对应的 PopClip 必须被吞掉，否则会弹出真实的外层
+        // clip（多 pop 提早放宽上层，内容画到外层 clip 之外）。
+        let mut coalesced_clips = 0usize;
         let mut cur_clip = base_clip;
         let mut cur_alpha = 255u8;
+        // G4 刀 1b：合成层栈——PushLayer 压入当前 alpha 并叠乘，PopLayer 弹回。
+        // 帽 LAYER_STACK_MAX；超帽 push 折 no-op（保持现 alpha）+ debug_assert。
+        let mut layer_stack = [255u8; LAYER_STACK_MAX];
+        let mut layer_depth = 0usize;
         for cmd in dl.iter() {
             match cmd {
                 Cmd::SetAlpha { alpha } => cur_alpha = *alpha,
+                Cmd::PushLayer { alpha } => {
+                    if layer_depth < LAYER_STACK_MAX {
+                        layer_stack[layer_depth] = cur_alpha;
+                        layer_depth += 1;
+                        cur_alpha = raster::scale_u8(*alpha, cur_alpha);
+                    } else {
+                        debug_assert!(false, "PushLayer 超 LAYER_STACK_MAX={LAYER_STACK_MAX}");
+                    }
+                }
+                Cmd::PopLayer => {
+                    if layer_depth > 0 {
+                        layer_depth -= 1;
+                        cur_alpha = layer_stack[layer_depth];
+                    } else {
+                        debug_assert!(false, "PopLayer 空栈（配对破缺）");
+                    }
+                }
                 Cmd::PushClip { rect } => {
                     if clip_depth < CLIP_STACK_MAX {
                         clip_stack[clip_depth] = cur_clip;
@@ -287,27 +400,36 @@ impl Queue {
                             .intersect(&cur_clip)
                             .unwrap_or(Rect::new(0, 0, 0, 0));
                     } else {
-                        debug_assert!(
-                            false,
-                            "PushClip 超 CLIP_STACK_MAX={CLIP_STACK_MAX}（病态嵌套）"
-                        );
+                        // 超帽：保持现 clip 不再收窄（多画不少画），记账让对应的 PopClip 被吞掉。
+                        coalesced_clips += 1;
                     }
                 }
                 Cmd::PopClip => {
-                    if clip_depth > 0 {
+                    if coalesced_clips > 0 {
+                        coalesced_clips -= 1;
+                    } else if clip_depth > 0 {
                         clip_depth -= 1;
                         cur_clip = clip_stack[clip_depth];
                     } else {
                         debug_assert!(false, "PopClip 空栈（配对破缺）");
                     }
                 }
-                _ => raster::exec(target, desc, cmd, &cur_clip, cur_alpha),
+                _ => {
+                    if let Some(mask) = bands {
+                        let (left, up) = match cmd {
+                            Cmd::Blit { src, dst_x, dst_y } => (*dst_x > src.x, *dst_y > src.y),
+                            _ => (false, false),
+                        };
+                        mask.each(cur_clip, left, up, |part| raster::exec(target, desc, cmd, &part, cur_alpha));
+                    } else {
+                        raster::exec(target, desc, cmd, &cur_clip, cur_alpha);
+                    }
+                }
             }
         }
 
         // StoreOp：soft 路径 Store/Discard 都是 no-op（内容已在调用方
         // 缓冲——Discard 的「内容未定义」真后端语义见 pass.rs 头注）。
-        Ok(())
     }
 }
 
@@ -328,10 +450,62 @@ fn blit_src_in_frame(src: &Rect, desc: &TextureDesc) -> bool {
             && src.y.saturating_add(src.h) <= desc.h() as i32)
 }
 
+// 仅用于透明自复制。最多 16 条水平边、15 个带，每带由至多 8 个区间合并。
+// 同一带的所有区间共用上下界，可按平移方向从后向前拷贝，避免跨片覆盖源。
+struct DamageBands {
+    ys: [i32; 16],
+    count: usize,
+    regions: [Rect; 8],
+    n: usize,
+}
+
+impl DamageBands {
+    fn new(clips: &[Rect]) -> Self {
+        let n = clips.len();
+        let mut result = Self { ys: [0; 16], count: n * 2, regions: [Rect::new(0,0,0,0); 8], n };
+        for (i, r) in clips.iter().enumerate() {
+            result.ys[2*i] = r.y;
+            result.ys[2*i+1] = r.y + r.h;
+        }
+        result.ys[..n*2].sort_unstable();
+        result.regions[..n].copy_from_slice(clips);
+        result.regions[..n].sort_unstable_by_key(|r| r.x);
+        result
+    }
+
+    fn each(&self, clip: Rect, reverse_x: bool, reverse_y: bool, mut draw: impl FnMut(Rect)) {
+        if clip.w == 0 || clip.h == 0 { return; }
+        for k in 1..self.count {
+            let i = if reverse_y { self.count - k } else { k };
+            let top = self.ys[i-1].max(clip.y);
+            let end = self.ys[i].min(clip.y + clip.h);
+            if top >= end { continue; }
+            let mut spans = [(0i32, 0i32); 8];
+            let mut used = 0usize;
+            for r in &self.regions[..self.n] {
+                if top < r.y || top >= r.y + r.h { continue; }
+                let x = r.x.max(clip.x);
+                let right = (r.x + r.w).min(clip.x + clip.w);
+                if x >= right { continue; }
+                if used != 0 && spans[used-1].1 >= x {
+                    spans[used-1].1 = spans[used-1].1.max(right);
+                } else {
+                    spans[used] = (x, right);
+                    used += 1;
+                }
+            }
+            for j in 0..used {
+                let (x, right) = spans[if reverse_x { used-1-j } else { j }];
+                draw(Rect::new(x, top, right-x, end-top));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::{Color, CommandEncoder, GlyphPos, GlyphRun};
+    use crate::cmd::{BlendMode, Color, CommandEncoder, GlyphPos, GlyphRun, GradientV, PaintDesc};
     use crate::color::TextureFormat;
     use crate::font::{FontAtlas8x16, GlyphAtlas, GlyphBits};
     use crate::pass::StoreOp;
@@ -369,6 +543,346 @@ mod tests {
             for x in 0..16 {
                 assert_eq!(px(&fb, 64, x, y), 0x00FF_0000, "@({x},{y})");
             }
+        }
+    }
+
+    // —— G4 刀 1：DrawShadow 落在卡片右下、本体区内侧不写（无卡片盖时可见）——
+    #[test]
+    fn draw_shadow_offsets_right_down_and_skips_card_interior() {
+        let d = desc16();
+        let mut fb = vec![0xFFu8; d.need_bytes()]; // 白底——阴影是黑色混合，白→灰可观测
+        let mut enc = CommandEncoder::new();
+        enc.draw_shadow(Rect::new(2, 2, 6, 6), 0).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        // 外层 (+5,+9)：x∈[7,13) y∈[11,17)→帧内 y∈[11,16)——(7,11) 必被染灰
+        let p_outer = px(&fb, 64, 7, 11);
+        assert!(p_outer != 0xFFFF_FFFF && p_outer >> 24 == 0, "外层阴影落点 (7,11) 应被染灰: {p_outer:#010x}");
+        // 内层 (+3,+5)：x∈[5,11) y∈[7,13)——(5,7) 被内层染（比外层深）
+        let p_inner = px(&fb, 64, 5, 7);
+        assert!(p_inner != 0xFFFF_FFFF, "内层阴影落点 (5,7) 应被染灰: {p_inner:#010x}");
+        // 两层叠加处 (7,11) 也在内层域——应比单内层 (5,7) 更深（R 分量更低）
+        let r_outer = (p_outer & 0xFF) as u32;
+        let r_inner = (p_inner & 0xFF) as u32;
+        assert!(r_outer < r_inner, "叠加处应更深: outer R={r_outer} inner R={r_inner}");
+        // 卡片本体左上角 (2,2)：两层阴影都不覆盖——仍是白
+        assert_eq!(px(&fb, 64, 2, 2), 0xFFFF_FFFF, "卡片左上角无阴影");
+        // 右侧远处 (14,14)：外层域 x∈[7,13) 不含 14——白
+        assert_eq!(px(&fb, 64, 14, 14), 0xFFFF_FFFF, "阴影右界外");
+    }
+
+    // —— G4 刀 1：PushClip 裁掉阴影——clip 外像素不落笔 ——
+    /// 超帽 PushClip（第 9 层）折 no-op，但它对应的 PopClip 不得弹出真实的外层 clip：
+    /// 此前多 pop 提早放宽上层——第 8 层 clip 内外的内容随后画到了 clip 外。
+    #[test]
+    fn coalesced_push_clip_swallows_its_pop() {
+        let d = desc16();
+        let mut fb = vec![0xFFu8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        let outer = Rect::new(0, 0, 16, 8); // 只留 y<8
+        for _ in 0..8 {
+            enc.push_clip(outer).unwrap();
+        }
+        enc.push_clip(Rect::new(0, 0, 4, 4)).unwrap(); // 第 9 层：折 no-op
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 0, g: 0, b: 0 }).unwrap();
+        enc.pop_clip().unwrap(); // 对应第 9 层：必须被吞掉，outer 仍生效
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 0, g: 0, b: 0 }).unwrap();
+        for _ in 0..8 {
+            enc.pop_clip().unwrap();
+        }
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        assert!(px(&fb, 64, 10, 5) != 0xFFFF_FFFF, "outer clip 内落笔");
+        assert_eq!(px(&fb, 64, 10, 12), 0xFFFF_FFFF, "outer clip 外不得因多 pop 而漏画");
+    }
+
+    #[test]
+    fn draw_shadow_respects_clip() {
+        let d = desc16();
+        let mut fb = vec![0xFFu8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.push_clip(Rect::new(0, 0, 16, 10)).unwrap(); // 只留 y<10
+        enc.draw_shadow(Rect::new(2, 2, 6, 6), 0).unwrap();
+        enc.pop_clip().unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        // 外层 y∈[11,16) 全在 clip 外——白
+        assert_eq!(px(&fb, 64, 7, 11), 0xFFFF_FFFF, "外层被 clip 裁掉");
+        // 内层 y∈[7,13)——y∈[7,10) 在 clip 内 (5,7) 染灰
+        assert!(px(&fb, 64, 5, 7) != 0xFFFF_FFFF, "内层 clip 内部分仍落笔");
+        // 内层 y∈[10,13) 在 clip 外——(5,10) 白
+        assert_eq!(px(&fb, 64, 5, 10), 0xFFFF_FFFF, "内层 clip 外部分不落笔");
+    }
+
+    // —— G4 刀 1：整层 SetAlpha(0) 阴影不落笔；SetAlpha(128) 折半 ——
+    #[test]
+    fn draw_shadow_scales_with_layer_alpha() {
+        let d = desc16();
+        // alpha=0
+        let mut fb = vec![0xFFu8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(0).unwrap();
+        enc.draw_shadow(Rect::new(2, 2, 6, 6), 0).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        assert_eq!(px(&fb, 64, 5, 7), 0xFFFF_FFFF, "alpha=0 不落笔");
+        // alpha=255 vs alpha=128——同一点，折半应更浅
+        let mut fb_full = vec![0xFFu8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.draw_shadow(Rect::new(2, 2, 6, 6), 0).unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_full, &d, &PassDescriptor::load()).unwrap();
+        let mut fb_half = vec![0xFFu8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.draw_shadow(Rect::new(2, 2, 6, 6), 0).unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_half, &d, &PassDescriptor::load()).unwrap();
+        let (rf, rh) = ((px(&fb_full, 64, 5, 7) & 0xFF), (px(&fb_half, 64, 5, 7) & 0xFF));
+        assert!(rh > rf, "alpha=128 应更浅: full R={rf} half R={rh}");
+    }
+
+    // —— G4 刀 1：rect_of 先验——负宽高拒绝，零尺寸放行（空操作）——
+    #[test]
+    fn draw_shadow_rect_validation() {
+        let c = Color { r: 0, g: 0, b: 0 };
+        let _ = c;
+        let mut dl = DisplayList::new();
+        assert!(dl.push(Cmd::DrawShadow { rect: Rect::new(0, 0, -1, 4), radius: 0 }).is_err(), "负宽拒");
+        assert!(dl.push(Cmd::DrawShadow { rect: Rect::new(0, 0, 0, 0), radius: 0 }).is_ok(), "零尺寸放行");
+    }
+
+    // —— G4 刀 1b：PushLayer 整层半透明——等价于逐命令 SetAlpha；PopLayer 恢复 ——
+    // ── G4 刀 1c：FillRectBlend——Multiply/Screen/Plus 逐像素读 dst ──────────────
+
+    #[test]
+    fn fill_rect_blend_multiply_screen_plus_pixel_math() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        // 基线：灰 (128,128,128)
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 128, g: 128, b: 128 }).unwrap();
+        // 白 Multiply = 中性（128×255/255 = 128）
+        enc.fill_rect_blend(Rect::new(0, 0, 4, 16), WHITE, BlendMode::Multiply).unwrap();
+        // 黑 Screen = 中性（255 − (255−128)(255−0)/255 = 128）
+        enc.fill_rect_blend(Rect::new(4, 0, 4, 16), Color { r: 0, g: 0, b: 0 }, BlendMode::Screen).unwrap();
+        // 灰 Multiply：128×128/255 ≈ 64
+        enc.fill_rect_blend(Rect::new(8, 0, 4, 16), Color { r: 128, g: 128, b: 128 }, BlendMode::Multiply).unwrap();
+        // 灰 Screen：255 − (127×127)/255 ≈ 255 − 63 = 192
+        enc.fill_rect_blend(Rect::new(12, 0, 4, 16), Color { r: 128, g: 128, b: 128 }, BlendMode::Screen).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        let r_at = |fb: &[u8], x: i32| (px(fb, 64, x, 8) >> 16) & 0xFF;
+        assert_eq!(r_at(&fb, 1), 128, "白 Multiply 中性");
+        assert_eq!(r_at(&fb, 5), 128, "黑 Screen 中性");
+        let v9 = r_at(&fb, 9);
+        assert!(v9 == 64 || v9 == 65, "灰 Multiply ≈64: {v9}");
+        let v13 = r_at(&fb, 13);
+        assert!(v13 == 191 || v13 == 192, "灰 Screen ≈192: {v13}");
+        // Plus：在 Multiply 后的 64 上加 100 = 164
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect_blend(Rect::new(8, 0, 4, 16), Color { r: 100, g: 100, b: 100 }, BlendMode::Plus).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        assert_eq!(r_at(&fb, 9), 164, "Plus 64+100");
+        // Plus 饱和：再加 200 → 255
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect_blend(Rect::new(8, 0, 4, 16), Color { r: 200, g: 200, b: 200 }, BlendMode::Plus).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        assert_eq!(r_at(&fb, 9), 255, "Plus 饱和到 255");
+    }
+
+    #[test]
+    fn fill_rect_blend_respects_layer_alpha_by_mixing_with_dst() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 200, g: 200, b: 200 }).unwrap();
+        enc.push_layer(128).unwrap();
+        // 层 alpha 128：Multiply 200×0/255 = 0，再 mix_cov(200, 0, 128) ≈ 100
+        enc.fill_rect_blend(Rect::new(0, 0, 16, 16), Color { r: 0, g: 0, b: 0 }, BlendMode::Multiply).unwrap();
+        enc.pop_layer().unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        let r = (px(&fb, 64, 8, 8) >> 16) & 0xFF;
+        assert!((98..=102).contains(&r), "层 alpha 128 下 Multiply(黑) ≈ 100: {r}");
+        // 层 alpha 0：完全不动
+        let mut fb2 = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 200, g: 200, b: 200 }).unwrap();
+        enc.push_layer(0).unwrap();
+        enc.fill_rect_blend(Rect::new(0, 0, 16, 16), Color { r: 0, g: 0, b: 0 }, BlendMode::Multiply).unwrap();
+        enc.pop_layer().unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb2, &d, &PassDescriptor::load()).unwrap();
+        assert_eq!((px(&fb2, 64, 8, 8) >> 16) & 0xFF, 200, "层 alpha 0 → dst 不动");
+    }
+
+    #[test]
+    fn fill_rect_blend_clips_to_texture_bounds() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), Color { r: 100, g: 100, b: 100 }).unwrap();
+        // 越界 rect：只画 0..16 内——白 Multiply 中性，值不变；越界部分不 panic
+        enc.fill_rect_blend(Rect::new(-5, -5, 20, 20), WHITE, BlendMode::Multiply).unwrap();
+        // 负宽高：encoder 层拒（BadRect）——与 FillRect 同口径，不到回放
+        assert!(enc.fill_rect_blend(Rect::new(0, 0, -1, 5), Color { r: 0, g: 0, b: 0 }, BlendMode::Multiply).is_err(), "负尺寸 BadRect");
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        assert_eq!((px(&fb, 64, 8, 8) >> 16) & 0xFF, 100, "越界/负尺寸——值不变不 panic");
+    }
+
+    #[test]
+    fn push_layer_scales_group_and_pop_restores() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), WHITE).unwrap(); // 基线白
+        enc.push_layer(128).unwrap();
+        enc.fill_rect(Rect::new(0, 0, 8, 16), RED).unwrap(); // 半透明红叠白
+        enc.pop_layer().unwrap();
+        enc.fill_rect(Rect::new(8, 0, 8, 16), RED).unwrap(); // 不透明红（层外）
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        // XRGB little-endian = [B, G, R, X]：&0xFF=B，>>8=G，>>16=R
+        // 层内：白 × 0.5 + 红 × 0.5 = R 255, G 128, B 128
+        let in_layer = px(&fb, 64, 4, 8);
+        let (b, g, r) = (in_layer & 0xFF, (in_layer >> 8) & 0xFF, (in_layer >> 16) & 0xFF);
+        assert_eq!(r, 255, "层内红分量全");
+        assert!((120..=136).contains(&g), "层内绿应≈128（半透明红叠白）: {in_layer:#010x}");
+        assert!((120..=136).contains(&b), "层内蓝应≈128: {in_layer:#010x}");
+        // 层外：纯红 = BGR 00,00,FF
+        assert_eq!(px(&fb, 64, 12, 8) & 0xFF_FFFF, 0x00FF_0000, "层外不透明红 BGR=00,00,FF");
+    }
+
+    // —— G4 刀 1b：嵌套累积——PushLayer(128) 内 PushLayer(128) = 1/4 不透明 ——
+    #[test]
+    fn push_layer_nests_multiplicatively() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), WHITE).unwrap();
+        enc.push_layer(128).unwrap();
+        enc.push_layer(128).unwrap();
+        enc.fill_rect(Rect::new(0, 0, 8, 16), RED).unwrap();
+        enc.pop_layer().unwrap();
+        enc.fill_rect(Rect::new(8, 0, 8, 16), RED).unwrap(); // 外层——1/2
+        enc.pop_layer().unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        let g_inner = (px(&fb, 64, 4, 8) >> 8) & 0xFF;
+        let g_outer = (px(&fb, 64, 12, 8) >> 8) & 0xFF;
+        assert!((184..=200).contains(&g_inner), "内层 1/4：绿≈192: {g_inner}");
+        assert!((120..=136).contains(&g_outer), "外层 1/2：绿≈128: {g_outer}");
+        assert!(g_inner > g_outer, "内层更透明 → 绿更高");
+    }
+
+    // —— G4 刀 1b：层内 SetAlpha 覆盖层 alpha；PopLayer 仍恢复到入层前 ——
+    #[test]
+    fn push_layer_interacts_with_set_alpha() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(64).unwrap(); // 基线 alpha 64
+        enc.push_layer(128).unwrap(); // 64 × 128/255 ≈ 32
+        enc.fill_rect(Rect::new(0, 0, 8, 16), WHITE).unwrap();
+        enc.set_alpha(255).unwrap(); // 层内覆盖——不透明白
+        enc.fill_rect(Rect::new(8, 0, 8, 8), WHITE).unwrap(); // 右上
+        enc.pop_layer().unwrap(); // 回到 64
+        enc.fill_rect(Rect::new(8, 8, 8, 8), WHITE).unwrap(); // 右下——干净区，alpha 64
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        // 白叠黑（fb 初值 0）：R 分量 = 255 × alpha/255
+        let left = (px(&fb, 64, 4, 8) >> 16) & 0xFF;
+        let right = (px(&fb, 64, 12, 4) >> 16) & 0xFF;
+        let bottom = (px(&fb, 64, 12, 12) >> 16) & 0xFF;
+        assert!(left < 40 && left > 24, "左半：64×128/255≈32 → 白≈32: {left}");
+        assert_eq!(right, 255, "右半：层内 SetAlpha(255) 覆盖");
+        assert!((60..=68).contains(&bottom), "底行：PopLayer 回到 64: {bottom}");
+    }
+
+    // —— G4 刀 1b：空栈 PopLayer / 超帽 PushLayer 都是 no-op 不炸 ——
+    #[test]
+    fn push_layer_defensive_noops() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut dl = DisplayList::new();
+        // 空栈 PopLayer 是 debug_assert 防御面（与 PopClip 同款）——debug 测试不触发；
+        // 超帽 PushLayer 折 no-op 在帽处 debug_assert——同样 debug 不触发。
+        // 本测试只验"恰好到帽"的累积值正确；帽本身由 debug_assert 守。
+        for _ in 0..LAYER_STACK_MAX {
+            dl.push(Cmd::PushLayer { alpha: 128 }).unwrap(); // 超帽——第 5 个 no-op
+        }
+        dl.push(Cmd::FillRect { rect: Rect::new(0, 0, 16, 16), paint: PaintDesc { color: WHITE } }).unwrap();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        // 4 层 128 累积 = 128^4/255^3 ≈ 16
+        let v = (px(&fb, 64, 8, 8) >> 16) & 0xFF;
+        assert!(v < 24, "4 层累积应≈16: {v}");
+    }
+
+    // —— G4 刀 2：垂直渐变——顶行首色、底行尾色、中行插值；clip 不影响色位 ——
+    #[test]
+    fn fill_rect_gradient_v_rows_and_clip() {
+        let d = desc16();
+        let mut fb = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        let g = GradientV::two(WHITE, Color { r: 0, g: 0, b: 0 }); // 白→黑
+        enc.fill_rect_gradient_v(Rect::new(0, 0, 16, 16), g).unwrap();
+        let dl = enc.finish();
+        Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).unwrap();
+        let r_at = |y: i32| (px(&fb, 64, 3, y) >> 16) & 0xFF;
+        assert_eq!(r_at(0), 255, "顶行 t=0 = 首色（白）");
+        // 底行 t = 15×255/16 = 239；白→黑在 239 处 = 255 − 255×239/255 = 16
+        assert_eq!(r_at(15), 16, "底行 t=239 → R=16");
+        // 中行 t = 8×255/16 = 127 → R = 255 − 127 = 128
+        assert_eq!(r_at(8), 128, "中行 t=127 → R=128");
+        // 严格单调递减
+        for y in 0..15 {
+            assert!(r_at(y) > r_at(y + 1), "y={y} 应严格递减");
+        }
+    }
+
+    // —— G4 刀 2：clip 裁掉顶部——底行色位不变（t 相对 rect.y 不相对 vis.y）——
+    #[test]
+    fn fill_rect_gradient_v_clip_keeps_color_position() {
+        let d = desc16();
+        let mut fb_full = vec![0u8; d.need_bytes()];
+        let mut fb_clip = vec![0u8; d.need_bytes()];
+        let g = GradientV::two(WHITE, Color { r: 0, g: 0, b: 0 });
+        // 全画
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect_gradient_v(Rect::new(0, 0, 16, 16), g).unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_full, &d, &PassDescriptor::load()).unwrap();
+        // 只留 y>=8
+        let mut enc = CommandEncoder::new();
+        enc.push_clip(Rect::new(0, 8, 16, 8)).unwrap();
+        enc.fill_rect_gradient_v(Rect::new(0, 0, 16, 16), g).unwrap();
+        enc.pop_clip().unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_clip, &d, &PassDescriptor::load()).unwrap();
+        for y in 8..16 {
+            assert_eq!(px(&fb_clip, 64, 3, y), px(&fb_full, 64, 3, y), "y={y} 色位应与全画一致");
+        }
+        assert_eq!(px(&fb_clip, 64, 3, 7) & 0xFF_FFFF, 0, "y=7 clip 外未写");
+    }
+
+    // —— G4 刀 2：整层 alpha 折算 ——
+    #[test]
+    fn fill_rect_gradient_v_scales_with_layer_alpha() {
+        let d = desc16();
+        let g = GradientV::two(WHITE, Color { r: 0, g: 0, b: 0 });
+        let mut fb_full = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect_gradient_v(Rect::new(0, 0, 16, 16), g).unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_full, &d, &PassDescriptor::load()).unwrap();
+        let mut fb_half = vec![0u8; d.need_bytes()];
+        let mut enc = CommandEncoder::new();
+        enc.push_layer(128).unwrap();
+        enc.fill_rect_gradient_v(Rect::new(0, 0, 16, 16), g).unwrap();
+        enc.pop_layer().unwrap();
+        Queue::new().submit(&enc.finish(), &mut fb_half, &d, &PassDescriptor::load()).unwrap();
+        for y in [0i32, 8, 15] {
+            let (f, h) = ((px(&fb_full, 64, 3, y) >> 16) & 0xFF, (px(&fb_half, 64, 3, y) >> 16) & 0xFF);
+            assert!(h < f, "y={y}: 半层应更暗 full={f} half={h}");
         }
     }
 
@@ -573,6 +1087,133 @@ mod tests {
         let dl = enc.finish();
         assert!(Queue::new().submit(&dl, &mut fb, &d, &PassDescriptor::load()).is_ok());
         assert_eq!(fb, fb_snapshot, "零尺寸 = no-op");
+    }
+
+    #[test]
+    fn transparent_refresh_preserves_holes_after_repeated_blends() {
+        let desc = TextureDesc::new_alpha(16, 16, 64, TextureFormat::Rgbx).unwrap();
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), WHITE).unwrap();
+        let dl = enc.finish();
+        let mut q = Queue::new();
+        let mut reference = [0u8; 1024];
+        q.submit_clear_transparent(&dl, &mut reference, &desc, None).unwrap();
+        for regions in [[Rect::new(0, 0, 7, 16), Rect::new(8, 0, 8, 16)],
+                        [Rect::new(0, 0, 16, 3), Rect::new(0, 0, 3, 16)]] {
+            let mut fb = reference;
+            for _ in 0..3 {
+                q.submit_damage(&dl, &mut fb, &desc, &regions, true).unwrap();
+                assert_eq!(px(&fb, 64, 7, 8), px(&reference, 64, 7, 8), "double blend in clean gap");
+                assert_eq!(fb, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_lines_and_dense_tiles_match_union_of_clipped_draws() {
+        let desc = TextureDesc::new_alpha(16, 16, 64, TextureFormat::Rgbx).unwrap();
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(150).unwrap();
+        enc.draw_line(-3, 8, 19, 8, WHITE).unwrap();
+        enc.fill_rect_rounded_a(Rect::new(0, 0, 16, 16), 3, RED, 120).unwrap();
+        let dl = enc.finish();
+        let mut q = Queue::new();
+        let mut reference = [0u8; 1024];
+        q.submit_clear_transparent(&dl, &mut reference, &desc, None).unwrap();
+        for x in 4..=10 {
+            let mut fb = [0x37; 1024];
+            let clips = [Rect::new(x, 0, 16-x, 16), Rect::new(0, 0, 8, 16)];
+            q.submit_damage(&dl, &mut fb, &desc, &clips, true).unwrap();
+            for i in 0..fb.len() {
+                let col = (i / 4 % 16) as i32;
+                assert_eq!(fb[i], if col < 8 || col >= x { reference[i] } else { 0x37 });
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_copy_keeps_clean_source_and_gap() {
+        let desc = TextureDesc::new_alpha(16, 16, 64, TextureFormat::Rgbx).unwrap();
+        let mut fb = [0u8; 1024];
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(Rect::new(0, 0, 16, 16), RED).unwrap();
+        enc.blit(Rect::new(0, 8, 16, 1), 0, 15).unwrap();
+        let regions = [Rect::new(0, 15, 16, 1), Rect::new(0, 0, 16, 1)];
+        Queue::new().submit_damage(&enc.finish(), &mut fb, &desc, &regions, true).unwrap();
+        assert_eq!(px(&fb, 64, 0, 8), 0, "clean source overwritten");
+        assert_eq!(px(&fb, 64, 0, 15), 0);
+        assert_ne!(px(&fb, 64, 0, 0), 0);
+    }
+
+    #[test]
+    fn masked_copy_matches_snapshot_for_all_directions() {
+        let desc = TextureDesc::new_alpha(16, 16, 64, TextureFormat::Rgbx).unwrap();
+        let clips = [Rect::new(9, 0, 5, 16), Rect::new(0, 9, 16, 5),
+                     Rect::new(1, 0, 6, 16), Rect::new(0, 1, 16, 6)];
+        let dirty = |x, y| (1..7).contains(&x) || (9..14).contains(&x)
+            || (1..7).contains(&y) || (9..14).contains(&y);
+        for dx in [-5, 0, 5] {
+            for dy in [-5, 0, 5] {
+                for alpha in [128, 255] {
+                    let mut enc = CommandEncoder::new();
+                    for i in 0..16 {
+                        enc.fill_rect(Rect::new(i, 0, 1, 16), Color { r: i as u8 * 11, g: 11, b: 7 }).unwrap();
+                        enc.fill_rect_a(Rect::new(0, i, 16, 1), Color { r: 1, g: i as u8 * 13, b: 8 }, 117).unwrap();
+                    }
+                    let mut fb = [0x33; 1024];
+                    let mut base = fb;
+                    let mut q = Queue::new();
+                    let dl = enc.finish();
+                    q.submit_damage(&dl, &mut base, &desc, &clips, true).unwrap();
+                    let mut copy = CommandEncoder::new();
+                    copy.set_alpha(alpha).unwrap();
+                    copy.push_clip(Rect::new(2, 2, 12, 12)).unwrap();
+                    copy.blit(Rect::new(0, 0, 16, 16), dx, dy).unwrap();
+                    copy.pop_clip().unwrap();
+                    let mut reference = base;
+                    q.submit(&copy.finish(), &mut reference, &desc, &PassDescriptor::load()).unwrap();
+                    let mut combined = CommandEncoder::new();
+                    for cmd in dl.iter() { combined.record(*cmd).unwrap(); }
+                    combined.set_alpha(alpha).unwrap();
+                    combined.push_clip(Rect::new(2, 2, 12, 12)).unwrap();
+                    combined.blit(Rect::new(0, 0, 16, 16), dx, dy).unwrap();
+                    combined.pop_clip().unwrap();
+                    q.submit_damage(&combined.finish(), &mut fb, &desc, &clips, true).unwrap();
+                    for i in 0..1024 {
+                        assert_eq!(fb[i], if dirty(i / 4 % 16, i / 64) { reference[i] } else { 0x33 },
+                                   "dx={dx} dy={dy} alpha={alpha} byte={i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damage_preflight_and_target_reads_are_atomic() {
+        let desc = desc16();
+        let mut fb = [0x91u8; 1024];
+        let initial = fb;
+        let top = Rect::new(0, 0, 16, 1);
+        let bot = Rect::new(0, 15, 16, 1);
+        let mut enc = CommandEncoder::new();
+        enc.fill_rect(top, WHITE).unwrap();
+        enc.blit(top, 0, 15).unwrap();
+        let dl = enc.finish();
+        let mut q = Queue::new();
+        assert_eq!(q.submit_damage(&dl, &mut fb, &desc, &[top, Rect::new(2, 1, -1, 3)], true),
+            Err(SubmitError::BadDirtyRect));
+        assert_eq!(fb, initial);
+        let mut bad = CommandEncoder::new();
+        bad.fill_rect(top, WHITE).unwrap();
+        bad.blit(Rect::new(16, 0, 1, 1), 0, 15).unwrap();
+        assert_eq!(q.submit_damage(&bad.finish(), &mut fb, &desc, &[top, bot], true),
+            Err(SubmitError::BlitSrcOutOfBounds { index: 1 }));
+        assert_eq!(fb, initial);
+        // 逆序矩形：若按片回放，先读底带时还看不到第一条命令写入的顶带。
+        q.submit_damage(&dl, &mut fb, &desc, &[bot, top], false).unwrap();
+        assert_eq!(px(&fb, 64, 0, 15), 0x00ff_ffff);
+        assert_eq!(&fb[64..960], &initial[64..960]);
     }
 
     // —— submit 拒面：缓冲过小 loud（need/got 随错携带）——

@@ -109,9 +109,13 @@ use berry_netdproto as ndp;
 // ADR #82 V1：+AppType（type 词表 {app,driver}——driver 收格式不消费，
 // 收集槽过滤执法面见 app_launch）。
 use berry_manifest::{
-    AppType, APP_SLOTS, BAP_MAX, ENTRY_MAX, ICON_PREFIX, ID_MAX, MANIFEST_MAX, SDK_CURRENT,
+    AppType, Intent, APP_SLOTS, BAP_MAX, ENTRY_MAX, ICON_PREFIX, ID_MAX, MANIFEST_MAX, SDK_CURRENT,
     UI_PATH_MAX, VIEWS_PREFIX,
 };
+/// GUI 服务守护的 intent：输入守护/窗管/帧缓冲/桌面壳是用户触摸链的最前端——事件解码、
+/// 合成与帧提交的唤醒必须进交互带才吃得到唤醒/启动 boost（切片 14）。此前这些 SpawnSpec 全
+/// `intent: 0`（UNSPECIFIED→运行期自分类，短样本下常落 UTILITY），桌面永远不"爆发"。
+const GUI_SVC_INTENT: u8 = Intent::Interactive as u8;
 // C-3 段①：ps 查询 RPC 协议面（ps_selftest 服务端：请求解析 + 账本编码）。
 use berry_psproto as psp;
 use berry_svcctl as svcctl;
@@ -255,8 +259,9 @@ const CHILD_SP: usize = 0x3000;
 /// 寄存表槽数（32 = 并发在册 demand 子进程帽；满 = reg false → berry-exec
 /// eager 回退，不阻塞不等待）。
 const PAGER_SLOTS: usize = 32;
-/// 全槽空时的小睡帽（供给阻塞收货由内核 0x23 承担——本臂只防空转烧 CPU）。
-const PAGER_IDLE_POLL_NS: u64 = 50 * 1_000_000;
+/// 全槽空时的小睡（供给阻塞收货由内核 0x23 承担——本臂只防空转烧 CPU）。空闲几何退避策略
+/// （50 ms→1 s 封顶、命中回快）在 `svcmgr::wakehints`（纯函数 + host 单测）。
+use svcmgr::wakehints::{pager_next_idle_ns, PAGER_IDLE_POLL_NS};
 /// 活跃轮间让步睡（X-3c 首轮 smoke 教训）：活槽在册即热转供给环，单核
 /// 上会把同抢全局武装槽的他供给者（dpg 族 0x21）饿死在 pager 键竞速里
 /// ——每轮 1ms 让步把竞速让成公平轮。供给延迟 +1ms/轮，TCG 噪声级。
@@ -394,6 +399,7 @@ pub extern "C" fn pager_main() -> ! {
     // 不留任何供给调用，见 `uu_run` 头注）。
     let probe = PagerWindow { dv: 0, sv: 0, delta: 0 };
     let table_mode = berry_pager_supply_mapped_table(&probe, 1) == BERRY_ERR_BAD_HANDLE;
+    let mut idle_poll_ns = PAGER_IDLE_POLL_NS;
     loop {
         PAGER_SWEEPS.fetch_add(1, Ordering::Relaxed);
         // 让位闸（X-3c-3）：dpg 自供族在跑 = 本 pager 静默（零供给调用，
@@ -470,10 +476,12 @@ pub extern "C" fn pager_main() -> ! {
         if !any {
             let mut t = 0u64;
             if berry_clock_read(CLOCK_MONOTONIC, &mut t) == 0 {
-                let _ = berry_thread_sleep(t + PAGER_IDLE_POLL_NS);
+                let _ = berry_thread_sleep(t + idle_poll_ns);
+                idle_poll_ns = pager_next_idle_ns(idle_poll_ns);
             }
             // clock 失败 = 契约面破（紧扫不睡）；供给正确性不依赖本臂。
         } else {
+            idle_poll_ns = PAGER_IDLE_POLL_NS; // 见到活槽：回到最快轮询
             // 活跃让步（见 PAGER_ACTIVE_YIELD_NS 注）。
             let mut t = 0u64;
             if berry_clock_read(CLOCK_MONOTONIC, &mut t) == 0 {
@@ -1499,10 +1507,12 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 mmio_va: VIRTIO_MMIO_VA,
                 intent: 0,
                 force_eager: true,
-                env: if !native { &[] } else if GUI_OFF.load(Ordering::Relaxed) {
-                    &[b"BERRY_DATA_PORT=core"]
+                env: if !native {
+                    if prod_form() { fontgift::prod_form_lines() } else { &[] }
+                } else if GUI_OFF.load(Ordering::Relaxed) {
+                    &[b"BERRY_DATA_PORT=core", b"BERRY_PROD_FORM=1"]
                 } else {
-                    &[b"BERRY_DATA_PORT=desktop"]
+                    &[b"BERRY_DATA_PORT=desktop", b"BERRY_PROD_FORM=1"]
                 },
                 boot_role: true,
             },
@@ -1559,12 +1569,10 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 data_off,
                 data_len,
                 stdout: console,
-                // svcmgr 双崩刀 B1 主修（2026-11-22）：TCP 自验泵链实测栈需求
-                // ≈38.6KB（外链 24.4KB + parse_gw_tcp 复合帧 14.2KB——崩点
-                // = 编译器栈冲突探针第三页踩守卫页，P4 期同款死状 tcp.rs:251
-                // 注在册），8 页 32KB 差 ~6.2KB 必穿；16 页 64KB（bsh/wmd 同
-                // 档先例）留 ~25KB 裕量覆盖 listen 第二轮与 serve 常驻。
-                stack_pages: 16,
+                // 生产实测（J6 真实 TCP connect 触发）：vnet::serve() + TCP 建连帧链
+                // 已越过 16 页（64 KiB）撞栈守卫页（FAR=SP=0x37a530）；升至 32 页（128 KiB）
+                // 与 bsh 子进程同档，留足常驻服务 + 多路 TCP 泵栈裕量。
+                stack_pages: 32,
                 stdin_feed: Some(&[]),
                 stdin_handle: None,
                 args: &[],
@@ -1573,7 +1581,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 mmio_va: VIRTIO_MMIO_VA,
                 intent: 0,
                 force_eager: true,
-                env: &[],
+                env: if prod_form() { fontgift::prod_form_lines() } else { &[] },
                 boot_role: true,
             },
         ) {
@@ -1781,7 +1789,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 extra_gifts: &[H_FBINFO, H_FBPIPE, present_srv, hdi_srv],
                 mmio_vmo: Some(H_FB),
                 mmio_va: FB_VA,
-                intent: 0,
+                intent: GUI_SVC_INTENT, // 桌面壳/窗管/帧缓冲：交互带（见 GUI_SVC_INTENT）
                 force_eager: true,
                 env: &[],
                 boot_role: true,
@@ -2084,7 +2092,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                 extra_gifts: igifts,
                 mmio_vmo: Some(H_MMIO),
                 mmio_va: VIRTIO_MMIO_VA,
-                intent: 0,
+                intent: GUI_SVC_INTENT, // 输入守护：触摸事件入口——交互带（见 GUI_SVC_INTENT）
                 force_eager: true,
                 env: &[],
                 boot_role: true,
@@ -2842,7 +2850,7 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
                                 // 自有 30s RPC 帽，先到先收无竞速面）。
                                 const DM_CAP_NS: u64 = 60 * 1_000_000_000;
                                 let mut msg = [0u8; 256];
-                                let mut hh = [0 as Handle; 6];
+                                let mut hh = [0 as Handle; 8];
                                 let mut nb = msg.len();
                                 let mut nh = hh.len();
                                 let ok = loop {
@@ -3142,6 +3150,24 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         // 让位——GUI-8 段② R1 判别器后此形 = **交互相专属**（BLK_OK≠0
         // 才让位 fs：冻结相 bsh 三元皮现状零漂；交互相 bsh 退 [rootfs] 单
         // 皮在 fs_selftest 客户端侧 park，新相自订契约）。
+        // 生产桌面形（`prod_form()`）：fsmgr 已走每客户私有应答通道不再混流，
+        // 当 `fs_client` 让位给 launcher 后，为串口根 bsh 从 `FS_A` 现 dup 一份
+        // 独立端，让生产根串口同时可达 FAT 数据盘与 `NET_A`（netprobe/TCP）；
+        // ktest/冒烟形（`!prod_form()`）零改动，保持冻结相与交互相既有 gift 语义。
+        if prod_form() && fs_client == 0 {
+            let fsa = FS_A.load(Ordering::Relaxed);
+            if fsa != 0 {
+                let mut fs_bsh = 0 as Handle;
+                if berry_handle_duplicate(
+                    fsa,
+                    RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER | RIGHT_DUPLICATE,
+                    &mut fs_bsh,
+                ) == 0
+                {
+                    fs_client = fs_bsh;
+                }
+            }
+        }
         let mut netd_dup = 0 as Handle;
         let net = NET_A.load(Ordering::Relaxed);
         if fs_client != 0 && net != 0 {
@@ -3159,7 +3185,9 @@ fn run_rootfs_child(console: Handle, fs_child: &mut Option<ChildHandles>) {
         // 理论拓扑里 input 一并让位，现无此 recipe）。
         let mut input_dup = 0 as Handle;
         let inp = INPUT_A.load(Ordering::Relaxed);
-        if inp != 0 && netd_dup != 0 {
+        // GUI 桌面形（WMD_CLI_DUP != 0）下 INPUT_A 由 berry-launcher 独占消费，
+        // 避免根串口 bsh 误分食输入 FIFO。
+        if inp != 0 && netd_dup != 0 && WMD_CLI_DUP.load(Ordering::Relaxed) == 0 {
             if berry_handle_duplicate(inp, RIGHT_SEND | RIGHT_RECV | RIGHT_TRANSFER, &mut input_dup) != 0 {
                 trap();
             }
@@ -3642,7 +3670,7 @@ fn ps_selftest(console: Handle) {
     // 顺序走到此处才服务，慢而活着不误杀（U1_EOF_CAP 同档；S-2b §5.4 ×2）。
     const PS_CAP_NS: u64 = 60 * 1_000_000_000;
     let mut msg = [0u8; 256];
-    let mut hh = [0 as Handle; 6];
+    let mut hh = [0 as Handle; 8];
     let mut nb = msg.len();
     let mut nh = hh.len();
     let req_ok = loop {
@@ -3711,7 +3739,7 @@ fn ps_selftest(console: Handle) {
     let mut eof = false;
     while !eof {
         let mut m2 = [0u8; 256];
-        let mut h2 = [0 as Handle; 6];
+        let mut h2 = [0 as Handle; 8];
         let mut nb2 = m2.len();
         let mut nh2 = h2.len();
         let s = berry_channel_recv(out_s, m2.as_mut_ptr(), &mut nb2, h2.as_mut_ptr(), &mut nh2);
@@ -3927,7 +3955,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
     // 顺序走到此处才服务，慢而活着不误杀（PS_CAP_NS 同档）。
     const BC_CAP_NS: u64 = 60 * 1_000_000_000;
     let mut msg = [0u8; 256];
-    let mut hh = [0 as Handle; 6];
+    let mut hh = [0 as Handle; 8];
     let mut nb = msg.len();
     let mut nh = hh.len();
     let op = loop {
@@ -3997,7 +4025,7 @@ fn bc_run_sub(console: Handle, sub: &[u8], data_off: u64, data_len: u64) -> Opti
     let mut eof = false;
     while !eof {
         let mut m2 = [0u8; 256];
-        let mut h2 = [0 as Handle; 6];
+        let mut h2 = [0 as Handle; 8];
         let mut nb2 = m2.len();
         let mut nh2 = h2.len();
         let s = berry_channel_recv(out_s, m2.as_mut_ptr(), &mut nb2, h2.as_mut_ptr(), &mut nh2);
@@ -4100,7 +4128,7 @@ fn desktop_real_mask() -> u8 {
 fn desktop_serve_frame(q_a: Handle, console: Handle) -> bool {
     const DP_CAP_NS: u64 = 60 * 1_000_000_000;
     let mut msg = [0u8; 16];
-    let mut hh = [0 as Handle; 4];
+    let mut hh = [0 as Handle; 8];
     let mut nb = msg.len();
     let mut nh = hh.len();
     let req = loop {
@@ -4227,7 +4255,7 @@ fn desktop_run_sub(console: Handle, action: &[u8], data_off: u64, data_len: u64)
     let mut eof = false;
     while !eof {
         let mut m2 = [0u8; 128];
-        let mut h2 = [0 as Handle; 4];
+        let mut h2 = [0 as Handle; 8];
         let mut nb2 = m2.len();
         let mut nh2 = h2.len();
         let s = berry_channel_recv(out_s, m2.as_mut_ptr(), &mut nb2, h2.as_mut_ptr(), &mut nh2);
@@ -7591,7 +7619,7 @@ const APP_EOF_CAP: u64 = 60 * 1_000_000_000;
 /// false。
 fn collect_eof(h: Handle) -> bool {
     let mut msg = [0u8; 256];
-    let mut hh = [0 as Handle; 6]; // 随行收口容量 = channel 上限（富余非协议值）
+    let mut hh = [0 as Handle; 8]; // 随行收口容量 = channel 上限（富余非协议值）
     loop {
         let mut nb = msg.len();
         let mut nh = hh.len();
@@ -7793,7 +7821,7 @@ fn uu_run(console: Handle, fs_a: Handle, name: &[u8], args: &[&[u8]]) -> Option<
     let mut eof = false;
     while !eof {
         let mut msg = [0u8; 256];
-        let mut hh = [0 as Handle; 6]; // 随行收口容量 = channel 上限（富余非协议值）
+        let mut hh = [0 as Handle; 8]; // 随行收口容量 = channel 上限（富余非协议值）
         let mut nb = msg.len();
         let mut nh = hh.len();
         let s = berry_channel_recv(out_s, msg.as_mut_ptr(), &mut nb, hh.as_mut_ptr(), &mut nh);
@@ -8407,16 +8435,19 @@ const FONT_WINDOW_RO: SpawnOpts = SpawnOpts { window_read_only: true, syscall_ma
 /// API 1 防绕过底座：按应用身份生成最小 syscall 允许位图（剥夺系统管理/设备/特权号）。
 fn app_syscall_mask(grant: FsGrant) -> [u64; 4] {
     let mut w0 = u64::MAX;
-    // 剥夺 pager 供页与挂起原语
-    w0 &= !((1u64 << 0x21) | (1u64 << 0x23) | (1u64 << 0x24) | (1u64 << 0x3E));
+    // 剥夺物理地址泄露（0x1B vmo_get_phys）与 pager 供页/挂起原语
+    w0 &= !((1u64 << 0x1B) | (1u64 << 0x21) | (1u64 << 0x23) | (1u64 << 0x24) | (1u64 << 0x3E));
     // 仅已获主端点许可的终端保留进程创建/启动/强杀能力。
     w0 &= !grant.denied_process_calls();
     let mut w1 = u64::MAX;
-    // 剥夺 cbox 排液、boot_event、受限态、设备 IRQ/MMIO 与 MicroVM
-    w1 &= !((1u64 << (0x42 - 64))
+    // 剥夺全局 util 快照（0x40）、cbox 排液、boot_event、受限态、全局电源帽/uclamp 写（0x65/0x66）、设备 IRQ/MMIO 与 MicroVM
+    w1 &= !((1u64 << (0x40 - 64))
+        | (1u64 << (0x42 - 64))
         | (1u64 << (0x43 - 64))
         | (1u64 << (0x4A - 64))
         | (1u64 << (0x4B - 64))
+        | (1u64 << (0x65 - 64))
+        | (1u64 << (0x66 - 64))
         | (1u64 << (0x71 - 64))
         | (1u64 << (0x72 - 64))
         | (1u64 << (0x73 - 64))
@@ -8453,7 +8484,8 @@ fn font_vmo() -> Option<(Handle, fontgift::Gift)> {
 fn font_vmo_make() -> Option<(Handle, fontgift::Gift)> {
     let (off, len) = cpio_find(H_ROOTFS, fontgift::FONT_ENTRY)?;
     let symbols = cpio_find(H_ROOTFS, fontgift::SYMBOLS_ENTRY);
-    let gift = fontgift::plan(len, symbols.map(|(_, l)| l))?;
+    let mono = cpio_find(H_ROOTFS, fontgift::MONO_ENTRY);
+    let gift = fontgift::plan_all(len, symbols.map(|(_, l)| l), mono.map(|(_, l)| l))?;
     let map_len = gift.vmo_len();
     let mut vmo: Handle = 0;
     if berry_vmo_create(map_len, 0, &mut vmo) != 0 || vmo == 0 {
@@ -8468,6 +8500,20 @@ fn font_vmo_make() -> Option<(Handle, fontgift::Gift)> {
     }
     if let (Some((s_off, s_len)), Some((dst_off, _))) = (symbols, gift.symbols) {
         if !vmo_pump_from_rootfs_at(H_ROOTFS, s_off, s_len, vmo, dst_off) {
+            let _ = berry_handle_close(vmo);
+            return None;
+        }
+    }
+    if let (Some((m_off, m_len)), Some((dst_off, _))) = (mono, gift.mono) {
+        if !vmo_pump_from_rootfs_at(H_ROOTFS, m_off, m_len, vmo, dst_off) {
+            let _ = berry_handle_close(vmo);
+            return None;
+        }
+    }
+    if let Some(dir_off) = gift.dir_off {
+        let mut dir = [0u8; fontgift::ASSETS_DIR_BUF];
+        let n = gift.encode_dir(&mut dir);
+        if berry_vmo_write(vmo, dir.as_ptr(), dir_off, n) != 0 {
             let _ = berry_handle_close(vmo);
             return None;
         }
@@ -9990,7 +10036,7 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             extra_gifts: lgifts,
             mmio_vmo: font.map(|(h, _)| h),
             mmio_va: if font.is_some() { fontgift::FONT_VA } else { 0 },
-            intent: 0,
+            intent: GUI_SVC_INTENT, // 桌面壳/窗管/帧缓冲：交互带（见 GUI_SVC_INTENT）
             // 急装（X-5 常驻豁免，见 berry-exec `SpawnSpec::force_eager`）：启动器是长命常驻子，
             // 按需分页时它的冷页（界面库、字模查找、布局这些只在开机走一遍的代码）每一页都要经
             // 本进程的供页线程绕一趟——2026-12-01 私有验证虚机（hvf）对照实测：入口到
@@ -10029,11 +10075,8 @@ fn launcher_assemble(console: Handle, fs_gift: Handle) -> bool {
             true
         }
         Err(()) => {
-            // 失败路：字库 VMO 的窗口随子进程的地址空间一起没了，句柄关得掉
-            // （关不掉 = 有界泄漏）。
-            if let Some((h, _)) = font {
-                let _ = berry_handle_close(h);
-            }
+            // 失败路：共享字库 VMO 由全局缓存 `FONT_VMO` 持有，绝不在此 close 破坏后续拉起。
+            let _ = font;
             // Err 全在 env send 前——四类 fresh/交接端无一被 take，自建端
             // 全量回收防表槽泄漏（wmd arm Err 路同款枚举）；**fs_gift 归还
             // 不动**（M0 契约：调用方持有，只 close 本函数自建端）。attach
@@ -10626,7 +10669,9 @@ fn launcher_supervise(console: Handle) {
         // 仍 [wm] 截断形——fs_a 别名 dup 交 launcher = park 骨架不读 fs 暂
         // 无害——当年的形契约：段③ 布局读起即成 bsh↔launcher 双读者混流面
         // （C-1 刀 3 同款回混危害类）；应答私有化之后不再混流，形契约原样保留。
-        let fs_a = if BLK_OK.load(Ordering::Relaxed) != 0 {
+        let fs_a = if BLK_OK.load(Ordering::Relaxed) != 0
+            || (prod_form() && DESKTOP_KEYS.load(Ordering::Relaxed) != 0)
+        {
             FS_A.load(Ordering::Relaxed)
         } else {
             0
@@ -10688,7 +10733,7 @@ fn wmd_spawn(
             extra_gifts: gifts,
             mmio_vmo: None,
             mmio_va: 0,
-            intent: 0,
+            intent: GUI_SVC_INTENT, // 桌面壳/窗管/帧缓冲：交互带（见 GUI_SVC_INTENT）
             force_eager: true,
             env: &[],
             boot_role: true,
@@ -10943,7 +10988,7 @@ fn guifbd_supervise(console: Handle) {
             extra_gifts: &[info_vmo, pipe_dummy, present_srv, hdi_srv],
             mmio_vmo: Some(H_FB),
             mmio_va: FB_VA,
-            intent: 0,
+            intent: GUI_SVC_INTENT,
             force_eager: true,
             env: &[],
             boot_role: true,
@@ -11100,7 +11145,7 @@ fn inputd_supervise(console: Handle) {
             extra_gifts: igifts,
             mmio_vmo: Some(H_MMIO),
             mmio_va: VIRTIO_MMIO_VA,
-            intent: 0,
+            intent: GUI_SVC_INTENT, // 输入守护：触摸事件入口——交互带（见 GUI_SVC_INTENT）
             force_eager: true,
             env: &[],
             boot_role: true,
@@ -11158,7 +11203,7 @@ fn app_supervise_drain(console: Handle, t: &mut AppSpawnTail) {
     // A-4 同款；非 -EAGAIN 错码 = 链断 trap）。数据帧不丢：进尾部环形缓冲
     // （GUI 根修契约 C7——失败时把最后几行打上串口）。
     let mut msg = [0u8; 256];
-    let mut hh = [0 as Handle; 6];
+    let mut hh = [0 as Handle; 8];
     loop {
         let mut nb = msg.len();
         let mut nh = hh.len();

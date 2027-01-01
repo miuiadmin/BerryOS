@@ -59,9 +59,10 @@
 //! < MAX_NODES=512。
 
 use berry_appshell as appshell;
+use berry_guiproto as gp;
 use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
-use berry_ui::desc::{ColProps, GridProps, IconProps, PadProps, RowProps, StackAlign, StackProps};
+use berry_ui::desc::{ColProps, GridProps, IconProps, PadProps, RectProps, RowProps, StackAlign, StackProps};
 use berry_ui::layout::CrossAlign;
 use berry_ui::swipe::SwipePager;
 use berry_ui::{NodeId, Props, TextBuf, UiError, UiMain, ViewKind, ViewSpec, ROLE_BUTTON};
@@ -78,7 +79,7 @@ use crate::syspages;
 // —— 派生几何（字体档单源派生，非屏幕参数硬编——裁决 D 注记）——
 
 /// Dock 常驻图标数（PhoneSmartDock max=4）。
-const DOCK_SLOTS: usize = 4;
+pub(crate) const DOCK_SLOTS: usize = 4;
 
 /// ROLE_LIST —— berry-ui 角色常量域（wire u8 0..=5 在册）之外的**开放
 /// 值域 host 扩展**（lib.rs 角色常量族头注明文「host 可扩」）：6 =
@@ -97,10 +98,9 @@ pub(crate) const ROLE_LIST: u8 = 6;
 /// 20 格超帽时行主序截断——帽内诚实收口面）。
 const A11Y_CELL_CAP: usize = 15;
 
-/// 导航带高（像素；按界面样式里的密度换算——竖屏 45vp、横屏 40vp，经 [`berry_appshell::display`]；
-/// 放大动画的接帧层用它，桌面建树直接取 `spec.nav_h()`）。
+/// 导航带/桌面 taskbar 高（像素；Phone/Tablet/Watch 取协议导航带，Desktop 取 Launcher-owned 40/44vp 底栏，经 [`berry_appshell::display`]；放大动画和桌面建树共用）。
 pub fn nav_bar_h(w: u32, h: u32) -> u32 {
-    berry_appshell::display::spec_for(w, h).nav_h()
+    berry_appshell::display::bottom_bar_h(berry_appshell::display::spec_for(w, h))
 }
 
 /// 关机二击确认窗（防误触——两次点击 3s 内才生效；过期回常态）。
@@ -113,7 +113,7 @@ const PLACEHOLDER: &[u8] = b"";
 /// GUI 验收双 app（官方桌面常态隐藏，只保留后台/spawn 面）。
 const TEST_IDS: [&[u8]; 2] = [b"APPDEMO", b"APPQUIET"];
 /// OH PhonePresetDockItem 官方顺序。
-const DOCK_IDS: [&[u8]; DOCK_SLOTS] = [b"CONTACTS", b"PHOTOS", b"SETTINGS", b"TERMINAL"];
+pub(crate) const DOCK_IDS: [&[u8]; DOCK_SLOTS] = [b"CONTACTS", b"PHOTOS", b"SETTINGS", b"TERMINAL"];
 
 /// 格 label 配色（ICON_FG 同族弱一档；文本白 TEXT_FG 单源 =
 /// appshell::scene）。
@@ -168,6 +168,8 @@ impl Slot {
 
 /// 桌面静态面句柄（`build` 产物——W2 frameloop 消费）。
 pub struct Desktop {
+    /// 普通屏为根节点；分区屏为带有绘制与命中裁剪的滚动容器。
+    pub pane_host: NodeId,
     /// 分页控制器（翻页状态机 + track offset 唯一写者）。
     pub pager: SwipePager,
     /// 槽表 `[页][行×GRID_COLS+列]`。
@@ -191,6 +193,7 @@ pub struct Desktop {
     pub nav: NavNodes,
     /// 导航带整行容器节点（透明墨面作用域根之一，覆盖三枚导航键）。
     pub nav_bar: NodeId,
+    pub pins: crate::taskbar::Pins,
     /// 多任务切换器的带区底图槽（壁纸之上、内容列之下的空容器，见 `build` 与 `switcher::open`）。
     pub band_slot: NodeId,
     /// 页容器节点（刀 D 修订裁决八：ROLE_LIST 单挂当前页——rehang 同批
@@ -212,7 +215,7 @@ pub struct Desktop {
 /// 波3-件⑤：BottomTabs 三页位句柄（pattern 冻结名消费——条实例整条
 /// 重建换选，节点 id 随实例换，命中面读当帧值）。
 pub struct SysTabs {
-    /// 条宿主 Stack（内容列内恒定流槽——重建实例 z 叠其上，几何零漂）。
+    /// 条宿主：导航带上方的零高锚点，子实例不挤占导航行。
     pub bar_host: NodeId,
     /// 当前条实例（摘除锚——换选时整树 remove）。
     pub bar_inst: NodeId,
@@ -304,6 +307,11 @@ fn is_test_app(id: &[u8]) -> bool {
     TEST_IDS.iter().any(|d| *d == id)
 }
 
+/// 设置页只改变用户开关，不覆盖系统减动效或设备投影。
+pub fn apply_motion_setting(ui: &mut UiMain, enabled: bool) {
+    ui.set_motion_policy(berry_ui::MotionPolicy { enabled, ..ui.motion_policy() });
+}
+
 /// 桌面建树（main 单次调用；几何全 `ui.viewport()` 动态——裁决 D）。
 /// Err = 容量/文本域违例（NodeFull/NodeBad/TextTooLong 族）——调用方
 /// `fail` 收口（eprintln + park；监督重启归 svcmgr 域，本进程不自救）。
@@ -319,13 +327,47 @@ pub fn build(
     boot: BootMode,
     settings: Settings,
 ) -> Result<Desktop, UiError> {
-    let (vp_w, vp_h) = ui.viewport();
-    // 统一显示模型单源 `berry_guiproto::display_spec`（无冻结调试档）：所有分辨率与朝向都按
-    // 有理数密度算出系统栏、桌面网格、dock 与导航键几何。
-    // 密度取界面样式（含用户的显示比例，[`berry_appshell::display`]）；档位按显示尺寸判，不随比例。
-    let spec = berry_appshell::display::spec_for(vp_w, vp_h);
+    let d = build_tree(ui, layout, reg, clock_text, lang, boot, settings)?;
+    apply_motion_setting(ui, d.sys.settings.anim);
+    ui.set_motion_feedback(true);
+    Ok(d)
+}
+
+/// 用已加载的布局和当前状态重挂，不再访问 fs、修改偏好或重置呈现反馈。
+pub(crate) fn rebuild(
+    ui: &mut UiMain, layout: &OwnedLayout, old: &Desktop, clock: &[u8], lang: berry_locale::Lang,
+) -> Result<Desktop, UiError> {
+    let mut next = build_tree(ui, layout, icons::registry(), clock, lang, old.sys.boot, old.sys.settings)?;
+    next.sys.filter = old.sys.filter;
+    next.pager.snap_to(ui, old.pager.page());
+    if old.tabs.cur == 0 {
+        rehang_view_inner(ui, &mut next)?;
+    } else {
+        switch_sys_page(ui, &mut next, old.tabs.cur)?;
+    }
+    ui.set_drag_slop_px(berry_ui::drag_slop_px_for(next.sys.big));
+    Ok(next)
+}
+
+#[inline(never)]
+fn build_tree(
+    ui: &mut UiMain, layout: &OwnedLayout, reg: &[AppEntry], clock_text: &[u8],
+    lang: berry_locale::Lang, boot: BootMode, settings: Settings,
+) -> Result<Desktop, UiError> {
+    let (w, h) = ui.viewport();
+    build_for_spec(ui, layout, reg, clock_text, lang, boot, settings, appshell::display::spec_for(w, h))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_for_spec(
+    ui: &mut UiMain, layout: &OwnedLayout, reg: &[AppEntry], clock_text: &[u8],
+    lang: berry_locale::Lang, boot: BootMode, settings: Settings, spec: gp::DisplaySpec,
+) -> Result<Desktop, UiError> {
+    // SDK 已在物理帧上求出一次选区。全树（包括 pager、系统键与动画）共用这个原点。
+    let (vp_w, vp_h) = (spec.w, spec.h);
+    debug_assert_eq!(ui.viewport(), (vp_w, vp_h));
     let big = berry_guiproto::big_tier(vp_w, vp_h);
-    let geom = scene::desktop_geometry(spec).expect("unified display spec yields desktop geometry");
+    let geom = scene::desktop_geometry(spec).ok_or(UiError::NodeBad)?;
 
     let sizes = scene::status_sizes_at(spec);
     let status_h = sizes.h;
@@ -333,7 +375,9 @@ pub fn build(
     let icon_px = geom.icon_px;
     let grid_gap = geom.grid_gap;
     let cell_gap = geom.cell_gap;
-    let root = ui.root();
+    // 无遮挡时仍是原树。选区比物理帧小时，页带的相邻页会落在另一侧分区；
+    // 用同一个视口裁掉绘制和命中，子节点只继承一次物理原点偏移。
+    let root = if ui.insets().is_zero() { ui.root() } else { ui.add_display_root()? };
 
     // OpenHarmony phone 默认壁纸：官方 JPEG 宿主预采样成 135×240
     // 静态源，SmoothArgb 双线性放大到 1080×1920；rodata 直供零堆。
@@ -430,7 +474,7 @@ pub fn build(
     //    Stack 顶层——不透明底整面盖住桌面（v1 无 clip/隐藏原语，覆盖
     //    即隐藏——子树保活，pager 翻页态零损），离树 = remove 整页。
     let tabs_h = 0; // 沉浸裁定（owner）：BottomTabs 不占桌面页高度
-    let nav_h = spec.nav_h();
+    let nav_h = berry_appshell::display::bottom_bar_h(spec);
     let host_h = vp_h.saturating_sub(status_h + grid_top + tabs_h + nav_h);
     let pages_host = ui.add(
         content,
@@ -455,6 +499,8 @@ pub fn build(
     )?;
 
     let mut pager = SwipePager::new(PAGES as u8);
+    // 只声明偏好：松手时由当拍预算判断是否能承接速度；低档回落 QuadOut。
+    pager.set_snap_mode(berry_ui::swipe::SnapMode::VelocitySpring);
     pager.attach(ui, desktop_page)?;
 
     // 网格形状与宽高全部分辨率统一取自 `scene::desktop_geometry`：竖屏最多 4 列 × 5 行，行数随页区的高
@@ -637,7 +683,7 @@ pub fn build(
             }),
         },
     )?;
-    let mut dock = Vec::with_capacity(DOCK_SLOTS);
+    let mut dock = [slots[0][0]; DOCK_SLOTS];
     for (i, id) in DOCK_IDS.iter().enumerate() {
         let entry_idx = reg.iter().position(|e| e.id_bytes() == *id);
         let (seg_w, seg_h) = (geom.dock_seg_w[i], dock_h);
@@ -687,7 +733,7 @@ pub fn build(
         )?;
         let label = entry_idx.map(|idx| reg[idx].label_bytes()).unwrap_or(b"");
         ui.set_a11y(hit, ROLE_BUTTON, label)?;
-        dock.push(Slot {
+        dock[i] = Slot {
             cell: hit,
             item: hit,
             press_face: None,
@@ -696,51 +742,91 @@ pub fn build(
             app: entry_idx,
             label_buf: TextBuf::new(label)?,
             blank: false,
-        });
+        };
     }
-    let dock: [Slot; DOCK_SLOTS] = dock.try_into().ok().expect("dock 恰四槽");
 
-    // —— 波3-件⑤：BottomTabs 条宿主（content 流槽：pages 区之下、五键
-    //    条之上）——宿主 Stack 恒定占位，条实例整条重建换选（pattern
-    //    选中态建树期烘焙——重建零漂移面；实例 z 叠宿主顶层，几何恒同）。
-    //    条本体建树在 syspages::build_tab_bar（pattern 冻结名单源）。
+    // 桌面页已经吃满到导航带上沿。标签栏向上叠在系统页底部，不再把导航键推出分区。
+    // 宿主是零高定位锚；实例自己有定高，换选时仍由原事务一次替换。
     let bar_host = ui.add(
         content,
         ViewSpec {
-            kind: ViewKind::Stack,
+            kind: ViewKind::Col,
             key: 0,
-            props: Props::Stack(StackProps { align: StackAlign::Start }),
+            props: Props::Col(ColProps { gap: 0, w: Some(vp_w), h: Some(0), cross: CrossAlign::Stretch }),
         },
     )?;
+    ui.set_offset(bar_host, 0, -(syspages::tab_bar_h(vp_w) as i32))?;
     // 沉浸裁定（owner 2026-11-16）：桌面页不建 BottomTabs 实例——
     // 切 sys 页时 rebuild_tab_bar 在 bar_host 上按需建。
     let (bar_inst, tab_nodes) = (bar_host, [bar_host; 3]);
-    let tab_labels: [&[u8]; 3] = [b"home tab", b"apps tab", b"settings tab"];
-    for (i, &tn) in tab_nodes.iter().enumerate() {
-        ui.set_a11y(tn, ROLE_BUTTON, tab_labels[i])?;
-    }
+    // 桌面态没有BottomTabs实例；bar_host只是宿主容器，不登记tab语义。
 
     // —— 五键导航条（owner 2026-11-13：返回/多任务/桌面/旋转/关机）：
     //    content 列尾行。键 = Icon 节点整体（符号蒙版，前景色着墨——
     //    `icons::SYMBOL_MASKS` 按键面尺寸出蒙版）即命中区。
     // 键面、键间与带高都从显示模型取（真机档两个朝向同尺寸的键：96 像素键面、176 像素键间；
     // 横屏带高 120）。键在带里垂直居中——带高减键面除二就是上下留白。
-    let nav_key = spec.nav_key_px();
-    let nav_gap = spec.nav_gap_px();
+    // 窄桌面或半屏先压间隔，最后才缩键面，三键始终完整落在同一选区。
+    let nav_key = spec.nav_key_px().min(vp_w / 3);
+    let nav_gap = spec.nav_gap_px().min((vp_w - nav_key * 3) / 2);
     let nav_bar_w = nav_key * 3 + nav_gap * 2;
-    let nav_bar = ui.add(
-        content,
-        ViewSpec {
-            kind: ViewKind::Row,
-            key: 0,
-            props: Props::Row(RowProps {
-                gap: nav_gap,
-                w: Some(nav_bar_w),
-                h: Some(nav_h),
-                cross: CrossAlign::Center,
-            }),
-        },
-    )?;
+    let mut pins = crate::taskbar::Pins::default();
+    let (nav_bar, nav_parent) = if spec.shell == 4 {
+        // WM 通过既有 SYSTEM 底窗保留相同高度，键与固定入口都在本绘制作用域内。
+        let host = ui.add(
+            content,
+            ViewSpec {
+                kind: ViewKind::Stack,
+                key: 0,
+                props: Props::Stack(StackProps { align: StackAlign::Start }),
+            },
+        )?;
+        ui.add(
+            host,
+            ViewSpec {
+                kind: ViewKind::Rect,
+                key: 0,
+                props: Props::Rect(RectProps {
+                    bg: crate::taskbar::BACKGROUND,
+                    w: Some(vp_w),
+                    h: Some(nav_h),
+                    radius: spec.density.vp(10).min(u16::MAX as u32) as u16,
+                }),
+            },
+        )?;
+        let row = ui.add(
+            host,
+            ViewSpec {
+                kind: ViewKind::Row,
+                key: 0,
+                props: Props::Row(RowProps {
+                    gap: nav_gap,
+                    w: Some(nav_bar_w),
+                    h: Some(nav_h),
+                    cross: CrossAlign::Center,
+                }),
+            },
+        )?;
+        let margin = (vp_w - nav_bar_w) / 2;
+        ui.set_offset(row, margin as i32, 0)?;
+        pins = crate::taskbar::Pins::build(ui, host, spec, margin, reg, lang)?;
+        (host, row)
+    } else {
+        let row = ui.add(
+            content,
+            ViewSpec {
+                kind: ViewKind::Row,
+                key: 0,
+                props: Props::Row(RowProps {
+                    gap: nav_gap,
+                    w: Some(nav_bar_w),
+                    h: Some(nav_h),
+                    cross: CrossAlign::Center,
+                }),
+            },
+        )?;
+        (row, row)
+    };
     // P0-① 裁决（2026-11-17）：nav 键撤按压 Rect 底块——Icon 即全键
     //（蒙版没有底色块——白符号直浮壁纸，蒙版为 0 的像素不写即穿透）。
     // Pad 承载位形保留（后续按压反馈迭代 = glyph 亮度变化的挂载位）；
@@ -750,7 +836,7 @@ pub fn build(
     // 按压反馈（2026-12-05）：每枚键是叠层格里的两枚同位同大的 Icon——下面是按压面（平时是空符号、
     // 什么都不画；按下换成四分之一墨的圆、符号翻深色，抬起撤回），上面是符号。格是 Stack、两枚节点
     // 尺寸不变：见 `appshell::navkeys` 的头注（上机实抓的两条规矩）。返回这枚键。
-    let mut nav_key_of = |id: u16, label: &[u8]| appshell::navkeys::build(ui, nav_bar, id, nav_key, label);
+    let mut nav_key_of = |id: u16, label: &[u8]| appshell::navkeys::build(ui, nav_parent, id, nav_key, label);
     let back_key = nav_key_of(icons::NAV_BACK, b"back")?;
     let home_key = nav_key_of(icons::NAV_HOME, b"home")?;
     let recents_key = nav_key_of(icons::NAV_RECENTS, b"recents")?;
@@ -758,21 +844,10 @@ pub fn build(
     // 三键裁定（owner 2026-11-16）：旋转/关机撤出屏条；别名保 NavNodes。
     let (rotate, power) = (back, back);
     drop(nav_key_of);
-    // 刀 B：press_map 登记——**当前页**（页 0——build 时 snap 基线）20 格
-    // （cell → press_face）。nav 键无视觉反馈面不入表（P0-① 裁决撤 Rect
-    // 底块；按压反馈 2026-12-05 起走 `appshell::navkeys` 的圆）——20 对 < PRESS_MAP_MAX=28
-    // 帽。非当前页格不预登（曾全 4 页登记 85 对炸
-    // NodeFull——boot 实证 2026-11-15）；翻页重登记归 frameloop（pager
-    // rehang 后按新当前页刷新表）。
-    let mut pm: Vec<(NodeId, NodeId)> = Vec::new();
-    for s in slots[0].iter() {
-        if let Some(pf) = s.press_face {
-            pm.push((s.cell, pf));
-        }
-    }
-    ui.set_press_map(&pm)?;
+    // 初始页按压映射与 a11y 由建树尾 rehang_view 一次提交。
 
     let mut d = Desktop {
+        pane_host: root,
         pager,
         slots,
         dock,
@@ -790,6 +865,7 @@ pub fn build(
             press: [back_key, recents_key, home_key],
         },
         nav_bar,
+        pins,
         band_slot,
         page_nodes,
         a11y_page: u8::MAX,
@@ -810,11 +886,13 @@ pub fn build(
         a11y_sys: u8::MAX,
     };
     rehang_view(ui, &mut d)?;
+    ui.layout();
     Ok(d)
 }
 
 /// 切换语言时原地刷新桌面网格各应用格的标签与读屏名。
 pub fn relabel_apps(ui: &mut UiMain, d: &mut Desktop, reg: &[AppEntry], lang: berry_locale::Lang) {
+    d.pins.relabel(ui, reg, lang);
     for page in &mut d.slots {
         for slot in page {
             if let Some(i) = slot.app {
@@ -841,52 +919,112 @@ pub fn switch_sys_page(ui: &mut UiMain, d: &mut Desktop, target: u8) -> Result<u
     if target > 2 || target == d.tabs.cur {
         return Ok(d.tabs.cur);
     }
-    if let Some(p) = d.sys.apps.take() {
-        ui.remove(p.node)?;
-    }
-    if let Some(p) = d.sys.setpg.take() {
-        ui.remove(p.node)?;
-    }
-    match target {
-        1 => {
-            let page = syspages::build_apps(
-                ui,
-                d.sys.host,
-                d.sys.w,
-                d.sys.h,
-                d.sys.big,
-                d.sys.filter,
-            )?;
+    let old_cur = d.tabs.cur;
+    // 框架构造过程中就会登记 a11y；要在第一笔候选登记之前截取事务原像。
+    let old_interaction = ui.interaction_state();
+    let old_apps = d.sys.apps.take();
+    let old_setpg = d.sys.setpg.take();
+    let candidate = match target {
+        1 => syspages::build_apps(
+            ui,
+            d.sys.host,
+            d.sys.w,
+            d.sys.h,
+            d.sys.big,
+            d.sys.filter,
+        )
+        .map(|page| {
             d.sys.apps = Some(page);
-        }
-        2 => {
-            let page = syspages::build_settings(
-                ui,
-                d.sys.host,
-                d.sys.w,
-                d.sys.h,
-                d.sys.big,
-                d.sys.boot,
-                &d.sys.settings,
-            )?;
+            ()
+        }),
+        2 => syspages::build_settings(
+            ui,
+            d.sys.host,
+            d.sys.w,
+            d.sys.h,
+            d.sys.big,
+            d.sys.boot,
+            &d.sys.settings,
+        )
+        .map(|page| {
             d.sys.setpg = Some(page);
+            ()
+        }),
+        _ => Ok(()),
+    };
+    if let Err(err) = candidate {
+        if let Some(page) = d.sys.apps.take() {
+            let _ = ui.remove(page.node);
         }
-        _ => {}
+        if let Some(page) = d.sys.setpg.take() {
+            let _ = ui.remove(page.node);
+        }
+        d.sys.apps = old_apps;
+        d.sys.setpg = old_setpg;
+        d.tabs.cur = old_cur;
+        ui.restore_interaction_state(old_interaction);
+        return Err(err);
     }
-    rebuild_tab_bar(ui, d, target)?;
+    let old_bar = d.tabs.bar_inst;
+    let old_nodes = d.tabs.tab_nodes;
+    let old_a11y = d.a11y_sys;
+    let old_a11y_page = d.a11y_page;
     d.tabs.cur = target;
-    rehang_view(ui, d)?;
+    if let Err(err) = rebuild_tab_bar(ui, d, target).and_then(|_| rehang_view_inner(ui, d)) {
+        let failed_bar = d.tabs.bar_inst;
+        if failed_bar != old_bar && failed_bar != d.tabs.bar_host {
+            let _ = ui.remove(failed_bar);
+        }
+        d.tabs.bar_inst = old_bar;
+        d.tabs.tab_nodes = old_nodes;
+        d.a11y_sys = old_a11y;
+        d.a11y_page = old_a11y_page;
+        if let Some(page) = d.sys.apps.take() {
+            let _ = ui.remove(page.node);
+        }
+        if let Some(page) = d.sys.setpg.take() {
+            let _ = ui.remove(page.node);
+        }
+        d.sys.apps = old_apps;
+        d.sys.setpg = old_setpg;
+        d.tabs.cur = old_cur;
+        if let Some(page) = d.sys.apps.as_ref() {
+            if ui.kind_of(page.node).is_err() {
+                d.sys.apps = None;
+                if d.a11y_sys == 1 { d.a11y_sys = u8::MAX; }
+            }
+        }
+        if let Some(page) = d.sys.setpg.as_ref() {
+            if ui.kind_of(page.node).is_err() {
+                d.sys.setpg = None;
+                if d.a11y_sys == 2 { d.a11y_sys = u8::MAX; }
+            }
+        }
+        if d.tabs.bar_inst != d.tabs.bar_host && ui.kind_of(d.tabs.bar_inst).is_err() {
+            d.tabs.bar_inst = d.tabs.bar_host;
+            d.tabs.tab_nodes = [d.tabs.bar_host; 3];
+        }
+        // 重跑 rehang_view 会把旧条目迁到候选树留下的空槽，并丢掉正在按压的状态。
+        ui.restore_interaction_state(old_interaction);
+        return Err(err);
+    }
+    if let Some(page) = old_apps {
+        let _ = ui.remove(page.node);
+    }
+    if let Some(page) = old_setpg {
+        let _ = ui.remove(page.node);
+    }
+    let old_bar_to_remove = old_bar;
+    if old_bar_to_remove != d.tabs.bar_host && old_bar_to_remove != d.tabs.bar_inst {
+        let _ = ui.remove(old_bar_to_remove);
+    }
     Ok(target)
 }
 
 /// BottomTabs 实例整条重建（换选面——旧实例摘除 + 新实例入宿主顶层 +
 /// a11y 三页位重挂）。
 fn rebuild_tab_bar(ui: &mut UiMain, d: &mut Desktop, selected: u8) -> Result<(), UiError> {
-    // On the immersive home page bar_inst is the permanent host sentinel.
-    // Never delete the parent into which the next tab bar will be inserted.
-    if d.tabs.bar_inst != d.tabs.bar_host {
-        ui.remove(d.tabs.bar_inst)?;
-    }
+    // 先完整建立候选实例；旧实例在候选成功前保持可见且可回滚。
     if selected == 0 {
         d.tabs.bar_inst = d.tabs.bar_host;
         d.tabs.tab_nodes = [d.tabs.bar_host; 3];
@@ -895,8 +1033,12 @@ fn rebuild_tab_bar(ui: &mut UiMain, d: &mut Desktop, selected: u8) -> Result<(),
     let (inst, nodes) = syspages::build_tab_bar(ui, d.tabs.bar_host, selected)?;
     let labels: [&[u8]; 3] = [b"home tab", b"apps tab", b"settings tab"];
     for (i, &tn) in nodes.iter().enumerate() {
-        ui.set_a11y(tn, ROLE_BUTTON, labels[i])?;
+        if let Err(err) = ui.set_a11y(tn, ROLE_BUTTON, labels[i]) {
+            let _ = ui.remove(inst);
+            return Err(err);
+        }
     }
+    // 旧实例由 switch_sys_page 在整套 rehang 成功后统一删除；这里保留以支持失败回滚。
     d.tabs.bar_inst = inst;
     d.tabs.tab_nodes = nodes;
     Ok(())
@@ -915,54 +1057,112 @@ fn rebuild_tab_bar(ui: &mut UiMain, d: &mut Desktop, selected: u8) -> Result<(),
 ///   (pad/text→label) 双触发面 + 过滤词自映；设置页 = 控件→行标签
 ///   （控件不在 visual 白名单——反馈落标签 Text 换底）。整表替换语义。
 pub fn rehang_view(ui: &mut UiMain, d: &mut Desktop) -> Result<(), UiError> {
+    if d.tabs.cur == 0 && d.a11y_sys == 0 && d.a11y_page == d.pager.page() {
+        return Ok(());
+    }
+    let old_a11y = d.a11y_sys;
+    let old_page = d.a11y_page;
+    let old_interaction = ui.interaction_state();
+    if let Err(err) = rehang_view_inner(ui, d) {
+        d.a11y_sys = old_a11y;
+        d.a11y_page = old_page;
+        ui.restore_interaction_state(old_interaction);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn rehang_view_inner(ui: &mut UiMain, d: &mut Desktop) -> Result<(), UiError> {
+    // Apps 页过滤会原地改 rows.app/text；即使系统页marker未变，也必须
+    // 重建当前列表的a11y+press联合表，保证读屏标签与视觉/命中面同源。
+    let sys_refresh = d.a11y_sys != d.tabs.cur || d.tabs.cur == 1;
     // —— a11y：sys 页集换挂 ——
-    if d.a11y_sys != d.tabs.cur {
+    if sys_refresh {
+        let dummy = d.page_nodes[0];
+        let mut remove = [dummy; syspages::APP_ROWS_MAX + 1];
+        let mut rn = 0usize;
         match d.a11y_sys {
             1 => {
                 if let Some(p) = d.sys.apps.as_ref() {
-                    ui.take_a11y(p.list);
+                    remove[rn] = p.list;
+                    rn += 1;
                     for r in p.rows.iter().take(p.rows_n) {
-                        ui.take_a11y(r.text);
+                        remove[rn] = r.text;
+                        rn += 1;
                     }
                 }
             }
             2 => {
                 if let Some(p) = d.sys.setpg.as_ref() {
-                    ui.take_a11y(p.boot_toggle);
-                    ui.take_a11y(p.theme_light);
-                    ui.take_a11y(p.theme_dark);
-                    ui.take_a11y(p.anim_seg);
-                    ui.take_a11y(p.vol_slider);
+                    for node in [p.boot_toggle, p.theme_light, p.theme_dark, p.anim_seg, p.vol_slider] {
+                        remove[rn] = node;
+                        rn += 1;
+                    }
                 }
             }
             _ => {}
         }
+        let mut add = [(dummy, 0u8, b"" as &[u8]); syspages::APP_ROWS_MAX + 2];
+        let mut an = 0usize;
         match d.tabs.cur {
             1 => {
                 if let Some(p) = d.sys.apps.as_ref() {
-                    ui.set_a11y(p.list, ROLE_LIST, b"apps")?;
+                    add[an] = (p.list, ROLE_LIST, b"apps");
+                    an += 1;
+                    // 注记（"有 N 个应用被藏"）的读屏标签随筛选同步。
+                    add[an] = (p.note, berry_ui::ROLE_TEXT, &p.note_text[..p.note_len as usize]);
+                    an += 1;
                     for r in p.rows.iter().take(p.rows_n) {
                         if let Some(idx) = r.app {
-                            let label = icons::registry()
-                                .get(idx)
-                                .map(|e| e.label_bytes())
-                                .unwrap_or(b"");
-                            ui.set_a11y(r.text, berry_ui::ROLE_LIST_ITEM, label)?;
+                            let label = icons::registry().get(idx).map(|e| e.label_bytes()).unwrap_or(b"");
+                            add[an] = (r.text, berry_ui::ROLE_LIST_ITEM, label);
+                            an += 1;
                         }
                     }
                 }
             }
             2 => {
                 if let Some(p) = d.sys.setpg.as_ref() {
-                    ui.set_a11y(p.boot_toggle, berry_ui::ROLE_TOGGLE, b"verbose boot")?;
-                    ui.set_a11y(p.theme_light, ROLE_BUTTON, b"theme light")?;
-                    ui.set_a11y(p.theme_dark, ROLE_BUTTON, b"theme dark")?;
-                    ui.set_a11y(p.anim_seg, ROLE_BUTTON, b"animation")?;
-                    ui.set_a11y(p.vol_slider, ROLE_BUTTON, b"volume")?;
+                    add[an] = (p.boot_toggle, berry_ui::ROLE_TOGGLE, b"verbose boot"); an += 1;
+                    add[an] = (p.theme_light, ROLE_BUTTON, b"theme light"); an += 1;
+                    add[an] = (p.theme_dark, ROLE_BUTTON, b"theme dark"); an += 1;
+                    add[an] = (p.anim_seg, ROLE_BUTTON, b"animation"); an += 1;
+                    add[an] = (p.vol_slider, ROLE_BUTTON, b"volume"); an += 1;
                 }
             }
             _ => {}
         }
+        // 当前系统页的 press 候选与 sys a11y 同批提交，避免侧表分裂。
+        let mut press = [(dummy, dummy); berry_ui::PRESS_MAP_MAX];
+        let pn = match d.tabs.cur {
+            1 => {
+                let mut n = 0usize;
+                if let Some(p) = d.sys.apps.as_ref() {
+                    n = syspages::row_press_entries(p, &mut press);
+                    for &wn in p.words.iter() {
+                        if n >= press.len() { break; }
+                        press[n] = (wn, wn);
+                        n += 1;
+                    }
+                }
+                n
+            }
+            2 => {
+                let mut n = 0usize;
+                if let Some(p) = d.sys.setpg.as_ref() {
+                    for pair in [(p.boot_toggle, p.boot_label), (p.theme_light, p.theme_label),
+                                  (p.theme_dark, p.theme_label), (p.anim_seg, p.anim_label),
+                                  (p.vol_slider, p.vol_label)] {
+                        if n >= press.len() { break; }
+                        press[n] = pair;
+                        n += 1;
+                    }
+                }
+                n
+            }
+            _ => 0,
+        };
+        ui.replace_interaction_tables(&remove[..rn], &add[..an], &press[..pn])?;
         d.a11y_sys = d.tabs.cur;
     }
     // —— a11y：桌面页集（sys!=0 时整集摘除——不可见即不挂）——
@@ -976,8 +1176,10 @@ pub fn rehang_view(ui: &mut UiMain, d: &mut Desktop) -> Result<(), UiError> {
         }
         d.a11y_page = u8::MAX;
     }
-    // —— press_map：整表替换 ——
-    rehang_press(ui, d)?;
+    // 桌面页的a11y重挂已含press事务；系统页需把当前可见press与a11y一起提交。
+    if !sys_refresh && d.tabs.cur != 0 {
+        rehang_press(ui, d)?;
+    }
     Ok(())
 }
 
@@ -1040,7 +1242,7 @@ fn rehang_press(ui: &mut UiMain, d: &mut Desktop) -> Result<(), UiError> {
             n
         }
     };
-    ui.set_press_map(&entries[..n])?;
+    ui.replace_press_map(&entries[..n])?;
     Ok(())
 }
 
@@ -1060,34 +1262,40 @@ pub fn rehang_a11y(ui: &mut UiMain, d: &mut Desktop, page: u8) -> Result<(), UiE
     if page as usize >= PAGES || page == d.a11y_page {
         return Ok(());
     }
+    let dummy = d.page_nodes[0];
+    let mut remove = [dummy; SLOTS_PER_PAGE + 1];
+    let mut rn = 0usize;
     if (d.a11y_page as usize) < PAGES {
-        ui.take_a11y(d.page_nodes[d.a11y_page as usize]);
+        remove[rn] = d.page_nodes[d.a11y_page as usize];
+        rn += 1;
         for s in &d.slots[d.a11y_page as usize] {
-            ui.take_a11y(s.cell);
+            if !s.blank && s.app.is_some() && rn < remove.len() {
+                remove[rn] = s.cell;
+                rn += 1;
+            }
         }
     }
-    ui.set_a11y(d.page_nodes[page as usize], ROLE_LIST, PAGE_LABELS[page as usize])?;
-    let mut mounted = 0usize;
+    let mut add = [(dummy, 0u8, b"" as &[u8]); A11Y_CELL_CAP + 1];
+    let mut an = 0usize;
+    add[an] = (d.page_nodes[page as usize], ROLE_LIST, PAGE_LABELS[page as usize]);
+    an += 1;
     for s in &d.slots[page as usize] {
-        if s.app.is_none() {
-            continue; // 占位格：无 spawn 面、label 空——不占 a11y 槽
+        if s.app.is_none() || an >= add.len() {
+            continue;
         }
-        if mounted >= A11Y_CELL_CAP {
-            break; // 帽内截断（确定性：行主序前 N 格）
-        }
-        ui.set_a11y(s.cell, ROLE_BUTTON, s.label_buf.as_bytes())?;
-        mounted += 1;
+        add[an] = (s.cell, ROLE_BUTTON, s.label_buf.as_bytes());
+        an += 1;
     }
-    // 刀 B 补面（NodeFull 修复 2026-11-15）：press_map 同步刷新——旧页格
-    // 出表、新页 20 格入表（nav 键无视觉反馈面不入表——P0-① 撤 Rect
-    // 底块；20 对 < PRESS_MAP_MAX=28 帽）。
-    let mut pm: Vec<(NodeId, NodeId)> = Vec::new();
+    // 刀 B 补面：press_map 候选与 a11y 候选同一事务提交，失败时两表都保持旧态。
+    let mut pm = [(dummy, dummy); SLOTS_PER_PAGE];
+    let mut count = 0;
     for s in &d.slots[page as usize] {
         if let Some(pf) = s.press_face {
-            pm.push((s.cell, pf));
+            pm[count] = (s.cell, pf);
+            count += 1;
         }
     }
-    ui.set_press_map(&pm)?;
+    ui.replace_interaction_tables(&remove[..rn], &add[..an], &pm[..count])?;
     d.a11y_page = page;
     Ok(())
 }
@@ -1096,7 +1304,290 @@ pub fn rehang_a11y(ui: &mut UiMain, d: &mut Desktop, page: u8) -> Result<(), UiE
 mod tests {
     use super::*;
 
-    /// dock 四格一律画内建分段面（底板加图标烘在一起的那一枚）：不取注册表里的裸图标——那没有
+    #[test]
+    fn desktop_uses_selected_pane_for_pages_dock_and_navigation() {
+        use berry_ui::sdk::{DisplayArea, DisplayFeature, PanePreference, RectI};
+        let mut ui = UiMain::new(2184, 1920);
+        let hinge = DisplayFeature::Hinge(RectI::new(1080, 0, 24, 1920));
+        ui.set_display_area(DisplayArea::new(&[hinge], PanePreference::At { x: 1200, y: 100 }).unwrap());
+        let layout = crate::layout_io::default_layout(&[]);
+        let d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                      BootMode::Splash, Settings::default()).unwrap();
+        ui.layout();
+        let pane = RectI::new(1104, 0, 1080, 1920);
+        assert_eq!(ui.display_rect(), pane);
+        assert_eq!(d.sys.w, 1080);
+        assert_eq!(ui.bounds(d.page_nodes[0]).unwrap().x, pane.x);
+        for id in [d.clock, d.page_nodes[0], d.dock[3].cell, d.nav.home] {
+            let r = ui.bounds(id).unwrap();
+            assert_eq!(r.intersect(&pane), r);
+        }
+        let home = ui.bounds(d.nav.home).unwrap();
+        let (x, y) = ((home.x + home.w / 2) as u32, (home.y + home.h / 2) as u32);
+        assert_eq!(ui.node_at(x, y), Some(d.nav.home));
+        assert_eq!(ui.node_at(1103, y), None);
+        assert_eq!(ui.node_at(x - 1104, y), None);
+    }
+
+    #[test]
+    fn desktop_geometry_consumes_half_open_hinge_insets() {
+        let ins = berry_ui::Insets {
+            hinge: Some(gp::Hinge { x: 530, y: 0, w: 20, h: 0, angle_deg: 90 }),
+            ..berry_ui::Insets::ZERO
+        };
+        let mut ui = UiMain::new(1080, 1920);
+        ui.set_insets(ins);
+        assert_eq!(ui.viewport(), (530, 1920));
+        let layout = crate::layout_io::default_layout(&[]);
+        let d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+            BootMode::Splash, Settings::default()).unwrap();
+        for node in [d.slots[0][3].cell, d.dock[3].cell, d.nav.back, d.nav.recents, d.nav.home] {
+            let r = ui.bounds(node).unwrap();
+            assert!(!r.is_empty() && r.x >= 0 && r.right() <= 530, "{r:?}");
+            assert_eq!(ui.node_at(535, (r.y + r.h / 2) as u32), None);
+        }
+
+        let closed = berry_ui::Insets {
+            hinge: Some(gp::Hinge { x: 530, y: 0, w: 20, h: 0, angle_deg: 0 }),
+            ..berry_ui::Insets::ZERO
+        };
+        ui.set_insets(closed);
+        assert!(ui.display_rect().is_empty());
+        assert!(matches!(build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+            BootMode::Splash, Settings::default()), Err(UiError::NodeBad)));
+    }
+
+    #[test]
+    fn desktop_quiet_edge_keeps_its_deadline_across_unrelated_samples() {
+        use berry_ui::{Axis, Msg};
+        let mut ui = UiMain::new(1080, 1920);
+        let layout = crate::layout_io::default_layout(&[]);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings { anim: true, ..Settings::default() }).unwrap();
+        ui.layout();
+        ui.set_vsync(0, 0);
+        let node = d.page_nodes[0];
+        let y = ui.bounds(node).unwrap().y.max(0) as u32 + 1;
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragStart { node, axis: Axis::X, x: 500, y }));
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragMove { node, x: 499, y, resampled: false }));
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragEnd { node, vx: 0, vy: 0 }));
+        d.pager.tick(&mut ui, 0);
+        let due = d.pager.next_wakeup().unwrap();
+        assert!(due > 230_000_000 && due < 240_000_000);
+        ui.drain_damage();
+        d.pager.tick(&mut ui, due - 1);
+        assert!(ui.damage().is_empty());
+        assert_eq!(d.pager.next_wakeup(), Some(due));
+        d.pager.tick(&mut ui, due);
+        assert_eq!(ui.bounds(node).unwrap().x, 0);
+        assert!(!ui.damage().is_empty());
+        ui.drain_damage();
+        d.pager.tick(&mut ui, 240_000_000);
+        assert!(ui.damage().is_empty());
+        assert_eq!(d.pager.next_wakeup(), None);
+    }
+
+    #[test]
+    fn desktop_swipe_uses_release_time_budget_on_the_same_layout() {
+        use berry_ui::{Axis, Msg};
+        use berry_gfx::tier::{EffectsTier, MotionCeiling};
+        let mut ui = UiMain::new(1080, 1920);
+        let layout = crate::layout_io::default_layout(&[]);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings { anim: true, ..Settings::default() }).unwrap();
+        ui.layout();
+        let node = d.page_nodes[0];
+        let y = ui.bounds(node).unwrap().y.max(0) as u32 + 1;
+        for (tier, cap) in [(EffectsTier::E3SpringFluid, 380_000_000), (EffectsTier::E2SimpleFadeSlide, 150_000_000)] {
+            d.pager.snap_to(&mut ui, 0);
+            assert!(d.pager.on_msg(&mut ui, &Msg::DragStart { node, axis: Axis::X, x: 500, y }));
+            assert!(d.pager.on_msg(&mut ui, &Msg::DragMove { node, x: 300, y, resampled: false }));
+            ui.set_system_motion_ceiling(Some(MotionCeiling { tier, fps_cap: 30, blur: false }));
+            assert!(d.pager.on_msg(&mut ui, &Msg::DragEnd { node, vx: -900, vy: 0 }));
+            d.pager.tick(&mut ui, 0);
+            if tier == EffectsTier::E3SpringFluid {
+                d.pager.tick(&mut ui, 260_000_000);
+                assert!(d.pager.next_wakeup().is_some());
+            }
+            d.pager.tick(&mut ui, cap);
+            assert_eq!(d.pager.next_wakeup(), None);
+            assert_eq!(ui.bounds(d.page_nodes[1]).unwrap().x, 0);
+        }
+    }
+
+    #[test]
+    fn desktop_animation_switch_keeps_user_accessibility_and_ends_active_snap() {
+        use berry_ui::{Axis, Msg, MotionPolicy};
+        let mut ui = UiMain::new(1080, 1920);
+        let layout = crate::layout_io::default_layout(&[]);
+        let settings = Settings { anim: false, ..Settings::default() };
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, settings).unwrap();
+        assert!(!ui.motion_budget().enabled);
+        apply_motion_setting(&mut ui, true);
+        ui.layout();
+        let node = d.page_nodes[0];
+        let y = ui.bounds(node).unwrap().y.max(0) as u32 + 1;
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragStart { node, axis: Axis::X, x: 500, y }));
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragMove { node, x: 300, y, resampled: false }));
+        assert!(d.pager.on_msg(&mut ui, &Msg::DragEnd { node, vx: -900, vy: 0 }));
+        assert!(d.pager.tick(&mut ui, 1));
+        assert!(d.pager.next_wakeup().is_some());
+        apply_motion_setting(&mut ui, false);
+        assert!(d.pager.tick(&mut ui, 2));
+        assert_eq!(d.pager.next_wakeup(), None);
+        assert_eq!(d.pager.page(), 1);
+        assert_eq!(ui.bounds(d.page_nodes[1]).unwrap().x, 0);
+        ui.set_motion_policy(MotionPolicy { reduce_motion: true, ..ui.motion_policy() });
+        apply_motion_setting(&mut ui, true);
+        assert!(!ui.motion_budget().enabled);
+    }
+
+    #[test]
+    fn sys_page_node_full_preserves_page_and_tabs_until_retry() {
+        use berry_ui::pattern::stack;
+
+        let mut ui = UiMain::new(1080, 1920);
+        let layout = crate::layout_io::default_layout(&[]);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings::default()).unwrap();
+        assert_eq!(switch_sys_page(&mut ui, &mut d, 1), Ok(1));
+        for target in [2, 1] {
+            let state = |d: &Desktop| (
+                d.tabs.cur, d.tabs.bar_inst, d.tabs.tab_nodes, d.a11y_sys, d.a11y_page,
+                d.sys.apps.as_ref().map(|p| p.node), d.sys.setpg.as_ref().map(|p| p.node),
+            );
+            let old = state(&d);
+            let page = old.5.or(old.6).unwrap();
+            let labels: Vec<_> = ui.a11y_iter().copied().collect();
+            let root = ui.root();
+            let filler = stack(&mut ui, root).unwrap();
+            let mut pads = Vec::new();
+            // 从零空槽逐个放宽，覆盖页骨架、Apps/Settings 内容和 BottomTabs 的每个分配点。
+            for free in 0.. {
+                while let Ok(id) = stack(&mut ui, filler) {
+                    pads.push(id);
+                }
+                let full = pads.len();
+                for _ in 0..free {
+                    ui.remove(pads.pop().expect("应有足够空间重试")).unwrap();
+                }
+                match switch_sys_page(&mut ui, &mut d, target) {
+                    Ok(cur) => {
+                        assert_eq!(cur, target);
+                        assert!(free > 0);
+                        break;
+                    }
+                    Err(e) => assert_eq!(e, UiError::NodeFull),
+                }
+                assert_eq!(state(&d), old, "target={target}, free={free}");
+                assert!(ui.kind_of(page).is_ok() && ui.kind_of(d.tabs.bar_inst).is_ok());
+                assert!(d.tabs.tab_nodes.iter().all(|&id| ui.kind_of(id).is_ok()));
+                assert!(ui.a11y_iter().copied().eq(labels.iter().copied()));
+                while let Ok(id) = stack(&mut ui, filler) {
+                    pads.push(id);
+                }
+                assert_eq!(pads.len(), full, "候选树泄漏: target={target}, free={free}");
+            }
+            assert_eq!(ui.kind_of(page), Err(UiError::NodeBad));
+            assert_eq!(ui.kind_of(old.1), Err(UiError::NodeBad));
+            ui.remove(filler).unwrap();
+        }
+    }
+
+    /// Apps 页"不可达应用"注记端到端：12 个 'A' 开头的合成应用、800×512 放不下——ALL 桶与 A-F 桶
+    /// 都藏 `12 − rows_n` 个（注记 `+N more - narrow with filters`），G-M 桶 0 匹配 → 注记回原文。
+    #[test]
+    fn apps_note_reports_hidden_apps_end_to_end() {
+        const N: usize = 12;
+        let mut v: Vec<crate::icons::AppEntry> = Vec::new();
+        for i in 0..N {
+            let id = format!("App{i:02}"); // 首字母桶按 id 首字节：大写 A 落 A-F 桶
+            let label = format!("App{i:02}");
+            let mut e = crate::icons::AppEntry {
+                id: [0; berry_layout::ID_MAX],
+                id_len: 0,
+                label: [0; 64],
+                label_len: 0,
+                icon: crate::icons::NO_ICON,
+            };
+            e.id[..id.len()].copy_from_slice(id.as_bytes());
+            e.id_len = id.len() as u8;
+            e.label[..label.len()].copy_from_slice(label.as_bytes());
+            e.label_len = label.len() as u8;
+            v.push(e);
+        }
+        crate::icons::install_registry_for_tests(Box::leak(v.into_boxed_slice()));
+        let mut ui = UiMain::new(800, 512);
+        let layout = crate::layout_io::default_layout(&[]);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings::default()).unwrap();
+        assert_eq!(switch_sys_page(&mut ui, &mut d, 1), Ok(1));
+        // a11y 标签由 rehang_view 从文本属性同步（与 apps_filter_refreshes_a11y_and_press_rows 同序）。
+        rehang_view(&mut ui, &mut d).unwrap();
+        let note_label = |ui: &UiMain, page: &syspages::AppPage| -> String {
+            ui.a11y_iter().find(|e| e.node == page.note).map(|e| e.label.as_bytes().to_vec()).unwrap_or_default()
+                .into_iter().map(|b| b as char).collect()
+        };
+        // 800×512 紧凑档：按 item_geometry(48+8) 与固定头部算出的行数（算术复刻 ≈5），12 个应用必有藏。
+        let rows_n = d.sys.apps.as_ref().unwrap().rows_n;
+        assert!((1..12).contains(&rows_n), "800×512 放不下 12 行（rows_n={rows_n}）");
+        // a11y 侧表帽（A11Y_MAX=40，桌面树实需 34）：Apps 页加注记后仍要留余量给 8 行满配。
+        let used = ui.a11y_iter().count();
+        assert!(berry_ui::A11Y_MAX - used >= 4, "a11y 表余量不足：used={used}/{}", berry_ui::A11Y_MAX);
+        let hidden = 12 - rows_n;
+        let full = format!("+{hidden} more - narrow with filters");
+        assert_eq!(note_label(&ui, d.sys.apps.as_ref().unwrap()), full);
+        for (f, expect) in [(1u8, full.as_str()), (2u8, "fixed filters"), (0u8, full.as_str())] {
+            let page = d.sys.apps.as_mut().unwrap();
+            syspages::set_filter(&mut ui, page, f, d.sys.big).unwrap();
+            d.sys.filter = f;
+            rehang_view(&mut ui, &mut d).unwrap();
+            let page = d.sys.apps.as_ref().unwrap();
+            assert_eq!(note_label(&ui, page), expect, "filter={f}");
+        }
+        // 满配：1080×1920 大档放满 8 行 + 4 筛选词 + 列表 + 注记，a11y 表仍须留余量。
+        let mut ui = UiMain::new(1080, 1920);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings::default()).unwrap();
+        assert_eq!(switch_sys_page(&mut ui, &mut d, 1), Ok(1));
+        rehang_view(&mut ui, &mut d).unwrap();
+        let page = d.sys.apps.as_ref().unwrap();
+        assert!(page.rows_n >= 6, "1080×1920 接近满配（rows_n={}）", page.rows_n);
+        let hidden = 12 - page.rows_n;
+        assert_eq!(note_label(&ui, page), format!("+{hidden} more - narrow with filters"));
+        let used = ui.a11y_iter().count();
+        assert!(used <= berry_ui::A11Y_MAX, "a11y 表满配也须装得下：used={used}");
+        eprintln!("a11y used at full Apps page = {used}/{}", berry_ui::A11Y_MAX);
+    }
+    #[test]
+    fn apps_filter_refreshes_a11y_and_press_rows() {
+        let mut ui = UiMain::new(1080, 1920);
+        let layout = crate::layout_io::default_layout(&[]);
+        let mut d = build(&mut ui, &layout, &[], b"12:00", berry_locale::Lang::En,
+                          BootMode::Splash, Settings::default()).unwrap();
+        assert_eq!(switch_sys_page(&mut ui, &mut d, 1), Ok(1));
+        {
+            let page = d.sys.apps.as_mut().unwrap();
+            syspages::set_filter(&mut ui, page, 1, d.sys.big).unwrap();
+        }
+        d.sys.filter = 1;
+        rehang_view(&mut ui, &mut d).unwrap();
+        let page = d.sys.apps.as_ref().unwrap();
+        for row in page.rows.iter().take(page.rows_n) {
+            let matches: Vec<_> = ui.a11y_iter().filter(|e| e.node == row.text).collect();
+            assert_eq!(matches.len(), usize::from(row.app.is_some()));
+            if let Some(idx) = row.app {
+                assert_eq!(matches[0].label.as_bytes(), icons::registry().get(idx).unwrap().label_bytes());
+            }
+        }
+        let mut entries = [(d.page_nodes[0], d.page_nodes[0]); berry_ui::PRESS_MAP_MAX];
+        let n = ui.press_map_entries(&mut entries);
+        for row in page.rows.iter().take(page.rows_n).filter(|r| r.app.is_some()) {
+            assert!(entries[..n].iter().any(|&(trigger, _)| trigger == row.text));
+        }
+    }
+
     /// 底板、撑满整段；第四段面里烘的是终端的图标，不是 MMS 的（探索车道 D01）。
     #[test]
     fn dock_face_is_always_the_baked_segment_face() {

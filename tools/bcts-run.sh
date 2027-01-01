@@ -15,7 +15,7 @@
 # 判定入口，认证语义 =「定制镜像单」）：给定 FAT 整盘镜像 → 步④复跑改走
 # EFI 镜像流（AAVMF + img boot——QEMU 拓扑参照 tools/smoke-image.sh：-pflash
 # ×2〔vars 自产 blank 64MiB 0xFF，不拷共享模板〕+ qemu-xhci/usb-storage 挂盘
-# + ramfb，零 -kernel/零 fw_cfg）；缺省零扰动（无 --image = 标准流照旧）。
+# + ramfb，零 -kernel；显式 ktest 测试形态键）；缺省零扰动（无 --image = 标准流照旧）。
 # 判定式同 Tier1 语义（观测标记 ⊇ 清单），回放面收窄 = bare 相（EFI 路无
 # virtio/simdev——rootfs/RX 相标记结构性缺席，留标准流；镜像腿空集守卫 =
 # bare 相 ≥32）。结构面另断言 EFI 十段 + 接续 src=handoff（镜像自举证据，
@@ -699,12 +699,13 @@ if [ -n "$IMAGE_FILE" ]; then
     tail -40 "$IMG_LOG" >&2
     exit 1
   }
-  echo "bcts: 镜像腿 QEMU 启动（AAVMF + ${IMAGE_FILE}——零 -kernel/零 fw_cfg；boot 相等待帽 ${IMG_DEADLINE}s〔TCG 实测全链 ~115s 起〕）"
+  echo "bcts: 镜像腿 QEMU 启动（AAVMF + ${IMAGE_FILE}——零 -kernel；ktest 测试形态键；boot 相等待帽 ${IMG_DEADLINE}s〔TCG 实测全链 ~115s 起〕）"
   "$QEMU_BIN" -machine virt -cpu cortex-a72 -m 128M -nographic \
     -pflash "$FW_CODE" -pflash "$WORK/img-vars.fd" \
     -drive if=none,file="$IMAGE_FILE",format=raw,id=bb \
     -device qemu-xhci -device usb-storage,drive=bb \
     -device ramfb \
+    -fw_cfg name=opt/berry/ktest,string=1 \
     < "$IMG_FIFO" > "$IMG_LOG" 2>&1 &
   IMG_QEMU=$!
   CORPUS="$IMG_LOG"
@@ -838,7 +839,7 @@ fi
     echo "boot_image          = $IMAGE_FILE"
     echo "boot_image_sha256   = sha256:$(sha256_of "$IMAGE_FILE")"
     echo "manifest_platform_revision = ${IMG_PR}（== ${IMG_PR_ANCHOR}；版本声称位对账 ok——G3 镜像腿）"
-    echo "replay              = EFI 镜像流（AAVMF + img boot，零 -kernel/零 fw_cfg——smoke-image.sh 同款拓扑）"
+    echo "replay              = EFI 镜像流（AAVMF + img boot，零 -kernel；ktest 测试形态键——smoke-image.sh 同款拓扑）"
     echo "image_face          = boot 相（EFI 十段 + 接续 src=handoff + bare 相 ${N_BARE} 件 + banner 形态/ident 非 nogit）；rootfs/RX 相留标准流——EFI 路无 virtio/simdev 面"
   else
     echo "kernel_image        = $KERNEL"

@@ -76,8 +76,8 @@ fn click_center(ui: &mut UiMain, node: NodeId) -> Option<NodeId> {
     click_at(ui, x, y)
 }
 
-const THREE_KEY_BIG: Insets = Insets { top: 117, right: 0, bottom: 135, left: 0 };
-const THREE_KEY_COMPACT: Insets = Insets { top: 44, right: 0, bottom: 44, left: 0 };
+const THREE_KEY_BIG: Insets = Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None };
+const THREE_KEY_COMPACT: Insets = Insets { top: 44, right: 0, bottom: 44, left: 0, hinge: None };
 
 fn actions() -> [Action<'static>; 2] {
     [
@@ -104,7 +104,7 @@ fn scaffold_matrix_reaches_physical_edges_and_keeps_controls_inside_safe_area() 
         (1088, 1920, 3, THREE_KEY_BIG),
         (800, 600, 1, THREE_KEY_COMPACT),
         (800, 600, 1, Insets::ZERO),
-        (1088, 1920, 3, Insets { top: 117, right: 40, bottom: 135, left: 40 }),
+        (1088, 1920, 3, Insets { top: 117, right: 40, bottom: 135, left: 40, hinge: None }),
     ];
     for (vw, vh, d, ins) in cases {
         for theme in [Theme::Light, Theme::Dark] {
@@ -326,7 +326,7 @@ fn floating_tab_bar_margins_pass_taps_through_and_bottom_app_bar_aligns_actions(
     let acts = actions();
     let items = tabs_items();
     let (vw, vh, d) = (1088u32, 1920u32, 3u32);
-    let ins = Insets { top: 117, right: 40, bottom: 135, left: 40 };
+    let ins = Insets { top: 117, right: 40, bottom: 135, left: 40, hinge: None };
     let mut ui = UiMain::new(vw, vh);
     ui.set_density(Density::from_int(d));
     ui.set_insets(ins);
@@ -504,10 +504,13 @@ fn dialog_snackbar_and_search_bar() {
     let frame = b(&ui, sc.frame);
     assert_eq!(b(&ui, dg.scrim), frame, "the scrim covers the whole page including the system bars");
     let panel = b(&ui, dg.panel);
-    assert!((panel.x + panel.w / 2 - vw as i32 / 2).abs() <= 2, "dialog panel centered: {:?}", panel);
-    assert!((panel.y + panel.h / 2 - vh as i32 / 2).abs() <= 2, "dialog panel centered vertically: {:?}", panel);
-    assert!(panel.x >= 0 && panel.x + panel.w <= vw as i32);
-    assert!(panel.y >= 117 && panel.y + panel.h <= (vh - 135) as i32, "dialog panel inside the safe area: {:?}", panel);
+    // Panel is centred *inside the safe rect* (not the full frame): asymmetric top/bottom
+    // insets shift its centre off the frame centre by (top - bottom) / 2.
+    let safe = ui.display_rect();
+    assert!((panel.x + panel.w / 2 - (safe.x + safe.w / 2)).abs() <= 2, "dialog panel centred in the safe rect: {:?}", panel);
+    assert!((panel.y + panel.h / 2 - (safe.y + safe.h / 2)).abs() <= 2, "dialog panel centred vertically in the safe rect: {:?}", panel);
+    assert!(panel.x >= safe.x && panel.x + panel.w <= safe.x + safe.w, "dialog panel inside the safe area horizontally: {:?}", panel);
+    assert!(panel.y >= safe.y && panel.y + panel.h <= safe.y + safe.h, "dialog panel inside the safe area: {:?}", panel);
     assert!(dg.confirm.is_some() && dg.cancel.is_some());
     assert_eq!(role_of(&ui, dg.confirm.unwrap()), Some(ROLE_BUTTON));
     assert!(dg.hit_outside(dg.scrim));
@@ -548,7 +551,7 @@ fn rejects_bad_arity() {
 
 #[test]
 fn root_children_sit_inside_the_safe_area_and_bleed_children_take_the_frame() {
-    let ins = Insets { top: 117, right: 16, bottom: 135, left: 20 };
+    let ins = Insets { top: 117, right: 16, bottom: 135, left: 20, hinge: None };
     let mut ui = UiMain::new(1088, 1920);
     ui.set_density(Density::THREE);
     ui.set_insets(ins);
@@ -812,4 +815,218 @@ fn search_bar_input_fills_available_width_and_clamps_in_narrow_containers() {
     let nb = b(&narrow, sbar.input);
     assert_eq!(nb, RectI::new(pad, 0, 400 - 2 * pad, h), "narrow search_bar input must not overflow its frame");
     assert!(nb.x + nb.w <= 400 - pad);
+}
+
+/// 圆角系数只乘一次：`RectProps.radius` 是基准像素，paint 的 `scaled_r` 再乘
+/// `Ui::radius_scale`。此前 Snackbar/浮动底栏/搜索框在建 Rect 时用 `radius_px_scaled`
+/// 预乘过一次——@1、500‰ 下 8vp 的 Snackbar 半径 8→4→2；初始系数 0 时基准被乘成 0
+/// 存进 props，之后改回 1000 也保持方角。
+#[test]
+fn radius_scale_is_applied_exactly_once() {
+    use berry_gfx::cmd::{Cmd, CommandEncoder, GlyphPos};
+    fn rounded_radii(ui: &mut berry_ui::UiMain) -> Vec<u32> {
+        let mut enc = CommandEncoder::new();
+        let mut scratch = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
+        let _ = ui.render_frame(0, &mut scratch, &mut enc);
+        enc.finish()
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::FillRectRounded { radius, .. } => Some(*radius),
+                _ => None,
+            })
+            .collect()
+    }
+    let mut ui = berry_ui::UiMain::new(400, 800);
+    let root = ui.root();
+    let base = ui.density().vp(berry_ui::tokens::shape::SNACKBAR);
+    ui.set_radius_scale(500);
+    let _sb = berry_ui::shell::snackbar(&mut ui, root, b"Saved", 0, 0).unwrap();
+    ui.layout();
+    assert_eq!(rounded_radii(&mut ui), vec![(base * 500 + 500) / 1000], "500 permille applied once, not squared");
+    let mut ui = berry_ui::UiMain::new(400, 800);
+    let root = ui.root();
+    ui.set_radius_scale(0);
+    let _sb = berry_ui::shell::snackbar(&mut ui, root, b"Saved", 0, 0).unwrap();
+    ui.layout();
+    assert!(rounded_radii(&mut ui).is_empty(), "radius_scale 0 paints square corners");
+    ui.set_radius_scale(1000);
+    assert_eq!(rounded_radii(&mut ui), vec![base], "restoring 1000 permille recovers the base radius");
+}
+
+/// bottom_sheet 在安全区内：宽 = 安全区宽、x = 安全区左（横屏侧 cutout 不被铺到）；
+/// closed 时面板顶 = 安全区底；open 时占安全区底部 `panel_h + bottom` 那一段。
+/// 此前取整屏宽且不锚底，调用方漏锚就从父容器顶部出现。
+#[test]
+fn bottom_sheet_is_anchored_inside_the_safe_rect() {
+    let mut ui = UiMain::new(1088, 1920);
+    ui.set_density(Density::from_int(3));
+    ui.set_insets(Insets { top: 117, right: 90, bottom: 135, left: 60, hinge: None });
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let mut sh = berry_ui::shell::bottom_sheet(&mut ui, root, &t, 600).unwrap();
+    ui.layout();
+    let safe = ui.display_rect();
+    let p = b(&ui, sh.panel);
+    assert_eq!((p.x, p.w), (safe.x, safe.w), "sheet spans the safe width, not the frame width");
+    assert_eq!(p.h, 735, "panel height = content + bottom inset");
+    assert_eq!(p.y, safe.y + safe.h, "closed: panel top sits on the safe-rect bottom edge");
+    sh.set_open(&mut ui, true);
+    let _ = sh.tick(&mut ui, 0);
+    let _ = sh.tick(&mut ui, 1_000_000_000_000);
+    let p = b(&ui, sh.panel);
+    assert_eq!(p.y, safe.y + safe.h - 735, "open: sheet fills the bottom band of the safe rect");
+    // Same absolute placement when hung off the bleed scaffold frame (RootGuide does
+    // not inset it) — the anchoring is computed from the laid-out position.
+    let mut ui = UiMain::new(1088, 1920);
+    ui.set_density(Density::from_int(3));
+    ui.set_insets(Insets { top: 117, right: 90, bottom: 135, left: 60, hinge: None });
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let sc = scaffold(&mut ui, root, &t, &ScaffoldSpec { top: Some(TopAppBarSpec::new(b"Notes")), bottom: BottomBarSpec::None, fab: None, bg: None }).unwrap();
+    let mut sh = berry_ui::shell::bottom_sheet(&mut ui, sc.frame, &t, 600).unwrap();
+    sh.set_open(&mut ui, true);
+    let _ = sh.tick(&mut ui, 0);
+    let _ = sh.tick(&mut ui, 1_000_000_000_000);
+    ui.layout();
+    let p = b(&ui, sh.panel);
+    let safe = ui.display_rect();
+    assert_eq!((p.x, p.y, p.w, p.h), (safe.x, safe.y + safe.h - 735, safe.w, 735), "bleed parent: same absolute placement");
+}
+
+/// 骨架的顶/底/侧留白跟随 inset（键盘弹出 = bottom inset 变大）：底栏与内容上移、内容变矮，
+/// 收起后复位。此前留白只在构造时按当时的 inset 定尺寸，底栏被键盘盖住。
+#[test]
+fn scaffold_spacers_follow_inset_changes() {
+    let mut ui = UiMain::new(1088, 1920);
+    ui.set_density(Density::from_int(3));
+    ui.set_insets(Insets { top: 117, right: 0, bottom: 0, left: 0, hinge: None });
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let sc = scaffold(&mut ui, root, &t, &ScaffoldSpec { top: Some(TopAppBarSpec::new(b"Notes")), bottom: BottomBarSpec::None, bg: None, fab: None }).unwrap();
+    ui.layout();
+    let before = b(&ui, sc.content);
+    assert_eq!(before.y, 117 + 168, "content starts under the status bar + top bar");
+    assert_eq!(before.y + before.h, 1920, "no bottom inset: content reaches the bottom");
+    // 键盘弹出：bottom inset 0 → 600。
+    ui.set_insets(Insets { top: 117, right: 0, bottom: 600, left: 0, hinge: None });
+    ui.layout();
+    let during = b(&ui, sc.content);
+    assert_eq!(during.h, before.h - 600, "content shrinks by the keyboard height: {during:?}");
+    assert_eq!(during.y, before.y, "content keeps its top");
+    // 旋转出侧 cutout：left/right inset 出现，内容横向收窄。
+    ui.set_insets(Insets { top: 117, right: 90, bottom: 600, left: 60, hinge: None });
+    ui.layout();
+    let sides = b(&ui, sc.content);
+    assert_eq!((sides.x, sides.w), (60, 1088 - 60 - 90), "content avoids the side cutouts: {sides:?}");
+    // 收起键盘、回竖屏：复位。
+    ui.set_insets(Insets { top: 117, right: 0, bottom: 0, left: 0, hinge: None });
+    ui.layout();
+    let after = b(&ui, sc.content);
+    assert_eq!((after.x, after.y, after.w, after.h), (before.x, before.y, before.w, before.h), "restored");
+}
+
+/// 顶栏/底栏的 inset 部分 inset 绑定：栏高 = 内容 + inset，背景铺满含 inset；键盘弹出（bottom
+/// 135→300）底栏随之变高、内容区上移，状态栏 inset 归零时顶栏收缩。此前 inset 烧进栏高。
+#[test]
+fn app_bars_follow_inset_changes() {
+    let mut ui = UiMain::new(1088, 1920);
+    ui.set_density(Density::from_int(3));
+    ui.set_insets(Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None });
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let items = tabs_items();
+    let sc = scaffold(&mut ui, root, &t, &ScaffoldSpec {
+        top: Some(TopAppBarSpec::new(b"Notes")),
+        bottom: BottomBarSpec::Tabs { items: &items, active: 0, floating: false, bg: None },
+        fab: None,
+        bg: None,
+    })
+    .unwrap();
+    ui.layout();
+    let top0 = b(&ui, sc.top.as_ref().unwrap().frame);
+    let BottomBar::Tabs(nav) = &sc.bottom else { panic!("tabs bar") };
+    let bot0 = b(&ui, nav.frame);
+    let content0 = b(&ui, sc.content);
+    assert_eq!(top0.y + top0.h, content0.y, "content starts right under the top bar (incl. status inset)");
+    assert_eq!(content0.y + content0.h, bot0.y, "content ends right above the bottom bar (incl. nav inset)");
+    assert_eq!(bot0.y + bot0.h, 1920);
+    // 键盘弹出：bottom 135 → 300；状态栏 inset 归零（全屏）。
+    ui.set_insets(Insets { top: 0, right: 0, bottom: 300, left: 0, hinge: None });
+    ui.layout();
+    let top1 = b(&ui, sc.top.as_ref().unwrap().frame);
+    let bot1 = b(&ui, nav.frame);
+    let content1 = b(&ui, sc.content);
+    assert_eq!(top0.h - top1.h, 117, "top bar shrinks by the status inset");
+    assert_eq!(bot1.h - bot0.h, 300 - 135, "bottom bar grows by the keyboard inset delta");
+    assert_eq!(top1.y + top1.h, content1.y);
+    assert_eq!(content1.y + content1.h, bot1.y);
+    // 内容区底部让出键盘增量 165、顶部因状态栏归零收回 117 → 净减 48。
+    assert_eq!(content0.h - content1.h, (300 - 135) - 117, "content net change = bottom delta − top delta");
+    assert_eq!(bot1.y + bot1.h, 1920);
+}
+
+/// dialog 的长标题/正文按面板内宽换行（L5 首刀接入）：不再单行溢出面板；短标题仍一行。
+#[test]
+fn dialog_long_title_and_body_wrap_inside_the_panel() {
+    let mut ui = UiMain::new(1088, 1920);
+    ui.set_density(Density::from_int(3));
+    ui.set_insets(Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None });
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let long = b"Delete all saved searches and offline caches on this device?";
+    let body = b"This removes every saved search, offline map and cached image.";
+    let d = dialog(&mut ui, root, &t, &DialogSpec { title: long, body, confirm: Some(b"Delete"), cancel: Some(b"Cancel"), on_confirm: 0, on_cancel: 0 }).unwrap();
+    ui.layout();
+    let title_rows = ui.text_rows(d.title).expect("title wraps");
+    let body_rows = ui.text_rows(d.body.expect("body")).expect("body wraps");
+    assert!(title_rows >= 2, "long title wraps: rows={title_rows}");
+    assert!(body_rows >= 2, "long body wraps: rows={body_rows}");
+    let tb = b(&ui, d.title);
+    let pb = b(&ui, d.panel);
+    assert!(tb.x >= pb.x && tb.x + tb.w <= pb.x + pb.w, "title stays inside the panel: title={tb:?} panel={pb:?}");
+    assert!(tb.h % i32::from(title_rows) == 0, "height is rows × line height: {tb:?}");
+    // 短标题仍一行。
+
+    let mut ui2 = UiMain::new(1088, 1920);
+    ui2.set_density(Density::from_int(3));
+    let root2 = ui2.root();
+    let d2 = dialog(&mut ui2, root2, &t, &DialogSpec { title: b"OK", body: b"", confirm: Some(b"Yes"), cancel: Some(b"No"), on_confirm: 0, on_cancel: 0 }).unwrap();
+    ui2.layout();
+    assert_eq!(ui2.text_rows(d2.title), Some(1));
+    let tb2 = b(&ui2, d2.title);
+    assert_eq!(tb2.h, tb.h / i32::from(title_rows), "one line = the same line height as the wrapped title");
+}
+
+/// dialog 按钮放不下时竖排（Material 同律）：窄屏 + 长标签 → 两按钮各占一行、满内宽；
+/// 放得下（短标签）照旧横排同行。此前放不下时第二个按钮被夹到剩余空间近乎归零。
+#[test]
+fn dialog_stacks_buttons_when_they_do_not_fit() {
+    let mut ui = UiMain::new(320, 640);
+    ui.set_density(Density::from_int(1));
+    let t = Tokens::pick(Theme::Light);
+    let root = ui.root();
+    let d = dialog(&mut ui, root, &t, &DialogSpec {
+        title: b"Delete", body: b"", confirm: Some(b"Delete everything now"), cancel: Some(b"Cancel anyway please"),
+        on_confirm: 0, on_cancel: 0,
+    })
+    .unwrap();
+    ui.layout();
+    let (c, k) = (b(&ui, d.confirm.unwrap()), b(&ui, d.cancel.unwrap()));
+    let (tb, pb) = (b(&ui, d.title), b(&ui, d.panel)); // 内容左沿参照标题；右沿不越面板
+    assert_ne!(c.y, k.y, "long labels do not fit side by side: stacked (confirm={c:?} cancel={k:?})");
+    // 竖排列：等宽满内宽（set_fill_width 交叉轴拉伸 opt-in）、左沿 = 内容左沿、都在面板内。
+    assert!(ui.fill_width(d.confirm.unwrap()) && ui.fill_width(d.cancel.unwrap()), "stacked buttons opt into cross fill");
+    assert_eq!((c.x, c.w), (k.x, k.w), "stacked buttons are equal width: {c:?} {k:?}");
+    assert_eq!(c.x, tb.x, "stacked buttons start at the content left edge: {c:?} content={tb:?}");
+    assert!(c.x + c.w <= pb.x + pb.w && c.w >= pb.w / 2, "stacked buttons span the content width inside the panel: {c:?} panel={pb:?}");
+    assert!(k.y < c.y, "stack keeps build order: cancel above confirm: {c:?} {k:?}");
+    // 短标签放得下 → 同行。
+    let mut ui2 = UiMain::new(320, 640);
+    ui2.set_density(Density::from_int(1));
+    let root2 = ui2.root();
+    let d2 = dialog(&mut ui2, root2, &t, &DialogSpec { title: b"Delete", body: b"", confirm: Some(b"OK"), cancel: Some(b"No"), on_confirm: 0, on_cancel: 0 }).unwrap();
+    ui2.layout();
+    let (c2, k2) = (b(&ui2, d2.confirm.unwrap()), b(&ui2, d2.cancel.unwrap()));
+    assert_eq!(c2.y, k2.y, "short labels fit side by side: {c2:?} {k2:?}");
+    assert!(!ui2.fill_width(d2.confirm.unwrap()), "side-by-side buttons keep intrinsic width (no fill flag)");
 }

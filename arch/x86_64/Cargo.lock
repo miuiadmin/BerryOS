@@ -3,17 +3,206 @@
 version = 4
 
 [[package]]
+name = "berry-asidface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-balface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-bandface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-clfface"
+version = "0.2.0"
+dependencies = [
+ "berry-intface",
+]
+
+[[package]]
+name = "berry-dtbface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-em"
+version = "0.2.0"
+dependencies = [
+ "berry-emface",
+]
+
+[[package]]
+name = "berry-emface"
+version = "0.2.1-beta.24"
+
+[[package]]
 name = "berry-fbcon"
 version = "0.2.0"
+
+[[package]]
+name = "berry-frzface"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-ringface",
+]
+
+[[package]]
+name = "berry-fwcfgface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-hal-aarch64"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-asidface",
+ "berry-balface",
+ "berry-dtbface",
+ "berry-fwcfgface",
+ "berry-lkface",
+ "berry-memface",
+ "berry-numface",
+ "berry-psface",
+ "berry-svcface",
+ "berry-telface",
+ "berry-tickface",
+ "berry-trapface",
+ "berry-wakeface",
+]
+
+[[package]]
+name = "berry-hal-x86_64"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-balface",
+ "berry-lkface",
+ "berry-numface",
+ "berry-svcface",
+ "berry-tickface",
+]
+
+[[package]]
+name = "berry-halface"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-hal-aarch64",
+ "berry-hal-x86_64",
+]
+
+[[package]]
+name = "berry-hdrface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-intface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-iprofile"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-lkface"
+version = "0.2.1-beta.24"
 
 [[package]]
 name = "berry-loader"
 version = "0.2.0"
 
 [[package]]
+name = "berry-memface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-numface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-peltface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-polface"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-iprofile",
+]
+
+[[package]]
+name = "berry-psface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-reapface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-ringface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-sched"
+version = "0.2.1-beta.24"
+dependencies = [
+ "berry-balface",
+ "berry-bandface",
+ "berry-clfface",
+ "berry-em",
+ "berry-emface",
+ "berry-frzface",
+ "berry-halface",
+ "berry-hdrface",
+ "berry-intface",
+ "berry-iprofile",
+ "berry-peltface",
+ "berry-polface",
+ "berry-reapface",
+ "berry-ringface",
+ "berry-sliceface",
+ "berry-tickface",
+ "berry-tierface",
+ "berry-wqmatch",
+]
+
+[[package]]
+name = "berry-sliceface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-svcface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-telface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-tickface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-tierface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-trapface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-wakeface"
+version = "0.2.1-beta.24"
+
+[[package]]
+name = "berry-wqmatch"
+version = "0.2.1-beta.24"
+
+[[package]]
 name = "berry-x86"
 version = "0.2.0"
 dependencies = [
  "berry-fbcon",
+ "berry-fwcfgface",
+ "berry-hal-x86_64",
  "berry-loader",
+ "berry-sched",
 ]

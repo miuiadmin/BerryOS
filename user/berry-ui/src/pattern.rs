@@ -309,6 +309,43 @@ pub(crate) fn a11y<const N: usize>(ui: &mut Ui<N>, node: NodeId, role: u8, label
 
 // ---------- 结构配方三件（源 kit/layout.rs 移植——kind 主树化） ----------
 
+/// inset 的哪一侧驱动 [`inset_spacer`] 的尺寸。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsetEdge {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl InsetEdge {
+    fn of(self, ins: &crate::desc::Insets) -> u32 {
+        match self {
+            InsetEdge::Top => ins.top,
+            InsetEdge::Right => ins.right,
+            InsetEdge::Bottom => ins.bottom,
+            InsetEdge::Left => ins.left,
+        }
+    }
+}
+
+/// 跟随 inset 的留白：[`spacer`] 形态的定尺寸 Col，但尺寸 = `edge` 侧当前有效 inset + `pad`
+/// （纵向留白 `vertical = true`：w = 1、h = inset + pad；横向反之），并登记到
+/// [`Ui::bind_inset_spacer`]——键盘弹出、横屏侧 cutout、面板合成改 inset 时自动改尺寸。
+/// 替代"构造时把 `insets()` 烧进 `spacer`"的写法（底栏被键盘盖住的根因）。
+pub fn inset_spacer<const N: usize>(
+    ui: &mut Ui<N>,
+    parent: NodeId,
+    edge: InsetEdge,
+    pad: u32,
+    vertical: bool,
+) -> Result<NodeId, UiError> {
+    let size = edge.of(&ui.insets()).saturating_add(pad);
+    let n = spacer(ui, parent, if vertical { 1 } else { size }, if vertical { size } else { 1 })?;
+    ui.bind_inset_spacer(n, edge, pad, vertical)?;
+    Ok(n)
+}
+
 /// 定宽留白（定尺寸空 Col——无视觉、无子；w/h 定值覆盖内在）。要「前件
 /// 靠左、尾件靠右」用 [`flex`]，别手算这里的宽。
 pub fn spacer<const N: usize>(
@@ -387,10 +424,12 @@ pub fn app_bar_with_inset<const N: usize>(
     back: bool,
     inset_top: u32,
 ) -> Result<AppBar, UiError> {
-    let total_h = TOPBAR_H.saturating_add(inset_top);
+    let _ = (inset_top, TOPBAR_H);
+    // 状态栏 inset 部分**绑定**留白（键盘/旋转跟随；与 scaffold 的顶栏同一套），栏高随内容；
+    // `inset_top` 参数保留给调用方表达意图，实际尺寸由绑定留白随有效 inset 现算。
     let frame = ui.add(
         parent,
-        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
+        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
     )?;
     let layers = stack(ui, frame)?;
     // 面层（零内在 w/h None——stack max 铁则；终值吃满 stack 分配，铺到 y = 0）。
@@ -398,16 +437,11 @@ pub fn app_bar_with_inset<const N: usize>(
         layers,
         vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, bg: t.bg_page, w: None, h: None })),
     )?;
-    let bar_parent = if inset_top > 0 {
-        let inner = ui.add(
-            layers,
-            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
-        )?;
-        spacer(ui, inner, 1, inset_top)?;
-        inner
-    } else {
-        layers
-    };
+    let bar_parent = ui.add(
+        layers,
+        vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+    )?;
+    inset_spacer(ui, bar_parent, InsetEdge::Top, 0, true)?;
     let bar = ui.add(
         bar_parent,
         vspec(ViewKind::Row, Props::Row(RowProps {
@@ -666,38 +700,27 @@ pub fn page<const N: usize>(
     let top = match spec.title {
         Some((t_title, back)) => Some(app_bar_with_inset(ui, main_col, t, t_title, back, insets.top)?),
         None => {
-            if insets.top > 0 {
-                spacer(ui, main_col, 1, insets.top)?;
-            }
+            // 顶/底/侧留白 inset 绑定（键盘/旋转跟随；与 scaffold 同一套）。浮动栏、FAB 与
+            // `app_bar_with_inset`/`bottom_tabs_with_inset` 仍是构造期读 inset（旧配方，未改）。
+            inset_spacer(ui, main_col, InsetEdge::Top, 0, true)?;
             None
         }
     };
 
     // 内容区主轴弹性吃满余量；insets.left/right 本轮仅作用于内容区（顶栏与贴底底栏满宽）。
-    let content = if insets.left > 0 || insets.right > 0 {
+    let content = {
         let content_row = ui.add(
             main_col,
             vspec(ViewKind::Row, Props::Row(RowProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
         )?;
         ui.set_flex(content_row, 1)?;
-        if insets.left > 0 {
-            spacer(ui, content_row, insets.left, 1)?;
-        }
+        inset_spacer(ui, content_row, InsetEdge::Left, 0, false)?;
         let c = ui.add(
             content_row,
             vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
         )?;
         ui.set_flex(c, 1)?;
-        if insets.right > 0 {
-            spacer(ui, content_row, insets.right, 1)?;
-        }
-        c
-    } else {
-        let c = ui.add(
-            main_col,
-            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
-        )?;
-        ui.set_flex(c, 1)?;
+        inset_spacer(ui, content_row, InsetEdge::Right, 0, false)?;
         c
     };
 
@@ -740,9 +763,7 @@ pub fn page<const N: usize>(
                 true,
             )?),
             None => {
-                if insets.bottom > 0 {
-                    spacer(ui, main_col, 1, insets.bottom)?;
-                }
+                inset_spacer(ui, main_col, InsetEdge::Bottom, 0, true)?;
                 None
             }
         }
@@ -887,6 +908,19 @@ impl NavHost {
 
     /// 入栈（页须已挂在栈容器下）：自右侧滑入（OffsetX，按设备预算量化的 CubicOut）。
     /// 满栈（> [`NAV_DEPTH_MAX`]）→ `NodeFull` loud。
+    /// 视口宽变化（旋转/分屏/自由窗）后调用：刷新缓存的 vp_w；进行中的推/弹出
+    /// 转场直接落到终点（旋转时取消转场，与 iOS 同策）。不调则 tick 继续按旧宽
+    /// 的 from/to 偏移页面、下一次 push 从旧的右缘滑入。返 true = 宽确有变化并已同步。
+    pub fn sync_viewport<const N: usize>(&mut self, ui: &mut Ui<N>) -> bool {
+        let (vp_w, _) = ui.viewport();
+        if vp_w == self.vp_w {
+            return false;
+        }
+        self.vp_w = vp_w;
+        self.finish_anim(ui);
+        true
+    }
+
     pub fn push<const N: usize>(&mut self, ui: &mut Ui<N>, page: NodeId) -> Result<(), UiError> {
         if self.root.is_none() {
             return Err(UiError::NoRoot);
@@ -938,28 +972,25 @@ impl NavHost {
     /// 过渡推进（帧循环调；无过渡 → false 零开销；起拍 = 首次 tick）。
     pub fn tick<const N: usize>(&mut self, ui: &mut Ui<N>, now_ns: u64) -> bool {
         let Some(a) = &mut self.anim else { return false };
+        let budget = ui.motion_budget();
         let target = berry_gfx::caps::Device::new().page_slide_ns(self.ceiling);
         let start = match a.start {
             Some(t) => t,
             None => {
-                let period = ui.vsync().0;
-                a.duration_ns = if period > target / 2 {
-                    0
-                } else {
-                    crate::step::quantize_duration_ns(target, period)
-                };
+                a.duration_ns = budget.transition_ns(target, ui.vsync().0);
                 a.first_frame = ui.telemetry().frames();
                 a.start = Some(now_ns);
                 now_ns
             }
         };
+        a.duration_ns = a.duration_ns.min(budget.transition_cap_ns);
         let elapsed = now_ns.saturating_sub(start);
         // Only count acknowledged samples produced by this transition. A new
         // push/pop starts a fresh window even if the last two frames were late.
         let telemetry = ui.telemetry();
         let overloaded = telemetry.frames().saturating_sub(a.first_frame) >= 2
             && telemetry.last(2).all(|r| r.presented && r.actual_ns != 0 && r.jank);
-        if target == 0 || elapsed >= a.duration_ns || overloaded {
+        if !budget.enabled || target == 0 || elapsed >= a.duration_ns || overloaded {
             self.finish_anim(ui);
             return true;
         }
@@ -1377,27 +1408,26 @@ pub fn bottom_tabs_with_inset<const N: usize>(
     }
     let idle_bg = bg_override.unwrap_or(t.bg_page);
     let total_h = BOTTOMTABS_H.saturating_add(inset_bottom);
-    let (outer_frame, bg, bar_parent, needs_pad) = if inset_bottom > 0 || with_bg_layer {
+    let _ = (total_h, inset_bottom);
+    // 底部 inset 部分**绑定**留白（键盘/旋转跟随；与 scaffold 的底栏同一套）。有背景层
+    //（或调用方给了 inset）时背景铺满含 inset，否则栏直接挂 parent、留白作其兄弟。
+    let (outer_frame, bg, bar_parent) = if inset_bottom > 0 || with_bg_layer {
         let frame = ui.add(
             parent,
-            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
         )?;
         let layers = stack(ui, frame)?;
         let bg_rect = ui.add(
             layers,
             vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0, bg: idle_bg, w: None, h: None })),
         )?;
-        if inset_bottom > 0 {
-            let inner = ui.add(
-                layers,
-                vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: Some(total_h), cross: CrossAlign::Stretch })),
-            )?;
-            (Some(frame), Some(bg_rect), inner, true)
-        } else {
-            (Some(frame), Some(bg_rect), layers, false)
-        }
+        let inner = ui.add(
+            layers,
+            vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
+        )?;
+        (Some(frame), Some(bg_rect), inner)
     } else {
-        (None, None, parent, false)
+        (None, None, parent)
     };
     let bar = ui.add(
         bar_parent,
@@ -1451,9 +1481,7 @@ pub fn bottom_tabs_with_inset<const N: usize>(
             text: buf,
         });
     }
-    if needs_pad {
-        spacer(ui, bar_parent, 1, inset_bottom)?;
-    }
+    inset_spacer(ui, bar_parent, InsetEdge::Bottom, 0, true)?;
     Ok(BottomTabs { frame, bg, bar, cells, n, active, tokens: *t, idle_bg, cell_radius: 0, state: ItemState::Normal })
 }
 
@@ -1705,6 +1733,8 @@ pub struct SwipeItem {
     open: bool,
     ox: i32,
     dragging: bool,
+    /// 当前拖拽流的起始命中节点（Move/End/Cancel 须回到同一节点——SwipePager/ScrollController 同律）。
+    gesture_node: Option<NodeId>,
     base_ox: i32,
     x0: i32,
     last_x: i32,
@@ -1756,7 +1786,8 @@ impl SwipeItem {
             actions,
             vspec(ViewKind::Rect, Props::Rect(RectProps { radius: 0,  bg: t.bg_comp, w: Some(SWIPE_REVEAL_W), h: Some(LISTITEM_H) })),
         )?;
-        let w = width as i32;
+        // 同 Sheet：u32::MAX `as i32` 成 -1 → clamp(1, 0) 反转 panic；饱和到 i32::MAX。
+        let w = width.min(i32::MAX as u32) as i32;
         let _ = ui.set_offset(layer, w, 0);
         Ok(SwipeItem {
             frame,
@@ -1770,6 +1801,7 @@ impl SwipeItem {
             open: false,
             ox: w,
             dragging: false,
+            gesture_node: None,
             base_ox: w,
             x0: 0,
             last_x: 0,
@@ -1782,19 +1814,23 @@ impl SwipeItem {
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &crate::desc::Msg) -> bool {
         use crate::desc::Msg;
         match msg {
-            Msg::DragStart { axis, x, y, .. } => {
+            Msg::DragStart { node, axis, x, y, .. } => {
                 if *axis != crate::desc::Axis::X || !self.in_strip(ui, *x, *y) {
+                    return false;
+                }
+                if self.gesture_node.is_some_and(|owner| owner != *node) {
                     return false;
                 }
                 self.snap = None;
                 self.dragging = true;
+                self.gesture_node = Some(*node);
                 self.base_ox = self.ox;
                 self.x0 = *x as i32;
                 self.last_x = self.x0;
                 true
             }
-            Msg::DragMove { x, .. } => {
-                if !self.dragging {
+            Msg::DragMove { node, x, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.last_x = *x as i32;
@@ -1811,11 +1847,12 @@ impl SwipeItem {
                 self.apply(ui, ox);
                 true
             }
-            Msg::DragEnd { vx, .. } => {
-                if !self.dragging {
+            Msg::DragEnd { node, vx, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 let dx = self.last_x - self.x0;
                 let threshold = (SWIPE_REVEAL_W as i32 * 4) / 10; // 位移 40%
                 let target_open = if vx.abs() >= FLIP_VEL_PX_S {
@@ -1828,11 +1865,12 @@ impl SwipeItem {
                 self.begin_snap(ui, target_open);
                 true
             }
-            Msg::Cancel { .. } => {
-                if !self.dragging {
+            Msg::Cancel { node } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 self.begin_snap(ui, self.open);
                 true
             }
@@ -1918,6 +1956,8 @@ struct Drag {
     idx: usize,
     y0: u32,
     base_ofs: i32,
+    /// 起拖命中节点（Move/End/Cancel 须同节点——owner 律）。
+    node: NodeId,
 }
 
 /// 窗内小规模拖拽重排（源状态机移植 + 主树 kind 手柄叶：每行经
@@ -2015,17 +2055,20 @@ impl DragReorder {
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &crate::desc::Msg) -> bool {
         use crate::desc::Msg;
         match msg {
-            Msg::DragStart { axis, x, y, .. } => {
+            Msg::DragStart { node, axis, x, y, .. } => {
                 if *axis != crate::desc::Axis::Y {
                     return false;
                 }
                 let Some(row) = self.row_at(ui, *x, *y) else { return false };
                 let idx = self.slots[row];
-                self.drag = Some(Drag { idx, y0: *y, base_ofs: (row as i32 - idx as i32) * self.item_h });
+                self.drag = Some(Drag { idx, y0: *y, base_ofs: (row as i32 - idx as i32) * self.item_h, node: *node });
                 true
             }
-            Msg::DragMove { y, .. } => {
+            Msg::DragMove { node, y, .. } => {
                 let Some(d) = self.drag else { return false };
+                if d.node != *node {
+                    return false;
+                }
                 let dy = *y as i32 - d.y0 as i32;
                 // 拖项视觉中心定槽（连续跟手——base_ofs + dy 无跳变）。
                 let vis_top = d.idx as i64 * self.item_h as i64 + d.base_ofs as i64 + dy as i64;
@@ -2040,7 +2083,11 @@ impl DragReorder {
                 }
                 true
             }
-            Msg::DragEnd { .. } | Msg::Cancel { .. } => {
+            Msg::DragEnd { node, .. } | Msg::Cancel { node } => {
+                let Some(d) = self.drag else { return false };
+                if d.node != *node {
+                    return false;
+                }
                 let Some(d) = self.drag.take() else { return false };
                 // 落位吸附：拖项贴齐目标槽（offset = 槽差 × 行高）。
                 if let Some(n) = self.items[d.idx] {
@@ -2284,6 +2331,8 @@ pub struct Sheet {
     open: bool,
     oy: i32,
     dragging: bool,
+    /// 当前拖拽流的起始命中节点（Move/End/Cancel 须回到同一节点——SwipePager/ScrollController 同律）。
+    gesture_node: Option<NodeId>,
     base_oy: i32,
     y0: u32,
     last_y: u32,
@@ -2313,41 +2362,47 @@ impl Sheet {
             inner,
             vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
         )?;
-        let h = height as i32;
+        // u32::MAX 高度 `as i32` 成 -1 → 下方 clamp(0, -1) min>max 直接 panic；饱和到 i32::MAX。
+        let h = height.min(i32::MAX as u32) as i32;
         let _ = ui.set_offset(panel, 0, h);
-        Ok(Sheet { frame, panel, content, h, open: false, oy: h, dragging: false, base_oy: h, y0: 0, last_y: 0, slide: None })
+        Ok(Sheet { frame, panel, content, h, open: false, oy: h, dragging: false, gesture_node: None, base_oy: h, y0: 0, last_y: 0, slide: None })
     }
 
     /// Msg 消费（纵拖域内——几何命中 = 面板 bounds；下拉关闭向）。
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &crate::desc::Msg) -> bool {
         use crate::desc::Msg;
         match msg {
-            Msg::DragStart { axis, x, y, .. } => {
+            Msg::DragStart { node, axis, x, y, .. } => {
                 if *axis != crate::desc::Axis::Y || !self.in_strip(ui, *x, *y) {
+                    return false;
+                }
+                if self.gesture_node.is_some_and(|owner| owner != *node) {
                     return false;
                 }
                 self.slide = None;
                 self.dragging = true;
+                self.gesture_node = Some(*node);
                 self.base_oy = self.oy;
                 self.y0 = *y;
                 self.last_y = *y;
                 true
             }
-            Msg::DragMove { y, .. } => {
-                if !self.dragging {
+            Msg::DragMove { node, y, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.last_y = *y;
-                let dy = *y as i32 - self.y0 as i32;
-                let oy = (self.base_oy + dy).clamp(0, self.h);
+                let dy = *y as i64 - self.y0 as i64;
+                let oy = (self.base_oy as i64 + dy).clamp(0, self.h as i64) as i32;
                 self.apply(ui, oy);
                 true
             }
-            Msg::DragEnd { vy, .. } => {
-                if !self.dragging {
+            Msg::DragEnd { node, vy, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 let dy = self.last_y as i32 - self.y0 as i32;
                 let threshold = self.h * 4 / 10;
                 let target_open = if vy.abs() >= FLIP_VEL_PX_S {
@@ -2360,11 +2415,12 @@ impl Sheet {
                 self.begin_slide(target_open);
                 true
             }
-            Msg::Cancel { .. } => {
-                if !self.dragging {
+            Msg::Cancel { node } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 self.begin_slide(self.open);
                 true
             }
@@ -2444,6 +2500,8 @@ pub struct Drawer {
     open: bool,
     ox: i32,
     dragging: bool,
+    /// 当前拖拽流的起始命中节点（同 [`Sheet::gesture_node`] 律）。
+    gesture_node: Option<NodeId>,
     base_ox: i32,
     x0: i32,
     last_x: i32,
@@ -2451,7 +2509,10 @@ pub struct Drawer {
 }
 
 impl Drawer {
-    /// 装配（`width`/`height` = 面板尺寸；closed = 面板藏于左缘外）。
+    /// 装配（`width`/`height` = 面板尺寸；closed = 面板藏于左缘外）。面板贴 `parent`
+    /// 的左缘展开——`parent` 是 bleed 骨架 frame 或 root 时，横屏侧刘海/挖孔下面板会
+    /// 铺进 cutout：全屏抽屉在 attach 后调用 [`Drawer::anchor_safe`]（挂在已内缩的子区域
+    /// 里时不要调，会二次扣边）。
     pub fn attach<const N: usize>(
         ui: &mut Ui<N>,
         parent: NodeId,
@@ -2474,9 +2535,22 @@ impl Drawer {
             inner,
             vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch })),
         )?;
-        let w = width as i32;
+        // 同 Sheet：u32::MAX `as i32` 成 -1 → clamp(1, 0) 反转 panic；饱和到 i32::MAX。
+        let w = width.min(i32::MAX as u32) as i32;
         let _ = ui.set_offset(panel, -w, 0);
-        Ok(Drawer { frame, content, panel, panel_content, w, open: false, ox: -w, dragging: false, base_ox: -w, x0: 0, last_x: 0, slide: None })
+        Ok(Drawer { frame, content, panel, panel_content, w, open: false, ox: -w, dragging: false, gesture_node: None, base_ox: -w, x0: 0, last_x: 0, slide: None })
+    }
+
+    /// 把抽屉 `frame` 锚到安全区左上（按**实际布局位置算差值**：parent 是 root 时
+    /// RootGuide 已内缩、差值为 0；parent 是 bleed frame 时补足）。闭合态面板藏到安全区
+    /// 左缘外（cutout 区之上，屏外不可见）。面板高度由调用方按 `display_rect().h` 给。
+    pub fn anchor_safe<const N: usize>(&mut self, ui: &mut Ui<N>) -> Result<(), UiError> {
+        let safe = ui.display_rect();
+        ui.layout();
+        let fb = ui.bounds(self.frame)?;
+        let dx = safe.x.saturating_sub(fb.x);
+        let dy = safe.y.saturating_sub(fb.y);
+        ui.set_offset(self.frame, dx, dy)
     }
 
     /// Msg 消费（横拖：闭合态起拖点须在 [`DRAWER_EDGE_PX`] 边域内；
@@ -2484,8 +2558,11 @@ impl Drawer {
     pub fn on_msg<const N: usize>(&mut self, ui: &mut Ui<N>, msg: &crate::desc::Msg) -> bool {
         use crate::desc::Msg;
         match msg {
-            Msg::DragStart { axis, x, y, .. } => {
+            Msg::DragStart { node, axis, x, y, .. } => {
                 if *axis != crate::desc::Axis::X {
+                    return false;
+                }
+                if self.gesture_node.is_some_and(|owner| owner != *node) {
                     return false;
                 }
                 let Ok(fb) = ui.bounds(self.frame) else { return false };
@@ -2498,26 +2575,28 @@ impl Drawer {
                 let sx = i32::try_from(*x).unwrap_or(i32::MAX);
                 self.slide = None;
                 self.dragging = true;
+                self.gesture_node = Some(*node);
                 self.base_ox = self.ox;
                 self.x0 = sx;
                 self.last_x = sx;
                 true
             }
-            Msg::DragMove { x, .. } => {
-                if !self.dragging {
+            Msg::DragMove { node, x, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.last_x = *x as i32;
                 let dx = self.last_x - self.x0;
-                let ox = (self.base_ox + dx).clamp(-self.w, 0);
+                let ox = (self.base_ox as i64 + dx as i64).clamp(-(self.w as i64), 0) as i32;
                 self.apply(ui, ox);
                 true
             }
-            Msg::DragEnd { vx, .. } => {
-                if !self.dragging {
+            Msg::DragEnd { node, vx, .. } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 let dx = self.last_x - self.x0;
                 let threshold = self.w * 4 / 10;
                 let target_open = if vx.abs() >= FLIP_VEL_PX_S {
@@ -2530,11 +2609,12 @@ impl Drawer {
                 self.begin_slide(target_open);
                 true
             }
-            Msg::Cancel { .. } => {
-                if !self.dragging {
+            Msg::Cancel { node } => {
+                if !self.dragging || self.gesture_node != Some(*node) {
                     return false;
                 }
                 self.dragging = false;
+                self.gesture_node = None;
                 self.begin_slide(self.open);
                 true
             }
@@ -3016,6 +3096,28 @@ mod tests {
     }
 
     #[test]
+    fn nav_host_resyncs_viewport_width_on_rotation() {
+        let (mut ui, root) = host();
+        let mut nav = NavHost::new();
+        let frame = nav.attach(&mut ui, root).unwrap();
+        let p1 = ui
+            .add(frame, vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: Some(1080), h: Some(400), cross: CrossAlign::Stretch })))
+            .unwrap();
+        nav.push(&mut ui, p1).unwrap();
+        assert_eq!(ui.bounds(p1).unwrap().x, 1080, "push starts at the old right edge");
+        // Mid-flight rotation: 1080 wide -> 400 wide.
+        ui.set_viewport(400, 1080);
+        assert!(nav.sync_viewport(&mut ui), "width changed");
+        assert_eq!(ui.bounds(p1).unwrap().x, 0, "in-flight transition lands at its end offset");
+        assert!(!nav.sync_viewport(&mut ui), "idempotent when the width is unchanged");
+        let p2 = ui
+            .add(frame, vspec(ViewKind::Col, Props::Col(ColProps { gap: 0, w: Some(400), h: Some(1080), cross: CrossAlign::Stretch })))
+            .unwrap();
+        nav.push(&mut ui, p2).unwrap();
+        assert_eq!(ui.bounds(p2).unwrap().x, 400, "next push starts from the new right edge");
+    }
+
+    #[test]
     fn nav_honors_projected_limits_even_in_flight() {
         use berry_gfx::tier::{GpuTier, HardwareCaps, RuntimePressure, THERMAL_CRITICAL};
         let dev = berry_gfx::caps::Device::new();
@@ -3360,6 +3462,46 @@ mod tests {
         assert!(!si.is_open());
     }
 
+    /// SwipeItem/Sheet/Drawer 的拖拽流按起始节点隔离：foreign 节点的 Move/End/Cancel 不串入、
+    /// 不裁定开合；owner 的流照常。
+    #[test]
+    fn sheet_drawer_swipe_item_reject_foreign_drag_stream() {
+        let (mut ui, root) = host();
+        let mut si = SwipeItem::attach(&mut ui, root, &tok(), 1080, 1, 1).unwrap();
+        ui.add(si.content, rect(Color { r: 255, g: 255, b: 255 }, Some(1080), Some(144))).unwrap();
+        let mut sh = Sheet::attach(&mut ui, root, &tok(), 1080, 400).unwrap();
+        let mut dr = Drawer::attach(&mut ui, root, &tok(), 288, 800).unwrap();
+        ui.layout();
+        let f = si.node;
+        let other = ui.add(root, rect(Color { r: 0, g: 0, b: 0 }, Some(4), Some(4))).unwrap();
+        // SwipeItem：f 起拖后，foreign 节点的 Move/End/Cancel 全拒。
+        assert!(si.on_msg(&mut ui, &Msg::DragStart { node: f, axis: crate::desc::Axis::X, x: 500, y: 72 }));
+        assert!(!si.on_msg(&mut ui, &Msg::DragMove { node: other, x: 100, y: 72, resampled: false }));
+        assert!(!si.on_msg(&mut ui, &Msg::DragEnd { node: other, vx: -900, vy: 0 }));
+        assert!(!si.on_msg(&mut ui, &Msg::Cancel { node: other }));
+        let a = ui.bounds(si.actions).unwrap();
+        assert_eq!(a.x, 1080, "foreign 流不推动动作层");
+        assert!(!si.is_open());
+        assert!(si.on_msg(&mut ui, &Msg::Cancel { node: f }), "owner Cancel 照常");
+        // Sheet：展开态面板起拖，foreign 下拉关不掉。
+        sh.set_open(&mut ui, true);
+        assert!(sh.tick(&mut ui, 0));
+        assert!(sh.tick(&mut ui, SNAP_DUR_NS));
+        assert!(sh.on_msg(&mut ui, &Msg::DragStart { node: sh.panel, axis: crate::desc::Axis::Y, x: 100, y: 50 }));
+        assert!(!sh.on_msg(&mut ui, &Msg::DragMove { node: other, x: 100, y: 250, resampled: false }));
+        assert!(!sh.on_msg(&mut ui, &Msg::DragEnd { node: other, vx: 0, vy: 900 }));
+        assert!(!sh.on_msg(&mut ui, &Msg::Cancel { node: other }));
+        assert!(sh.is_open(), "foreign 流关不掉面板");
+        assert!(sh.on_msg(&mut ui, &Msg::Cancel { node: sh.panel }));
+        // Drawer：闭合态边域起拖，foreign 右滑开不了。
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: 10, y: 100 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragMove { node: other, x: 400, y: 100, resampled: false }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragEnd { node: other, vx: 900, vy: 0 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::Cancel { node: other }));
+        assert!(!dr.is_open(), "foreign 流开不了抽屉");
+        assert!(dr.on_msg(&mut ui, &Msg::Cancel { node: dr.frame }));
+    }
+
     #[test]
     fn drag_reorder_visual_swap_order_and_handles() {
         let (mut ui, root) = host();
@@ -3390,6 +3532,32 @@ mod tests {
         dr.reset_offsets(&mut ui);
         let b0r = ui.bounds(ids[0]).unwrap();
         assert_eq!(b0r.y, 0, "复位清偏移");
+    }
+
+    #[test]
+    fn drag_reorder_rejects_foreign_drag_stream() {
+        let (mut ui, root) = host();
+        let mut dr = DragReorder::attach(&mut ui, root, 144).unwrap();
+        let mut ids = [NodeId(0); 3];
+        for i in 0..3 {
+            ids[i] = dr
+                .add_item(&mut ui, rect(Color { r: 40, g: 40, b: 40 }, Some(1080), Some(144)), 5)
+                .unwrap();
+        }
+        dr.sync_totals(&mut ui);
+        ui.layout();
+        let c = dr.container;
+        let other = ui.add(root, rect(Color { r: 0, g: 0, b: 0 }, Some(4), Some(4))).unwrap();
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: c, axis: crate::desc::Axis::Y, x: 100, y: 72 }));
+        assert!(!dr.on_msg(&mut ui, &Msg::DragMove { node: other, x: 100, y: 400, resampled: false }), "foreign Move 不换槽");
+        assert!(!dr.on_msg(&mut ui, &Msg::DragEnd { node: other, vx: 0, vy: 0 }), "foreign End 不落位");
+        assert!(!dr.on_msg(&mut ui, &Msg::Cancel { node: other }), "foreign Cancel 不落位");
+        let b0 = ui.bounds(ids[0]).unwrap();
+        assert_eq!(b0.y, 0, "foreign 流不推动拖项");
+        let mut order = [0usize; 3];
+        assert_eq!(dr.order(&mut order), 3);
+        assert_eq!(order, [0, 1, 2], "槽序不变");
+        assert!(dr.on_msg(&mut ui, &Msg::Cancel { node: c }), "owner Cancel 照常落位");
     }
 
     #[test]
@@ -3576,6 +3744,45 @@ mod tests {
         assert!(sh.on_msg(&mut ui, &Msg::DragMove { node: sh.panel, x: 100, y: 50, resampled: false }));
         let p = ui.bounds(sh.panel).unwrap();
         assert_eq!(p.y, 0, "oy 钳 [0, h]——上滑越顶不出界");
+    }
+
+    /// 极端面板尺寸（u32::MAX）不得 panic：此前 `height as i32` 成 -1，拖动的
+    /// `clamp(0, -1)` min>max 在所有构建都 panic；Drawer 同形 `clamp(1, 0)`。
+    #[test]
+    fn sheet_and_drawer_tolerate_absurd_panel_size() {
+        let (mut ui, root) = host();
+        let mut sh = Sheet::attach(&mut ui, root, &tok(), 1080, u32::MAX).unwrap();
+        ui.layout();
+        // DragStart 的命中带随 u32::MAX 高的 panel 落到屏外，返回值不作断言——这里只钉"不 panic"。
+        let _ = sh.on_msg(&mut ui, &Msg::DragStart { node: sh.panel, axis: crate::desc::Axis::Y, x: 100, y: 300 });
+        let _ = sh.on_msg(&mut ui, &Msg::DragMove { node: sh.panel, x: 100, y: u32::MAX, resampled: false });
+        let _ = sh.on_msg(&mut ui, &Msg::DragMove { node: sh.panel, x: 100, y: 0, resampled: false });
+        let mut dr = Drawer::attach(&mut ui, root, &tok(), u32::MAX, 400).unwrap();
+        assert!(dr.on_msg(&mut ui, &Msg::DragStart { node: dr.frame, axis: crate::desc::Axis::X, x: 200, y: 100 }) || true);
+        let _ = dr.on_msg(&mut ui, &Msg::DragMove { node: dr.frame, x: u32::MAX, y: 100, resampled: false });
+        ui.layout();
+    }
+
+    /// 全屏抽屉锚到安全区：左 inset 60（横屏侧 cutout）时，展开面板左缘 = 安全区左缘、
+    /// 顶 = 安全区顶；闭合态面板整体藏在安全区左缘外。parent 是 root 时 RootGuide 已内缩，
+    /// anchor_safe 按布局差值补零——挂 bleed frame 时才补足（见 shell 的 bottom_sheet 同款）。
+    #[test]
+    fn drawer_anchor_safe_places_the_open_panel_inside_the_safe_rect() {
+        let (mut ui, root) = host();
+        ui.set_insets(crate::desc::Insets { top: 40, right: 0, bottom: 0, left: 60, hinge: None });
+        let mut dr = Drawer::attach(&mut ui, root, &tok(), 300, 1800).unwrap();
+        dr.anchor_safe(&mut ui).unwrap();
+        dr.set_open(&mut ui, true);
+        let _ = dr.tick(&mut ui, 0);
+        let _ = dr.tick(&mut ui, SNAP_DUR_NS);
+        let safe = ui.display_rect();
+        let p = ui.bounds(dr.panel).unwrap();
+        assert_eq!((p.x, p.y), (safe.x, safe.y), "open panel starts at the safe rect's top-left");
+        dr.set_open(&mut ui, false);
+        let _ = dr.tick(&mut ui, 0);
+        let _ = dr.tick(&mut ui, SNAP_DUR_NS);
+        let p = ui.bounds(dr.panel).unwrap();
+        assert!(p.x + p.w <= safe.x, "closed panel hides beyond the safe rect's left edge: {p:?}");
     }
 
     #[test]

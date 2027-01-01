@@ -84,6 +84,85 @@ pub struct PaintDesc {
     pub color: Color,
 }
 
+/// G4 刀 1c：像素级混合模式（[`Cmd::FillRectBlend`]）。`SrcOver` 不在枚举里——那是
+/// `FillRect` 的默认行为；这里只列需要读 dst 的三种。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlendMode {
+    /// `dst × src / 255`——白中性。阴影压暗、纹理叠色。
+    Multiply = 0,
+    /// `255 − (255−dst)(255−src)/255`——黑中性。高光、发光。
+    Screen = 1,
+    /// `min(255, dst + src)`——线性减淡。
+    Plus = 2,
+}
+
+pub const BLEND_MODES: [BlendMode; 3] = [BlendMode::Multiply, BlendMode::Screen, BlendMode::Plus];
+
+/// 渐变色标（G4 刀 2——垂直渐变）。`pos` 是 0..=255 的位置比例（相对 rect 高），
+/// 按 pos 升序；首尾不必是 0/255——首标之前全首色、尾标之后全尾色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GradientStop {
+    pub pos: u8,
+    pub color: Color,
+}
+
+/// 最多 4 个色标——覆盖"状态栏上深下透 / 卡片双色 / 控制中心三段"。
+pub const GRADIENT_STOPS_MAX: usize = 4;
+
+/// 垂直线性渐变描述：`stops[..n]` 有效。`n == 0` 退化为透明不画；`n == 1` 等价纯色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GradientV {
+    pub stops: [GradientStop; GRADIENT_STOPS_MAX],
+    pub n: u8,
+}
+
+impl GradientV {
+    /// 两色 `from`（顶）→ `to`（底）。最常用形态。
+    pub const fn two(from: Color, to: Color) -> Self {
+        GradientV {
+            stops: [
+                GradientStop { pos: 0, color: from },
+                GradientStop { pos: 255, color: to },
+                GradientStop { pos: 0, color: from },
+                GradientStop { pos: 0, color: from },
+            ],
+            n: 2,
+        }
+    }
+
+    /// 按 `t`（0..=255，相对 rect 高）插值出 RGB。色标间线性；首尾外钳到首/尾色。
+    /// 全整数：`c0 + (c1 - c0) * (t - p0) / (p1 - p0)`，除零（同 pos）取前色。
+    pub fn sample(&self, t: u8) -> Color {
+        let n = self.n as usize;
+        if n == 0 {
+            return Color { r: 0, g: 0, b: 0 };
+        }
+        if n == 1 || t <= self.stops[0].pos {
+            return self.stops[0].color;
+        }
+        if t >= self.stops[n - 1].pos {
+            return self.stops[n - 1].color;
+        }
+        for i in 0..n - 1 {
+            let (a, b) = (self.stops[i], self.stops[i + 1]);
+            if t >= a.pos && t <= b.pos {
+                if b.pos == a.pos {
+                    return a.color;
+                }
+                let f = |c0: u8, c1: u8| -> u8 {
+                    let (c0, c1) = (c0 as u32, c1 as u32);
+                    let d = if c1 >= c0 { c1 - c0 } else { c0 - c1 };
+                    let v = d * (t - a.pos) as u32 / (b.pos - a.pos) as u32;
+                    if c1 >= c0 { (c0 + v) as u8 } else { (c0 - v) as u8 }
+                };
+                return Color { r: f(a.color.r, b.color.r), g: f(a.color.g, b.color.g), b: f(a.color.b, b.color.b) };
+            }
+        }
+        self.stops[n - 1].color
+    }
+}
+
 /// glyph-run 单字形定位：codepoint + 像素坐标（shape 段 v1 = codepoint
 /// 直映射点阵索引，无整形引擎——文字三段解耦的第一段在此最薄）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +530,13 @@ pub enum Cmd<'a> {
         rect: Rect,
         paint: PaintDesc,
     },
+    /// G4 刀 1c：混合模式矩形填充——读 dst 逐像素 Multiply/Screen/Plus，层 alpha 按
+    /// `mix_cov` 直混。回放顺序敏感（依赖 dst 当前值）。
+    FillRectBlend {
+        rect: Rect,
+        paint: PaintDesc,
+        mode: BlendMode,
+    },
     /// 整数 Bresenham 线（无浮点；端点任意 i32，出界裁剪）。巨跨度
     /// 带窗有界——迭代上界 = 帧带宽 + 2（`raster::line` 模块注；i32
     /// 域极值端点与本帧短段同阶完成）。
@@ -495,6 +581,21 @@ pub enum Cmd<'a> {
         rect: Rect,
         radius: u32,
         paint: PaintDesc,
+    },
+    /// 垂直线性渐变矩形（G4 刀 2）：`rect` 内第 y 行的颜色 = `grad.sample((y - rect.y) × 255 / rect.h)`。
+    /// 每行一色、整行写——与 [`Cmd::FillRect`] 同核，不加逐像素代价。裁剪/整层 alpha
+    /// 纪律同 FillRect。
+    FillRectGradientV {
+        rect: Rect,
+        grad: GradientV,
+    },
+    /// 轻量双层卡片阴影（G4 刀 1——暴露 [`crate::surface::draw_shadow_xrgb`]）。
+    /// 右下偏移 `(+5,+9)` α18 外层 / `(+3,+5)` α30 内层，黑色；`rect` 是卡片本体，
+    /// 阴影落在它右下方——bounds 按 `rect` 外扩 `(5, 9)`。回放期裁到 clip ∩ 纹理界，
+    /// 整层 `alpha` 按比例折算两层。
+    DrawShadow {
+        rect: Rect,
+        radius: u32,
     },
     /// 半透明矩形（混合面新变体）：`color` 按覆盖率 `alpha` 合到目标
     /// （[`crate::blend::solid`]）。`alpha == 255` 与 [`Cmd::FillRect`]
@@ -556,6 +657,16 @@ pub enum Cmd<'a> {
     PushClip { rect: Rect },
     /// 裁剪栈弹出（配对 [`Cmd::PushClip`]；空栈弹出 = no-op 防御）。
     PopClip,
+    /// 合成层开始（G4 刀 1b——SrcOver 整层透明度，无临时面）：之后的落笔命令带
+    /// `cur_alpha × alpha / 255`（**累积**——嵌套层相乘），配对 [`Cmd::PopLayer`]
+    /// 弹回。与 [`Cmd::SetAlpha`] 的区别：SetAlpha 是覆盖、无栈；PushLayer 是
+    /// 嵌套、有栈（帽在回放侧 `LAYER_STACK_MAX`）。Multiply/Screen/Plus 混合需
+    /// 临时面（读目标像素）——不在本变体，留刀 1c。
+    PushLayer {
+        alpha: u8,
+    },
+    /// 合成层结束（配对 [`Cmd::PushLayer`]；空栈弹出 = no-op 防御）。
+    PopLayer,
     /// 整层不透明度（回放态——add-only 新变体）：把它之后的每条落笔命令的有效
     /// 透明度设为 `alpha`（0..=255；回放开始时是 255），直到下一条 `SetAlpha`。
     /// 落笔命令一律按「自己的覆盖率 × `alpha / 255`（四舍五入）」合成：实心与
@@ -652,6 +763,11 @@ impl<'a> CommandEncoder<'a> {
         self.record(Cmd::FillRect { rect, paint: PaintDesc { color } })
     }
 
+    /// G4 刀 1c：混合模式填充（读 dst——回放顺序敏感，与 `FillRect` 同槽位语义）。
+    pub fn fill_rect_blend(&mut self, rect: Rect, color: Color, mode: BlendMode) -> Result<(), CmdError> {
+        self.record(Cmd::FillRectBlend { rect, paint: PaintDesc { color }, mode })
+    }
+
     /// 整数线。
     pub fn draw_line(
         &mut self,
@@ -702,6 +818,18 @@ impl<'a> CommandEncoder<'a> {
         color: Color,
     ) -> Result<(), CmdError> {
         self.record(Cmd::FillRectRounded { rect, radius, paint: PaintDesc { color } })
+    }
+
+    /// 垂直渐变矩形（[`Cmd::FillRectGradientV`]）。最常用 `GradientV::two(top, bottom)`。
+    pub fn fill_rect_gradient_v(&mut self, rect: Rect, grad: GradientV) -> Result<(), CmdError> {
+        self.record(Cmd::FillRectGradientV { rect, grad })
+    }
+
+    /// 卡片阴影（[`Cmd::DrawShadow`]）：在 `rect` 右下方画双层黑色阴影。
+    /// `radius` 与卡片本体的圆角同值——阴影和卡片同形。先画阴影再画卡片（卡片盖住
+    /// 阴影内侧）。裁剪纪律与 [`CommandEncoder::fill_rect_rounded`] 同。
+    pub fn draw_shadow(&mut self, rect: Rect, radius: u32) -> Result<(), CmdError> {
+        self.record(Cmd::DrawShadow { rect, radius })
     }
 
     /// 半透明矩形（[`Cmd::FillRectA`]）：`alpha` 0 到 255。
@@ -776,6 +904,18 @@ impl<'a> CommandEncoder<'a> {
         self.record(Cmd::SetAlpha { alpha })
     }
 
+    /// 合成层开始（[`Cmd::PushLayer`]）：之后到 [`CommandEncoder::pop_layer`] 的落笔
+    /// 命令整体按 `alpha` 半透明（与外层累积）。可用于"通知面板整组淡入"而不必
+    /// 逐命令算 alpha。嵌套帽 4 层——超帽折 no-op + debug_assert。
+    pub fn push_layer(&mut self, alpha: u8) -> Result<(), CmdError> {
+        self.record(Cmd::PushLayer { alpha })
+    }
+
+    /// 合成层结束（[`Cmd::PopLayer`]）。
+    pub fn pop_layer(&mut self) -> Result<(), CmdError> {
+        self.record(Cmd::PopLayer)
+    }
+
     /// 终结为不可变显示列表（记录/回放分离的形态面：记录期结束）。
     pub fn finish(self) -> DisplayList<'a> {
         self.list
@@ -797,6 +937,10 @@ fn rect_of<'a>(cmd: &'a Cmd<'_>) -> Option<&'a Rect> {
         Cmd::Blit { src, .. } => Some(src),
         Cmd::Present { rect } => Some(rect),
         Cmd::FillRectRounded { rect, .. } => Some(rect),
+        Cmd::FillRectGradientV { rect, .. } => Some(rect),
+        Cmd::FillRectBlend { rect, .. } => Some(rect),
+        // BadRect 先验只验卡片本体——阴影偏移在 surface 原语里 saturating，不需外扩。
+        Cmd::DrawShadow { rect, .. } => Some(rect),
         Cmd::PushClip { rect } => Some(rect),
         Cmd::FillRectA { rect, .. } | Cmd::FillRectRoundedA { rect, .. } => Some(rect),
         Cmd::DrawLine { .. }
@@ -806,7 +950,9 @@ fn rect_of<'a>(cmd: &'a Cmd<'_>) -> Option<&'a Rect> {
         | Cmd::FillMasks { .. }
         | Cmd::FillMaskScaled { .. }
         | Cmd::PopClip
-        | Cmd::SetAlpha { .. } => None
+        | Cmd::SetAlpha { .. }
+        | Cmd::PushLayer { .. }
+        | Cmd::PopLayer => None
     }
 }
 
@@ -858,6 +1004,51 @@ mod tests {
         // 线/glyph-run 无矩形先验，任何 i32 坐标可录（回放期裁剪）。
         assert!(dl.push(Cmd::DrawLine { x0: i32::MIN, y0: 0, x1: i32::MAX, y1: 3, paint: PaintDesc { color: c } }).is_ok());
         assert_eq!(dl.len(), 3);
+    }
+
+    // —— G4 刀 2：GradientV::sample 插值 ——
+    #[test]
+    fn gradient_sample_two_stops_linear() {
+        let g = GradientV::two(Color { r: 0, g: 0, b: 0 }, Color { r: 255, g: 255, b: 255 });
+        assert_eq!(g.sample(0), Color { r: 0, g: 0, b: 0 });
+        assert_eq!(g.sample(255), Color { r: 255, g: 255, b: 255 });
+        let m = g.sample(128);
+        assert_eq!(m, Color { r: 128, g: 128, b: 128 }, "128/255 处 ≈ 128");
+        // 首尾外钳
+        assert_eq!(g.sample(0), g.sample(0));
+    }
+
+    #[test]
+    fn gradient_sample_descending_and_asymmetric() {
+        let g = GradientV::two(Color { r: 255, g: 100, b: 0 }, Color { r: 0, g: 200, b: 50 });
+        let m = g.sample(128);
+        // r 降：255 → 0，128/255 → 255 - 128 = 127；g 升：100 + 50 = 150；b 升：0 + 25 = 25
+        assert_eq!(m, Color { r: 127, g: 150, b: 25 });
+    }
+
+    #[test]
+    fn gradient_sample_degenerate() {
+        assert_eq!(GradientV::two(Color { r: 1, g: 2, b: 3 }, Color { r: 1, g: 2, b: 3 }).sample(77), Color { r: 1, g: 2, b: 3 });
+        let mut one = GradientV::two(Color { r: 9, g: 9, b: 9 }, Color { r: 1, g: 1, b: 1 });
+        one.n = 1;
+        assert_eq!(one.sample(200), Color { r: 9, g: 9, b: 9 }, "n=1 全首色");
+        let mut zero = one;
+        zero.n = 0;
+        assert_eq!(zero.sample(0), Color { r: 0, g: 0, b: 0 }, "n=0 黑（回放期跳过不画）");
+    }
+
+    #[test]
+    fn gradient_sample_three_stops_with_plateau() {
+        // 0..100 黑→红，100..100 同 pos 平台（取前色），100..255 红→白
+        let mut g = GradientV::two(Color { r: 0, g: 0, b: 0 }, Color { r: 255, g: 0, b: 0 });
+        g.stops[1] = GradientStop { pos: 100, color: Color { r: 255, g: 0, b: 0 } };
+        g.stops[2] = GradientStop { pos: 100, color: Color { r: 255, g: 0, b: 0 } };
+        g.stops[3] = GradientStop { pos: 255, color: Color { r: 255, g: 255, b: 255 } };
+        g.n = 4;
+        assert_eq!(g.sample(50), Color { r: 127, g: 0, b: 0 }, "第一段中点");
+        assert_eq!(g.sample(100), Color { r: 255, g: 0, b: 0 }, "平台取前色");
+        let m = g.sample(178);
+        assert_eq!(m, Color { r: 255, g: 128, b: 128 }, "第三段中点 ≈ (255,128,128)");
     }
 
     // —— 编码器 record 面 → finish 终结（内容与顺序保真）——

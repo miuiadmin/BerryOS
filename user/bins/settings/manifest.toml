@@ -3,7 +3,7 @@ id = "SETTINGS"
 version = "0.1.0"
 entry = "bin/settings"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

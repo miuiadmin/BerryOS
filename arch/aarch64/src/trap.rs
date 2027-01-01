@@ -633,11 +633,20 @@ pub extern "C" fn exception_unexpected() {
 /// 必在 EOIR 后：检查点 = 「可能 context_switch」，ack↔EOIR 之间切走 =
 /// context_switch 不归 ⇒ gic::end 无限推迟（SMP 放大：被切 Ready 者可被偷核，
 /// EOIR 写错 GICC 永久化）。「不切走的处理」（记账/置位/唤醒回报）不受此限。
-/// S-3a：全核 SGI_RESCHEDULE 收讫计数（probe ②——`SGI ok` 标记的谓词源，
-/// smp_bringup wait_secs 轮询消费）。fetch_add 原子、IRQ 上下文零分配零打印；
-/// S-3b per-CPU 队列落时升 per-CPU 遥测面。
-pub(crate) static SGI_SEEN: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+/// 本核的重调度中断收讫计数。按核独占缓存行，IRQ 不争写全局总数；
+/// 启动时逐核核验，遥测读取时才做汇总。
+#[repr(align(128))]
+struct SgiCounter(core::sync::atomic::AtomicU32);
+static SGI_SEEN: [SgiCounter; crate::smp::MAX_CPUS_V2] =
+    [const { SgiCounter(core::sync::atomic::AtomicU32::new(0)) }; crate::smp::MAX_CPUS_V2];
+
+pub(crate) fn sgi_count(cpu: usize) -> u32 {
+    SGI_SEEN[cpu].0.load(Ordering::Acquire)
+}
+
+pub(crate) fn sgi_total() -> u32 {
+    SGI_SEEN.iter().fold(0u32, |n, c| n.wrapping_add(c.0.load(Ordering::Relaxed)))
+}
 
 #[no_mangle]
 pub extern "C" fn exception_irq(tf: &mut TrapFrame) {
@@ -731,7 +740,7 @@ pub extern "C" fn exception_irq(tf: &mut TrapFrame) {
             // 承接架构（S-3a §9.5 步 A）——SGI 醒经 eret 回 park 环单路径
             // 承接，gate 在回调体内；bringup probe 计收（SGI_SEEN）保留。
             crate::gic::end(id);
-            SGI_SEEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            SGI_SEEN[crate::smp::cpu_id()].0.fetch_add(1, Ordering::Release);
             // dispatch 在 EOIR 后（Bug 1 同纪律）；槽由内核 boot 时注册。
             // SAFETY: IRQ 上下文（PSTATE.I=1）；槽 enable_irq 前注册。
             if let Some(f) = unsafe { crate::sgi_dispatch() } {

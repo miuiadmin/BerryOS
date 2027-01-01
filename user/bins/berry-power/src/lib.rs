@@ -243,6 +243,10 @@ pub struct PowerCore {
     pub votes: ChgArbiter,
     /// 面③：util EWMA 消费位（per-CPU）。
     pub util: UtilTrack,
+    // 只有受权且完整验过的样本才能安装；错误保留前次计划但不续租。
+    pm_sample: Option<berry_emface::pm::Sample>,
+    // None = 尚未协商。已接受 BPM2 后不因失败偷偷改用无停顿率的旧版本。
+    pm_v2: Option<bool>,
     /// 面④：pwproto 帧会话机。
     pub sess: PwSession,
     // ---- 遥测摘要（决策不消费的温度/尾能只进遥测——不进契约，ADR #66 ④ 同向纪律）----
@@ -256,8 +260,7 @@ pub struct PowerCore {
     /// 连续掉帧数（Jank 闭环输入——仅新鲜私有显示反馈有效，见 [`plan`]
     /// 模块留窗注）。
     pub jank_misses: u32,
-    /// 访存停顿率（Q10 定点——PMU/LLC 遥测未接前恒 0 = 计算受限口径，
-    /// 同上留窗注）。
+    /// 可调度核峰值访存停顿率（Q10）；旧报文无停顿率，使用零加速。
     pub mem_stall_q10: u32,
     /// Jank 基线 uclamp 下限（无掉帧时的落点；0 = 无提频）。
     pub jank_base_uclamp: u32,
@@ -271,6 +274,8 @@ impl PowerCore {
             caps: FreqCapAgg::new(),
             votes: ChgArbiter::new(),
             util: UtilTrack::new(),
+            pm_sample: None,
+            pm_v2: None,
             sess: PwSession::new(),
             last_batt: None,
             thermal_level: None,
@@ -324,7 +329,9 @@ impl PowerCore {
     /// syscall `sched_util_snapshot` 0x40 pull 读，拒面全或无同
     /// [`UtilTrack::ingest_snapshot`]）。
     pub fn ingest_util_snapshot(&mut self, util: &[u32]) -> Option<()> {
-        self.util.ingest_snapshot(util)
+        self.util.ingest_snapshot(util)?;
+        self.pm_sample = None;
+        Some(())
     }
 
     /// 全核 util 直通快照输入口（修复 G-06 二次 EWMA 滞后——直接摄入内核
@@ -332,6 +339,64 @@ impl PowerCore {
     /// [`UtilTrack::ingest_snapshot_direct`]）。
     pub fn ingest_util_snapshot_direct(&mut self, snap: &[u32]) {
         self.util.ingest_snapshot_direct(snap);
+        self.pm_sample = None;
+        self.mem_stall_q10 = 0;
+    }
+
+    /// 每次正常采样只有一次 SVC。旧内核只探测一次；临时错误和缺权不降级。
+    pub fn poll_util_v2(
+        &mut self, auth: berry_sys::Handle,
+        mut v2: impl FnMut(berry_sys::Handle, &mut [u8]) -> berry_sys::Status,
+        v1: impl FnMut(berry_sys::Handle, &mut [u8]) -> berry_sys::Status,
+        legacy: impl FnMut(&mut [u32]) -> i32,
+    ) -> bool {
+        if auth == 0 && self.pm_v2 == Some(true) { return false; }
+        if auth != 0 && self.pm_v2 != Some(false) {
+            let mut raw = [0; berry_emface::pm::SAMPLE_V2_BYTES];
+            match v2(auth, &mut raw) {
+                0 => {
+                    let Some(v) = berry_emface::pm::SampleV2::decode(&raw) else { return false };
+                    self.util.ingest_snapshot_direct(&v.base.duty);
+                    self.pm_sample = Some(v.base);
+                    self.mem_stall_q10 = v.stall_q10;
+                    self.pm_v2 = Some(true);
+                    return true;
+                }
+                berry_sys::BERRY_ERR_NOT_SUPPORTED if self.pm_v2.is_none() => self.pm_v2 = Some(false),
+                _ => return false,
+            }
+        }
+        self.poll_util(auth, v1, legacy)
+    }
+
+    /// 每次采样一次系统调用。旧内核明确返回不支持才退回 0x40；换核中的
+    /// EAGAIN、坏报文或缺权不得悄悄退为另一套单簇策略。无自描述时只取公开负载。
+    pub fn poll_util(
+        &mut self,
+        auth: berry_sys::Handle,
+        mut domains: impl FnMut(berry_sys::Handle, &mut [u8]) -> berry_sys::Status,
+        mut legacy: impl FnMut(&mut [u32]) -> i32,
+    ) -> bool {
+        if auth != 0 {
+            let mut bytes = [0u8; berry_emface::pm::SAMPLE_BYTES];
+            match domains(auth, &mut bytes) {
+                0 => {
+                    let Some(snapshot) = berry_emface::pm::Sample::decode(&bytes) else { return false };
+                    self.util.ingest_snapshot_direct(&snapshot.duty);
+                    self.pm_sample = Some(snapshot);
+                    self.mem_stall_q10 = 0;
+                    return true;
+                }
+                berry_sys::BERRY_ERR_NOT_SUPPORTED if self.pm_sample.is_none() => {}
+                _ => return false,
+            }
+        }
+        let mut snap = [0u32; util::UTIL_NR_CPU];
+        if legacy(&mut snap) != util::UTIL_NR_CPU as i32 || snap.iter().any(|&u| u > 1024) {
+            return false;
+        }
+        self.ingest_util_snapshot_direct(&snap);
+        true
     }
 
     /// per-CPU util 现态快照（`UTIL_NR_CPU` 定长——频点计划输入口；
@@ -344,16 +409,18 @@ impl PowerCore {
         s
     }
 
-    /// 一拍 4 簇频点计划（常驻主循环消费面）：util 现态按运行期拓扑
-    /// （v1 = 单频域，[`plan::single_domain_topology`]）分簇 → headroom
-    /// 目标频 → 帽聚合点取 min → Uncore DSU 跟随最大簇 → Jank 闭环
-    /// uclamp。纯读、零副作用（同 [`Self::decide`] 纪律）。
-    ///
-    /// 簇拓扑真机化（EM 注册面供 1+3+4/四簇表）留 CP-09/CP-19 接线窗；
-    /// 本口已按 4 簇通用表形——换拓扑 = 换 `topo` 参数，零改算式。
+    /// 新内核按实际在线 EM 域规划，只有旧协议才取兼容的单频域输入。
+    /// DSU 缺设备参数时仍沿用 QEMU 口径，仅作遥测，不写设备。
     pub fn freq_plan(&self) -> plan::FreqPlan {
-        let topo = plan::single_domain_topology(self.policy.capacity, self.policy.fmax_khz);
         let cap_khz = self.caps.aggregate().map(|c| c.cap_khz);
+        if let Some(sample) = &self.pm_sample {
+            // 仅 poll_util 成功解码后可写入；失败不会更换拓扑和负载。
+            if let Some(result) = plan::plan_sample(sample, cap_khz, plan::DsuParams::QEMU_VIRT,
+                    self.mem_stall_q10, self.jank_misses, self.jank_base_uclamp) {
+                return result;
+            }
+        }
+        let topo = plan::single_domain_topology(self.policy.capacity, self.policy.fmax_khz);
         plan::plan_freqs(
             &self.util_snapshot(),
             &topo,
@@ -688,8 +755,75 @@ mod tests {
         assert_eq!(jank_boost_uclamp(0, 256), 256);
     }
 
-    /// 组装层频点计划（常驻主循环的同一口）：直通快照 → 单频域簇频 +
-    /// 帽 min + DSU 跟随；低电帽压顶时 DSU 同落。
+    /// 物理域顺序不同于性能档，且两域同为 Big 时，验真实读入路径与失采状态。
+    #[test]
+    fn governor_uses_present_domains_and_never_reinterprets_a_failed_sample() {
+        use berry_emface::pm::{Domain, Sample};
+        let mut core = PowerCore::new(PolicyParams::default_sim());
+        // 旧服务只在已知不支持时使用原快照。
+        assert!(core.poll_util(123, |_, _| berry_sys::BERRY_ERR_NOT_SUPPORTED, |u| {
+            u[0] = 1024; u.len() as i32
+        }));
+        assert_eq!(core.freq_plan().clusters_khz, [0, 0, 0, 1_000_000]);
+        let mut s = Sample { online: 0x8000_0041, ..Sample::default() };
+        let big = Domain { tier: 2, mask: 1, min_khz: 250_000, max_khz: 1_000_000, capacity: 850 };
+        s.domains[0] = big;
+        s.domains[1] = Domain { tier: 0, mask: 1 << 6, capacity: 320, min_khz: 125_000, ..big };
+        s.domains[3] = Domain { mask: 1 << 31, max_khz: 2_000_000, ..big };
+        s.duty[0] = 1024;
+        s.duty[6] = 512;
+        s.duty[31] = 640;
+        let install = |core: &mut PowerCore, s: &Sample| core.poll_util(123, |h, raw| {
+            assert_eq!(h, 123);
+            raw.copy_from_slice(&s.encode().unwrap()); 0
+        }, |_| panic!("direct sample must not issue a second syscall"));
+        assert!(install(&mut core, &s));
+        let accepted = core.freq_plan();
+        assert_eq!(accepted.clusters_khz, [625_000, 0, 1_562_500, 0]);
+        for status in [-11, berry_sys::BERRY_ERR_NOT_SUPPORTED, berry_sys::BERRY_ERR_ACCESS_DENIED, 0] {
+            assert!(!core.poll_util(123, |_, _| status, |_| panic!("no downgrade on error")));
+            assert_eq!(core.freq_plan(), accepted);
+        }
+        s.domains[3] = Domain::default();
+        s.duty[31] = 0;
+        s.online &= !(1 << 31);
+        assert!(install(&mut core, &s));
+        assert_eq!(core.freq_plan().clusters_khz, [625_000, 0, 1_000_000, 0]);
+        assert_eq!(core.util.est(31), 0);
+    }
+
+    #[test]
+    fn pm_stall_reaches_governor_without_protocol_downgrade_or_stale_boost() {
+        use berry_emface::pm::{Sample, SampleV2, Domain};
+        let mut base = Sample { online: 1 << 31, ..Sample::default() };
+        base.domains[0] = Domain { tier: 2, mask: base.online, min_khz: 250_000, max_khz: 1_000_000, capacity: 850 };
+        base.duty[31] = 800;
+        let mut pm = PowerCore::new(PolicyParams::default_sim());
+        let read = |p: &mut PowerCore, stall_q10| p.poll_util_v2(12, |_, raw| {
+            raw.copy_from_slice(&SampleV2 { base, stall_q10 }.encode().unwrap()); 0
+        }, |_, _| panic!("unexpected v1"), |_| panic!("unexpected legacy"));
+        assert!(read(&mut pm, 0));
+        let baseline = pm.freq_plan();
+        assert!(read(&mut pm, 1024));
+        let high = pm.freq_plan();
+        assert!(high.dsu_khz > baseline.dsu_khz);
+        assert_eq!(high.clusters_khz, baseline.clusters_khz);
+        for status in [0, -11, berry_sys::BERRY_ERR_ACCESS_DENIED, berry_sys::BERRY_ERR_NOT_SUPPORTED] {
+            assert!(!pm.poll_util_v2(12, |_, _| status, |_, _| panic!(), |_| panic!()));
+            assert_eq!(pm.freq_plan(), high);
+        }
+        assert!(read(&mut pm, 0));
+        assert_eq!(pm.freq_plan(), baseline);
+        let mut old = PowerCore::new(PolicyParams::default_sim());
+        let mut probes = 0;
+        for _ in 0..2 {
+            assert!(old.poll_util_v2(12, |_, _| { probes += 1; berry_sys::BERRY_ERR_NOT_SUPPORTED },
+                |_, raw| { raw.copy_from_slice(&base.encode().unwrap()); 0 }, |_| panic!()));
+        }
+        assert_eq!(probes, 1);
+        assert_eq!(old.freq_plan(), baseline);
+    }
+
     #[test]
     fn core_freq_plan_single_domain() {
         let mut core = PowerCore::new(PolicyParams::default_sim());

@@ -3,7 +3,7 @@ id = "MMS"
 version = "0.1.0"
 entry = "bin/messages"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

@@ -534,14 +534,39 @@ pub fn in_rect(x: u32, y: u32, rect: (u16, u16, u16, u16)) -> bool {
 /// 状态栏与导航带里的归启动器；窗内坐标原点恒取有效矩形原点（铺到边窗的矩形是整屏，
 /// 原点 `(0, 0)`，坐标不用换）。安全区全零的避让窗：安全矩形就是有效矩形（与旧路逐值
 /// 相同）。安全区比窗还大时宽高夹到 0（整窗都归系统）。
+/// G3 刀 1：铰链带避让——把有效区分成铰链上、下两半（各自再减四边 inset）。
+/// 无铰链（`hinge.h == 0`）= 上半是整个 `route_geom` 的结果、下半 `None`。
+/// 铰链带与有效区不相交（带在区外）= 同无铰链。姿态（刀 2，统一约定 0 = 合上、180 = 展开）：
+/// 只有**半开**才切两半——展平时铰链只是缝、合上时内屏不该收输入（上游换屏）。
+pub fn route_panels(eff: (u16, u16, u16, u16), ins: gp::WmInsets) -> [Option<(u16, u16, u16, u16)>; 2] {
+    let (x, y, w, h) = (eff.0 as u32, eff.1 as u32, eff.2 as u32, eff.3 as u32);
+    let (hy, hh) = (u32::from(ins.hinge.y), u32::from(ins.hinge.h));
+    if gp::fold_posture(&ins.hinge) != gp::FoldPosture::Half || hh == 0 || hy + hh <= y || hy >= y.saturating_add(h) {
+        return [Some(route_geom(eff, ins).0), None];
+    }
+    let top_h = hy.saturating_sub(y);
+    let bot_y = hy + hh;
+    let bot_h = (y + h).saturating_sub(bot_y);
+    // 上半不贴屏底——不减 nav/ime；下半不贴屏顶——不减 status_top。左右 cutout 两半都减。
+    let top_ins = gp::WmInsets { nav_bottom: 0, ime_bottom: 0, hinge: gp::HINGE_NONE, ..ins };
+    let bot_ins = gp::WmInsets { status_top: 0, hinge: gp::HINGE_NONE, ..ins };
+    let mut out = [None, None];
+    if top_h > 0 {
+        out[0] = Some(route_geom((x as u16, y as u16, w as u16, top_h as u16), top_ins).0);
+    }
+    if bot_h > 0 {
+        out[1] = Some(route_geom((x as u16, bot_y as u16, w as u16, bot_h as u16), bot_ins).0);
+    }
+    out
+}
+
 pub fn route_geom(eff: (u16, u16, u16, u16), ins: gp::WmInsets) -> ((u16, u16, u16, u16), (u32, u32)) {
     let (x, y, w, h) = (eff.0 as u32, eff.1 as u32, eff.2 as u32, eff.3 as u32);
-    let sx = x.saturating_add(ins.cutout_left as u32);
-    let sy = y.saturating_add(ins.status_top as u32);
-    let sw = w.saturating_sub((ins.cutout_left as u32).saturating_add(ins.cutout_right as u32));
-    // 输入法软键盘占的底边同样归系统（带内触摸不投应用）——与导航带一起从底边扣。
-    let bottom = (ins.nav_bottom as u32).saturating_add(ins.ime_bottom as u32);
-    let sh = h.saturating_sub((ins.status_top as u32).saturating_add(bottom));
+    let insets = berry_ui::Insets::from(ins);
+    let sx = x.saturating_add(insets.left).min(u16::MAX as u32);
+    let sy = y.saturating_add(insets.top).min(u16::MAX as u32);
+    let sw = w.saturating_sub(insets.left.saturating_add(insets.right));
+    let sh = h.saturating_sub(insets.top.saturating_add(insets.bottom));
     ((sx as u16, sy as u16, sw as u16, sh as u16), (x, y))
 }
 
@@ -1042,6 +1067,42 @@ mod tests {
 
     /// 路由几何（系统栏与安全区契约）：铺到边窗的安全矩形 = 整屏减安全区，与旧避让窗的有效矩形
     /// 逐值相同（同一条按下在两种窗下归同一个主人）；原点铺到边窗是 (0,0)、避让窗是有效矩形原点。
+    // —— G3 刀 1：铰链带避让——无铰链单面板；有铰链两半各自减 inset；带在区外不分 ——
+    #[test]
+    fn route_panels_splits_around_hinge() {
+        let zero = gp::WM_INSETS_ZERO;
+        let r = route_panels((0, 0, 1088, 1920), zero);
+        assert_eq!(r, [Some((0, 0, 1088, 1920)), None], "无铰链 = 整块");
+        // 展平（180）与合上（0）都不切——只有半开切两半。
+        let zero_i = gp::WM_INSETS_ZERO;
+        for a in [0u16, 180] {
+            let r = route_panels((0, 0, 1088, 1920), gp::WmInsets { hinge: gp::Hinge { x: 0, y: 960, w: 1088, h: 4, angle_deg: a }, ..zero_i });
+            assert_eq!(r, [Some((0, 0, 1088, 1920)), None], "angle {a}：不切");
+        }
+        // 铰链带 y∈[960, 964)——上下两半
+        let hg = gp::Hinge { x: 0, y: 960, w: 1088, h: 4, angle_deg: 90 };
+        let ins = gp::WmInsets { status_top: 100, nav_bottom: 50, hinge: hg, ..zero };
+        let r = route_panels((0, 0, 1088, 1920), ins);
+        // 上半：top=100 减、nav=50 不减（不贴底）→ y 100..960 = 860 高
+        assert_eq!(r[0], Some((0, 100, 1088, 860)), "上半：减 status_top 不减 nav_bottom");
+        // 下半：nav=50 减、top 不减 → 964..(1920−50) = 906 高
+        assert_eq!(r[1], Some((0, 964, 1088, 906)), "下半：减 nav_bottom 不减 status_top");
+        // 带在区外（y ≥ 1920）——不分
+        let hg2 = gp::Hinge { x: 0, y: 2000, w: 1088, h: 4, angle_deg: 90 };
+        let ins2 = gp::WmInsets { hinge: hg2, ..zero };
+        assert_eq!(route_panels((0, 0, 1088, 1920), ins2), [Some((0, 0, 1088, 1920)), None]);
+        // 铰链压住顶边（y=0..4）——上半空、下半从 4 起
+        let hg3 = gp::Hinge { x: 0, y: 0, w: 1088, h: 4, angle_deg: 90 };
+        let ins3 = gp::WmInsets { hinge: hg3, ..zero };
+        let r = route_panels((0, 0, 1088, 1920), ins3);
+        assert_eq!(r[0], None, "上半空");
+        assert_eq!(r[1], Some((0, 4, 1088, 1916)));
+        // 铰链覆盖整区——两半都空
+        let hg4 = gp::Hinge { x: 0, y: 0, w: 1088, h: 1920, angle_deg: 90 };
+        let ins4 = gp::WmInsets { hinge: hg4, ..zero };
+        assert_eq!(route_panels((0, 0, 1088, 1920), ins4), [None, None]);
+    }
+
     #[test]
     fn route_geom_shrinks_effective_rect_by_insets() {
         let bars = gp::WmInsets {
@@ -1051,6 +1112,7 @@ mod tests {
             cutout_right: 0,
             ime_bottom: 0,
             src: gp::INSETS_SRC_STATUS | gp::INSETS_SRC_NAV,
+            hinge: gp::HINGE_NONE,
         };
         let (safe_e2e, org_e2e) = route_geom((0, 0, 1088, 1920), bars);
         let (safe_avoid, org_avoid) = route_geom(RECT, gp::WM_INSETS_ZERO);
@@ -1062,11 +1124,18 @@ mod tests {
         assert_eq!(route_geom(RECT, gp::WM_INSETS_ZERO).0, RECT);
         // 四边都扣：挖孔左右、输入法底边与导航带一起从底边扣。
         let all = gp::WmInsets { cutout_left: 8, cutout_right: 12, ime_bottom: 300, ..bars };
-        assert_eq!(route_geom((0, 0, 1088, 1920), all).0, (8, 117, 1068, 1368));
+        assert_eq!(route_geom((0, 0, 1088, 1920), all).0, (8, 117, 1068, 1503));
+        let overlap = gp::WmInsets { nav_bottom: 135, ime_bottom: 300, ..bars };
+        assert_eq!(route_geom((0, 0, 1088, 1920), overlap).0, (0, 117, 1088, 1503));
+        let nav_wins = gp::WmInsets { nav_bottom: 300, ime_bottom: 135, ..bars };
+        assert_eq!(route_geom((0, 0, 1088, 1920), nav_wins).0, (0, 117, 1088, 1503));
         // 安全区比窗大：宽高夹到 0（整窗归系统）。
         let huge = gp::WmInsets { status_top: 2000, nav_bottom: 500, ..bars };
         assert_eq!(route_geom((0, 0, 1088, 1920), huge).0, (0, 2000, 1088, 0));
         assert_eq!(route_geom((10, 20, 100, 50), gp::WmInsets { cutout_left: 400, ..bars }).0, (410, 137, 0, 0));
+        let max = u16::MAX;
+        let corner = gp::WmInsets { cutout_left: max, status_top: max, ime_bottom: max, ..bars };
+        assert_eq!(route_geom((65530, 65531, 32, 48), corner), ((max, max, 0, 0), (65530, 65531)));
     }
 
     /// 窗内坐标 = 屏幕坐标减窗原点；负值取 0（贴 0 不丢事件）；历史采样同换；其余字段不变。

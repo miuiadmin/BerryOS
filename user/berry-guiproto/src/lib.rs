@@ -84,6 +84,8 @@ pub const PHONE_MIN_SHORT: u32 = 960;
 pub const PHONE_DENSITY: u32 = 3;
 /// 竖屏状态栏高（vp）。
 pub const STATUS_VP_PORTRAIT: u32 = 39;
+/// Watch 状态栏 vp（G5 3b-2 刀 b）——小圆屏，39vp 占比过高。
+pub const STATUS_VP_WATCH: u32 = 18;
 /// 横屏状态栏高（vp）。
 pub const STATUS_VP_LANDSCAPE: u32 = 24;
 /// 竖屏导航带高（vp）。
@@ -351,6 +353,10 @@ pub struct DisplaySpec {
     pub landscape: bool,
     /// 是不是真机档（过渡标记：为真时系统栏与桌面走密度公式；为假时沿用调试档冻结像素）。
     pub phone: bool,
+    /// 形态（G5 3b-2 刀 b）：0 未声明 / 1 Watch / 2 Phone / 3 Tablet / 4 Desktop——内核 `ShellKind`
+    /// 序数（fw_cfg form / DT 注入 → `TierReceipt._rsv` → 壳）。影响 `nav_h`（Desktop/Watch 无手势
+    /// 导航栏 → 0）、`status_h`（Watch 更矮）。缺 0 = 零漂移（按 Phone）。
+    pub shell: u8,
 }
 
 impl DisplaySpec {
@@ -374,13 +380,31 @@ impl DisplaySpec {
         size_class_for_dp(self.dp_h())
     }
 
-    /// 状态栏高（像素）：竖屏 39vp、横屏 24vp 乘有理数密度。
+    /// 形态是不是桌面（4）——桌面无手势导航栏、状态栏归 WM（任务栏）。
+    pub const fn is_desktop(&self) -> bool {
+        self.shell == 4
+    }
+    /// 形态是不是手表（1）——无导航栏、状态栏更矮（18vp）。
+    pub const fn is_watch(&self) -> bool {
+        self.shell == 1
+    }
+    /// 状态栏高（像素）：竖屏 39vp、横屏 24vp 乘有理数密度；Watch 18vp；Desktop 0（归任务栏）。
     pub const fn status_h(&self) -> u32 {
+        if self.is_desktop() {
+            return 0;
+        }
+        if self.is_watch() {
+            return self.density.vp(STATUS_VP_WATCH);
+        }
         self.density.vp(if self.landscape { STATUS_VP_LANDSCAPE } else { STATUS_VP_PORTRAIT })
     }
 
     /// 导航带高（像素）：竖屏 45vp、横屏 40vp 乘有理数密度。
+    /// 导航栏高（像素）：Desktop/Watch → 0（桌面无手势导航、手表无导航栏）。
     pub const fn nav_h(&self) -> u32 {
+        if self.is_desktop() || self.is_watch() {
+            return 0;
+        }
         self.density.vp(if self.landscape { NAV_VP_LANDSCAPE } else { NAV_VP_PORTRAIT })
     }
 
@@ -411,7 +435,12 @@ pub const fn display_spec_for(w: u32, h: u32, dpi: Option<u32>, dscale_permille:
 /// 按给定的（有效）显示密度建显示规格：密度取自界面样式（[`WmStyle`]，已含用户的显示比例）的
 /// 消费面用它——[`display_spec`] 等价于密度取基准值的这一形。
 pub const fn display_spec_at(w: u32, h: u32, density: Density) -> DisplaySpec {
-    DisplaySpec { w, h, density: Density::new(density.num, density.den), landscape: w > h, phone: true }
+    DisplaySpec { w, h, density: Density::new(density.num, density.den), landscape: w > h, phone: true, shell: 0 }
+}
+
+/// [`display_spec_at`] + 形态（G5 3b-2 刀 b）。`shell` 见 [`DisplaySpec::shell`]。
+pub const fn display_spec_at_shell(w: u32, h: u32, density: Density, shell: u8) -> DisplaySpec {
+    DisplaySpec { w, h, density: Density::new(density.num, density.den), landscape: w > h, phone: true, shell }
 }
 
 /// 显示尺寸 `(w, h)` 的显示规格——全树档位量的唯一出处（调试档已取消：所有显示尺寸一律走
@@ -663,6 +692,13 @@ pub const OP_WM_SCROLL_TOP: u8 = 0x70;
 /// `[st=0][样式体 9B]`，非 OK 恒 1B；设置请求恰 13B `[op][WM_STYLE_SET][r16][样式体 9B]`，应答 1B
 /// ST_OK/ST_BAD。设置成功后 wmd 向全体窗属主与订阅者广播 [`WM_EVT_STYLE`]；值没变也答 OK、不广播。
 pub const OP_WM_STYLE: u8 = 0x71;
+/// G5 刀 1：窗口布局形态查询/设置（桌面壳或控制通道可发；普通应用 ST_BAD——同 INSETS 口径）。
+/// 请求 `[op][act][r16]`（GET）或 `[op][act=1][r16][layout u8][r×3]`（SET）；
+/// 应答 `[st=0][layout u8][r×2]`（4B）或 1B 非 OK。
+pub const OP_WM_LAYOUT: u8 = 0x72;
+/// G3 刀 2：OP_WM_HINGE——壳/合成器（传感器路径）喂铰链姿态，8B 体 = 铰链块 `[x u16][y u16][w u16][angle_deg u16]`
+/// （h 不上线，消费者按屏算）。门与 STYLE/LAYOUT 同。
+pub const OP_WM_HINGE: u8 = 0x73;
 /// 只许在控制通道（wmd 的 wm_srv 端——svcmgr 的 dup 源）受理的 wm 域 op：
 /// [`OP_WM_ATTACH_ROLE`] 与 [`OP_WM_SESSION`]。wmd 对从 app 通道到达的这两
 /// 枚回 1B ST_BAD 并关收随行——挂接进 apps 表的通道不能给自己换角色、不能
@@ -697,6 +733,52 @@ pub const WM_STYLE_SET_REQ_LEN: usize = 13;
 pub const WM_EVT_STYLE_LEN: usize = 10;
 /// 样式旗标：暗色主题。
 pub const WM_STYLE_F_DARK: u8 = 0x01;
+
+/// G5 刀 1：窗口布局形态。刀 1 **只实现 `Fullscreen`**（现状——每窗自决全屏，wmd 只记
+/// Z 序/焦点）；其余三值是 wire 合法但 wmd `SET` 返 `ST_BAD`、`GET` 恒返 `Fullscreen`
+/// ——枚举先占位，刀 2（`SplitV/SplitH`）刀 3（`Free`）逐个放行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WmLayout {
+    Fullscreen = 0,
+    SplitV = 1,
+    SplitH = 2,
+    Free = 3,
+}
+
+pub const WM_LAYOUT_FULLSCREEN: WmLayout = WmLayout::Fullscreen;
+/// 形态 → 窗口布局缺省（G5 §2.2 表 / 3b-2 刀 c）：Watch(1)/Phone(2)/未声明(0) → Fullscreen
+///（单窗口 + 壳导航）；Tablet(3) → SplitV（上下分屏多任务）；Desktop(4) → Free（自由窗口 +
+/// 标题栏——`WM_SYS_F_TITLEBAR`）。未知 → Fullscreen（零漂移）。
+pub const fn default_wm_layout_for(shell: u8) -> WmLayout {
+    match shell {
+        3 => WmLayout::SplitV,
+        4 => WmLayout::Free,
+        _ => WmLayout::Fullscreen,
+    }
+}
+
+pub const fn wm_layout_known(v: u8) -> bool {
+    matches!(v, 0..=3)
+}
+
+pub const fn wm_layout_from_u8(v: u8) -> Option<WmLayout> {
+    Some(match v {
+        0 => WmLayout::Fullscreen,
+        1 => WmLayout::SplitV,
+        2 => WmLayout::SplitH,
+        3 => WmLayout::Free,
+        _ => return None,
+    })
+}
+
+/// [`OP_WM_LAYOUT`] 的动作：查询 / 设置。
+pub const WM_LAYOUT_GET: u8 = 0;
+pub const WM_LAYOUT_SET: u8 = 1;
+/// 布局查询成功应答恰长：`[st][layout u8][r][r]`（4B——对齐 4B 请求头）。
+pub const WM_LAYOUT_REP_LEN: usize = 4;
+/// 布局设置请求恰长：`[op][act=SET][r16][layout u8][r][r][r]`（8B）。
+pub const WM_LAYOUT_SET_REQ_LEN: usize = 8;
 /// 字号比例的合法范围（千分比）：与界面库 `tokens::FONT_SCALE_MIN`、`tokens::FONT_SCALE_MAX` 逐值相同
 /// （界面库那边有测试对账）。
 pub const WM_STYLE_FONT_PERMILLE_MIN: u16 = 800;
@@ -800,6 +882,14 @@ pub const WM_SYS_ROLE_NONE: u8 = 0;
 pub const WM_SYS_ROLE_STATUS: u8 = 1;
 pub const WM_SYS_ROLE_NAV: u8 = 2;
 pub const WM_SYS_ROLE_OVERLAY: u8 = 3;
+/// G5 刀 3b-1：系统层窗是**标题栏**（`group` bit 2；`parent` 指向所挂的 APP 窗 id）。
+/// 角色两位（bit 0–1）仍按 rect 位置推（标题栏在顶 → STATUS 语义——它确实要进 `status_top`
+/// inset，让 APP 内容让位）。wmd 不画标题栏——它在 `Free` 布局下给标题栏窗**派生** rect
+///（贴所挂窗顶、[`WM_TITLEBAR_H`] 高），Launcher/壳读快照画。
+pub const WM_SYS_F_TITLEBAR: u8 = 1 << 2;
+/// 标题栏高（px）——与 `WM_SYS_ROLE_STATUS` 的典型状态栏同量级；刀 3b-1 定 40。
+pub const WM_TITLEBAR_H: u16 = 40;
+
 /// [`OP_WM_BAR_STYLE`] 墨色位域：状态栏使用深色符号墨。
 pub const WM_BAR_F_STATUS_DARK_INK: u8 = 1 << 0;
 /// [`OP_WM_BAR_STYLE`] 墨色位域：导航带使用深色符号墨。
@@ -3997,6 +4087,8 @@ pub struct WmEntry {
 /// Q3；wire 层 version 任意 u32 合法不执法）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WmSnapshot {
+    /// G5 刀 1：当前布局形态——快照头 `m[2]`（原零保留字节；`Fullscreen=0` 时逐字节零漂移）。
+    pub layout: WmLayout,
     pub version: u32,
     /// 显示几何域（与 WM_GETINFO 缓存同源——inputd 命中坐标系对齐锚）。
     pub disp_w: u16,
@@ -4025,7 +4117,7 @@ pub fn encode_wm_snapshot_rep(out: &mut [u8], snap: &WmSnapshot) -> Option<usize
     let m = out.get_mut(..total)?;
     m[0] = ST_OK;
     m[1] = snap.count as u8;
-    m[2] = 0;
+    m[2] = snap.layout as u8;
     m[3] = 0;
     m[4..8].copy_from_slice(&snap.version.to_le_bytes());
     m[8..10].copy_from_slice(&snap.disp_w.to_le_bytes());
@@ -4109,6 +4201,9 @@ pub fn parse_wm_snapshot_rep(buf: &[u8]) -> Option<Result<WmSnapshot, u8>> {
         };
     }
     Some(Ok(WmSnapshot {
+        // 未知 layout 值折到 Fullscreen（前向兼容——`wm_reserved_wild_forward_compat`：
+        // 旧客户端读新 wmd 的快照，不认识的形态当全屏，不拒整张快照）。
+        layout: wm_layout_from_u8(buf[2]).unwrap_or(WmLayout::Fullscreen),
         version: le32(buf, 4)?,
         disp_w: le16(buf, 8)?,
         disp_h: le16(buf, 10)?,
@@ -4486,6 +4581,134 @@ pub fn parse_wm_style_req(buf: &[u8]) -> Option<Option<WmStyle>> {
     }
 }
 
+/// G5 刀 1：布局查询/设置请求编码。`set == None` = GET（4B）；`Some(l)` = SET（8B）。
+/// OP_WM_HINGE 请求体：`[x u16][y u16][w u16][angle_deg u16]`（LE）。
+pub fn encode_wm_hinge_req(out: &mut [u8], h: &Hinge) -> Option<usize> {
+    let m = out.get_mut(..9)?;
+    m[0] = OP_WM_HINGE;
+    m[1..3].copy_from_slice(&h.x.to_le_bytes());
+    m[3..5].copy_from_slice(&h.y.to_le_bytes());
+    m[5..7].copy_from_slice(&h.w.to_le_bytes());
+    m[7..9].copy_from_slice(&h.angle_deg.to_le_bytes());
+    Some(9)
+}
+
+/// OP_WM_HINGE 请求体解析：恰 8B；`h` 置 0（线上不带）。
+pub fn parse_wm_hinge_req(buf: &[u8]) -> Option<Hinge> {
+    if buf.first() != Some(&OP_WM_HINGE) || buf.len() != 9 {
+        return None;
+    }
+    Some(Hinge { x: le16(buf, 1)?, y: le16(buf, 3)?, w: le16(buf, 5)?, h: 0, angle_deg: le16(buf, 7)? })
+}
+
+pub fn encode_wm_layout_req(out: &mut [u8], set: Option<WmLayout>) -> Option<usize> {
+    match set {
+        None => {
+            let m = out.get_mut(..4)?;
+            m.fill(0);
+            m[0] = OP_WM_LAYOUT;
+            m[1] = WM_LAYOUT_GET;
+            Some(4)
+        }
+        Some(l) => {
+            let m = out.get_mut(..WM_LAYOUT_SET_REQ_LEN)?;
+            m.fill(0);
+            m[0] = OP_WM_LAYOUT;
+            m[1] = WM_LAYOUT_SET;
+            m[4] = l as u8;
+            Some(WM_LAYOUT_SET_REQ_LEN)
+        }
+    }
+}
+
+/// 解析布局请求：`Some(None)` = GET；`Some(Some(l))` = SET；`None` = 畸形。
+pub fn parse_wm_layout_req(buf: &[u8]) -> Option<Option<WmLayout>> {
+    if buf.first() != Some(&OP_WM_LAYOUT) {
+        return None;
+    }
+    match *buf.get(1)? {
+        WM_LAYOUT_GET if buf.len() == 4 => Some(None),
+        WM_LAYOUT_SET if buf.len() == WM_LAYOUT_SET_REQ_LEN => {
+            Some(Some(wm_layout_from_u8(*buf.get(4)?)?))
+        }
+        _ => None,
+    }
+}
+
+/// G5 刀 2b：拖拽落点 → 建议布局（手势的决策核——不含手势识别本身）。
+///
+/// 规则（照 iPad/Android 分屏拖拽）：落点在屏**边缘带**（`EDGE_FRAC` = 屏宽/高的 1/8）内——
+/// 左/右带 → `SplitV`（左右分），上/下带 → `SplitH`（上下分）；带外（屏中央）→ `Fullscreen`
+/// （取消分屏）。`to == None`（拖拽未开始/已取消）→ `None`（不建议）。
+///
+/// `from == None` = 不知起点（如从多任务卡片直接拖出）——只看落点。`from` 有值时**起点在
+/// 带内不算**（从边缘开始拖是要滑出手势，不是要分屏）——起点所在带从建议里排除。
+///
+/// 不依赖窗口可拖（刀 3）——Launcher/壳可用任何拖拽（多任务卡片、Dock 图标）问它。
+pub const SPLIT_EDGE_FRAC_NUM: u32 = 1;
+pub const SPLIT_EDGE_FRAC_DEN: u32 = 8;
+
+pub fn split_edge_hint(
+    from: Option<(i32, i32)>,
+    to: Option<(i32, i32)>,
+    disp: (u32, u32),
+) -> Option<WmLayout> {
+    let (tx, ty) = to?;
+    let (dw, dh) = (disp.0.max(1) as i32, disp.1.max(1) as i32);
+    if tx < 0 || ty < 0 || tx >= dw || ty >= dh {
+        return Some(WmLayout::Fullscreen); // 拖出屏 = 取消
+    }
+    let band_w = dw / SPLIT_EDGE_FRAC_DEN as i32;
+    let band_h = dh / SPLIT_EDGE_FRAC_DEN as i32;
+    let in_left = tx < band_w;
+    let in_right = tx >= dw - band_w;
+    let in_top = ty < band_h;
+    let in_bottom = ty >= dh - band_h;
+    // 四角：水平带优先（左右分比上下分更常见——横屏/平板）。无带命中 = 中央 = Fullscreen。
+    let (mut want_v, mut want_h) = (in_left || in_right, in_top || in_bottom);
+    if let Some((fx, fy)) = from {
+        // 起点所在带排除——起点也在带内时该方向的建议作废
+        let f_left = fx < band_w;
+        let f_right = fx >= dw - band_w;
+        let f_top = fy < band_h;
+        let f_bottom = fy >= dh - band_h;
+        if f_left || f_right {
+            want_v = false;
+        }
+        if f_top || f_bottom {
+            want_h = false;
+        }
+    }
+    Some(match (want_v, want_h) {
+        (true, _) => WmLayout::SplitV,
+        (false, true) => WmLayout::SplitH,
+        (false, false) => WmLayout::Fullscreen,
+    })
+}
+
+/// 布局查询应答：`[st=0][layout u8][r][r]`。
+pub fn encode_wm_layout_rep(out: &mut [u8], layout: WmLayout) -> Option<usize> {
+    let m = out.get_mut(..WM_LAYOUT_REP_LEN)?;
+    m.fill(0);
+    m[0] = ST_OK;
+    m[1] = layout as u8;
+    Some(WM_LAYOUT_REP_LEN)
+}
+
+pub fn parse_wm_layout_rep(buf: &[u8]) -> Option<Result<WmLayout, u8>> {
+    let st = *buf.first()?;
+    if !st_known(st) {
+        return None;
+    }
+    if st != ST_OK {
+        return if buf.len() == 1 { Some(Err(st)) } else { None };
+    }
+    if buf.len() != WM_LAYOUT_REP_LEN || buf[2] != 0 || buf[3] != 0 {
+        return None;
+    }
+    Some(Ok(wm_layout_from_u8(buf[1])?))
+}
+
 /// 编码 [`OP_WM_STYLE`] 查询成功应答（恰 [`WM_STYLE_REP_LEN`] `[st=0][样式体]`；样式不合法 → None）。
 pub fn encode_wm_style_rep(out: &mut [u8], style: &WmStyle) -> Option<usize> {
     let m = out.get_mut(..WM_STYLE_REP_LEN)?;
@@ -4812,6 +5035,99 @@ pub struct WmInsets {
     pub cutout_right: u16,
     pub ime_bottom: u16,
     pub src: u8,
+    pub hinge: Hinge,
+}
+
+/// 铰链带（G3 刀 1——折叠态中间不可用的那条带，屏坐标 px）。`h == 0` = 无铰链
+/// （[`HINGE_NONE`]）。触摸落在带内不路由；布局把带当"中间 cutout"——两半各自是
+/// 可用区。`angle_deg` 0 = 完全折叠、180 = 完全展开——刀 1 只透传，刀 2 由
+/// `MotionSink` 按角度驱动布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hinge {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub angle_deg: u16,
+}
+
+pub const HINGE_NONE: Hinge = Hinge { x: 0, y: 0, w: 0, h: 0, angle_deg: 180 };
+
+impl Hinge {
+    /// WM 线上只有带宽，h=0 表示贯通全高；本地有厚度的带按长轴分区。
+    pub const fn vertical_band(&self) -> bool {
+        self.w != 0 && (self.h == 0 || self.h >= self.w)
+    }
+}
+
+/// 折叠姿态（G3 刀 2 的布局侧半边）：由铰链角判定。无铰链 = Flat。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldPosture {
+    /// 展平（≥ 170°）：单整屏，铰链带只是条缝——布局不分裂。
+    Flat,
+    /// 半开（15° < 角 < 170°，帐篷/书姿态）：两半各自可用，中间带不可用——布局按两半分裂。
+    Half,
+    /// 合上（≤ 15°）：内屏藏起——本屏不该出布局，应切到外屏规格；返回 None 让调用方换屏。
+    Closed,
+}
+
+/// 阈值：≥ 165° 当展平、≤ 15° 当合上（关于 90° 对称——半开中点恰是半带；与 berry-ui 同一组数）。
+pub const FOLD_FLAT_DEG: u16 = 165;
+pub const FOLD_CLOSED_DEG: u16 = 15;
+
+/// 角度约定换算（过渡用——berry-ui 已统一为同一口径后此函数只剩历史意义）：本面（`Hinge.angle_deg`）按 Linux input / Android 口径——**0 = 合上、180 = 展开**；
+/// `berry-ui::display_area::FoldState` 目前是反的（0 = 全开、180 = 全合，阈值 30/150）。两边经此换算
+/// （`180 − open_deg`）才能对上；带阈值也不对称（本面 170/15 对应 berry-ui 的 10/165），**带内也不等价**
+/// ——集成前须统一约定（建议全栈改成 0 = 合上、180 = 展开，berry-ui 侧翻转 `FoldState` 映射）。
+pub const fn fold_angle_from_open_deg(open_deg: u16) -> u16 {
+    if open_deg >= 180 {
+        0
+    } else {
+        180 - open_deg
+    }
+}
+
+/// 铰链角 → 姿态。无铰链（w == 0 **且** h == 0）→ Flat——线上块只带 w、h 由消费者按屏算，
+/// 竖带常常以 h == 0 出现，不能把它当"无铰链"。
+pub const fn fold_posture(h: &Hinge) -> FoldPosture {
+    if (h.w == 0 && h.h == 0) || h.angle_deg >= FOLD_FLAT_DEG {
+        FoldPosture::Flat
+    } else if h.angle_deg <= FOLD_CLOSED_DEG {
+        FoldPosture::Closed
+    } else {
+        FoldPosture::Half
+    }
+}
+
+/// 一个可用矩形（屏坐标 px）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pane {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// 半开姿态的两半：竖带 → 左右两半，横带 → 上下两半；带外夹取，空半（带贴边）返回 None。
+/// Flat → None（整屏一块，不分裂）；Closed → None（内屏不出布局）；带越界 → None。
+pub fn half_panes(screen_w: u16, screen_h: u16, h: &Hinge) -> Option<(Option<Pane>, Option<Pane>)> {
+    if fold_posture(h) != FoldPosture::Half || h.x >= screen_w || h.y >= screen_h {
+        return None;
+    }
+    // 线上块只带 w（h 由消费者算）：h == 0 的带是贯通全屏高的竖带；w == 0 的带是贯通全屏宽的横带。
+    if h.vertical_band() {
+        let x1 = h.x.min(screen_w);
+        let x2 = h.x.saturating_add(h.w).min(screen_w);
+        let left = (x1 > 0).then(|| Pane { x: 0, y: 0, w: x1, h: screen_h });
+        let right = (x2 < screen_w).then(|| Pane { x: x2, y: 0, w: screen_w - x2, h: screen_h });
+        Some((left, right))
+    } else {
+        let y1 = h.y.min(screen_h);
+        let y2 = h.y.saturating_add(h.h).min(screen_h);
+        let top = (y1 > 0).then(|| Pane { x: 0, y: 0, w: screen_w, h: y1 });
+        let bottom = (y2 < screen_h).then(|| Pane { x: 0, y: y2, w: screen_w, h: screen_h - y2 });
+        Some((top, bottom))
+    }
 }
 
 /// 全零安全区（无系统栏在场）。
@@ -4822,9 +5138,10 @@ pub const WM_INSETS_ZERO: WmInsets = WmInsets {
     cutout_right: 0,
     ime_bottom: 0,
     src: 0,
+    hinge: HINGE_NONE,
 };
 
-/// OP_WM_INSETS 成功应答恰长 13B（非 OK 恒 1B）。
+/// OP_WM_INSETS 无铰链成功应答恰长 13B（非 OK 恒 1B）；带铰链时为 21B。
 pub const WM_INSETS_REP_LEN: usize = 13;
 
 /// 编码 OP_WM_INSETS 请求（恰 4B `[op][r][r16]`，无参非阻塞；buf 不足 =
@@ -4853,7 +5170,9 @@ pub fn encode_wm_insets_rep(out: &mut [u8], ins: &WmInsets) -> Option<usize> {
     if !wm_insets_src_known(ins.src) {
         return None;
     }
-    let m = out.get_mut(..WM_INSETS_REP_LEN)?;
+    let has_hinge = ins.hinge != HINGE_NONE;
+    let len = if has_hinge { WM_INSETS_REP_MAX_LEN } else { WM_INSETS_REP_LEN };
+    let m = out.get_mut(..len)?;
     m[0] = ST_OK;
     m[1..3].copy_from_slice(&ins.status_top.to_le_bytes());
     m[3..5].copy_from_slice(&ins.nav_bottom.to_le_bytes());
@@ -4861,9 +5180,23 @@ pub fn encode_wm_insets_rep(out: &mut [u8], ins: &WmInsets) -> Option<usize> {
     m[7..9].copy_from_slice(&ins.cutout_right.to_le_bytes());
     m[9..11].copy_from_slice(&ins.ime_bottom.to_le_bytes());
     m[11] = ins.src;
-    m[12] = 0;
-    Some(WM_INSETS_REP_LEN)
+    // m[12]：bit0 = 铰链块（8B）跟在 13B 之后。旧解析器按 len==13 读、忽略尾部；
+    // 新解析器按 bit0 读块。无铰链时保持 13B（V1 逐字节零漂移）。
+    m[12] = has_hinge as u8;
+    if has_hinge {
+        m[13..15].copy_from_slice(&ins.hinge.x.to_le_bytes());
+        m[15..17].copy_from_slice(&ins.hinge.y.to_le_bytes());
+        m[17..19].copy_from_slice(&ins.hinge.w.to_le_bytes());
+        m[19..21].copy_from_slice(&ins.hinge.angle_deg.to_le_bytes());
+    }
+    Some(len)
 }
+
+/// 铰链块（8B）：`[x u16][y u16][w u16][angle_deg u16]`——h 由消费者按屏高算
+/// （带总在竖直中缝：h = 屏高 − 2y），不传。
+pub const WM_INSETS_HINGE_BLK_LEN: usize = 8;
+/// 最大 OP_WM_INSETS 成功应答长度（13B 基础 + 8B 铰链块）。
+pub const WM_INSETS_REP_MAX_LEN: usize = WM_INSETS_REP_LEN + WM_INSETS_HINGE_BLK_LEN;
 
 /// 解析 OP_WM_INSETS 应答——三态分离：`None` = 畸形（短成功形、`src` 未知位、
 /// 状态码野值）；`Some(Err(st))` = 1B 错误应答；`Some(Ok(insets))` = 成功。
@@ -4876,9 +5209,19 @@ pub fn parse_wm_insets_rep(buf: &[u8]) -> Option<Result<WmInsets, u8>> {
     if st != ST_OK {
         return if buf.len() == 1 { Some(Err(st)) } else { None };
     }
-    if buf.len() != WM_INSETS_REP_LEN || !wm_insets_src_known(buf[11]) {
+    let has_hinge = buf.len() == WM_INSETS_REP_LEN + WM_INSETS_HINGE_BLK_LEN;
+    if (buf.len() != WM_INSETS_REP_LEN && !has_hinge) || !wm_insets_src_known(buf[11]) {
         return None;
     }
+    // flags bit0 必须和实际长度一致——不一致 = 畸形包。
+    if (buf[12] & 1 == 1) != has_hinge {
+        return None;
+    }
+    let hinge = if has_hinge {
+        Hinge { x: le16(buf, 13)?, y: le16(buf, 15)?, w: le16(buf, 17)?, h: 0, angle_deg: le16(buf, 19)? }
+    } else {
+        HINGE_NONE
+    };
     Some(Ok(WmInsets {
         status_top: le16(buf, 1)?,
         nav_bottom: le16(buf, 3)?,
@@ -4886,6 +5229,7 @@ pub fn parse_wm_insets_rep(buf: &[u8]) -> Option<Result<WmInsets, u8>> {
         cutout_right: le16(buf, 7)?,
         ime_bottom: le16(buf, 9)?,
         src: buf[11],
+        hinge,
     }))
 }
 
@@ -5021,6 +5365,124 @@ const _: () = assert!(WM_REP_MAX <= 256);
 
 #[cfg(test)]
 mod tests {
+    // ── 折叠姿态（G3 刀 2 布局侧）──────────────────────────────────────────
+    #[test]
+    fn fold_posture_thresholds_and_no_hinge() {
+        assert_eq!(fold_posture(&HINGE_NONE), FoldPosture::Flat, "无铰链 = 展平");
+        let v = |angle: u16| Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: angle };
+        assert_eq!(fold_posture(&v(180)), FoldPosture::Flat);
+        assert_eq!(fold_posture(&v(165)), FoldPosture::Flat, "阈值含端点");
+        assert_eq!(fold_posture(&v(166)), FoldPosture::Flat);
+        assert_eq!(fold_posture(&v(164)), FoldPosture::Half);
+        assert_eq!(fold_posture(&v(90)), FoldPosture::Half, "书姿态");
+        assert_eq!(fold_posture(&v(16)), FoldPosture::Half);
+        assert_eq!(fold_posture(&v(15)), FoldPosture::Closed, "阈值含端点");
+        assert_eq!(fold_posture(&v(0)), FoldPosture::Closed);
+        // 角度约定换算：berry-ui 的 open_deg（0 = 全开）→ 本面（0 = 合上）。
+        assert_eq!(fold_angle_from_open_deg(0), 180, "berry-ui 全开 = 本面展平");
+        assert_eq!(fold_angle_from_open_deg(180), 0, "berry-ui 全合 = 本面合上");
+        assert_eq!(fold_angle_from_open_deg(90), 90, "中点同");
+        assert_eq!(fold_angle_from_open_deg(200), 0, "超界夹到合上");
+        // 带全零尺寸（没在 NONE 常量里）也当展平。
+        assert_eq!(fold_posture(&Hinge { x: 0, y: 0, w: 0, h: 0, angle_deg: 90 }), FoldPosture::Flat);
+        // 线上形：只有 w、h == 0 的竖带（半开）→ Half，两半按全屏高算。
+        let wire = Hinge { x: 530, y: 0, w: 20, h: 0, angle_deg: 90 };
+        assert_eq!(fold_posture(&wire), FoldPosture::Half, "h == 0 不是无铰链");
+        let (l, r) = half_panes(1080, 1920, &wire).unwrap();
+        assert_eq!((l, r), (Some(Pane { x: 0, y: 0, w: 530, h: 1920 }), Some(Pane { x: 550, y: 0, w: 530, h: 1920 })));
+    }
+
+    #[test]
+    fn half_panes_split_by_band_orientation() {
+        let edge = Hinge { x: 64000, y: 0, w: 3200, h: 0, angle_deg: 90 };
+        let (a, b) = half_panes(65000, 1080, &edge).unwrap();
+        assert_eq!((a.unwrap().w, b), (64000, None));
+        let edge = Hinge { x: 0, y: 64000, w: 0, h: 3200, angle_deg: 90 };
+        let (a, b) = half_panes(1080, 65000, &edge).unwrap();
+        assert_eq!((a.unwrap().h, b), (64000, None));
+        // 竖带 x=530 w=20：左 [0,530)、右 [550,1080)。
+        let v = Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 90 };
+        let (l, r) = half_panes(1080, 1920, &v).unwrap();
+        assert_eq!(l, Some(Pane { x: 0, y: 0, w: 530, h: 1920 }));
+        assert_eq!(r, Some(Pane { x: 550, y: 0, w: 530, h: 1920 }));
+        // 横带 y=500 h=30：上 [0,500)、下 [530,1920)。
+        let h = Hinge { x: 0, y: 500, w: 1080, h: 30, angle_deg: 90 };
+        let (t, b) = half_panes(1080, 1920, &h).unwrap();
+        assert_eq!(t, Some(Pane { x: 0, y: 0, w: 1080, h: 500 }));
+        assert_eq!(b, Some(Pane { x: 0, y: 530, w: 1080, h: 1390 }));
+        // 带贴左沿：左半为空，右半仍在。
+        let edge = Hinge { x: 0, y: 0, w: 40, h: 1920, angle_deg: 90 };
+        let (l2, r2) = half_panes(1080, 1920, &edge).unwrap();
+        assert_eq!((l2, r2), (None, Some(Pane { x: 40, y: 0, w: 1040, h: 1920 })));
+        // 展平 / 合上 → None；带越界 → None。
+        assert!(half_panes(1080, 1920, &Hinge { angle_deg: 180, ..v }).is_none(), "展平不分裂");
+        assert!(half_panes(1080, 1920, &Hinge { angle_deg: 5, ..v }).is_none(), "合上换屏");
+        assert!(half_panes(1080, 1920, &Hinge { x: 2000, y: 0, w: 20, h: 1920, angle_deg: 90 }).is_none(), "带越界");
+    }
+
+
+    // ── G5 3b-2 刀 c：形态 → 窗口布局缺省 ──────────────────────────────────────────
+    #[test]
+    fn default_wm_layout_for_shell() {
+        assert_eq!(default_wm_layout_for(0), WmLayout::Fullscreen, "未声明零漂移");
+        assert_eq!(default_wm_layout_for(1), WmLayout::Fullscreen, "Watch 单窗口");
+        assert_eq!(default_wm_layout_for(2), WmLayout::Fullscreen, "Phone 单窗口 + 壳导航");
+        assert_eq!(default_wm_layout_for(3), WmLayout::SplitV, "Tablet 上下分屏");
+        assert_eq!(default_wm_layout_for(4), WmLayout::Free, "Desktop 自由窗口");
+        assert_eq!(default_wm_layout_for(9), WmLayout::Fullscreen, "未知零漂移");
+    }
+
+
+    // —— G5 刀 2b：split_edge_hint——拖拽落点 → 建议布局 ——
+    #[test]
+    fn split_edge_hint_four_edges_center_and_offscreen() {
+        let d = (1088u32, 1920u32);
+        use WmLayout::{Fullscreen, SplitH, SplitV};
+        // 四边带（1/8 = 136px / 240px）——无起点
+        assert_eq!(split_edge_hint(None, Some((10, 960)), d), Some(SplitV), "左带");
+        assert_eq!(split_edge_hint(None, Some((1078, 960)), d), Some(SplitV), "右带");
+        assert_eq!(split_edge_hint(None, Some((544, 10)), d), Some(SplitH), "上带");
+        assert_eq!(split_edge_hint(None, Some((544, 1910)), d), Some(SplitH), "下带");
+        // 带边界：band_w = 136——x=135 左带、x=136 非带
+        assert_eq!(split_edge_hint(None, Some((135, 960)), d), Some(SplitV));
+        assert_eq!(split_edge_hint(None, Some((136, 960)), d), Some(Fullscreen), "x=136 出左带");
+        // 中央 → Fullscreen（取消分屏）
+        assert_eq!(split_edge_hint(None, Some((544, 960)), d), Some(Fullscreen), "中央");
+        // 四角：水平优先
+        assert_eq!(split_edge_hint(None, Some((10, 10)), d), Some(SplitV), "左上角 → SplitV");
+        assert_eq!(split_edge_hint(None, Some((1078, 1910)), d), Some(SplitV), "右下角 → SplitV");
+        // 出屏 → Fullscreen（取消）
+        assert_eq!(split_edge_hint(None, Some((-1, 960)), d), Some(Fullscreen), "出左");
+        assert_eq!(split_edge_hint(None, Some((1088, 960)), d), Some(Fullscreen), "出右（= dw）");
+        // to = None → None（不建议）
+        assert_eq!(split_edge_hint(Some((544, 960)), None, d), None, "拖拽未落点");
+    }
+
+    #[test]
+    fn split_edge_hint_excludes_edge_where_drag_started() {
+        let d = (1088u32, 1920u32);
+        use WmLayout::{Fullscreen, SplitH, SplitV};
+        // 起点在左带、落点也在左带 → 左带作废 → Fullscreen（从边缘滑出不是要分屏）
+        assert_eq!(split_edge_hint(Some((10, 960)), Some((20, 960)), d), Some(Fullscreen), "起点左带 → 排除左右");
+        // 起点在左带、落点在上带 → 左右作废，上下仍可 → SplitH
+        assert_eq!(split_edge_hint(Some((10, 960)), Some((544, 10)), d), Some(SplitH), "起点左带落点上带 → SplitH");
+        // 起点上带、落点左带 → 上下作废，左右仍可 → SplitV
+        assert_eq!(split_edge_hint(Some((544, 10)), Some((10, 960)), d), Some(SplitV), "起点上带落点左带 → SplitV");
+        // 起点左带、落点左下角 → 左右作废、上下（下）仍可 → SplitH
+        assert_eq!(split_edge_hint(Some((10, 960)), Some((10, 1910)), d), Some(SplitH), "起点左带落点左下角 → SplitH");
+        // 起点在中央 → 不排除任何带
+        assert_eq!(split_edge_hint(Some((544, 960)), Some((10, 960)), d), Some(SplitV), "起点中央落点左带 → SplitV");
+    }
+
+    #[test]
+    fn split_edge_hint_tiny_display_degenerates_gracefully() {
+        // 1×1 屏：band_w = 0 → 任何 x 都 ≥ 0 = 出带 → 全 Fullscreen（不 panic、不越界）
+        assert_eq!(split_edge_hint(None, Some((0, 0)), (1, 1)), Some(WmLayout::Fullscreen));
+        // dw = 7：band = 0；dw = 8：band = 1——x=0 左带
+        assert_eq!(split_edge_hint(None, Some((0, 0)), (8, 8)), Some(WmLayout::SplitV), "8px 屏 x=0 在 1px 左带");
+        assert_eq!(split_edge_hint(None, Some((7, 7)), (8, 8)), Some(WmLayout::SplitV), "右下角 → 水平优先");
+    }
+
     use super::*;
 
     /// 测试样本事件（history_len ∈ 0..=3，采样值随 seed 区分防静默错位）。
@@ -6773,6 +7235,7 @@ mod tests {
             };
         }
         WmSnapshot {
+            layout: WmLayout::Fullscreen,
             version: 0x0A00_0001,
             disp_w: 800,
             disp_h: 600,
@@ -8664,7 +9127,7 @@ mod tests {
     #[test]
     fn desktop_flag_in_snapshot_known_and_others_rejected() {
         let base = WmEntry { id: 1, parent: 0, group: 0, x: 0, y: 0, w: 8, h: 8, layer: WM_LAYER_APP, z: 0, flags: 0 };
-        let mut snap = WmSnapshot { version: 1, disp_w: 800, disp_h: 600, entries: [base; WM_WINDOWS_MAX], count: 1 };
+        let mut snap = WmSnapshot { layout: WmLayout::Fullscreen, version: 1, disp_w: 800, disp_h: 600, entries: [base; WM_WINDOWS_MAX], count: 1 };
         snap.entries[0].flags = WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP;
         let mut out = [0u8; WM_REP_MAX];
         let n = encode_wm_snapshot_rep(&mut out, &snap).unwrap();
@@ -8800,7 +9263,7 @@ mod tests {
         let sys_ent = WmEntry { layer: WM_LAYER_SYSTEM, group: WM_SYS_ROLE_NAV, flags: WM_WIN_F_VISIBLE | WM_WIN_F_DESKTOP, ..base };
         assert!(!wm_win_edge_to_edge(&sys_ent));
         assert_eq!(wm_win_sys_role(&sys_ent), WM_SYS_ROLE_NAV);
-        let mut snap = WmSnapshot { version: 3, disp_w: 1080, disp_h: 1920, entries: [base; WM_WINDOWS_MAX], count: 2 };
+        let mut snap = WmSnapshot { layout: WmLayout::Fullscreen, version: 3, disp_w: 1080, disp_h: 1920, entries: [base; WM_WINDOWS_MAX], count: 2 };
         snap.entries[1] = sys_ent;
         let kn = encode_wm_snapshot_rep(&mut buf, &snap).expect("e2e snap encode");
         let got = parse_wm_snapshot_rep(&buf[..kn]).unwrap().unwrap();
@@ -8827,12 +9290,24 @@ mod tests {
             cutout_right: 0,
             ime_bottom: 0,
             src: INSETS_SRC_STATUS | INSETS_SRC_NAV,
+    hinge: HINGE_NONE,
         };
-        let mut rep = [0u8; 16];
+        let mut rep = [0u8; WM_INSETS_REP_MAX_LEN];
         let rn = encode_wm_insets_rep(&mut rep, &ins).expect("insets rep encode");
         assert_eq!(rn, WM_INSETS_REP_LEN);
         assert_eq!(parse_wm_insets_rep(&rep[..rn]), Some(Ok(ins)));
-        // Reserved byte at offset 12 is ignored on decode.
+        // 带铰链时必须写满 21B；短缓冲拒绝，不能返回“长度 21 但只写 13”的假包。
+        let hinged = WmInsets {
+            hinge: Hinge { x: 530, y: 0, w: 20, h: 0, angle_deg: 90 },
+            ..ins
+        };
+        assert_eq!(encode_wm_insets_rep(&mut rep, &hinged), Some(WM_INSETS_REP_MAX_LEN));
+        assert_eq!(parse_wm_insets_rep(&rep[..WM_INSETS_REP_MAX_LEN]), Some(Ok(hinged)));
+        let mut short = [0u8; WM_INSETS_REP_LEN];
+        assert_eq!(encode_wm_insets_rep(&mut short, &hinged), None, "hinge 21B 不得截成 13B");
+        // Reserved byte at offset 12 is ignored on decode (re-encode the 13B form
+        // after the 21B hinge case so the length/flag pair remains coherent).
+        let _ = encode_wm_insets_rep(&mut rep, &ins).unwrap();
         rep[12] = 0xAA;
         assert_eq!(parse_wm_insets_rep(&rep[..rn]), Some(Ok(ins)));
         // Zero insets round-trip.
@@ -8929,6 +9404,36 @@ mod tests {
         assert_eq!(style.density(), Density::new(18, 5));
     }
 
+    // ── G5 3b-2 刀 b：形态 → 系统栏几何 ────────────────────────────────────────────
+    #[test]
+    fn display_spec_shell_drives_status_and_nav_height() {
+        let d = display_spec(1080, 1920).density; // 3/1
+        let base = display_spec_at(1080, 1920, d);
+        assert_eq!(base.shell, 0, "缺省未声明");
+        assert_eq!(base.status_h(), base.density.vp(STATUS_VP_PORTRAIT), "未声明 = Phone 律（零漂移）");
+        assert!(base.nav_h() > 0);
+        // Phone(2)：同未声明
+        let ph = display_spec_at_shell(1080, 1920, d, 2);
+        assert_eq!((ph.status_h(), ph.nav_h()), (base.status_h(), base.nav_h()));
+        assert!(!ph.is_desktop() && !ph.is_watch());
+        // Tablet(3)：同 Phone（平板仍用手势导航）
+        let tb = display_spec_at_shell(1600, 2560, d, 3);
+        assert_eq!((tb.status_h(), tb.nav_h()), (display_spec_at(1600, 2560, d).status_h(), display_spec_at(1600, 2560, d).nav_h()));
+        // Desktop(4)：status 0 / nav 0
+        let dk = display_spec_at_shell(1920, 1080, d, 4);
+        assert!(dk.is_desktop());
+        assert_eq!((dk.status_h(), dk.nav_h()), (0, 0), "桌面：系统栏归 WM 任务栏");
+        // Watch(1)：status 18vp / nav 0
+        let w = display_spec_at_shell(454, 454, d, 1);
+        assert!(w.is_watch());
+        assert_eq!(w.status_h(), w.density.vp(STATUS_VP_WATCH), "手表状态栏 18vp");
+        assert_eq!(w.nav_h(), 0, "手表无导航栏");
+        // 未知(9)：按 Phone（零漂移）
+        let uk = display_spec_at_shell(1080, 1920, d, 9);
+        assert_eq!((uk.status_h(), uk.nav_h()), (base.status_h(), base.nav_h()));
+        assert_eq!(STATUS_VP_WATCH, 18);
+    }
+
     #[test]
     fn display_spec_at_takes_the_style_density() {
         let s = display_spec_at(1080, 1920, Density::new(18, 5));
@@ -8979,6 +9484,28 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod hinge_req_tests {
+    use super::*;
+
+    #[test]
+    fn wm_hinge_req_roundtrip_and_len_law() {
+        let h = Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 90 };
+        let mut buf = [0u8; 9];
+        let n = encode_wm_hinge_req(&mut buf, &h).unwrap();
+        assert_eq!(n, 9);
+        assert_eq!(&buf[..9], &[OP_WM_HINGE, 0x12, 0x02, 0, 0, 0x14, 0, 0x5A, 0], "opcode + LE：x=530 y=0 w=20 angle=90");
+        let back = parse_wm_hinge_req(&buf[..n]).unwrap();
+        assert_eq!((back.x, back.y, back.w, back.angle_deg), (530, 0, 20, 90));
+        assert_eq!(back.h, 0, "h 不上线，消费者按屏算");
+        // 长度律：恰 8B。
+        assert!(parse_wm_hinge_req(&buf[..8]).is_none(), "少一字节");
+        assert!(parse_wm_hinge_req(&[0u8; 10]).is_none(), "错 opcode");
+        let mut small = [0u8; 8];
+        assert!(encode_wm_hinge_req(&mut small, &h).is_none());
+    }
+}
+
 mod tier_tests {
     use super::*;
 

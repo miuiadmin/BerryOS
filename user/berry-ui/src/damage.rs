@@ -156,6 +156,13 @@ fn wire_intersects(a: &Rect, b: &Rect) -> bool {
     (a.x.max(b.x) as u64) < ar.min(br) && (a.y.max(b.y) as u64) < ab.min(bb)
 }
 
+/// 使用宽端点，避免右/下界超过 u32 时将部分覆盖误判为完全包含。
+fn covers(outer: &Rect, inner: &Rect) -> bool {
+    outer.x <= inner.x && outer.y <= inner.y
+        && u64::from(outer.x) + u64::from(outer.w) >= u64::from(inner.x) + u64::from(inner.w)
+        && u64::from(outer.y) + u64::from(outer.h) >= u64::from(inner.y) + u64::from(inner.h)
+}
+
 /// wire u32 两矩形包络（u64 几何 → u32 饱和收口）。
 fn wire_envelope(a: &Rect, b: &Rect) -> Rect {
     let x = a.x.min(b.x);
@@ -193,6 +200,8 @@ pub fn try_merge(a: &Rect, b: &Rect) -> Option<Rect> {
         return None; // 零面积不入合并代数（调用侧 add 已丢弃，防御双保险）
     }
     let env = wire_envelope(a, b);
+    // 饱和包络仅能作摘要；宽高已经截断时不能拿它替代原矩形。
+    if !covers(&env, a) || !covers(&env, b) { return None; }
     let env_area = env.w as u128 * env.h as u128;
     let sum = (a.w as u128 * a.h as u128) + (b.w as u128 * b.h as u128);
     if env_area * MERGE_WASTE_DEN as u128 <= sum * MERGE_WASTE_NUM as u128 {
@@ -219,6 +228,23 @@ pub struct DamageSet {
 }
 
 impl DamageSet {
+    /// 增量软光栅：仅接收非 FULL 的脏区集，空集零写。整帧由宿主决定清底色。
+    /// 先校验所有 wire 坐标，再由图形队列按命令依赖和裁剪成本决定是否分片。
+    pub fn raster_incremental(
+        &self, dl: &berry_gfx::cmd::DisplayList<'_>, fb: &mut [u8],
+        desc: &berry_gfx::color::TextureDesc, transparent: bool,
+    ) -> Result<(), berry_gfx::queue::SubmitError> {
+        use berry_gfx::{cmd::Rect as Clip, queue::{Queue, SubmitError}};
+        let n = self.count as usize;
+        let mut clips = [Clip::new(0, 0, 0, 0); berry_guiproto::DAMAGE_MAX];
+        if self.full || n > clips.len() { return Err(SubmitError::BadDirtyRect); }
+        let cv = |v| i32::try_from(v).map_err(|_| SubmitError::BadDirtyRect);
+        for (dst, r) in clips.iter_mut().zip(&self.rects[..n]) {
+            *dst = Clip::new(cv(r.x)?, cv(r.y)?, cv(r.w)?, cv(r.h)?);
+        }
+        Queue::new().submit_damage(dl, fb, desc, &clips[..n], transparent)
+    }
+
     pub const fn new() -> Self {
         Self {
             rects: [Rect { x: 0, y: 0, w: 0, h: 0 }; berry_guiproto::DAMAGE_MAX],
@@ -244,6 +270,8 @@ impl DamageSet {
         if self.full || r.w == 0 || r.h == 0 {
             return;
         }
+        // 父节点与子节点同帧失效时不重复提交被覆盖的像素。
+        if self.iter().any(|old| covers(old, &r)) { return; }
         // ① 优先相交者中的可并（最小包络）
         let mut hit: Option<(usize, Rect)> = None;
         for pass in 0..2 {
@@ -268,6 +296,15 @@ impl DamageSet {
         }
         if let Some((i, m)) = hit {
             self.rects[i] = m;
+            // 仅删除完整包含项，不连锁扩张包络；原有 1.25 浪费上限保持不变。
+            let mut keep = 0;
+            for j in 0..self.count as usize {
+                if i == j || !covers(&m, &self.rects[j]) {
+                    self.rects[keep] = self.rects[j];
+                    keep += 1;
+                }
+            }
+            self.count = keep as u8;
             return;
         }
         // ② 未并可并：未满直挂
@@ -767,5 +804,12 @@ mod tests {
         assert!(rs.add(r(10, 10, 20, 8)));
         assert!(rs.add(r(10, 26, 20, 4)));
         assert_eq!(rs.visible(&r(10, 10, 20, 20)), r(10, 18, 20, 8), "只剩中段 160");
+    }
+}
+
+impl RectI {
+    /// 第 `row` 行的行顶（行距 `step`），饱和加法——换行 Text 的逐行发射用。
+    pub(crate) fn saturating_add_row(&self, row: usize, step: u32) -> i32 {
+        self.y.saturating_add(i32::try_from(row).unwrap_or(i32::MAX).saturating_mul(i32::try_from(step).unwrap_or(i32::MAX)))
     }
 }

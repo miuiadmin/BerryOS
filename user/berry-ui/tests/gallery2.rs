@@ -265,7 +265,7 @@ fn build_kind_button_states(ui: &mut UiMain, c: NodeId) {
     let _normal = make(ui, b"Normal");
     let pressed = make(ui, b"Pressed");
     let _disabled = make(ui, b"Disabled");
-    ui.set_press_map(&[(pressed, pressed)]).unwrap();
+    ui.replace_press_map(&[(pressed, pressed)]).unwrap();
     ui.layout();
     let b = ui.bounds(pressed).unwrap();
     press_hold(ui, (b.x + b.w / 2) as u32, (b.y + b.h / 2) as u32);
@@ -1005,7 +1005,9 @@ fn gallery2_golden_hashes() {
         ("kind_layout", 0x724641dc838a2fed),
         ("pat_topbar", 0xb2f7af5ba2193cf4),
         ("pat_bottomtabs", 0xcee41bf9ef54b076),
-        ("pat_listitem_5state", 0xb8865ccafc14838d),
+        // 重钉：caption 曾越出 20px 内边距内容盒（字形画到 x=441 > 440），Text 盒夹到可用宽 +
+        // 尾省略后收口（dump TSV 0x1aea8ea2329d0215）。
+        ("pat_listitem_5state", 0x1aea8ea2329d0215),
         ("pat_navstack", 0x4e1ed123712a4d18),
     ];
     let have: HashMap<&str, u64> = render_all().into_iter().map(|(c, _, h)| (c.name, h)).collect();

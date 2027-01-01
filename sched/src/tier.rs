@@ -39,8 +39,7 @@
 //!   2 核对称 1024 → `C2MobileHetero` → 15ms / 200ms / EAS 门 true /
 //!   AI 门 true（移动异构档起启用轻量 advisor）。
 
-use berry_hal_aarch64 as hal;
-use berry_tierface::{HardwareCaps, RuntimePressure, SchedPolicy, TierProfile, TierReceipt};
+use berry_tierface::{HardwareCaps, PowerTier, RuntimePressure, SchedPolicy, TierProfile, TierReceipt};
 use crate::spin::TypedSpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
@@ -50,12 +49,10 @@ static TIER_SLACK_UTILITY_NS: AtomicU64 = AtomicU64::new(0);
 static TIER_SLACK_BACKGROUND_NS: AtomicU64 = AtomicU64::new(0);
 /// 平台分级调度时间片频率（Hz；0 = 未 init——ktest 纯函数面零漂移）。
 static TIER_SLICE_HZ: AtomicU16 = AtomicU16::new(0);
-/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照（CPU 面全原子，供
-/// [`apply_runtime_pressure`] 重算）。
-static TIER_CAPS_INITIALIZED: AtomicBool = AtomicBool::new(false);
-static TIER_CAPS_NR_CPUS: AtomicU16 = AtomicU16::new(0);
-static TIER_CAPS_MAX_CPU_CAPACITY: AtomicU16 = AtomicU16::new(0);
-static TIER_CAPS_IS_SYMMETRIC_DOMAINS: AtomicBool = AtomicBool::new(true);
+// 锁内一次投影后发布，唤醒/投放路径只需一个原子读，不持压力锁。
+const COALESCE: u8 = 1;
+const SAVER: u8 = 2;
+static PRESSURE_FLAGS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// EAS 异构拓扑门（Linux 同律：对称拓扑无能量收益——`place()` 消费）。
 /// 缺省 `true` = 未 init（ktest 纯函数面零漂移）；`init` 后按
 /// `SchedPolicy.eas_hetero_enabled` 落位。
@@ -153,12 +150,7 @@ pub fn aggressive_deep_idle() -> bool {
 /// `block_current` 走旧 `timer_slack_defer_for_intent`（现役行为逐位
 /// 零漂移）。
 pub fn timer_coalesce_enabled() -> bool {
-    let p = runtime_pressure();
-    aggressive_deep_idle()
-        || p.thermal_level >= berry_tierface::THERMAL_SEVERE
-        || p.power_mode >= berry_tierface::POWER_MODE_AOD
-        || p.power_reserve
-        || p.wake_flood_active
+    PRESSURE_FLAGS.load(Ordering::Acquire) & COALESCE != 0
 }
 
 /// **运行期设备情况 → EAS 放置偏置**（Wave 2CL——「该省电时省电」的
@@ -173,15 +165,7 @@ pub fn timer_coalesce_enabled() -> bool {
 /// 返回值 = policy placement hint 词汇域内的「偏 little」值 `1`；常态返 `0`
 /// （无偏置——既有 `hint==0 → None 不进 EAS 面` 行为零漂移）。
 pub fn runtime_placement_bias() -> u8 {
-    let p = runtime_pressure();
-    if p.thermal_level >= berry_tierface::THERMAL_SEVERE
-        || p.power_mode >= berry_tierface::POWER_MODE_AOD
-        || p.power_reserve
-    {
-        1
-    } else {
-        0
-    }
+    u8::from(PRESSURE_FLAGS.load(Ordering::Acquire) & SAVER != 0)
 }
 
 /// 读 idle C-state 选档的预测驻留倍率（`init` 前恒 1——ktest 纯函数面
@@ -199,25 +183,78 @@ pub fn idle_residency_scale() -> u64 {
 
 // ---- Wave 2CH：运行期压力快照（自适应设备情况调整）----
 
-/// 运行期压力快照（`TypedSpinLock` 保护；缺省 = `nominal`）。
-///
-/// 读面：[`runtime_pressure`] 拷一份快照；写面：[`set_runtime_pressure`]
-/// 整份换装 + 即时重投影（`hardware_caps_from_runtime` × 当前压力 →
-/// `SchedPolicy` → 全部静态存同步刷新）。锁窗 O(1)——12B 快照 + 一次
-/// 投影，无分配、无 HAL MMIO（`hardware_caps_from_runtime` 只读原子）。
-static RUNTIME_PRESSURE: TypedSpinLock<RuntimePressure> =
-    TypedSpinLock::new(RuntimePressure::nominal());
+/// 控制面只保留一把锁。压力、拓扑及完整回执由同一写者一次换装；
+/// IRQ 屏蔽避免同核重入，计时器和放置热路径只读 PRESSURE_FLAGS。
+struct Projection {
+    caps: Option<HardwareCaps>,
+    pressure: RuntimePressure,
+    receipt: TierReceipt,
+    motion_slot: Option<&'static core::sync::atomic::AtomicU32>,
+}
+static PROJECTION: TypedSpinLock<Projection> = TypedSpinLock::new(Projection {
+    caps: None,
+    pressure: RuntimePressure::nominal(),
+    receipt: TierReceipt::zeroed(),
+    motion_slot: None,
+});
 
-/// 压力世代号（每次 [`set_runtime_pressure`]/op=8 提交 +1；0 = boot 基线）。
-static PRESSURE_GEN: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-/// 六端执行回执（Wave 2CL：op=8 提交时同代投影落账，op=10 读回）。
-static TIER_RECEIPT: TypedSpinLock<TierReceipt> =
-    TypedSpinLock::new(TierReceipt::zeroed());
+fn control<R>(f: impl FnOnce(&mut Projection) -> R) -> R {
+    let saved = hal::irq_save();
+    hal::disable_irq();
+    let result = {
+        let mut state = PROJECTION.lock();
+        f(&mut state)
+    };
+    hal::irq_restore(saved);
+    result
+}
 
-/// 读当前运行期压力快照（整份拷贝——读窗内不受后续换装影响）。
+/// 仅发布规范化执行上限。CPU 的保守画像尚无屏幕能力，不能把其 E0 当成
+/// 所有窗口的上限；由窗口另与实际能力相交。未知供电时仅在设备确实
+/// 报出电池放电时使用移动档阈值（无电池按约定上报 100）。
+fn publish_motion(s: &Projection) {
+    use berry_tierface::PowerTier;
+    let Some(slot) = s.motion_slot else { return };
+    let power = s.caps.map_or(PowerTier::P0MainsServer, |c| effective_power(c.power_kind, &s.pressure));
+    let word = berry_tierface::motion_ceiling(power, &s.pressure).to_word();
+    if slot.load(Ordering::Relaxed) != word { slot.store(word, Ordering::Release); }
+}
+
+/// 由平台在初始化永驻用户只读页时绑定一次。不传递原始压力、硬件或管理句柄。
+pub fn install_motion_slot(slot: &'static core::sync::atomic::AtomicU32) {
+    control(|s| {
+        assert!(s.motion_slot.is_none(), "motion slot already bound");
+        s.motion_slot = Some(slot);
+        publish_motion(s);
+    });
+}
+
+/// 内核自测读回平台实际发布字；无此通道的平台返回 0。
+pub fn motion_word() -> u32 {
+    control(|s| s.motion_slot.map_or(0, |slot| slot.load(Ordering::Acquire)))
+}
+
 pub fn runtime_pressure() -> RuntimePressure {
-    *RUNTIME_PRESSURE.lock()
+    control(|s| s.pressure)
+}
+
+/// 只报电源供给（电量 %、是否市电）——其余压力字段（温控/内存/储备）保留（K3 电源闭环：
+/// berry-power 的电池帧只有电量/市电，`set_runtime_pressure` 是整份替换、它不敢用未知值
+/// 填温控/内存——留窗表窗 1）。同值不重投影（去抖：每帧电池帧都调，变化才动）。
+/// 返回是否生效了变化。
+pub fn set_power_supply(battery_pct: u8, on_ac_power: bool) -> bool {
+    let pct = battery_pct.min(100);
+    control(|s| {
+        if s.pressure.battery_pct == pct && s.pressure.on_ac_power == on_ac_power {
+            return false;
+        }
+        s.pressure.battery_pct = pct;
+        s.pressure.on_ac_power = on_ac_power;
+        s.receipt.gen = s.receipt.gen.wrapping_add(1);
+        crate::dvfs::apply_runtime_pressure(&s.pressure);
+        project(s);
+        true
+    })
 }
 
 /// 运行期压力换装 + 即时重投影（Wave 2CH——「该省电时省电、该爆发时
@@ -235,19 +272,58 @@ pub fn runtime_pressure() -> RuntimePressure {
 /// 值域执法归调用方（syscall 面 / future berry-power 注入面）——本面
 /// 信任调用方（同 `set_timer_slack_ns` 纪律）。
 pub fn set_runtime_pressure(p: &RuntimePressure) -> SchedPolicy {
-    let caps = recorded_runtime_caps().unwrap_or_else(hardware_caps_from_runtime);
-    let mut guard = RUNTIME_PRESSURE.lock();
-    *guard = *p;
-    let policy = sched_policy_with_pressure(&caps, &guard);
-    apply_policy(&policy);
-    // Wave 2CL：六端执行回执落账——同代 caps × 压力完整投影（六域
-    // `EffectivePolicies`），世代号 +1 原子递增后整份换装（读面
-    // [`tier_receipt`] 拷快照，见 op=10 TIER_RECEIPT）。
-    let gen = PRESSURE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    control(|s| {
+        s.pressure = *p;
+        s.receipt.gen = s.receipt.gen.wrapping_add(1);
+        crate::dvfs::apply_runtime_pressure(p);
+        project(s)
+    })
+}
+
+/// 运行态电源修正：caps 的 `power_kind` 是**硬件静态**（有无电池/多大）；`pressure.on_ac_power`
+/// 是**运行态**（插没插电）。市电档（P0）的机器报了"没插电 + 电量 <100%"——它其实有电池
+/// （DT/固件把它当台式机报错了，或笔记本固件只报 AC 存在）→ 当 P2 手机电池算。反向不升：
+/// P2/P3 插电仍是电池档（P3 的"AC/电池双态瞬切"是 derive_policies 里的 power_mode 事，
+/// 不是 power_kind 的事）。`publish_motion` 与 `project` 同律——**一处修正两处吃到**
+///（之前只有 motion 修，policy 看 P0——同一 caps 两个 tier）。
+/// 最近一次 `project()` 算出的运行期电源身份（`effective_power` 结果；0 = 未投影）。dvfs 的
+/// `runtime_pressure_factor` 据此派生储备频帽——手机 10% 电池态不只 SchedPolicy 收紧，
+/// 频帽同收（之前 dvfs 只读显式 `power_reserve`，派生储备它看不见）。
+static CURRENT_POWER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn current_power_kind() -> PowerTier {
+    match CURRENT_POWER.load(Ordering::Acquire) {
+        1 => PowerTier::P1MicroBattery,
+        2 => PowerTier::P2MobileBattery,
+        3 => PowerTier::P3LargeBattery,
+        _ => PowerTier::P0MainsServer,
+    }
+}
+
+fn effective_power(static_power: PowerTier, pressure: &RuntimePressure) -> PowerTier {
+    if static_power == PowerTier::P0MainsServer && !pressure.on_ac_power && pressure.battery_pct < 100 {
+        PowerTier::P2MobileBattery
+    } else {
+        static_power
+    }
+}
+
+fn project(s: &mut Projection) -> SchedPolicy {
+    let mut caps = s.caps.unwrap_or_else(hardware_caps_from_runtime);
+    let guard = s.pressure;
+    caps.power_kind = effective_power(caps.power_kind, &guard);
+    CURRENT_POWER.store(caps.power_kind as u8, Ordering::Release);
     let profile: TierProfile = berry_tierface::classify(&caps);
-    let eff = berry_tierface::derive_policies(profile, &guard);
-    *TIER_RECEIPT.lock() = TierReceipt {
-        gen,
+    let mut eff = berry_tierface::derive_policies(profile, &guard);
+    eff.sched = topology_policy(&caps, eff.sched);
+    apply_policy(&eff.sched);
+    let saver = guard.thermal_level >= berry_tierface::THERMAL_SEVERE
+        || guard.power_mode >= berry_tierface::POWER_MODE_AOD
+        || berry_tierface::derive_power_reserve(caps.power_kind, &guard);
+    let coalesce = saver || eff.sched.aggressive_deep_idle || guard.wake_flood_active;
+    PRESSURE_FLAGS.store(u8::from(saver) * SAVER | u8::from(coalesce) * COALESCE, Ordering::Release);
+    s.receipt = TierReceipt {
+        gen: s.receipt.gen,
         thermal_level: guard.thermal_level,
         battery_pct: guard.battery_pct,
         mem_pressure: guard.mem_pressure,
@@ -261,18 +337,15 @@ pub fn set_runtime_pressure(p: &RuntimePressure) -> SchedPolicy {
         target_fps_cap: eff.effects.target_fps_cap,
         freeze_bg_strict: u8::from(eff.power.freeze_bg_strict),
         sched_deep_idle: u8::from(eff.sched.aggressive_deep_idle),
-        _rsv: 0,
+        _rsv: (caps.shell_kind & 0xFF) as u16, // 低字节 = 形态（fw_cfg form / DT / user 态报）——壳据此选默认布局
     };
-    // Wave 2CK：运行期设备情况同步落 DVFS 频率帽（「该省电时省电、该爆发
-    // 时爆发」的功耗预算面——CAP_SRC_POWER 槽；不碰热控槽的 per-CPU
-    // 热压联动，避免与热控来源双写竞争）。
-    crate::dvfs::apply_runtime_pressure(p);
-    policy
+    publish_motion(s);
+    eff.sched
 }
 
 /// 读当前六端执行回执（整份拷快照；boot 基线 gen=0，op=8 每提交 +1）。
 pub fn tier_receipt() -> TierReceipt {
-    *TIER_RECEIPT.lock()
+    control(|s| s.receipt)
 }
 
 /// 复位回常态无压力快照 + 重投影（测试/boot 收口面）。
@@ -314,6 +387,12 @@ pub fn idle_lat_constraint_ns() -> u64 {
 
 /// 纯投影：`HardwareCaps` → `SchedPolicy`（`classify` + `derive_policies`
 /// 常态压力——ktest 可用合成 `HardwareCaps` 直测，不触 HAL/EM）。
+/// `HardwareCaps` → `CpuSchedTier` 序数（tierface `classify().cpu`——ktest 真容量断言用；
+/// kernel 不直接依赖 tierface）。
+pub fn cpu_tier_of(caps: &HardwareCaps) -> u8 {
+    berry_tierface::classify(caps).cpu as u8
+}
+
 pub fn sched_policy_from_caps(caps: &HardwareCaps) -> SchedPolicy {
     sched_policy_from_caps_and_pressure(caps, &RuntimePressure::nominal())
 }
@@ -326,7 +405,15 @@ pub fn sched_policy_with_pressure(
     pressure: &RuntimePressure,
 ) -> SchedPolicy {
     let profile: TierProfile = berry_tierface::classify(caps);
-    berry_tierface::derive_policies(profile, pressure).sched
+    topology_policy(caps, berry_tierface::derive_policies(profile, pressure).sched)
+}
+
+/// C4 是核数和尾延迟档，不是同构证明。保留其时间片同时给真实异构域开放 EAS。
+fn topology_policy(caps: &HardwareCaps, mut sched: SchedPolicy) -> SchedPolicy {
+    if sched.prefer_tail_latency_guard && !caps.is_symmetric_domains {
+        sched.eas_hetero_enabled = true;
+    }
+    sched
 }
 
 /// 旧名兼容（Wave 2CH 形——`sched_policy_with_pressure` 的别名）。
@@ -360,78 +447,105 @@ fn slack_ns_of_policy(p: &SchedPolicy) -> (u64, u64) {
     )
 }
 
-/// 启动期 `init()` 采集的运行期 `HardwareCaps` 快照落原子
-///（CPU 面三域——`nr_cpus` / `max_cpu_capacity` / `is_symmetric_domains`；
-/// 其余维度保守零值——见模块头）。此后运行期压力换装不再重复走 HAL/EM
-/// 只读探测（`set_runtime_pressure` 的热路径面）。
-#[inline]
-fn record_runtime_caps(caps: &HardwareCaps) {
-    TIER_CAPS_NR_CPUS.store(caps.nr_cpus, Ordering::Release);
-    TIER_CAPS_MAX_CPU_CAPACITY.store(caps.max_cpu_capacity, Ordering::Release);
-    TIER_CAPS_IS_SYMMETRIC_DOMAINS.store(caps.is_symmetric_domains, Ordering::Release);
-    TIER_CAPS_INITIALIZED.store(true, Ordering::Release);
-}
-
-/// 读回启动期记录的 `HardwareCaps`（`init` 前恒 `None`——零漂移）。
-#[inline]
-fn recorded_runtime_caps() -> Option<HardwareCaps> {
-    if !TIER_CAPS_INITIALIZED.load(Ordering::Acquire) {
-        return None;
-    }
-    let mut caps = HardwareCaps::zeroed();
-    caps.nr_cpus = TIER_CAPS_NR_CPUS.load(Ordering::Acquire);
-    caps.max_cpu_capacity = TIER_CAPS_MAX_CPU_CAPACITY.load(Ordering::Acquire);
-    caps.is_symmetric_domains = TIER_CAPS_IS_SYMMETRIC_DOMAINS.load(Ordering::Acquire);
-    Some(caps)
-}
-
-/// 运行期 `HardwareCaps` 快照（CPU 面；其余维度保守零值——见模块头）。
+/// 使用同一份可投放位图，不按最高编号推测在线数。没有完整 EM 时仍识别
+/// 硬件原始容量差；单核降频不永久改变机器的硬件分型。
 fn hardware_caps_from_runtime() -> HardwareCaps {
     let mut caps = HardwareCaps::zeroed();
-    let nr = hal::smp::nr_cpus();
-    caps.nr_cpus = nr as u16;
-    let mut max_cap: u32 = 0;
-    for c in 0..nr {
-        let cap = hal::smp::cpu_capacity(c as u32);
-        if cap > max_cap {
-            max_cap = cap;
-        }
+    let online = hal::smp::schedulable_cpu_mask();
+    caps.nr_cpus = online.count_ones().max(1) as u16;
+    let (mut min_cap, mut max_cap) = (u32::MAX, 0u32);
+    let mut bits = online;
+    while bits != 0 {
+        let c = bits.trailing_zeros();
+        bits &= bits - 1;
+        let cap = hal::smp::cpu_capacity(c).min(1024);
+        if cap != 0 { min_cap = min_cap.min(cap); }
+        max_cap = max_cap.max(cap);
     }
-    caps.max_cpu_capacity = max_cap.min(1024) as u16;
-    caps.is_symmetric_domains = crate::em::em_is_symmetric_online(nr);
+    caps.max_cpu_capacity = max_cap as u16;
+    caps.is_symmetric_domains = min_cap >= max_cap && crate::em::em_is_symmetric_mask(online);
+    merge_caps_override(&mut caps);
     caps
+}
+
+/// 运行期 caps 的**外部覆盖**——HAL/EM 推不出的维度（显示/内存/电源/形态）由内核启动期
+///（DT 解析——K3 刀 2；或 `main.rs` 自知量如 `ram_mib`）报上来。**user 态上报（Launcher 报
+/// 屏宽/形态——折叠屏展开/合上时的形态切换）是零实现**：无 syscall 面，`primary_width_vp`/
+/// `shell_kind` boot 后冻结；最自然的入口是 `berry_policy_bind` op=8 的 `RuntimePressureAbi._pad`
+/// （6B 保留恒 0）扩字段——与横屏接线同族，留档待做。`zeroed()` = 无覆盖。**合并律**：覆盖的非零字段信覆盖（`Option`-式：0 = 未报），
+/// CPU 维度（`nr_cpus`/`max_cpu_capacity`/`is_symmetric_domains`）**恒以 runtime 为准**——
+/// 它们每次拓扑变化重算，覆盖不该冻结它们。`topology_changed`/`cpu_online` 重算时同律。
+static CAPS_OVERRIDE: TypedSpinLock<HardwareCaps> = TypedSpinLock::new(HardwareCaps::zeroed());
+
+/// 提交覆盖（启动期或 user 态报形态）。零值 = 该字段不覆盖。每次提交**整表替换**（不是按位或
+/// ——撤报 = 再提交一个 zeroed）。
+pub fn commit_caps_override(ov: HardwareCaps) {
+    // 第一次 lock 也要关 IRQ：`merge_caps_override` 在 `control`（IRQ 关）内持 CAPS_OVERRIDE，
+    // 若本函数在 IRQ 开时被打断到那边再回来……不会（单线程顺序）——但 IRQ 里若有人调本函数
+    // （未来 user 态 op 经 syscall 不在 IRQ；保险起见同律）。
+    let saved = hal::irq_save();
+    hal::disable_irq();
+    *CAPS_OVERRIDE.lock() = ov;
+    hal::irq_restore(saved);
+    // 已 init 过就立刻重投影——未 init 则 init 时自然吃到
+    control(|s| {
+        if s.caps.is_some() {
+            s.caps = Some(hardware_caps_from_runtime());
+            project(s);
+        }
+    });
+}
+
+/// ktest 读面：当前投影的 caps 三个字段（覆盖面测试用）。
+pub fn caps_ram_mib_for_ktest() -> u32 { control(|s| s.caps.map_or(0, |c| c.ram_mib)) }
+pub fn caps_shell_for_ktest() -> u8 { control(|s| s.caps.map_or(0, |c| c.shell_kind)) }
+pub fn caps_nr_cpus_for_ktest() -> u16 { control(|s| s.caps.map_or(0, |c| c.nr_cpus)) }
+
+fn merge_caps_override(caps: &mut HardwareCaps) {
+    let ov = CAPS_OVERRIDE.lock();
+    let o = *ov;
+    drop(ov);
+    if o.gpu_kind != berry_tierface::GpuTier::G0None { caps.gpu_kind = o.gpu_kind; }
+    if o.power_kind != berry_tierface::PowerTier::P0MainsServer { caps.power_kind = o.power_kind; }
+    if o.has_display { caps.has_display = true; }
+    if o.shell_kind != 0 { caps.shell_kind = o.shell_kind; }
+    if o.ram_mib != 0 { caps.ram_mib = o.ram_mib; }
+    if o.primary_width_vp != 0 { caps.primary_width_vp = o.primary_width_vp; }
+    if o.battery_energy_mwh != 0 { caps.battery_energy_mwh = o.battery_energy_mwh; }
+    if o.panel_max_hz != 0 { caps.panel_max_hz = o.panel_max_hz; }
+    if o.panel_free_range { caps.panel_free_range = true; }
 }
 
 /// 初始化（`sched::init` 内调用一次；EM 注册后、首任务 spawn 前）：
 /// HAL + EM → `HardwareCaps` → **原子记录硬件快照** + 常态压力 →
 /// `SchedPolicy` → 全部静态存（含 `slice_hz`）。
 pub fn init() {
-    let caps = hardware_caps_from_runtime();
-    record_runtime_caps(&caps);
-    let pressure = runtime_pressure();
-    let policy = sched_policy_with_pressure(&caps, &pressure);
-    apply_policy(&policy);
-    // Wave 2CL：基线回执刷新（gen 取当前计数器——boot 首调时天然 0；
-    // ktest/重投影再入时保累计值不归零：重投影不是一次新的压力提交）。
-    let profile: TierProfile = berry_tierface::classify(&caps);
-    let eff = berry_tierface::derive_policies(profile, &pressure);
-    *TIER_RECEIPT.lock() = TierReceipt {
-        gen: PRESSURE_GEN.load(Ordering::Acquire),
-        thermal_level: pressure.thermal_level,
-        battery_pct: pressure.battery_pct,
-        mem_pressure: pressure.mem_pressure,
-        cpu_tier: profile.cpu as u8,
-        mem_tier: profile.memory as u8,
-        gpu_tier: profile.gpu as u8,
-        power_tier: profile.power as u8,
-        screen_tier: profile.screen as u8,
-        effects_tier: eff.effects.tier as u8,
-        max_refresh_hz: eff.screen.max_refresh_hz,
-        target_fps_cap: eff.effects.target_fps_cap,
-        freeze_bg_strict: u8::from(eff.power.freeze_bg_strict),
-        sched_deep_idle: u8::from(eff.sched.aggressive_deep_idle),
-        _rsv: 0,
-    };
+    control(|s| {
+        s.caps = Some(hardware_caps_from_runtime());
+        project(s);
+    });
+}
+
+/// 仅在发生真实可调度集合变更后调用，且在 RQ/REAPQ 解锁后执行。
+/// 不把 KT 核数试探误当成首次引导；不清压力、不增加提交代际。
+pub(crate) fn topology_changed() {
+    control(|s| {
+        if s.caps.is_some() {
+            s.caps = Some(hardware_caps_from_runtime());
+            project(s);
+        }
+    });
+}
+
+/// 重新上线后也需给该时钟域恢复已有的比例帽与热控帽；不依赖新任务第一次 Tick。
+pub(crate) fn cpu_online(cpu: usize) {
+    control(|s| {
+        if s.caps.is_some() {
+            s.caps = Some(hardware_caps_from_runtime());
+            crate::dvfs::restore_online_cpu(cpu, &s.pressure);
+            project(s);
+        }
+    });
 }
 
 #[cfg(test)]

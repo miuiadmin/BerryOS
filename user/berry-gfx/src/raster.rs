@@ -83,6 +83,37 @@ pub(crate) fn exec(target: &mut [u8], desc: &TextureDesc, cmd: &Cmd, clip: &Rect
                 fill_rect_a(target, desc, rect, [paint.color.r, paint.color.g, paint.color.b], alpha, clip);
             }
         }
+        // G4 刀 2：垂直渐变——每行 sample 一色后走 FillRect 的行核（不逐像素）。
+        // 裁剪：vis = rect ∩ clip ∩ 纹理界；t 相对 rect.y 算（clip 掉的行不影响色位）。
+        Cmd::FillRectBlend { rect, paint, mode } => {
+            let rgb = [paint.color.r, paint.color.g, paint.color.b];
+            if let Some(vis) = visible(desc, rect, clip) {
+                fill_vis_blend(target, desc, &vis, rgb, *mode, alpha);
+            }
+        }
+        Cmd::FillRectGradientV { rect, grad } => {
+            if grad.n == 0 || rect.w <= 0 || rect.h <= 0 {
+                return;
+            }
+            let Some(vis) = visible(desc, rect, clip) else { return };
+            let h = rect.h as u32;
+            let stride = desc.stride();
+            let row_bytes = vis.w as usize * 4;
+            let mut y = vis.y;
+            while y < vis.y.saturating_add(vis.h) {
+                let t = (((y - rect.y) as u32 * 255) / h) as u8;
+                let c = grad.sample(t);
+                let base = y as usize * stride + vis.x as usize * 4;
+                if alpha == 255 {
+                    let px = desc.pack_opaque(c.r, c.g, c.b);
+                    fill_row(&mut target[base..base + row_bytes], px);
+                } else {
+                    let (fmt, rgb) = (desc.format(), [c.r, c.g, c.b]);
+                    blend_row_alpha(&mut target[base..base + row_bytes], fmt, rgb, alpha);
+                }
+                y += 1;
+            }
+        }
         Cmd::FillRectRounded { rect, radius, paint } => {
             if alpha == 255 {
                 let px = desc.pack_opaque(paint.color.r, paint.color.g, paint.color.b);
@@ -117,6 +148,27 @@ pub(crate) fn exec(target: &mut [u8], desc: &TextureDesc, cmd: &Cmd, clip: &Rect
             scale_u8(*own, alpha),
             clip,
         ),
+        // G4 刀 1：卡片阴影。surface 原语用 usize 坐标 + Option<(x,y,w,h)> 裁剪——
+        // Rect 的负坐标/负尺寸 saturating 到 None（空域），clip 为空时整条跳过。
+        Cmd::DrawShadow { rect, radius } => {
+            let to_usize = |v: i32| usize::try_from(v).ok();
+            let geom = match (to_usize(rect.x), to_usize(rect.y), to_usize(rect.w), to_usize(rect.h)) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+                _ => None,
+            };
+            let clip_u = match (to_usize(clip.x), to_usize(clip.y), to_usize(clip.w), to_usize(clip.h)) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some((x, y, w, h)),
+                _ => None, // 负 clip 域 = 空；surface 层 None 是"不裁"——所以这里要先短路
+            };
+            if let Some((x, y, w, h)) = geom {
+                if clip.w <= 0 || clip.h <= 0 {
+                    return;
+                }
+                crate::surface::draw_shadow_xrgb_clipped(
+                    target, desc.stride(), x, y, w, h, *radius as usize, clip_u, alpha,
+                );
+            }
+        }
         Cmd::FillMask { mask, x, y, color, blend } => fill_mask(
             target,
             desc,
@@ -163,7 +215,7 @@ pub(crate) fn exec(target: &mut [u8], desc: &TextureDesc, cmd: &Cmd, clip: &Rect
                 );
             }
         }
-        Cmd::PushClip { .. } | Cmd::PopClip | Cmd::SetAlpha { .. } => {
+        Cmd::PushClip { .. } | Cmd::PopClip | Cmd::SetAlpha { .. } | Cmd::PushLayer { .. } | Cmd::PopLayer => {
             // 裁剪栈与整层不透明度的语义都在 `Queue::submit` 回放环（环上维护、
             // 逐命令把收窄后的 clip 与当前的 alpha 传入本 exec）——raster 面无栈无态，no-op。
         }
@@ -186,7 +238,7 @@ pub(crate) fn exec(target: &mut [u8], desc: &TextureDesc, cmd: &Cmd, clip: &Rect
 /// 8 位量按整层不透明度缩放（四舍五入）；`alpha` 是 255 时原样返回。命令自带的透明度、
 /// 蒙版的覆盖率与预乘像素的四个通道都用它（与 [`fill_rounded`] 里「两次混」的算式相同）。
 #[inline(always)]
-fn scale_u8(v: u8, alpha: u8) -> u8 {
+pub(crate) fn scale_u8(v: u8, alpha: u8) -> u8 {
     if alpha == 255 {
         v
     } else {
@@ -956,6 +1008,40 @@ pub(crate) fn fill_rect_a(
 
 /// 一行的一段按覆盖率 `cov`（< 255）合 `rgb`（不透明目标面）：逐像素读改写，
 /// 无界检（调用方保证段在可见区内——界内证明见本节头）。
+/// G4 刀 1c：混合模式行回放——每像素读 dst → 模式混合 → `mix_cov`。
+#[inline]
+fn blend_row_mode(row: &mut [u8], fmt: TextureFormat, rgb: [u8; 3], cov: u8, mode: crate::cmd::BlendMode) {
+    use crate::cmd::BlendMode;
+    let f = match mode {
+        BlendMode::Multiply => blend::multiply,
+        BlendMode::Screen => blend::screen,
+        BlendMode::Plus => blend::plus,
+    };
+    let mut off = 0usize;
+    while off < row.len() {
+        let out = f(unpack_rgb(fmt, read_px(row, off)), rgb, cov);
+        write_px(row, off, pack_rgb(fmt, out));
+        off += 4;
+    }
+}
+
+/// G4 刀 1c：混合模式矩形填充——`alpha == 0` 不动（与 `fill_rect_a` 同），其余逐行
+/// `blend_row_mode`（cov = 层 alpha）。
+fn fill_vis_blend(target: &mut [u8], desc: &TextureDesc, vis: &Rect, rgb: [u8; 3], mode: crate::cmd::BlendMode, alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    let (stride, row_bytes) = (desc.stride(), vis.w as usize * 4);
+    let fmt = desc.format();
+    let y_end = vis.y.saturating_add(vis.h);
+    let mut y = vis.y;
+    while y < y_end {
+        let base = y as usize * stride + vis.x as usize * 4;
+        blend_row_mode(&mut target[base..base + row_bytes], fmt, rgb, alpha, mode);
+        y += 1;
+    }
+}
+
 #[inline]
 fn blend_row(row: &mut [u8], fmt: TextureFormat, rgb: [u8; 3], cov: u8) {
     let mut off = 0usize;
@@ -1063,6 +1149,11 @@ pub(crate) fn fill_mask(
             y += 1;
         }
     } else {
+        let text_src_lin = [
+            blend::srgb_to_linear(rgb[0]),
+            blend::srgb_to_linear(rgb[1]),
+            blend::srgb_to_linear(rgb[2]),
+        ];
         let mut y = vis.y;
         while y < y_end {
             // vis ⊆ dst ⇒ 源行 ∈ [0, dh)：`sy·w + w ≤ h·w = rows.len()`。
@@ -1079,7 +1170,7 @@ pub(crate) fn fill_mask(
                 } else if cov != 0 {
                     let dst = unpack_rgb(fmt, read_px(row, off));
                     let out = match mode {
-                        MaskBlend::Text => blend::text(dst, rgb, cov),
+                        MaskBlend::Text => blend::text_lin(dst, text_src_lin, rgb, cov),
                         MaskBlend::Shape => blend::solid(dst, rgb, cov),
                     };
                     write_px(row, off, pack_rgb(fmt, out));

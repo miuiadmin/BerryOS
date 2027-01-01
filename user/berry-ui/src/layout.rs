@@ -22,6 +22,8 @@ use crate::metrics::{IconSource, TextMetrics};
 use crate::symbols::SymbolPack;
 use crate::Node;
 
+pub use crate::display_area::{DisplayArea, DisplayFeature, DisplayTreeSlot, PanePreference};
+
 /// 布局产出统计（§6 冻结字段）：`measured` = 重测内在尺寸的节点数
 /// （缓存有效性的断言面——0 = 全缓存命中）；`placed` = 重摆 x/y/w/h
 /// 的节点数。
@@ -70,10 +72,7 @@ pub(crate) fn dmg_clip_add(damage: &mut DamageSet, r: &RectI, vp: &RectI) {
 /// `(left, top)`、可用域减去四边；`bleed` 里的子拿到整幅（栏的背景要铺到物理边的那一类）。
 /// 四边全零且 `bleed` 为空时与旧摆位逐值相同。
 pub(crate) struct RootGuide<'a> {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
+    pub insets: crate::Insets,
     pub bleed: &'a [NodeId],
 }
 
@@ -89,8 +88,210 @@ pub(crate) struct RootGuide<'a> {
 /// （[`crate::Ui::set_density`]——组件 kind 的固定几何与标签字号档乘它；
 /// 1 = 老行为逐值零漂移）。
 #[allow(clippy::too_many_arguments)]
+/// 文本换行登记表容量（L5 首刀：显式 opt-in 的 Text 节点，见 [`crate::Ui::set_text_wrap`]）。
+pub(crate) const TEXT_WRAP_MAX: usize = 32;
+/// 行起点表长：TEXT_INLINE 字节最多每字节一行 → rows ≤ 64 → starts ≤ 65。
+pub(crate) const WRAP_STARTS_MAX: usize = crate::TEXT_INLINE + 1;
+
+/// 一个换行 Text 的当前计划。Node 冻结在 144B 不能加字段，计划放 Ui 侧表、layout/paint 共用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WrapEntry {
+    pub node: NodeId,
+    /// 计划所依据的可用宽（父容器内宽）；变化即重测。
+    pub max_w: u32,
+    /// 文本指纹（FNV-1a）；变化即重测。
+    pub fp: u64,
+    /// 每行起始字节：第 r 行 = `text[starts[r]..starts[r + 1])`，`starts[rows_n] = len`。
+    pub starts: [u8; WRAP_STARTS_MAX],
+    pub rows_n: u8,
+    /// 最宽一行的像素宽（节点 w = min(max_row_w, avail_w)）。
+    pub max_row_w: u32,
+}
+
+impl WrapEntry {
+    pub(crate) fn empty(node: NodeId) -> Self {
+        WrapEntry { node, max_w: u32::MAX, fp: 0, starts: [0; WRAP_STARTS_MAX], rows_n: 1, max_row_w: 0 }
+    }
+}
+
+pub(crate) fn text_fp(text: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// Text 的 (宽, 行高)，与 `intrinsic` 的分派同源（px_size / font_scale 三路）。
+pub(crate) fn text_size(
+    p: &crate::desc::TextProps,
+    font_face: u8,
+    tm: &dyn TextMetrics,
+    font_scale: u16,
+) -> (u32, u32) {
+    let bytes = p.text.as_bytes();
+    if p.style.px_size == 0 {
+        if font_scale == crate::tokens::FONT_SCALE_DEFAULT {
+            let tier = crate::desc::scale_to_u8(p.style.scale);
+            if font_face != crate::metrics::FACE_INHERIT {
+                tm.measure_face(bytes, tier, u16::from(font_face))
+            } else {
+                tm.measure(bytes, tier)
+            }
+        } else {
+            let em = crate::metrics::TextEm::tier(p.style.scale, font_scale);
+            if font_face != crate::metrics::FACE_INHERIT {
+                tm.measure_em_face(bytes, em, u16::from(font_face))
+            } else {
+                tm.measure_em(bytes, em)
+            }
+        }
+    } else {
+        let em = crate::text_px_scaled(p.style.scale, p.style.px_size, font_scale);
+        if font_face != crate::metrics::FACE_INHERIT {
+            tm.measure_px_face(bytes, em, u16::from(font_face))
+        } else {
+            tm.measure_px(bytes, em)
+        }
+    }
+}
+
+/// 一段文本按 Text 的同一套度量量出来的宽。
+pub(crate) fn text_width(
+    p: &crate::desc::TextProps,
+    font_face: u8,
+    tm: &dyn TextMetrics,
+    font_scale: u16,
+    s: &[u8],
+) -> u32 {
+    let mut q = p.clone();
+    let len = s.len().min(crate::TEXT_INLINE);
+    q.text.bytes[..len].copy_from_slice(&s[..len]);
+    q.text.len = len as u8;
+    text_size(&q, font_face, tm, font_scale).0
+}
+
+/// 贪心断行：拉丁在空格后断、CJK 码点前可断、单个"词"超宽时紧急断（在当前码点前）；
+/// 断点 = 下一行起点，空格落在两行之间（不进任何一行）。返回 (行起点表, 行数, 最宽行宽)。
+pub(crate) fn wrap_rows(text: &[u8], max_w: u32, width: &dyn Fn(&[u8]) -> u32) -> ([u8; WRAP_STARTS_MAX], u8, u32) {
+    let mut starts = [0u8; WRAP_STARTS_MAX];
+    let len = text.len();
+    let mut rows: u8 = 1;
+    if len == 0 {
+        starts[1] = 0;
+        return (starts, 1, 0);
+    }
+    let mut row_start = 0usize;
+    let mut i = 0usize;
+    let mut last_brk: Option<usize> = None;
+    while i < len {
+        let cp = crate::text_edit::cp_step(text[i]).max(1);
+        let nxt = (i + cp).min(len);
+        if text[i] == b' ' {
+            last_brk = Some(nxt);
+        } else if cp == 3 && i > row_start {
+            last_brk = Some(i);
+        }
+        let w = width(&text[row_start..nxt]);
+        if w > max_w && nxt - row_start > cp {
+            let brk = last_brk.filter(|b| *b > row_start).unwrap_or(i);
+            if usize::from(rows) >= WRAP_STARTS_MAX - 1 {
+                break; // 行数封顶：余下并入末行
+            }
+            starts[usize::from(rows)] = brk as u8;
+            rows += 1;
+            row_start = brk;
+            i = brk;
+            last_brk = None;
+            continue;
+        }
+        i = nxt;
+    }
+    starts[usize::from(rows)] = len as u8;
+    // 最宽行按**各行最终范围**量（断行前的超宽前缀不算）。
+    let mut max_row_w = 0u32;
+    let mut r = 0usize;
+    while r < usize::from(rows) {
+        let (a, z) = (usize::from(starts[r]), usize::from(starts[r + 1]));
+        if z > a {
+            max_row_w = max_row_w.max(width(&text[a..z]));
+        }
+        r += 1;
+    }
+    (starts, rows, max_row_w)
+}
+
+/// 布局一趟之后按**父容器内宽**重测换行计划（父是 Row/Grid 时跳过——横向/格子容器里 Text 取内在
+/// 宽，换行无意义）。计划变了 → 标脏节点与祖先，返 true 让调用方再跑一趟布局收敛。
+pub(crate) fn wrap_replan(
+    nodes: &mut [Option<Node>],
+    node_faces: &[u8],
+    wrap: &mut [Option<WrapEntry>; TEXT_WRAP_MAX],
+    tm: &dyn TextMetrics,
+    font_scale: u16,
+    damage: &mut DamageSet,
+) -> bool {
+    let mut changed = false;
+    for e in wrap.iter_mut() {
+        let Some(entry) = e.as_mut() else { continue };
+        let slot = (entry.node.0 & 0xFFFF) as usize;
+        let Some(Some(n)) = nodes.get(slot) else {
+            *e = None; // 节点已删
+            continue;
+        };
+        if !n.alive || crate::pack_id(slot, n.gen) != entry.node {
+            *e = None;
+            continue;
+        }
+        let parent = n.parent;
+        let avail_w = if parent != u32::MAX {
+            match nodes.get(parent as usize).and_then(|o| o.as_ref()) {
+                Some(pn) if pn.alive && !matches!(pn.kind, ViewKind::Row | ViewKind::Grid) => pn.w.max(0) as u32,
+                _ => entry.max_w,
+            }
+        } else {
+            entry.max_w
+        };
+        let (fp, text) = match &n.props {
+            Props::Text(p) => (text_fp(&p.text.bytes[..usize::from(p.text.len)]), p.text.len),
+            _ => {
+                *e = None;
+                continue;
+            }
+        };
+        if entry.fp == fp && entry.max_w == avail_w {
+            continue;
+        }
+        let p = match &n.props {
+            Props::Text(p) => p.clone(),
+            _ => continue,
+        };
+        let face = node_faces.get(slot).copied().unwrap_or(crate::metrics::FACE_INHERIT);
+        let (starts, rows_n, max_row_w) =
+            wrap_rows(&p.text.bytes[..usize::from(text)], avail_w, &|s| text_width(&p, face, tm, font_scale, s));
+        let old = *entry;
+        entry.max_w = avail_w;
+        entry.fp = fp;
+        entry.starts = starts;
+        entry.rows_n = rows_n;
+        entry.max_row_w = max_row_w;
+        if (starts, rows_n, max_row_w) != (old.starts, old.rows_n, old.max_row_w) || old.fp == 0 {
+            if let Some(nn) = nodes.get_mut(slot).and_then(|o| o.as_mut()) {
+                nn.layout_dirty = true;
+            }
+            // 旧外界进脏区（高度变化时旧位置要重画）。
+            let r = crate::anim::abs_rect(nodes, slot).unwrap_or(RectI::new(0, 0, 0, 0));
+            crate::layout::dmg_clip_add(damage, &r, &RectI::new(0, 0, i32::MAX / 2, i32::MAX / 2));
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(crate) fn relayout(
     nodes: &mut [Option<Node>],
+    node_faces: &[u8],
     vp_w: u32,
     vp_h: u32,
     damage: &mut DamageSet,
@@ -103,6 +304,7 @@ pub(crate) fn relayout(
     font_scale: u16,
     flex: &[(NodeId, u32)],
     guide: &RootGuide,
+    wrap: &mut [Option<WrapEntry>; TEXT_WRAP_MAX],
 ) -> LayoutStat {
     let _ = freed;
     if !matches!(cs, Constraints::Viewport) {
@@ -135,7 +337,7 @@ pub(crate) fn relayout(
         changed: [false; CAP],
         measured: 0,
     };
-    measure(nodes, root, vp_w, vp_h, tm, icons, symbols, &mut mctx, oversize, 0, density, font_scale, flex);
+    measure(nodes, node_faces, root, vp_w, vp_h, tm, icons, symbols, &mut mctx, oversize, 0, density, font_scale, flex);
     if oversize {
         // 病态巨 arena：位图覆盖不住的槽全部按「已重测」保守处理
         for b in mctx.recomputed.iter_mut() {
@@ -173,7 +375,39 @@ pub(crate) fn relayout(
         font_scale,
         flex,
         guide,
+        &*wrap,
     );
+    // 换行重测（④）：按父容器内宽重测计划；变了则对脏节点再跑测量 + 摆放一趟收敛
+    //（L5 首刀：一趟重测、一趟收敛；跨帧漂移由 max_w 变化触发）。
+    if wrap_replan(nodes, node_faces, wrap, tm, font_scale, damage) {
+        measure(nodes, node_faces, root, vp_w, vp_h, tm, icons, symbols, &mut mctx, oversize, 0, density, font_scale, flex);
+        if !oversize {
+            snapshot(nodes, root, 0, 0, &mut old_abs, 0);
+        }
+        place(
+            nodes,
+            root,
+            0,
+            0,
+            0,
+            0,
+            u32_to_i32_sat(vp_w),
+            u32_to_i32_sat(vp_h),
+            true,
+            FlexAxis::None,
+            &mctx.recomputed,
+            &old_abs,
+            &vp_rect,
+            damage,
+            &mut placed,
+            0,
+            density,
+            font_scale,
+            flex,
+            guide,
+            &*wrap,
+        );
+    }
     LayoutStat { measured: mctx.measured, placed }
 }
 
@@ -191,6 +425,7 @@ struct MeasCtx {
 #[allow(clippy::too_many_arguments)]
 fn measure(
     nodes: &mut [Option<Node>],
+    node_faces: &[u8],
     slot: u32,
     vp_w: u32,
     vp_h: u32,
@@ -221,14 +456,14 @@ fn measure(
         let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
         let next = c.next_sib;
         child_affected |=
-            measure(nodes, cur, vp_w, vp_h, tm, icons, symbols, mctx, oversize, hops + 1, density, font_scale, flex);
+            measure(nodes, node_faces, cur, vp_w, vp_h, tm, icons, symbols, mctx, oversize, hops + 1, density, font_scale, flex);
         cur = next;
     }
     let dirty = nodes[idx].as_ref().map(|n| n.layout_dirty).unwrap_or(false);
     if !dirty && !child_affected && !oversize {
         return false; // 全缓存命中
     }
-    let (w, h) = intrinsic(nodes, idx, vp_w, vp_h, tm, icons, symbols, density, font_scale, flex);
+    let (w, h) = intrinsic(nodes, node_faces, idx, vp_w, vp_h, tm, icons, symbols, density, font_scale, flex);
     let n = nodes[idx].as_mut().unwrap();
     let changed = n.meas_w != w || n.meas_h != h;
     n.meas_w = w;
@@ -266,6 +501,7 @@ fn measure(
 #[allow(clippy::too_many_arguments)]
 fn intrinsic(
     nodes: &[Option<Node>],
+    node_faces: &[u8],
     idx: usize,
     vp_w: u32,
     vp_h: u32,
@@ -316,21 +552,8 @@ fn intrinsic(
         Props::Root => (vp_w, vp_h),
         Props::Rect(p) => (p.w.unwrap_or(0), p.h.unwrap_or(0)),
         Props::Text(p) => {
-            let bytes = p.text.as_bytes();
-            if p.style.px_size == 0 {
-                if font_scale == crate::tokens::FONT_SCALE_DEFAULT {
-                    // 默认比例的四档文字：旧路径（逐像素零漂移）。
-                    tm.measure(bytes, crate::desc::scale_to_u8(p.style.scale))
-                } else {
-                    // 四档文字在用户比例下：em、字格高、基线同乘比例，行框不会在比例一变时跳。
-                    let em = crate::metrics::TextEm::tier(p.style.scale, font_scale);
-                    tm.measure_em(bytes, em)
-                }
-            } else {
-                // 连续像素字号：em 乘比例，行框按 em 推。
-                let em = crate::text_px_scaled(p.style.scale, p.style.px_size, font_scale);
-                tm.measure_px(bytes, em)
-            }
+            let face = node_faces.get(idx).copied().unwrap_or(crate::metrics::FACE_INHERIT);
+            text_size(p, face, tm, font_scale)
         }
         Props::Col(p) => {
             let (w, mut h, k) = child_agg(nodes, n.first_child, true, flex);
@@ -687,7 +910,8 @@ fn snapshot(
     let by = ey + n.y as i64 + n.oy as i64;
     let idx = slot as usize;
     if idx < CAP {
-        old[idx] = Some(RectI::new(i64_to_i32_sat(bx), i64_to_i32_sat(by), n.w, n.h));
+        // 旧外界含投影（anim::visual_rect）：否则节点挪走后右下 5×9 的旧阴影不在脏区里。
+        old[idx] = Some(crate::anim::visual_rect(RectI::new(i64_to_i32_sat(bx), i64_to_i32_sat(by), n.w, n.h), n.shadow_blur));
     }
     let mut cur = n.first_child;
     let mut guard = 0usize;
@@ -855,15 +1079,22 @@ fn final_size(
             p.w.map(u32_to_i32_sat).unwrap_or(avail_w),
             p.h.map(u32_to_i32_sat).unwrap_or(avail_h),
         ),
-        Props::Text(_) => leaf(n.meas_w, n.meas_h),
+        // Text 盒 = min(文本固有宽, 可用宽)：BoxConstraints 向下投影的 Text 侧（L5 §2）——
+        // 此前固有宽直通，窄 Col 里 320px 的文本盒会压过右邻；绘制侧对超宽文本尾省略 + 裁盒。
+        Props::Text(_) => {
+            let (mw, mh) = leaf(n.meas_w, n.meas_h);
+            (if n.fill_w { avail_w.max(0) } else { mw.min(avail_w.max(0)) }, mh)
+        }
         Props::Col(p) => (
             p.w.map(u32_to_i32_sat).unwrap_or(avail_w),
             p.h.map(u32_to_i32_sat)
                 .unwrap_or(if flex_main || fill_main { avail_h } else { u32_to_i32_sat(n.meas_h) }),
         ),
+        // `w: None` 的 Row 盒宽 = min(内容宽, 可用宽)（BoxConstraints 向下投影）；显式 `w` 的 Row
+        // 盒保持声明宽（容器/轨道皆可——子项是否越出由"子项是否声明宽"决定，见 place_children）。
         Props::Row(p) => (
             p.w.map(u32_to_i32_sat)
-                .unwrap_or(if flex_main || fill_main { avail_w } else { u32_to_i32_sat(n.meas_w) }),
+                .unwrap_or(if flex_main || fill_main { avail_w } else { u32_to_i32_sat(n.meas_w).min(avail_w.max(0)) }),
             p.h.map(u32_to_i32_sat).unwrap_or(avail_h),
         ),
         Props::Pad(_) => (avail_w, avail_h),
@@ -883,8 +1114,14 @@ fn final_size(
         // 组件件（Phase 2 两批）：交互八件 = 内在型叶（Text 同列——默认恒
         // 内在 meas_w/h，**不吃十字轴 avail**，§4.1 豁免行同律；显式设
         // `set_flex` 时沿父容器主轴吃满所分余量）。内在值单源 = intrinsic 各臂。
-        Props::Button(_)
-        | Props::Toggle(_)
+        // Button 盒宽夹到可用宽（被挤窄时背景随盒收缩、标签尾省略——与 Text 同律），不拉伸：
+        // Col/Stack 里的按钮是内在尺寸设计（9 个既有测试钉住），交叉轴 Stretch 只夹不涨。
+        // 固定尺寸控件（Toggle/Slider/…）保持固有尺寸。
+        Props::Button(_) => {
+            let (mw, mh) = leaf(n.meas_w, n.meas_h);
+            (if n.fill_w { avail_w.max(0) } else { mw.min(avail_w.max(0)) }, mh)
+        }
+        Props::Toggle(_)
         | Props::Slider(_)
         | Props::Progress(_)
         | Props::Check(_)
@@ -962,6 +1199,7 @@ fn place(
     font_scale: u16,
     flex: &[(NodeId, u32)],
     guide: &RootGuide,
+    wrap: &[Option<WrapEntry>],
 ) {
     if hops as usize > nodes.len() {
         return; // 环防御
@@ -978,7 +1216,7 @@ fn place(
         let Some(n0) = nodes.get(idx).and_then(|o| o.as_ref()) else { return };
         let ncx = cx + n0.x as i64 + n0.ox as i64;
         let ncy = cy + n0.y as i64 + n0.oy as i64;
-        place_children(nodes, slot, ncx, ncy, false, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide);
+        place_children(nodes, slot, ncx, ncy, false, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide, wrap);
         return;
     }
     *placed += 1;
@@ -991,6 +1229,14 @@ fn place(
     let flex_main = has_flex_child(nodes, n.first_child, flex);
     let fill_main = flex_weight(n, slot, flex) > 0;
     let (w, h) = final_size(nodes[idx].as_ref().unwrap(), avail_w, avail_h, flex_main, fill_main, flex_axis);
+    // 换行 Text（已重测的计划）：w = min(最宽行, avail_w)、h = 行数 × 行高。
+    let (w, h) = {
+        let nn = nodes[idx].as_ref().unwrap();
+        match (&nn.props, wrap.iter().flatten().find(|e| e.fp != 0 && e.node == NodeId(((nn.gen as u32) << 16) | slot))) {
+            (Props::Text(_), Some(e)) => (i32::try_from(e.max_row_w.min(avail_w.max(1) as u32)).unwrap_or(w), (u32::from(e.rows_n) * nn.meas_h) as i32),
+            _ => (w, h),
+        }
+    };
     let n = nodes[idx].as_mut().unwrap();
     let geom_changed = n.x != rel_x || n.y != rel_y || n.w != w || n.h != h;
     n.x = rel_x;
@@ -1001,9 +1247,9 @@ fn place(
     let ncx = cx + rel_x as i64 + n.ox as i64;
     let ncy = cy + rel_y as i64 + n.oy as i64;
     let nb = RectI::new(i64_to_i32_sat(ncx), i64_to_i32_sat(ncy), w, h);
-    dmg_clip_add(damage, &nb, vp);
+    dmg_clip_add(damage, &crate::anim::visual_rect(nb, n.shadow_blur), vp);
     // 子分配语境变 = 本节点几何变 ∨ 本节点重测（gap/all 等分配面属性）
-    place_children(nodes, slot, ncx, ncy, geom_changed || rec, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide);
+    place_children(nodes, slot, ncx, ncy, geom_changed || rec, recomputed, old_abs, vp, damage, placed, hops, density, font_scale, flex, guide, wrap);
 }
 
 /// 子分配（kind 分派）：Root/Pad 内缩整给、Col/Row 游标累进 + §4.1 十
@@ -1028,6 +1274,7 @@ fn place_children(
     font_scale: u16,
     flex: &[(NodeId, u32)],
     guide: &RootGuide,
+    wrap: &[Option<WrapEntry>],
 ) {
     let Some(n) = nodes.get(slot as usize).and_then(|o| o.as_ref()) else { return };
     let (w, h, kind, first, props) = (n.w, n.h, n.kind, n.first_child, n.props);
@@ -1040,6 +1287,9 @@ fn place_children(
         // 根的子默认落在安全区之内（2026-12-03 系统栏与安全区契约）：原点挪到
         // (left, top)、可用域减去四边；登记了「铺到边」的子拿整幅。安全区全零时
         // 与原先的 (0, 0, w, h) 逐值相同。
+        let full = RectI::new(0, 0, w, h);
+        let size = full.to_wire();
+        let content = guide.insets.content_rect(size.w, size.h);
         let mut cur = first;
         let mut guard = 0usize;
         while cur != u32::MAX && guard <= nodes.len() {
@@ -1047,19 +1297,10 @@ fn place_children(
             let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
             let next = c.next_sib;
             let id = NodeId(((c.gen as u32) << 16) | cur);
-            let (ox, oy, aw, ah) = if guide.bleed.contains(&id) {
-                (0, 0, w, h)
-            } else {
-                (
-                    i64_to_i32_sat(guide.left as i64),
-                    i64_to_i32_sat(guide.top as i64),
-                    i64_to_i32_sat((w as i64 - guide.left as i64 - guide.right as i64).max(0)),
-                    i64_to_i32_sat((h as i64 - guide.top as i64 - guide.bottom as i64).max(0)),
-                )
-            };
+            let r = if guide.bleed.contains(&id) { full } else { content };
             place(
-                nodes, cur, ncx, ncy, ox, oy, aw, ah, force_kids, FlexAxis::None, recomputed, old_abs, vp, damage,
-                placed, hops + 1, density, font_scale, flex, guide,
+                nodes, cur, ncx, ncy, r.x, r.y, r.w, r.h, force_kids, FlexAxis::None, recomputed, old_abs, vp, damage,
+                placed, hops + 1, density, font_scale, flex, guide, wrap,
             );
             cur = next;
         }
@@ -1078,7 +1319,7 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, inset, inset, i64_to_i32_sat(cw), i64_to_i32_sat(ch),
-                    force_kids, FlexAxis::None, recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    force_kids, FlexAxis::None, recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cur = next;
             }
@@ -1110,7 +1351,7 @@ fn place_children(
                 };
                 place(
                     nodes, cur, ncx, ncy, x_off, i64_to_i32_sat(cursor), aw, ch_h, force_kids, fa,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cursor += ch_h as i64 + gap;
                 cur = next;
@@ -1127,8 +1368,28 @@ fn place_children(
                 let Some(c) = nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
                 let next = c.next_sib;
                 let fa = if flex_weight(c, cur, flex) > 0 { FlexAxis::Horizontal } else { FlexAxis::None };
-                // 主轴请求 = 子内在（None 折 0）；弹性子（Spacer flex 或侧表）= 分到的余量
-                let cw = flex_split.main_of(c, cur, flex);
+                // 主轴请求 = 子内在（None 折 0）；弹性子（Spacer flex 或侧表）= 分到的余量。
+                // 非弹性子夹到**剩余空间**（内宽 − 游标；Android LinearLayout 同律）——此前第二个
+                // 宽按钮直接落到 Row 外（x=208/w=192 在 200 宽 Row 里）。例外 = **声明了宽的子项**
+                //（Rect/Col/Row/Grid/Image/Icon 的 `w: Some`）：轨道语义——SwipePager 横向轨道的
+                // 页定宽越出 + set_offset 平移、进度条的 fill 条——保留声明宽；`w: None`（内容
+                // 自适应）的 Row 盒宽也夹到可用宽，显式 `w` 的 Row 盒保持声明宽（容器）。
+                let cw0 = flex_split.main_of(c, cur, flex);
+                let declared_w = match &c.props {
+                    Props::Rect(q) => q.w.is_some(),
+                    Props::Col(q) => q.w.is_some(),
+                    Props::Row(q) => q.w.is_some(),
+                    Props::Grid(q) => q.w.is_some(),
+                    Props::Image(q) => q.w.is_some(),
+                    Props::Icon(q) => q.w.is_some(),
+                    _ => false,
+                };
+                let cw = if !declared_w && flex_weight(c, cur, flex) == 0 {
+                    let remaining = (w as i64 - cursor).max(0);
+                    i64_to_i32_sat((cw0 as i64).min(remaining))
+                } else {
+                    cw0
+                };
                 // §4.1 十字档镜像（Row 十字 = 纵轴）：Start/Center 以子内
                 // 在高为 avail、Center 纵向居中
                 let m_h = u32_to_i32_sat(c.meas_h);
@@ -1141,7 +1402,7 @@ fn place_children(
                 };
                 place(
                     nodes, cur, ncx, ncy, i64_to_i32_sat(cursor), y_off, cw, ah, force_kids, fa,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cursor += cw as i64 + gap;
                 cur = next;
@@ -1204,7 +1465,7 @@ fn place_children(
                     i64_to_i32_sat(cell_x + dx),
                     i64_to_i32_sat(cell_y + dy),
                     aw, ah, force_kids, FlexAxis::None,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 i += 1;
                 cur = next;
@@ -1229,7 +1490,7 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, 0, bar_h, w, content_h, force_kids, FlexAxis::None,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cur = next;
             }
@@ -1248,7 +1509,7 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, 0, i64_to_i32_sat(-off), w, h, force_kids, FlexAxis::None,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cur = next;
             }
@@ -1271,7 +1532,7 @@ fn place_children(
                 let ch_h = u32_to_i32_sat(c.meas_h);
                 place(
                     nodes, cur, ncx, ncy, 0, i64_to_i32_sat(cursor), w, ch_h, force_kids, FlexAxis::None,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cursor += ch_h as i64;
                 cur = next;
@@ -1292,7 +1553,7 @@ fn place_children(
                 place(
                     nodes, cur, ncx, ncy, 0, i64_to_i32_sat(i.saturating_mul(ih)), w,
                     i64_to_i32_sat(ih), force_kids, FlexAxis::None,
-                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide,
+                    recomputed, old_abs, vp, damage, placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 i += 1;
                 cur = next;
@@ -1307,10 +1568,55 @@ fn place_children(
                 let next = c.next_sib;
                 place(
                     nodes, cur, ncx, ncy, 0, 0, w, h, force_kids, FlexAxis::None, recomputed, old_abs, vp, damage,
-                    placed, hops + 1, density, font_scale, flex, guide,
+                    placed, hops + 1, density, font_scale, flex, guide, wrap,
                 );
                 cur = next;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_rows;
+
+    /// 每字节 2px 的合成宽度（CJK 码点 = 6px）。
+    fn w(s: &[u8]) -> u32 {
+        s.len() as u32 * 2
+    }
+
+    #[test]
+    fn latin_breaks_after_spaces() {
+        // "ab cd" 限宽 6："ab " = 6 可容；再加 'c' → 8 → 在空格后断。
+        let (st, rows, mw) = wrap_rows(b"ab cd", 6, &w);
+        assert_eq!((rows, mw, st[0], st[1], st[2]), (2, 6, 0, 3, 5));
+    }
+
+    #[test]
+    fn cjk_breaks_before_a_codepoint() {
+        // "中文"（各 3 字节 = 6px）限宽 6：第一字可容；第二字 → 12 → 在第二字前断。
+        let (st, rows, mw) = wrap_rows("中文".as_bytes(), 6, &w);
+        assert_eq!((rows, mw, st[1], st[2]), (2, 6, 3, 6));
+    }
+
+    #[test]
+    fn cjk_multi_char_rows_pack_full_width_and_rewind() {
+        // "中文测试"（每字 3 字节 = 6px）限宽 12：每行应完整放 2 个字（6 字节），
+        // 不能退化为首字后就断行。
+        let (st, rows, mw) = wrap_rows("中文测试".as_bytes(), 12, &w);
+        assert_eq!((rows, mw, st[0], st[1], st[2]), (2, 12, 0, 6, 12));
+    }
+
+    #[test]
+    fn emergency_break_inside_an_overlong_word() {
+        // "abcdef" 限宽 6：没有空格 → "abc" = 6 可容，'d' → 8 → 在 'd' 前紧急断。
+        let (st, rows, _) = wrap_rows(b"abcdef", 6, &w);
+        assert_eq!((rows, st[1], st[2]), (2, 3, 6));
+    }
+
+    #[test]
+    fn empty_text_is_one_empty_row() {
+        let (st, rows, mw) = wrap_rows(b"", 100, &w);
+        assert_eq!((rows, mw, st[0], st[1]), (1, 0, 0, 0));
     }
 }

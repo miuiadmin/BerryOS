@@ -67,10 +67,31 @@ fn sole_fill_color(ui: &mut Ui<16>, now_ns: u64) -> (Color, berry_ui::damage::Da
 }
 
 #[test]
+fn joint_replace_and_rollback_keep_label_pressed_color_and_release_chain() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = one_rect(&mut ui);
+    let root = ui.root();
+    ui.replace_interaction_tables(&[], &[(a, 1, b"old")], &[(a, a)]).unwrap();
+    pump_one(&mut ui, PHASE_DOWN, 1, 10, 10, 1);
+    let before = ui.interaction_state();
+    assert_eq!(sole_fill_color(&mut ui, 2).0, C_PRESSED);
+    assert_eq!(ui.replace_interaction_tables(&[a], &[(a, 2, b"new")], &[(a, root)]), Err(UiError::NodeBad));
+    assert_eq!(ui.a11y_iter().next().unwrap().label.as_bytes(), b"old");
+    assert!(ui.damage().is_empty());
+    ui.replace_interaction_tables(&[a], &[(a, 2, b"new")], &[]).unwrap();
+    assert_eq!(sole_fill_color(&mut ui, 3).0, C_ORIG);
+    ui.restore_interaction_state(before);
+    assert_eq!(ui.a11y_iter().next().unwrap().label.as_bytes(), b"old");
+    assert_eq!(sole_fill_color(&mut ui, 4).0, C_PRESSED);
+    pump_one(&mut ui, PHASE_UP, 1, 10, 10, 5);
+    assert_eq!(sole_fill_color(&mut ui, 6).0, C_ORIG);
+}
+
+#[test]
 fn press_swaps_bg_same_frame_and_release_restores() {
     let mut ui = Ui::<16>::new(100, 100);
     let a = one_rect(&mut ui);
-    ui.set_press_map(&[(a, a)]).unwrap();
+    ui.replace_press_map(&[(a, a)]).unwrap();
 
     // DOWN → Press + **同帧**换底：帧产 damage 含 visual 界 (0,0,30,30)
     assert_eq!(
@@ -115,7 +136,7 @@ fn text_none_bg_press_sets_and_release_removes() {
         .unwrap();
     ui.layout();
     ui.drain_damage();
-    ui.set_press_map(&[(t, t)]).unwrap();
+    ui.replace_press_map(&[(t, t)]).unwrap();
 
     let run_bg = |ui: &mut Ui<16>, now_ns: u64| -> Option<Color> {
         let mut enc = CommandEncoder::new();
@@ -150,7 +171,7 @@ fn second_press_keeps_saved_bg_chain() {
     // Press 不覆写 saved_bg（active 位防断还原链），UP 仍还原原底色。
     let mut ui = Ui::<16>::new(100, 100);
     let a = one_rect(&mut ui);
-    ui.set_press_map(&[(a, a)]).unwrap();
+    ui.replace_press_map(&[(a, a)]).unwrap();
 
     pump_one(&mut ui, PHASE_DOWN, 0, 10, 10, 1); // Press → 换底 + save C_ORIG
     let msgs = pump_one(&mut ui, PHASE_DOWN, 0, 20, 10, 2); // 二次 DOWN → 再 Press
@@ -173,7 +194,7 @@ fn trigger_visual_distinct_nodes() {
     let b = ui.add(root, rect_spec(Color { r: 7, g: 8, b: 9 }, 20, 20)).unwrap();
     ui.layout();
     ui.drain_damage();
-    ui.set_press_map(&[(b, a)]).unwrap();
+    ui.replace_press_map(&[(b, a)]).unwrap();
 
     assert_eq!(
         pump_one(&mut ui, PHASE_DOWN, 0, 10, 10, 1),
@@ -206,6 +227,65 @@ fn trigger_visual_distinct_nodes() {
 }
 
 #[test]
+fn failed_press_map_replace_preserves_active_mapping() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = one_rect(&mut ui);
+    let root = ui.root();
+    let col = ui
+        .add(
+            root,
+            ViewSpec {
+                kind: ViewKind::Col,
+                key: 0,
+                props: Props::Col(ColProps {
+                    gap: 0,
+                    w: None,
+                    h: None,
+                    cross: berry_ui::layout::CrossAlign::Stretch,
+                }),
+            },
+        )
+        .unwrap();
+    ui.replace_press_map(&[(a, a)]).unwrap();
+
+    // 先进入 active 状态，验证失败替换不能丢 saved_bg/旧映射。
+    assert_eq!(
+        pump_one(&mut ui, PHASE_DOWN, 0, 10, 10, 1),
+        vec![Msg::Press { node: a, x: 10, y: 10 }]
+    );
+    let (pressed, _) = sole_fill_color(&mut ui, 1000);
+    assert_eq!(pressed, C_PRESSED);
+
+    // Col 不是 press visual；先验失败必须保持旧表和 active 状态原样。
+    assert_eq!(ui.replace_press_map(&[(a, col)]), Err(UiError::NodeBad));
+
+    // 旧映射仍应消费 UP，并用原 saved_bg 还原，而不是静默丢失按压状态。
+    assert_eq!(
+        pump_one(&mut ui, PHASE_UP, 0, 10, 10, 2),
+        vec![Msg::Release { node: a, x: 10, y: 10 }, Msg::Click { node: a }]
+    );
+    let (restored, _) = sole_fill_color(&mut ui, 2000);
+    assert_eq!(restored, C_ORIG);
+}
+
+#[test]
+fn successful_press_map_replace_restores_active_before_commit() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = one_rect(&mut ui);
+    ui.replace_press_map(&[(a, a)]).unwrap();
+    assert_eq!(pump_one(&mut ui, PHASE_DOWN, 0, 10, 10, 1), vec![Msg::Press { node: a, x: 10, y: 10 }]);
+    let (pressed, _) = sole_fill_color(&mut ui, 1000);
+    assert_eq!(pressed, C_PRESSED);
+    ui.replace_press_map(&[(a, a)]).unwrap();
+    let (restored, _) = sole_fill_color(&mut ui, 2000);
+    assert_eq!(restored, C_ORIG);
+    assert_eq!(
+        pump_one(&mut ui, PHASE_UP, 0, 10, 10, 3),
+        vec![Msg::Release { node: a, x: 10, y: 10 }, Msg::Click { node: a }]
+    );
+}
+
+#[test]
 fn press_map_capacity_and_reject_faces() {
     let mut ui = Ui::<36>::new(100, 100);
     let root = ui.root();
@@ -220,14 +300,14 @@ fn press_map_capacity_and_reject_faces() {
     // 第 29 对 → NodeFull loud（D30——冻结 UiError 族无侧表变体，
     // NodeFull 兼任「Ui 容量域满」）
     let twenty_eight: Vec<(NodeId, NodeId)> = ids[..28].iter().map(|&id| (id, id)).collect();
-    assert!(ui.set_press_map(&twenty_eight).is_ok());
+    assert!(ui.replace_press_map(&twenty_eight).is_ok());
     let twenty_nine: Vec<(NodeId, NodeId)> = ids.iter().map(|&id| (id, id)).collect();
-    assert_eq!(ui.set_press_map(&twenty_nine), Err(UiError::NodeFull), "29 对 > PRESS_MAP_MAX=28");
+    assert_eq!(ui.replace_press_map(&twenty_nine), Err(UiError::NodeFull), "29 对 > PRESS_MAP_MAX=28");
 
     // 死节点（悬空 id）→ NodeBad（活性先验——trigger 与 visual 同律）
     ui.remove(ids[0]).unwrap();
     ui.drain_damage();
-    assert_eq!(ui.set_press_map(&[(ids[0], ids[1])]), Err(UiError::NodeBad));
+    assert_eq!(ui.replace_press_map(&[(ids[0], ids[1])]), Err(UiError::NodeBad));
 
     // visual 非 bg 承载面（Col）→ NodeBad（Rect/Text 外拒）
     let col = ui
@@ -245,12 +325,12 @@ fn press_map_capacity_and_reject_faces() {
             },
         )
         .unwrap();
-    assert_eq!(ui.set_press_map(&[(ids[1], col)]), Err(UiError::NodeBad));
+    assert_eq!(ui.replace_press_map(&[(ids[1], col)]), Err(UiError::NodeBad));
 
     // 整表替换：覆写后旧 trigger 不再反应（Press 无映射 → 零 damage）。
     // topmost @ (2,2) = ids[16]（最末 Rect；col 无子零高不参与命中）；
     // 新表只含 (ids[1], ids[1]) → no-op。
-    assert!(ui.set_press_map(&[(ids[1], ids[1])]).is_ok());
+    assert!(ui.replace_press_map(&[(ids[1], ids[1])]).is_ok());
     ui.layout();
     ui.drain_damage(); // 排空 add(col)/remove 的结构性 damage
     let msgs = pump_one(&mut ui, PHASE_DOWN, 0, 2, 2, 1);

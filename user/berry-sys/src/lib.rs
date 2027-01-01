@@ -150,18 +150,34 @@ pub struct SchedAttr {
     pub policy: u8,
     pub intent: u8,
     pub freeze_clock: u8,
-    pub reserved0: u8,
+    /// K4 刀 1：AI 负载阶段类（原 `reserved0`——老程序恒 0 = None，兼容）。
+    /// 0 None / 1 Compute / 2 MemoryBound / 3 IoBound / 4 Display；生效位 `SCHED_FLAG_PHASE`。
+    pub phase: u8,
     pub min_ns: u64,
     pub max_ns: u64,
     pub deadline_ns: u64,
     pub budget_ns: u64,
     pub period_ns: u64,
+    /// CPU 亲和掩码（bit i = 可在 CPU i；0 = 无约束）。生效位 `SCHED_FLAG_AFFINITY`（bit 9）。
+    /// v1 程序用 `size = 56` 不带此字段（内核接受）；带此字段须 `size = 64`。
+    pub affinity: u32,
+    pub _pad: [u8; 4],
 }
-const _: () = assert!(core::mem::size_of::<SchedAttr>() == 56);
+const _: () = assert!(core::mem::size_of::<SchedAttr>() == 64);
+/// wire v1 布局长（老程序 `size`）。
+pub const SCHED_ATTR_V1_SIZE: u32 = 56;
 const _: () = assert!(core::mem::align_of::<SchedAttr>() == 8);
 
 /// `SchedAttr.flags`：字段生效位（未置位 = 继承；bit4 只对 Thread 有效）。
 pub const SCHED_FLAG_WEIGHT: u16 = 1 << 0;
+/// K4 刀 1：`phase` 生效位（bit 8）。
+pub const SCHED_FLAG_PHASE: u16 = 1 << 8;
+pub const SCHED_FLAG_AFFINITY: u16 = 1 << 9;
+pub const SCHED_PHASE_NONE: u8 = 0;
+pub const SCHED_PHASE_COMPUTE: u8 = 1;
+pub const SCHED_PHASE_MEMORY_BOUND: u8 = 2;
+pub const SCHED_PHASE_IO_BOUND: u8 = 3;
+pub const SCHED_PHASE_DISPLAY: u8 = 4;
 pub const SCHED_FLAG_INTENT: u16 = 1 << 1;
 pub const SCHED_FLAG_POLICY: u16 = 1 << 2;
 pub const SCHED_FLAG_FREEZE_CLOCK: u16 = 1 << 3;
@@ -827,6 +843,7 @@ const TELEMETRY_OPEN_NR: usize = 0x84;
 ///（U1 解析契约）。
 pub use berry_telface::{
     MemstatRec, ProcStatHdrV1, ProcStatRecV1, ProcessStatsV1, RingSegV1, RingsHdrV1,
+    PROC_STATE_MASK, proc_state_of, proc_phase_of,
     RING_FAMILY_SWITCH, RING_FAMILY_WAKE, REASON_SIGNALED, REASON_TIMEOUT, SwitchRec,
     TELEMETRY_OP_KLOG, TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS,
     TELEMETRY_OP_RINGS_V2, TELEMETRY_OP_WSRC, TELEMETRY_RINGS_MAX, TELEMETRY_RINGS_V2_MAX,
@@ -972,6 +989,23 @@ pub use berry_telface::{
     BOOT_EV_HDR, BOOT_EV_REC, BOOT_EV_RING, TELEMETRY_OP_KLOGFOLLOW, TELEMETRY_OP_BOOTEV,
     TELEMETRY_OP_KLOGFOLLOW_V2,
 };
+
+/// op=9 CPU owner ACK 快照单源（`CpuAckRecV1` 40B、`CPU_ACK_REC_V1`、
+/// `TELEMETRY_OP_CPUACK`、`cpu_ack_rec_read`/`cpu_ack_rec_write`）随同转发。
+pub use berry_telface::{
+    cpu_ack_rec_read, cpu_ack_rec_write, CpuAckRecV1, CPU_ACK_REC_V1, TELEMETRY_OP_CPUACK,
+};
+
+/// `berry_telemetry_cpuack_snapshot(out)`（0x84 op=9，热插拔状态机观测面）：
+/// CPU 生命周期 owner ACK 台账定长快照写入 `*out`（[`CpuAckRecV1`] 40B——
+/// ok/blocked 累计、末次 ACK 的核号/阻塞码/紧凑摘要）。**返回 40 = 实写
+/// 字节数**（尾追追加律同 memstat）；len 由包装内部钉 `CPU_ACK_REC_V1`，
+/// 调用方只供出参槽；坏指针 → -EFAULT，负 errno 透传。零 handle 零权利位
+///（系统级遥测读面——klog/memstat 同族口径）。
+#[no_mangle]
+pub extern "C" fn berry_telemetry_cpuack_snapshot(out: *mut CpuAckRecV1) -> Status {
+    unsafe { sys(TELEMETRY_OPEN_NR, TELEMETRY_OP_CPUACK as usize, out as usize, CPU_ACK_REC_V1, 0, 0, 0) }
+}
 
 /// `berry_telemetry_klog_follow(buf, len)`（0x84 op=5，开机双模式滚日志面——
 /// guifbd bootlog 面消费）：`buf[0..48]` 是 `KlogFollowHdr`（调用方填 `cur*`，
@@ -1242,6 +1276,60 @@ pub extern "C" fn berry_policy_status(auth: Handle, packed: *mut u64, self_key: 
     }
 }
 
+/// 受权 PM 服务的 v1 时钟域与原始占空比快照。成功时整份写出；布局和
+/// 校验归 `berry_emface::pm::Sample`。旧内核不识别本操作时可继续使用 0x40。
+pub fn policy_pm_sample(auth: Handle, out: &mut [u8]) -> Status {
+    // SAFETY: 调用期独占 out，传递其实际字节长度，服务端仅在版本长度相符时写出。
+    unsafe { sys(POLICY_BIND_NR, auth as usize, 11, out.as_mut_ptr() as usize, out.len(), 0, 0) }
+}
+
+/// 0x83/10 回执：六端 tier 投影（tierface `TierReceipt` 24B `#[repr(C)]` 位对位镜像）。
+/// 读侧用 [`TierReceiptV1::shell_kind`]——`_rsv` 低字节 = 形态（1 Watch/2 Phone/3 Tablet/4 Desktop；
+/// 0 未声明）。壳据此选默认布局（G5 §2.2）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TierReceiptV1 {
+    pub gen: u32,
+    pub thermal_level: u8,
+    pub battery_pct: u8,
+    pub mem_pressure: u8,
+    pub cpu_tier: u8,
+    pub mem_tier: u8,
+    pub gpu_tier: u8,
+    pub power_tier: u8,
+    pub screen_tier: u8,
+    pub effects_tier: u8,
+    pub max_refresh_hz: u16,
+    pub target_fps_cap: u16,
+    pub freeze_bg_strict: u8,
+    pub sched_deep_idle: u8,
+    pub _rsv: u16,
+}
+const _: () = assert!(core::mem::size_of::<TierReceiptV1>() == 24);
+const _: () = assert!(core::mem::align_of::<TierReceiptV1>() == 4);
+impl TierReceiptV1 {
+    /// 形态（`_rsv` 低字节）——0 未声明 / 1 Watch / 2 Phone / 3 Tablet / 4 Desktop。
+    pub const fn shell_kind(&self) -> u8 {
+        (self._rsv & 0xFF) as u8
+    }
+}
+/// 读 0x83/10 回执。`auth` = 持 RIGHT_MANAGE 的 Process 句柄（PM 服务同门）。
+pub fn policy_tier_receipt(auth: Handle, out: &mut TierReceiptV1) -> Status {
+    // SAFETY: 调用期独占 out；内核按 24B 精确写出。
+    unsafe { sys(POLICY_BIND_NR, auth as usize, 10, out as *mut TierReceiptV1 as usize, 0, 0, 0) }
+}
+/// 受权 PM 服务 v2：含访存压力的独立版本，仅在明确不支持时协商旧版。
+/// 0x83/14：只报电量/市电（其余压力字段保留——`set_power_supply`）。返回 0 = 同值去抖，
+/// 1 = 生效；`pct > 100` / `on_ac > 1` → -EINVAL。
+pub fn policy_power_supply(auth: Handle, pct: u8, on_ac: bool) -> Status {
+    unsafe { sys(POLICY_BIND_NR, auth as usize, 14, pct as usize, on_ac as usize, 0, 0) }
+}
+
+pub fn policy_pm_sample_v2(auth: Handle, out: &mut [u8]) -> Status {
+    // SAFETY: 参数来自独占切片，仅在系统调用期间使用，内核验证精确长度。
+    unsafe { sys(POLICY_BIND_NR, auth as usize, 12, out.as_mut_ptr() as usize, out.len(), 0, 0) }
+}
+
 // —— IPC / event ——
 
 /// 一次建一对端点（两端均授 SEND|RECV|DUPLICATE）；出参先置 0 再写新值
@@ -1492,18 +1580,31 @@ pub extern "C" fn berry_clock_read(clock_id: u32, out: *mut Time) -> Status {
     unsafe { sys(nr::CLOCK_READ, clock_id as usize, out as usize, 0, 0, 0, 0) }
 }
 
+/// 在既有帧泵唤醒时读取一次属于所有图形客户端的系统上限。没有新 SVC；
+/// 旧页保留字、非 BerryOS 的宿主构建及未接入此页的架构统一返回 0。
+/// 不在 syscall ABI 导出表中；非零字仍须由 `berry-tierface` 检查格式。
+#[inline]
+pub fn vdso_motion_word() -> u32 {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "none", all(target_os = "linux", target_env = "musl"))))]
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        let addr = berry_vdsoface::VDSO_VA + berry_vdsoface::VDSO_OFF_MOTION;
+        // SAFETY: 与 MONOTONIC 快路径共用永驻 UserRo 页，地址为 64B 对齐，
+        // 内核对同一字也只用 AtomicU32。此处只加载，不经 from_ptr 构造写权限。
+        unsafe { (&*(addr as *const AtomicU32)).load(Ordering::Acquire) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "none", all(target_os = "linux", target_env = "musl")))))]
+    { 0 }
+}
+
 /// vDSO fast path 本体：读页头（magic+freq）→ `mrs cntvct_el0` → 同式换算。
 /// 页无效（旧页/未就绪）→ `None`（调用方回落 syscall）。
 #[inline]
 fn vdso_monotonic_ns() -> Option<Time> {
-    // 非 aarch64（x86_64 host 测试面）：没有 CNTVCT_EL0 可读、页也不在——快路径
-    // 整体不在，走「页未就绪」同一出口回落 syscall。`mrs` 不按架构裁掉的话，
-    // host 测试面在 x86_64 宿主上编译即红（invalid instruction mnemonic）。
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        return None;
-    }
-    #[cfg(target_arch = "aarch64")]
+    // 仅 BerryOS 目标提供固定页；同为 arm64 的 macOS 并未映射该地址。
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "none", all(target_os = "linux", target_env = "musl")))))]
+    { None }
+    #[cfg(all(target_arch = "aarch64", any(target_os = "none", all(target_os = "linux", target_env = "musl"))))]
     {
         // SAFETY: 页由内核 boot 期映射（一体构建契约，见 berry_clock_read 注），
         // 只读 16B 头 + 非对齐宽容（volatile 防 LLVM 假定重读合并）。
@@ -1565,7 +1666,34 @@ pub extern "C" fn berry_cprng_draw(buf: *mut u8, len: usize) -> Status {
 
 #[cfg(test)]
 mod tests {
+
+    // ── TierReceiptV1 形态通道（`_rsv` 低字节）──────────────────────────────────
+    #[test]
+    fn tier_receipt_shell_kind_decodes_low_byte_only() {
+        let mut r = TierReceiptV1::default();
+        assert_eq!(r.shell_kind(), 0, "v1 全零 = 未声明");
+        r._rsv = 0x0003;
+        assert_eq!(r.shell_kind(), 3, "低字节 Tablet");
+        r._rsv = 0x0200;
+        assert_eq!(r.shell_kind(), 0, "高字节不算形态（保留恒 0——非零也不读）");
+        r._rsv = 0x0204;
+        assert_eq!(r.shell_kind(), 4, "高字节非零时低字节仍对");
+        assert_eq!(core::mem::size_of::<TierReceiptV1>(), 24);
+        assert_eq!(core::mem::offset_of!(TierReceiptV1, _rsv), 20, "u16@20，尾 2B pad（align 4）");
+        assert_eq!(core::mem::offset_of!(TierReceiptV1, max_refresh_hz), 14, "9×u8 后对齐 2");
+    }
+
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn host_clock_does_not_read_the_guest_vdso() {
+        let mut out = 123;
+        assert_eq!(vdso_monotonic_ns(), None);
+        assert_eq!(vdso_motion_word(), 0);
+        assert_eq!(berry_clock_read(CLOCK_MONOTONIC, &mut out), BERRY_ERR_NOT_SUPPORTED);
+        assert_eq!(out, 123);
+    }
 
     /// 守住的性质：0 且仅 0 是成功。破坏方式 = 把 0 臂并进通配臂（或改成
     /// `s >= 0` 之类的宽判）——全仓调用方把每次成功当链断自陷，本断言先红。

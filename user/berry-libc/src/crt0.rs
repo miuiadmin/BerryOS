@@ -36,7 +36,9 @@
 //! 唯一运行期真源。）
 
 #[cfg(target_arch = "aarch64")]
-use core::arch::{asm, global_asm};
+use core::arch::asm;
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+use core::arch::global_asm;
 
 // #123 Variant II: kernel places the static image below TP and installs FS.
 // Keep the self pointer separate from the much larger private pthread object.
@@ -47,7 +49,7 @@ pub(crate) static BERRY_MAIN_TP: core::sync::atomic::AtomicUsize =
 
 // Both paths require a valid main-thread TP before entering libc. Only the
 // paired stdio artifact accepts a nonzero kernel-supplied bootstrap handle.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 core::arch::global_asm!(
     ".text",
     ".globl _start",
@@ -154,7 +156,7 @@ pub unsafe extern "C" fn berry_tls_setup(vaddr: u64, filesz: u64, memsz: u64, al
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 global_asm!(
     ".globl _start",
     "_start:",

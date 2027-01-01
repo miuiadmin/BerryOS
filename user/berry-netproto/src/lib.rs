@@ -811,3 +811,78 @@ pub fn parse_dns_a_reply(buf: &[u8], want_id: u16) -> Option<[u8; 4]> {
     }
     None // 应答里没有 A 记录（全 CNAME）
 }
+
+/// 判定是否为匹配 `want_id` 的权威负向/不可用 DNS 应答（`QR=1`、`opcode=0`）：
+/// - `TC=1`（截断应答，v1 不走 TCP fallback）；
+/// - `rcode != 0`（如 `NXDOMAIN`/`SERVFAIL`/`REFUSED`/`FORMERR`）；
+/// - 或 `QDCOUNT == 1` 且 Question 为 `A/IN` 但 `ANCOUNT == 0` 或全部 Answer 均非 A 记录（如纯 CNAME/AAAA/SOA）。
+/// 用于让 `vnet::dns_roundtrip` 快速失败，避免单线程网络服务卡死整整 `DNS_CAP_NS`（20s）。
+pub fn is_dns_negative_reply(buf: &[u8], want_id: u16) -> bool {
+    let Some(h) = buf.get(..DNS_HDR_SZ) else {
+        return false;
+    };
+    if u16::from_be_bytes([h[0], h[1]]) != want_id {
+        return false;
+    }
+    let flags = u16::from_be_bytes([h[2], h[3]]);
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
+        return false;
+    }
+    let tc = (flags & 0x0200) != 0;
+    let rcode = flags & 0x000F;
+    let qdcount = u16::from_be_bytes([h[4], h[5]]);
+    let ancount = u16::from_be_bytes([h[6], h[7]]);
+    // 错误码（NXDOMAIN/SERVFAIL/FORMERR/REFUSED）或截断 TC=1：校验单问题（若存在）后立即快失败。
+    if rcode != 0 || tc {
+        if qdcount == 0 {
+            return true;
+        }
+        if qdcount == 1 {
+            if let Some(p) = skip_dns_name(buf, DNS_HDR_SZ) {
+                if let Some(q) = buf.get(p..p + 4) {
+                    return u16::from_be_bytes([q[0], q[1]]) == DNS_QTYPE_A
+                        && u16::from_be_bytes([q[2], q[3]]) == DNS_QCLASS_IN;
+                }
+            }
+        }
+        return false;
+    }
+    // NOERROR + TC=0：必须为合法单问题 A/IN 应答，且不含有效 A 记录（ANCOUNT==0 或纯非 A 记录）。
+    if qdcount != 1 {
+        return false;
+    }
+    let Some(mut p) = skip_dns_name(buf, DNS_HDR_SZ) else {
+        return false;
+    };
+    let Some(q) = buf.get(p..p + 4) else {
+        return false;
+    };
+    if u16::from_be_bytes([q[0], q[1]]) != DNS_QTYPE_A
+        || u16::from_be_bytes([q[2], q[3]]) != DNS_QCLASS_IN
+    {
+        return false;
+    }
+    if ancount == 0 {
+        return true;
+    }
+    p += 4;
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, p) else {
+            return false;
+        };
+        let Some(rr) = buf.get(next..next + 10) else {
+            return false;
+        };
+        let rtype = u16::from_be_bytes([rr[0], rr[1]]);
+        let rdlen = u16::from_be_bytes([rr[8], rr[9]]) as usize;
+        p = next + 10;
+        let Some(_) = buf.get(p..p + rdlen) else {
+            return false;
+        };
+        if rtype == DNS_QTYPE_A && rdlen == 4 {
+            return false; // 存在合法 A 记录，不属于负向应答
+        }
+        p += rdlen;
+    }
+    true // 合法 NOERROR 应答，但全部记录均非 A（纯 CNAME/AAAA 等）
+}

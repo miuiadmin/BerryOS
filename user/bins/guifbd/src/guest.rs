@@ -125,7 +125,7 @@ use berry_libc::io::{gift2_h, gift3_h, hdi_srv_h, present_srv_h, read, stdin_h};
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_event_create,
     berry_handle_close, berry_object_signal, berry_object_wait_many, berry_object_wait_one,
-    berry_thread_sleep, berry_vmo_commit, berry_vmo_create, berry_vmo_get_phys, berry_vmo_get_size,
+    berry_thread_sleep, berry_thread_yield, berry_vmo_commit, berry_vmo_create, berry_vmo_get_phys, berry_vmo_get_size,
     berry_vmo_read, berry_vmo_write, classify_send, Handle, BERRY_ERR_AGAIN, BERRY_ERR_BUSY,
     BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, SIGNAL_READABLE, SIGNAL_WRITABLE, SendOutcome,
 };
@@ -486,6 +486,15 @@ fn send_rep(h: Handle, rep: &[u8]) {
         let _ = berry_object_wait_one(h, SIGNAL_WRITABLE, now_ns() + SEND_REARM_NS, &mut obs);
         // 到点未通走下一轮 send 重验（obs 不作判据——重验循环兜底）
     }
+}
+
+/// FRAME_CALLBACK-only cooperative handoff（与 vgpud `send_callback_rep` 同律）：
+/// channel send 快径记录唯一被唤醒的 wmd 中继；回应后协作让出，尽快把呈现
+/// 回执交回调用链，不另等一个公平轮转片。SUBMIT ACK / RELEASE 等其它应答
+/// 维持普通路径（语义零改）。
+fn send_callback_rep(h: Handle, rep: &[u8]) {
+    send_rep(h, rep);
+    let _ = berry_thread_yield();
 }
 
 /// 应答 send（随行 handle 面——RELEASE 归还别名 / PREPARE 递 fence：
@@ -1285,7 +1294,7 @@ impl<'a> Srv<'a> {
             };
             let mut out = [0u8; 16];
             let n = gp::encode_frame_done_rep(&mut out, &rep);
-            send_rep(ch, &out[..n]);
+            send_callback_rep(ch, &out[..n]);
         }
     }
 
@@ -1300,7 +1309,7 @@ impl<'a> Srv<'a> {
             };
             let mut out = [0u8; 16];
             let n = gp::encode_frame_done_rep(&mut out, &rep);
-            send_rep(ch, &out[..n]);
+            send_callback_rep(ch, &out[..n]);
         }
     }
 
@@ -2467,7 +2476,7 @@ impl<'a> Srv<'a> {
                         };
                         let mut out = [0u8; 16];
                         let n = gp::encode_frame_done_rep(&mut out, &rep);
-                        send_rep(ch, &out[..n]);
+                        send_callback_rep(ch, &out[..n]);
                     }
                     None => {
                         // 环未命中 + 在途同 token = latch 未到——park 到呈现
@@ -3905,6 +3914,14 @@ fn vio_setup_queue(regs: *mut u32, seed: u16) -> Option<VioDma> {
     if berry_vmo_commit(vmo, 0, VIO_DMA_LEN) != 0 {
         return None;
     }
+    // 一次性写入初始 seeded VIO_RING（仅在 Q_READY=1 之前，令 avail.idx 与 used.idx
+    // 均对齐 seed）；后续热路径只写 `[0..used_off)`，绝不覆写设备独占的 used 环。
+    {
+        let ring: &[u8; 4096] = unsafe { &*core::ptr::addr_of!(VIO_RING) };
+        if berry_vmo_write(vmo, ring.as_ptr(), DMA_RING_OFF, 4096) != 0 {
+            return None;
+        }
+    }
     let mut ring_pa = 0u64;
     let mut buf_pa = 0u64;
     if berry_vmo_get_phys(vmo, DMA_RING_OFF, &mut ring_pa) != 0
@@ -4112,9 +4129,10 @@ impl Vgpu {
             old.wrapping_add(1)
         };
         // v2 记账：单命令发布入总数（reap 的 used.idx 对齐期望——cmd_sync
-        // 自身仍同步等完，pending 恒不加）。
+        // 自身仍同步等完，pending 恒不加）。仅写驱动独占区 `[0..used_off)`，
+        // 绝不覆写设备独占的 used 环（避免 u16 回绕到 seed 时提前假命中 `wait_used`）。
         self.published = self.published.wrapping_add(1);
-        if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, 4096) != 0 {
+        if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, self.dma.lay.used_off) != 0 {
             return None;
         }
         // SAFETY: 纯屏障指令（vblk 同款——Normal 写 → Device 门铃写排序）。
@@ -4327,7 +4345,8 @@ impl Vgpu {
             }
         }
         self.published = self.published.wrapping_add(n as u16);
-        if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, 4096) != 0 {
+        // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不覆写设备独占的 used 环。
+        if berry_vmo_write(self.dma.vmo, ring.as_ptr(), DMA_RING_OFF, self.dma.lay.used_off) != 0 {
             self.die("v2 ring 写");
             return 0;
         }

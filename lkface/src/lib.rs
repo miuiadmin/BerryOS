@@ -175,7 +175,7 @@ pub fn check_irq_exit(depth: u8, floor: u8) -> Option<Violation> {
 // 4. N-Core Bitmap TLB Shootdown Protocol State Machine (TlbShootdownState)
 // ============================================================================
 
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering};
 
 // ---- 1. Compile-Time Lock Rank Marker Traits ----
 
@@ -738,6 +738,59 @@ const fn valid_cpu_mask<const CPUS: usize>() -> u64 {
     }
 }
 
+/// 每目标核一个邮箱。请求代际是完成条件，`ack_count` 只是实际处理批次统计。
+/// 同一代际比较窗口内的最大距离必须小于 2^31；序号 0 也是有效票。
+pub struct TlbMailbox {
+    issued: AtomicU32,
+    complete: AtomicU32,
+    batches: AtomicU32,
+}
+
+impl TlbMailbox {
+    pub const fn new() -> Self {
+        Self { issued: AtomicU32::new(0), complete: AtomicU32::new(0), batches: AtomicU32::new(0) }
+    }
+
+    /// AcqRel 将不同发送者的页表改动串入同一发布序列。
+    #[inline]
+    pub fn publish(&self) -> u32 {
+        self.issued.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    #[inline]
+    pub fn covered(&self, ticket: u32) -> bool {
+        let done = self.complete.load(Ordering::Acquire);
+        done == ticket || is_newer(done, ticket)
+    }
+
+    #[inline]
+    pub fn pending(&self) -> bool {
+        let done = self.complete.load(Ordering::Acquire);
+        self.issued.load(Ordering::Acquire) != done
+    }
+
+    /// 目标核在屏蔽中断的上下文调用。回调须完成本核全量失效和相应屏障。
+    /// 回调期间的新票不在本批内，完成后依然可见；绝不在失效之后重读 issued 来推进完成线。
+    #[inline]
+    pub fn service(&self, flush: impl FnOnce()) -> bool {
+        let done = self.complete.load(Ordering::Acquire);
+        let through = self.issued.load(Ordering::Acquire);
+        if done == through { return false; }
+        flush();
+        advance_generation(&self.complete, through);
+        self.batches.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    pub fn ack_count(&self) -> u32 {
+        self.batches.load(Ordering::Acquire)
+    }
+}
+
+impl Default for TlbMailbox {
+    fn default() -> Self { Self::new() }
+}
+
 /// Pure `#![no_std]` lock-free N-core bitmap TLB shootdown state machine.
 ///
 /// Models both:
@@ -747,18 +800,12 @@ const fn valid_cpu_mask<const CPUS: usize>() -> u64 {
 ///   [`Self::poll_wait_step`] so arbitrary N-core simultaneous all-to-all
 ///   IRQ-disabled shootdown duels never deadlock.
 ///
-/// **Known defect, do not wire as-is（2026-12-07）**：the model only tracks request
-/// bits and ack counters, and the ack does not say whether the target's TLB flush
-/// ran *after* the request was published. [`Self::poll_wait_step`] can therefore
-/// release a sender on an ack that belongs to an older request — see
-/// `tlb_release_requires_a_flush_after_publish_known_defect` in
-/// `wave1_matrix_tests` and the proposal
-/// `.agents/notes/proposed/2026-12-07-tlb-shootdown-release-soundness.md`. Liveness
-/// (the all-to-all duels) is sound; the release condition is not.
+/// Each returned ticket is tied to publication, not to a previous interrupt count.
+/// `irq_ack` and `poll_wait_step` simulate a local flush. Hardware must instead
+/// call [`TlbMailbox::service`] with its actual local invalidation primitive.
 pub struct TlbShootdownState<const CPUS: usize> {
     hw_broadcast_trusted: bool,
-    acks: [AtomicU32; CPUS],
-    req_pending: [AtomicBool; CPUS],
+    mailboxes: [TlbMailbox; CPUS],
     roll_gen: AtomicU32,
     quiesced_gen: AtomicU32,
 }
@@ -769,8 +816,7 @@ impl<const CPUS: usize> TlbShootdownState<CPUS> {
     pub const fn new(hw_broadcast_trusted: bool) -> Self {
         Self {
             hw_broadcast_trusted,
-            acks: [const { AtomicU32::new(0) }; CPUS],
-            req_pending: [const { AtomicBool::new(false) }; CPUS],
+            mailboxes: [const { TlbMailbox::new() }; CPUS],
             roll_gen: AtomicU32::new(0),
             quiesced_gen: AtomicU32::new(0),
         }
@@ -787,89 +833,56 @@ impl<const CPUS: usize> TlbShootdownState<CPUS> {
     /// - When `hw_broadcast_trusted` is `true`, takes the zero-SGI fast-path
     ///   and returns `([0; CPUS], 0)`.
     /// - Otherwise masks `target_mask` to valid CPUs `0..CPUS`, excludes `sender`,
-    ///   snapshots `acks[c]` (`Acquire`) BEFORE setting `req_pending[c]` (`Release`),
-    ///   issues a `SeqCst` fence, and returns `(snaps, effective_mask)`.
+    ///   returns a per-target request ticket (zero is valid at wrap) and the wait mask.
     pub fn begin_broadcast(&self, sender: usize, target_mask: u64) -> ([u32; CPUS], u64) {
-        let mut snaps = [0u32; CPUS];
+        let mut tickets = [0u32; CPUS];
         if self.hw_broadcast_trusted || CPUS == 0 {
-            return (snaps, 0);
+            return (tickets, 0);
         }
         let sender_bit = if sender < 64 { 1u64 << sender } else { 0u64 };
         let effective_mask = (target_mask & valid_cpu_mask::<CPUS>()) & !sender_bit;
-        if effective_mask == 0 {
-            return (snaps, 0);
-        }
-
-        // Snapshot all target ack counters strictly BEFORE publishing req_pending[c].
+        if effective_mask == 0 { return (tickets, 0); }
         let mut rem = effective_mask;
         while rem != 0 {
             let c = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            snaps[c] = self.acks[c].load(Ordering::Acquire);
+            tickets[c] = self.mailboxes[c].publish();
         }
-
-        // Publish pending request flag to each targeted remote CPU.
-        let mut rem = effective_mask;
-        while rem != 0 {
-            let c = rem.trailing_zeros() as usize;
-            rem &= rem - 1;
-            self.req_pending[c].store(true, Ordering::Release);
-        }
-
-        // Order req_pending publication before caller's SGI send and wait-loop loads.
         fence(Ordering::SeqCst);
-
-        (snaps, effective_mask)
+        (tickets, effective_mask)
     }
 
     /// Executes one non-blocking wait step on CPU `me`.
     ///
     /// Returns `(all_acked, did_self_resolve)`:
-    /// - First checks `req_pending[me]`: if set, atomically clears it (`AcqRel`)
-    ///   and increments `acks[me]` (`Release`) so simultaneous all-to-all N-core
-    ///   IRQ-disabled duels always make forward progress even if `all_acked` is
-    ///   already satisfied for `me`.
-    /// - Then checks whether every remote CPU in `wait_mask` has advanced its
-    ///   `acks[c]` past `snaps[c]` (wrap-safe inequality check).
+    /// Process local requests even if all outbound tickets are already complete,
+    /// then check each remote CPU against the exact ticket issued for this request.
     #[inline]
     pub fn poll_wait_step(
         &self,
         me: usize,
-        snaps: &[u32; CPUS],
+        tickets: &[u32; CPUS],
         wait_mask: u64,
     ) -> (bool, bool) {
-        let mut did_self_resolve = false;
-        if me < CPUS && self.req_pending[me].swap(false, Ordering::AcqRel) {
-            self.acks[me].fetch_add(1, Ordering::Release);
-            did_self_resolve = true;
-        }
-
+        let did_self_resolve = me < CPUS && self.mailboxes[me].service(|| {});
         let mut rem = wait_mask & valid_cpu_mask::<CPUS>();
         if me < 64 {
             rem &= !(1u64 << me);
         }
-        let mut all_acked = true;
         while rem != 0 {
             let c = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            if self.acks[c].load(Ordering::Acquire) == snaps[c] {
-                all_acked = false;
-                break;
+            if !self.mailboxes[c].covered(tickets[c]) {
+                return (false, did_self_resolve);
             }
         }
-        (all_acked, did_self_resolve)
+        (true, did_self_resolve)
     }
 
-    /// Receiver-side SGI #2 interrupt acknowledgment on CPU `me`.
-    ///
-    /// Clears `req_pending[me]` and increments `acks[me]` with `Release`.
+    /// Simulate one interrupt including its local flush. Stale interrupts do not count.
     #[inline]
     pub fn irq_ack(&self, me: usize) {
-        if me >= CPUS {
-            return;
-        }
-        let _ = self.req_pending[me].swap(false, Ordering::AcqRel);
-        self.acks[me].fetch_add(1, Ordering::Release);
+        if let Some(inbox) = self.mailboxes.get(me) { inbox.service(|| {}); }
     }
 
     /// Bumps the ASID rollover generation counter and returns the new generation.
@@ -885,36 +898,19 @@ impl<const CPUS: usize> TlbShootdownState<CPUS> {
     /// 不动）。世代回绕之后依然成立——`fetch_max` 在回绕后会被旧的高值卡死。
     #[inline]
     pub fn quiesce_advance(&self, target_gen: u32) {
-        let mut cur = self.quiesced_gen.load(Ordering::Acquire);
-        while is_newer(target_gen, cur) {
-            match self.quiesced_gen.compare_exchange_weak(
-                cur,
-                target_gen,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        advance_generation(&self.quiesced_gen, target_gen);
     }
 
-    /// Reads the current acknowledgment counter for `cpu` (`0` if out of range).
+    /// Reads the actual number of acknowledged batches, not a request ticket.
     #[inline]
     pub fn ack_count(&self, cpu: usize) -> u32 {
-        if cpu >= CPUS {
-            return 0;
-        }
-        self.acks[cpu].load(Ordering::Acquire)
+        self.mailboxes.get(cpu).map_or(0, TlbMailbox::ack_count)
     }
 
     /// Reads whether `cpu` currently has a pending shootdown request.
     #[inline]
     pub fn is_req_pending(&self, cpu: usize) -> bool {
-        if cpu >= CPUS {
-            return false;
-        }
-        self.req_pending[cpu].load(Ordering::Acquire)
+        self.mailboxes.get(cpu).is_some_and(TlbMailbox::pending)
     }
 
     /// Reads the current ASID rollover generation.
@@ -942,9 +938,21 @@ impl<const CPUS: usize> TlbShootdownState<CPUS> {
 /// 模 2^32 的世代先后：`a` 是否领先 `b`（相差 1 到 2^31 − 1）。相等、以及「落后」
 /// （差值落在上半周期）都返回 `false`。
 #[inline]
-const fn is_newer(a: u32, b: u32) -> bool {
+pub const fn is_newer(a: u32, b: u32) -> bool {
     let ahead = a.wrapping_sub(b);
     ahead != 0 && ahead < 0x8000_0000
+}
+
+/// 在模 2^32 半周期窗口内单调发布；迟到的完成者不可倒退已确认的代际。
+#[inline]
+pub fn advance_generation(counter: &AtomicU32, target: u32) {
+    let mut current = counter.load(Ordering::Acquire);
+    while is_newer(target, current) {
+        match counter.compare_exchange_weak(current, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 // ============================================================================

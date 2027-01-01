@@ -45,6 +45,9 @@ s7 = []
 # 覆盖率蒙版与 `FillMask` 落笔（真字体面）。不开时文字引擎缝在而没有
 # 实现，文字走点阵。
 vector = ["dep:berry-text"]
+# 测量探针（host-only，不进 guest 产物）：暴露 `paint::timing` 三段计时器。
+# 生产构建零开销；仅 host 测量脚本开。
+timing = []
 
 [dev-dependencies]
 berry-a11y = { path = "../berry-a11y" }

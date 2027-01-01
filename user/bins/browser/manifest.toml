@@ -3,7 +3,7 @@ id = "BROWSER"
 version = "0.1.0"
 entry = "bin/browser"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

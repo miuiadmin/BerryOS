@@ -319,6 +319,34 @@ fn dns_expanded_name_cap_is_255_octets() {
     assert_eq!(parse_dns_bounded(&r, ID), Some(Some([4, 3, 2, 1])));
 }
 
+#[test]
+fn dns_negative_reply_handles_nxdomain_tc_empty_and_non_a_only() {
+    let q = dns_query("a.example");
+    // 1) Valid A reply -> NOT negative.
+    let valid_a = to_reply(&q, 1, &a_record(&ptr_to(12), [10, 0, 2, 2]));
+    assert!(!berry_netproto::is_dns_negative_reply(&valid_a, ID));
+    // 2) NXDOMAIN (rcode=3, ancount=0) -> negative.
+    let mut nx = to_reply(&q, 0, &[]);
+    nx[3] = (nx[3] & 0xF0) | 3;
+    assert!(berry_netproto::is_dns_negative_reply(&nx, ID));
+    assert!(!berry_netproto::is_dns_negative_reply(&nx, ID ^ 1)); // wrong ID ignored
+    // 3) Truncated TC=1 (rcode=0, ancount=1) -> fast-fail negative.
+    let mut tc = valid_a.clone();
+    tc[2] |= 0x02;
+    assert!(berry_netproto::is_dns_negative_reply(&tc, ID));
+    // 4) NOERROR + ANCOUNT=0 -> negative.
+    let empty = to_reply(&q, 0, &[]);
+    assert!(berry_netproto::is_dns_negative_reply(&empty, ID));
+    // 5) NOERROR + ANCOUNT=1 but CNAME-only (type=5, non-A) -> negative.
+    let mut cname_rr = ptr_to(12).to_vec();
+    cname_rr.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 12]);
+    let cname_only = to_reply(&q, 1, &cname_rr);
+    assert_eq!(parse_dns_a_reply(&cname_only, ID), None);
+    assert!(berry_netproto::is_dns_negative_reply(&cname_only, ID));
+    // 6) Short / malformed packet -> ignored (false).
+    assert!(!berry_netproto::is_dns_negative_reply(&nx[..8], ID));
+}
+
 // ─── 2. 截断与单 bit 翻转 ───
 
 #[test]

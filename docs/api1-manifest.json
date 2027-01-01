@@ -5,8 +5,8 @@
   "summary": {
     "syscalls": 73,
     "wire_protos": 6,
-    "wire_ops": 78,
-    "sdk_items": 171,
+    "wire_ops": 80,
+    "sdk_items": 206,
     "design_token_pairs": 36
   },
   "abi_syscalls": [
@@ -830,6 +830,16 @@
           "op": 113,
           "name": "OP_WM_STYLE",
           "stability": "frozen"
+        },
+        {
+          "op": 114,
+          "name": "OP_WM_LAYOUT",
+          "stability": "frozen"
+        },
+        {
+          "op": 115,
+          "name": "OP_WM_HINGE",
+          "stability": "frozen"
         }
       ]
     },
@@ -1002,11 +1012,25 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::BLEND_MODES",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G4-1c"
+    },
+    {
       "id": "berry_ui::sdk::BOTTOM_BAR_VP",
       "kind": "const",
       "module": "shell",
       "stability": "experimental",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::BlendMode",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G4-1c"
     },
     {
       "id": "berry_ui::sdk::BottomAppBar",
@@ -1072,6 +1096,13 @@
       "since": "F2"
     },
     {
+      "id": "berry_ui::sdk::Color",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "FONT-1"
+    },
+    {
       "id": "berry_ui::sdk::Coverage",
       "kind": "type",
       "module": "crate",
@@ -1135,6 +1166,34 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::DisplayArea",
+      "kind": "type",
+      "module": "layout",
+      "stability": "experimental",
+      "since": "SCREEN-1"
+    },
+    {
+      "id": "berry_ui::sdk::DisplayFeature",
+      "kind": "type",
+      "module": "layout",
+      "stability": "experimental",
+      "since": "SCREEN-1"
+    },
+    {
+      "id": "berry_ui::sdk::DisplayTopology",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
+    },
+    {
+      "id": "berry_ui::sdk::DisplayTreeSlot",
+      "kind": "type",
+      "module": "layout",
+      "stability": "experimental",
+      "since": "SCREEN-2"
+    },
+    {
       "id": "berry_ui::sdk::DividerProps",
       "kind": "type",
       "module": "desc",
@@ -1163,6 +1222,41 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::FACE_CUSTOM_BASE",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
+      "id": "berry_ui::sdk::FACE_INHERIT",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
+      "id": "berry_ui::sdk::FACE_MONO",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
+      "id": "berry_ui::sdk::FACE_SANS",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
+      "id": "berry_ui::sdk::FACE_SERIF",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
       "id": "berry_ui::sdk::FLEX_MAP_MAX",
       "kind": "const",
       "module": "crate",
@@ -1182,6 +1276,20 @@
       "module": "shell",
       "stability": "experimental",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FOLD_CLOSED_MAX_DEG",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
+    },
+    {
+      "id": "berry_ui::sdk::FOLD_OPEN_MIN_DEG",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
     },
     {
       "id": "berry_ui::sdk::FONT_SCALE_DEFAULT",
@@ -1226,11 +1334,25 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::FoldState",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
+    },
+    {
       "id": "berry_ui::sdk::FontFamily",
       "kind": "type",
       "module": "tokens",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::FontSize",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "stable",
+      "since": "FONT-1"
     },
     {
       "id": "berry_ui::sdk::GridProps",
@@ -1240,11 +1362,25 @@
       "since": "F2"
     },
     {
+      "id": "berry_ui::sdk::HINGE_NONE",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G6-1"
+    },
+    {
       "id": "berry_ui::sdk::HIT_TRANSPARENT_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::Hinge",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G6-1"
     },
     {
       "id": "berry_ui::sdk::ICON_SZ",
@@ -1359,11 +1495,39 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::MAX_TEXT_PX",
+      "kind": "const",
+      "module": "metrics",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
       "id": "berry_ui::sdk::MSG_MAX",
       "kind": "const",
       "module": "crate",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::MotionBudget",
+      "kind": "type",
+      "module": "crate",
+      "stability": "experimental",
+      "since": "MOTION-1"
+    },
+    {
+      "id": "berry_ui::sdk::MotionCeiling",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "MOTION-1"
+    },
+    {
+      "id": "berry_ui::sdk::MotionPolicy",
+      "kind": "type",
+      "module": "crate",
+      "stability": "experimental",
+      "since": "MOTION-1"
     },
     {
       "id": "berry_ui::sdk::Msg",
@@ -1464,6 +1628,20 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::PanePreference",
+      "kind": "type",
+      "module": "layout",
+      "stability": "experimental",
+      "since": "SCREEN-1"
+    },
+    {
+      "id": "berry_ui::sdk::Panel",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
+    },
+    {
       "id": "berry_ui::sdk::ProgressProps",
       "kind": "type",
       "module": "desc",
@@ -1555,6 +1733,13 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::RectI",
+      "kind": "type",
+      "module": "damage",
+      "stability": "experimental",
+      "since": "SCREEN-1"
+    },
+    {
       "id": "berry_ui::sdk::RectProps",
       "kind": "type",
       "module": "desc",
@@ -1574,6 +1759,13 @@
       "module": "desc",
       "stability": "stable",
       "since": "F2"
+    },
+    {
+      "id": "berry_ui::sdk::SHADOW_BLUR_MAX",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G4-2a"
     },
     {
       "id": "berry_ui::sdk::SNACKBAR_BG",
@@ -1616,6 +1808,20 @@
       "module": "frame",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::SPLIT_EDGE_FRAC_DEN",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-2b"
+    },
+    {
+      "id": "berry_ui::sdk::SPLIT_EDGE_FRAC_NUM",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-2b"
     },
     {
       "id": "berry_ui::sdk::SUBTITLE_EXTRA_VP",
@@ -1681,6 +1887,13 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::ShellKind",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-3"
+    },
+    {
       "id": "berry_ui::sdk::Snackbar",
       "kind": "type",
       "module": "shell",
@@ -1742,6 +1955,13 @@
       "module": "pattern",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::TOPOLOGY_FEATURES_MAX",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G3-2a"
     },
     {
       "id": "berry_ui::sdk::TOP_APP_BAR_VP",
@@ -1940,6 +2160,27 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::WM_SYS_F_TITLEBAR",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-3b"
+    },
+    {
+      "id": "berry_ui::sdk::WM_TITLEBAR_H",
+      "kind": "const",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-3b"
+    },
+    {
+      "id": "berry_ui::sdk::WmLayout",
+      "kind": "type",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G6-1"
+    },
+    {
       "id": "berry_ui::sdk::badge",
       "kind": "fn",
       "module": "shell",
@@ -2017,6 +2258,13 @@
       "since": "S3"
     },
     {
+      "id": "berry_ui::sdk::install_system",
+      "kind": "fn",
+      "module": "vector",
+      "stability": "stable",
+      "since": "FONT-1"
+    },
+    {
       "id": "berry_ui::sdk::list_item",
       "kind": "fn",
       "module": "shell",
@@ -2092,6 +2340,13 @@
       "module": "pattern",
       "stability": "stable",
       "since": "S3"
+    },
+    {
+      "id": "berry_ui::sdk::split_edge_hint",
+      "kind": "fn",
+      "module": "sdk",
+      "stability": "experimental",
+      "since": "G5-2b"
     },
     {
       "id": "berry_ui::sdk::stack",

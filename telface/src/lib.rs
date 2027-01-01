@@ -658,6 +658,23 @@ pub const PROCSTAT_ROWS_CAP: usize = 128;
 /// add-only 扩路（同 [`MemstatRec`] 注）：加字段 = 尾追新版本域或取新
 /// op 值，禁改旧结构——旧调用方按头 `hdr_bytes`/`rec_size` 自述走读，
 /// 返回值自证所得。
+/// `ProcStatRecV1.state` 低 4 位——状态序数掩码。
+pub const PROC_STATE_MASK: u8 = 0x0F;
+/// `ProcStatRecV1.state` 高 4 位——phase 偏移。
+pub const PROC_PHASE_SHIFT: u8 = 4;
+/// 状态序数（低 4 位）。
+pub const fn proc_state_of(state_byte: u8) -> u8 {
+    state_byte & PROC_STATE_MASK
+}
+/// AI 负载阶段类（高 4 位）——0 None。
+pub const fn proc_phase_of(state_byte: u8) -> u8 {
+    state_byte >> PROC_PHASE_SHIFT
+}
+/// 装配（内核 telemetry 用）：`state | phase << 4`。
+pub const fn proc_state_pack(state_code: u8, phase: u8) -> u8 {
+    (state_code & PROC_STATE_MASK) | ((phase & 0x0F) << PROC_PHASE_SHIFT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ProcStatRecV1 {
@@ -665,7 +682,10 @@ pub struct ProcStatRecV1 {
     pub comm: [u8; 8],
     /// 名字 FNV-1a-32（环对照契约常量——同 [`name_id`]）。
     pub name_id: u32,
-    /// 状态序数（0=Ready/1=Running/2=Blocked/3=Exited——3 不在面）。
+    /// 低 4 位 = 状态序数（0=Ready/1=Running/2=Blocked/3=Exited——3 不在面）；
+    /// **高 4 位 = AI 负载阶段类**（K4 刀 1 的 `Task.phase`——0 None / 1 Compute / 2 MemoryBound /
+    /// 3 IoBound / 4 Display，低 3 位够用）。v1 时高 4 位恒 0——消费方读 `state & PROC_STATE_MASK`
+    /// 与旧完全一致。解码用 [`proc_state_of`]/[`proc_phase_of`]。
     pub state: u8,
     /// 1 = 内核任务（proc_tag==0 ∧ pinned==0）。
     pub kern: u8,
@@ -904,6 +924,57 @@ pub const TELEMETRY_OP_KLOGFOLLOW_V2: u64 = 8;
 
 /// op=8 的环数（V2 全域 16 核）。
 pub const KLOG_FOLLOW_CPUS_V2: usize = 16;
+
+// ---- 0x84 op 域第九件：CPU 生命周期 owner ACK 快照（热插拔状态机观测面
+// ——写点 = 内核控制面每步 `telemetry::note_cpu_owner_ack`；本 op 只读快照。
+// 内核装配（syscall.rs）与 berry-sys 包装同引此，消内核/用户双写）----
+
+/// 9 = CPU owner ACK 定长快照（[`CpuAckRecV1`] 40B——add-only 取号）。
+pub const TELEMETRY_OP_CPUACK: u64 = 9;
+
+/// op=9 定长快照字节数（v1 形 40B = 5×u64；尾追追加律同 [`MemstatRec`]）。
+pub const CPU_ACK_REC_V1: usize = 40;
+
+/// CPU owner ACK 快照（`#[repr(C)]` ABI 形状 day-one 定型；字段全定宽 u64
+/// 对齐 8、LE 直拷，无 usize/bool——40B 整）。`ok/blocked` 是累计计数
+/// （控制面每次取 ACK 恰记一次）；`last_*` 是末次 ACK 的核号 / 阻塞码
+/// （0 = 稳定 quiescent，1..9 见内核 `CpuDrainBlock::code`）/ 紧凑摘要
+/// （位布局单源 berry-sched `cpu_owner_ack_summary`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CpuAckRecV1 {
+    pub ok_total: u64,
+    pub blocked_total: u64,
+    pub last_cpu: u64,
+    pub last_block: u64,
+    pub last_summary: u64,
+}
+const _: () = assert!(core::mem::size_of::<CpuAckRecV1>() == 40);
+
+/// op=9 快照 LE 编码（`out` 恰 40B）。
+pub fn cpu_ack_rec_write(rec: &CpuAckRecV1, out: &mut [u8; CPU_ACK_REC_V1]) {
+    let words = [rec.ok_total, rec.blocked_total, rec.last_cpu, rec.last_block, rec.last_summary];
+    for (slot, w) in out.chunks_exact_mut(8).zip(words) {
+        slot.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// op=9 快照 LE 解码（`raw` 不足 40B → None）。
+pub fn cpu_ack_rec_read(raw: &[u8]) -> Option<CpuAckRecV1> {
+    if raw.len() < CPU_ACK_REC_V1 {
+        return None;
+    }
+    let word = |i: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().ok()?))
+    };
+    Some(CpuAckRecV1 {
+        ok_total: word(0)?,
+        blocked_total: word(1)?,
+        last_cpu: word(2)?,
+        last_block: word(3)?,
+        last_summary: word(4)?,
+    })
+}
 
 /// op=8 缓冲头字节数（V2——`cur/pos/n` 各 16 槽 + gap/rsv）。
 pub const KLOG_FOLLOW_V2_HDR: usize = 328;
@@ -1255,6 +1326,26 @@ pub fn stage_end_permille(id: u32) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    // ── K4 刀 1 遥测：state 字节的 phase 复用 ─────────────────────────────────────
+    #[test]
+    fn proc_state_pack_unpack_roundtrip_and_v1_compat() {
+        use super::{proc_state_of, proc_phase_of, proc_state_pack, PROC_STATE_MASK};
+        // v1 形态：phase=0 → pack 后字节 == state_code（旧消费方零差异）
+        for st in 0..=3u8 {
+            assert_eq!(proc_state_pack(st, 0), st, "v1 兼容：phase 0 → 字节不变");
+        }
+        // 带 phase：低 4 位 state、高 4 位 phase
+        assert_eq!(proc_state_pack(1, 2), 0x21, "Running + MemoryBound");
+        assert_eq!(proc_state_of(0x21), 1);
+        assert_eq!(proc_phase_of(0x21), 2);
+        // 钳：state 5 → 5（不在面但掩码不炸）；phase 4 → 4；phase 0x14 → 4（高 4 位截）
+        assert_eq!(proc_state_pack(5, 0x14), 0x45);
+        assert_eq!(proc_phase_of(0x45), 4);
+        assert_eq!(proc_state_of(0xFF), 0x0F, "掩码到 15");
+        assert_eq!(PROC_STATE_MASK, 0x0F);
+    }
+
+
     use super::*;
 
     // ---- name_id：FNV-1a-32 稳定哈希钉板 ----
@@ -1545,6 +1636,7 @@ mod tests {
         assert_eq!(TELEMETRY_OP_BOOTEV, 6);
         assert_eq!(TELEMETRY_OP_RINGS_V2, 7);
         assert_eq!(TELEMETRY_OP_KLOGFOLLOW_V2, 8);
+        assert_eq!(TELEMETRY_OP_CPUACK, 9, "op=9（add-only 取号）");
         let quint = [
             TELEMETRY_OP_KLOG,
             TELEMETRY_OP_MEMSTAT,
@@ -1555,12 +1647,38 @@ mod tests {
             TELEMETRY_OP_BOOTEV,
             TELEMETRY_OP_RINGS_V2,
             TELEMETRY_OP_KLOGFOLLOW_V2,
+            TELEMETRY_OP_CPUACK,
         ];
         for i in 0..quint.len() {
             for j in i + 1..quint.len() {
                 assert_ne!(quint[i], quint[j], "op 值撞号（{i} vs {j}）");
             }
         }
+    }
+
+    /// op=9 CPU owner ACK 快照：形状 40B / LE 编解码往返 / 偏移钉板 /
+    /// 短缓冲拒解。
+    #[test]
+    fn cpu_ack_rec_v1_shape_and_codec() {
+        assert_eq!(CPU_ACK_REC_V1, 40);
+        assert_eq!(core::mem::size_of::<CpuAckRecV1>(), 40);
+        let rec = CpuAckRecV1 {
+            ok_total: 0x0102_0304_0506_0708,
+            blocked_total: 7,
+            last_cpu: 31,
+            last_block: 8,
+            last_summary: 0x0003_0002,
+        };
+        let mut raw = [0u8; CPU_ACK_REC_V1];
+        cpu_ack_rec_write(&rec, &mut raw);
+        // 偏移钉板：ok_total@0 / blocked_total@8 / last_cpu@16 / last_block@24 / last_summary@32（全 LE）。
+        assert_eq!(&raw[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&raw[8..16], &7u64.to_le_bytes());
+        assert_eq!(&raw[16..24], &31u64.to_le_bytes());
+        assert_eq!(&raw[24..32], &8u64.to_le_bytes());
+        assert_eq!(&raw[32..40], &0x0003_0002u64.to_le_bytes());
+        assert_eq!(cpu_ack_rec_read(&raw), Some(rec));
+        assert_eq!(cpu_ack_rec_read(&raw[..39]), None, "短缓冲须拒解");
     }
 
     /// Wave 2BP：op=7 双族环快照 V2 常量钉板（add-only 取号 + 16 核全域

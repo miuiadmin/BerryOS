@@ -97,6 +97,7 @@ version = 1
 # （user/bins/svcmgr/src/fontgift.rs）；三份回落字库在系统盘里，等字体回落链接线。
 # 生成：tools/genvectorfont.py（主字库）、tools/genfontfallback.py（回落字库）。
 "font/BerrySansSC-Regular.otf" = "berry-gfx/fonts/BerrySansSC-Regular.otf"
+"font/NotoSansMono-Regular.ttf" = "berry-gfx/fonts/NotoSansMono-Regular.ttf"
 "font/NotoSans-Fallback-Regular.ttf" = "berry-gfx/fonts/NotoSans-Fallback-Regular.ttf"
 "font/NotoSansArabic-Regular.ttf" = "berry-gfx/fonts/NotoSansArabic-Regular.ttf"
 "font/NotoSansHebrew-Regular.ttf" = "berry-gfx/fonts/NotoSansHebrew-Regular.ttf"

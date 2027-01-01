@@ -12,9 +12,8 @@
 //! - 完成语义：`dur_ns == 0` 或 `now ≥ start+dur` → 应用**精确 `to`
 //!   终点值**（终点钉板——浮点路径的最后值不外溢）；未起始
 //!   （now < start）占帧不应用。
-//! - 死节点/代数不匹配/prop 与 kind 不匹配（Gap on Rect 等）→ 不应用
-//!   但**动画仍完成移除**——防 anim_active 卡死 = 帧循环永不 Idle 的
-//!   电量坑（R3 三态停帧的诚实前提）。
+//! - 失效节点或代际不符在采样前清槽，延迟起点不例外。活节点的属性与类型
+//!   不匹配仍保持原语义：不应用，到期移除。
 //! - 零 panic / 零分配：i128 插值中间量防 i32×u64 乘法溢出；父链累计
 //!   i64 + 步数帽防环。
 //! - [`SpringProp`]（维三最小刀）= **定点弹簧第二动画面**：质量-刚度-
@@ -37,6 +36,9 @@ pub enum AnimProp {
     Width,
     Height,
     Gap,
+    /// 透明度 0..255（paint 型：不重排、不偏移，每帧伤及子树；255 = 无条目，与 `set_opacity`
+    /// 同语义）。写入 Ui 的 opacity 侧表（tick 经 `opacity`/`opacity_n` 出参）。
+    Opacity,
 }
 
 /// 动画显式分型（GUI-6 D14）：`Transform` = paint 偏移路径（不重排），
@@ -47,6 +49,8 @@ pub enum AnimProp {
 pub(crate) enum AnimKind {
     Transform,
     Layout,
+    /// paint 型（Opacity）：不重排、不偏移，每帧伤及子树包络。
+    Paint,
 }
 
 /// prop → kind 单源（D14 exhaustive match——新增 AnimProp 无臂 = 编译错）。
@@ -57,6 +61,7 @@ pub(crate) fn kind_of(prop: AnimProp) -> AnimKind {
     match prop {
         AnimProp::OffsetX | AnimProp::OffsetY => AnimKind::Transform,
         AnimProp::Width | AnimProp::Height | AnimProp::Gap => AnimKind::Layout,
+        AnimProp::Opacity => AnimKind::Paint,
     }
 }
 
@@ -151,8 +156,7 @@ const SPRING_VEL_EPS_Q: i64 = 20 << 16;
 /// `value()` 返精确 target——与 anim::tick 完成帧「终点钉板」同语义）。
 #[derive(Debug, Clone, Copy)]
 pub struct SpringProp {
-    /// 驱动节点（引擎表挂载面经 `apply` 分派；死节点 no-op 但照常
-    /// 收敛移除——与 anim 表同纪律，防 anim_active 卡死）。
+    /// 驱动节点。已失效代际在下一拍积分前释放，避免悬空条目占用帧预算。
     pub node: NodeId,
     /// 驱动属性（既有五属性之一——弹簧是驱动方式非属性，见节首注）。
     pub prop: AnimProp,
@@ -164,9 +168,18 @@ pub struct SpringProp {
     pos_q: i64,
     /// 速度积分态（Q16.16 px/s——重定目标续接的接口态）。
     vel_q: i64,
+    // 只提交整步；不足一步的显示位置从最近的网格锚插值，事件插帧不改变物理轨迹。
+    grid_pos: i64,
+    grid_vel: i64,
+    phase_ns: u32,
+    scale_rem: u16,
+    last_scale: u16,
     /// 上次步进时刻（None = 未起拍：首次 step 定基线、dt=0 持初值
     /// ——与 SwipePager 吸附「起拍 = 首次 tick 的 now_ns」同式）。
     last_ns: Option<u64>,
+    // 托管动效的墙钟与积分时钟分离；手工 step 保留原始物理语义。
+    started_ns: Option<u64>,
+    cap_ns: u64,
     /// 收敛完成旗（吸附目标后置位；retarget 复位续跑）。
     done: bool,
 }
@@ -190,7 +203,14 @@ impl SpringProp {
             preset,
             pos_q: (from as i64) << 16,
             vel_q: (vel0_px_s as i64) << 16,
+            grid_pos: 0,
+            grid_vel: 0,
+            phase_ns: 0,
+            scale_rem: 0,
+            last_scale: 1000,
             last_ns: None,
+            started_ns: None,
+            cap_ns: u64::MAX,
             done: false,
         }
     }
@@ -200,28 +220,148 @@ impl SpringProp {
     /// velocity/shouldMerge 合并、OH 终点变化自动接管）。已收敛条目
     /// 复活续跑。
     pub fn retarget(&mut self, target: i32) {
+        if self.target == target { return; }
+        // 已静止时，不能把等待下一次操作的时间当作新目标的运动时间。
+        if self.done { self.last_ns = None; }
+        // 抓取上次实际采样的状态，不回退到旧目标的整步锚。
+        self.phase_ns = 0;
+        self.scale_rem = 0;
         self.target = target;
+        self.started_ns = None;
+        self.cap_ns = u64::MAX;
         self.done = false;
     }
 
     /// 步进（dt = 与上次 step 之差；首步 dt=0 持初值起拍）：半隐式
     /// Euler 子步积分，返回当前整值位置。收敛（双阈值）→ 吸附目标。
     pub fn step(&mut self, now_ns: u64) -> i32 {
-        let last = match self.last_ns {
-            None => {
-                self.last_ns = Some(now_ns);
-                return self.value(); // 起拍帧：dt=0 持初值
+        // 手动时间轴的既有契约：调用者显式倒带表示更换时钟基准。
+        if self.last_ns.is_some_and(|last| now_ns < last) {
+            self.last_ns = Some(now_ns);
+            self.phase_ns = 0;
+            self.scale_rem = 0;
+        }
+        self.step_monotonic(now_ns)
+    }
+
+    /// 多队列呈现/输入产生的迟到时刻不能改变积分锚。需要显式换时基时使用 `step`。
+    pub fn step_monotonic(&mut self, now_ns: u64) -> i32 {
+        self.step_scaled(now_ns, 1000)
+    }
+
+    pub(crate) fn finish(&mut self) -> i32 {
+        self.pos_q = i64::from(self.target) << 16;
+        self.vel_q = 0;
+        self.done = true;
+        self.target
+    }
+
+    pub(crate) fn tighten(&mut self, budget: crate::MotionBudget) {
+        self.cap_ns = self.cap_ns.min(if budget.springs { budget.transition_cap_ns } else { 0 });
+    }
+
+    pub(crate) fn deadline(&self, budget: crate::MotionBudget) -> Option<u64> {
+        let cap = self.cap_ns.min(budget.transition_cap_ns);
+        if cap == u64::MAX { return None; }
+        Some(self.started_ns?.saturating_add(cap))
+    }
+
+    /// 从已提交的固定步锚预测，不改真实弹簧。每段内插单调，但跨段可以反向，
+    /// 所以必须逐段检查；最多前瞻八步，在单次物理追赶上限之前重新评估。
+    pub(crate) fn quiet_until(&self, nodes: &[Option<Node>], now: u64, budget: crate::MotionBudget) -> Option<u64> {
+        if !budget.springs || self.done || self.last_ns != Some(now) || self.started_ns.is_none() {
+            return None;
+        }
+        let (slot, gen) = split_id(self.node);
+        let node = nodes.get(slot)?.as_ref()?;
+        let raw = self.value();
+        if !node.alive || node.gen != gen || !matches_value(node, self.prop, raw) { return None; }
+        let current = visible_value(self.prop, raw);
+        let mut sim = *self;
+        let phase = u64::from(self.phase_ns);
+        if phase != 0 {
+            sim.pos_q = self.grid_pos;
+            sim.vel_q = self.grid_vel;
+        }
+        let mut elapsed = 0u64;
+        for _ in 0..8 {
+            let start = sim.pos_q;
+            sim.integrate(SPRING_SUBSTEP_NS);
+            let end = visible_value(self.prop, sim.value());
+            if end != current {
+                // sat_q_to_i32 用 (q + 32768) >> 16，下降方向须再跨一个定点单位。
+                let edge = (i128::from(current) << 16) + if end > current { 32768 } else { -32769 };
+                let distance = (edge - i128::from(start)).unsigned_abs();
+                let span = (i128::from(sim.pos_q) - i128::from(start)).unsigned_abs();
+                if span == 0 || distance > span { return None; }
+                elapsed += (distance * u128::from(SPRING_SUBSTEP_NS)).div_ceil(span) as u64;
+                break;
             }
-            Some(t) => t,
+            elapsed += SPRING_SUBSTEP_NS;
+            if sim.done { break; }
+        }
+        let scale = budget.duration_permille.max(1);
+        let rem = if self.last_scale == scale { u64::from(self.scale_rem) } else { 0 };
+        let scaled = elapsed.checked_sub(phase)?;
+        let wall = (scaled * u64::from(scale)).saturating_sub(rem).div_ceil(1000);
+        Some(now.saturating_add(wall).min(self.deadline(budget).unwrap_or(u64::MAX)))
+    }
+
+    /// 页带和引擎表共用同一个最紧期限；积分倍率不改变墙钟上限。
+    pub(crate) fn step_budgeted(&mut self, now_ns: u64, budget: crate::MotionBudget) -> i32 {
+        self.started_ns.get_or_insert(now_ns);
+        self.tighten(budget);
+        if self.done || self.deadline(budget).is_some_and(|end| now_ns >= end) {
+            return self.finish();
+        }
+        self.step_scaled(now_ns, budget.duration_permille)
+    }
+
+    fn step_scaled(&mut self, now_ns: u64, duration_permille: u16) -> i32 {
+        let Some(last) = self.last_ns else {
+            self.last_ns = Some(now_ns);
+            return self.value();
         };
-        let mut remain = now_ns.saturating_sub(last); // 时钟回拨 → 0
+        if now_ns <= last { return self.value(); }
         self.last_ns = Some(now_ns);
-        let mut steps = 0u32;
-        while remain > 0 && steps < SPRING_SUBSTEP_MAX && !self.done {
-            let dt = remain.min(SPRING_SUBSTEP_NS);
-            self.integrate(dt);
-            remain -= dt;
-            steps += 1;
+        // 仅缩放本次增量，切档不回算旧步；任何长停或极小倍率仍由子步帽兜底。
+        let delta = now_ns - last;
+        if self.done { return self.value(); }
+        let scale = duration_permille.max(1);
+        if self.last_scale != scale {
+            self.scale_rem = 0;
+            self.last_scale = scale;
+        }
+        let scaled = if scale == 1000 { delta } else {
+            let numerator = u128::from(delta) * 1000 + u128::from(self.scale_rem);
+            self.scale_rem = (numerator % u128::from(scale)) as u16;
+            (numerator / u128::from(scale)).min(u128::from(u64::MAX)) as u64
+        };
+        let mut remain = scaled.min(SPRING_SUBSTEP_NS * u64::from(SPRING_SUBSTEP_MAX));
+        if self.phase_ns != 0 {
+            remain += u64::from(self.phase_ns);
+            self.pos_q = self.grid_pos;
+            self.vel_q = self.grid_vel;
+        }
+        self.phase_ns = 0;
+        while remain >= SPRING_SUBSTEP_NS {
+            self.integrate(SPRING_SUBSTEP_NS);
+            if self.done { return self.value(); }
+            remain -= SPRING_SUBSTEP_NS;
+        }
+        if remain != 0 {
+            self.grid_pos = self.pos_q;
+            self.grid_vel = self.vel_q;
+            self.phase_ns = remain as u32;
+            self.integrate(SPRING_SUBSTEP_NS);
+            // 预览不提前清槽；下次采样仍从尚未收敛的锚开始。
+            self.done = false;
+            let blend = |lo: i64, hi: i64| {
+                let delta = (i128::from(hi) - i128::from(lo)) * i128::from(remain);
+                (i128::from(lo) + delta / i128::from(SPRING_SUBSTEP_NS)) as i64
+            };
+            self.pos_q = blend(self.grid_pos, self.pos_q);
+            self.vel_q = blend(self.grid_vel, self.vel_q);
         }
         self.value()
     }
@@ -299,7 +439,7 @@ impl AnimStaging {
 
     /// 定容入 staging（满 = loud 防御——结构性不可达，见类型注）。
     pub(crate) fn push(&mut self, slot: u32, mask: crate::mask::ChangeMask) {
-        debug_assert!(self.n < self.items.len(), "anim staging 满（结构性不可达——单 tick ≤ ANIM_MAX 条）");
+        debug_assert!(self.n < self.items.len(), "同帧暂存超过动画与弹簧总槽数");
         if self.n < self.items.len() {
             self.items[self.n] = (slot, mask);
             self.n += 1;
@@ -336,6 +476,22 @@ fn sat_i64_to_i32(v: i64) -> i32 {
 
 /// 节点绝对界（含 ox/oy——damage 面）：沿父链累计 x/y/ox/oy（i64 防链式
 /// i32 溢出），w/h 负值经 RectI::new 收口归零；父链环步数帽防御返 None。
+/// 有投影的节点的**视觉外界**：本体 ∪ 本体平移 gfx 阴影偏移（berry-gfx
+/// `SHADOW_OFFSETS_PX` 的最大值，向右下）。damage/剔除若只按本体矩形，挪动、`set_opacity(0)`
+/// 或增量提交都会在右下留下旧阴影（gfx 的阴影绘制按 damage 裁剪，裁不到就不画）。
+pub(crate) fn visual_rect(r: RectI, shadow_blur: u8) -> RectI {
+    if shadow_blur == 0 {
+        return r;
+    }
+    let [(dx, dy), _] = berry_gfx::surface::SHADOW_OFFSETS_PX;
+    RectI::new(r.x, r.y, r.w.saturating_add(dx as i32), r.h.saturating_add(dy as i32))
+}
+
+pub(crate) fn visual_abs_rect(nodes: &[Option<Node>], slot: usize) -> Option<RectI> {
+    let blur = nodes.get(slot).and_then(|o| o.as_ref()).map_or(0, |n| n.shadow_blur);
+    abs_rect(nodes, slot).map(|r| visual_rect(r, blur))
+}
+
 pub(crate) fn abs_rect(nodes: &[Option<Node>], slot: usize) -> Option<RectI> {
     let n0 = match nodes.get(slot) {
         Some(Some(n)) if n.alive => n,
@@ -382,7 +538,7 @@ pub(crate) fn subtree_abs_rect(nodes: &[Option<Node>], slot: usize, depth: usize
     if !n0.alive {
         return RectI::new(0, 0, 0, 0);
     }
-    let mut acc = abs_rect(nodes, slot).unwrap_or(RectI::new(0, 0, 0, 0));
+    let mut acc = visual_rect(abs_rect(nodes, slot).unwrap_or(RectI::new(0, 0, 0, 0)), n0.shadow_blur);
     let mut c = n0.first_child;
     let mut hops = 0usize;
     while c != NONE {
@@ -421,7 +577,7 @@ fn damage_envelope(
 }
 
 /// 缓动插值单源（D13）：`from` + span×ease(elapsed/dur)。Q16.16 定点
-/// 全 i128 中间量——t = elapsed<<16/dur（最大 1.0<<16 = 65536，立方
+/// 时间换算用 i128——t = elapsed<<16/dur（最大 1.0<<16 = 65536，立方
 /// ≈2.8e14 « i128 上限），多项式毕 >>16 回值域。`elapsed > dur` 钳到
 /// dur（SwipePager tick 侧收尾复用；eval 调用面 tick 已保证界内——
 /// Linear 数值路径与 v1 逐位同式零漂）。StepEnd 恒 from（终点跳变由
@@ -442,22 +598,111 @@ pub(crate) fn interp(easing: Easing, from: i32, to: i32, elapsed_ns: u64, dur_ns
             // t/inv = Q16.16（65536 = 1.0）；多项式平方/立方后 >>16/>>32
             // 折回 Q16.16；ease = 65536 - poly(inv)
             let t = ((e as i128) << 16) / (dur_ns as i128);
-            let inv: i128 = 65_536 - t;
-            let eased = if easing == Easing::QuadOut {
-                65_536 - ((inv * inv) >> 16)
-            } else {
-                65_536 - ((inv * inv * inv) >> 32)
-            };
-            let v = (from as i128) + (((span as i128) * eased) >> 16);
-            v.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+            eased_pixel(easing, from, span, t as u32)
         }
     }
+}
+
+/// 采样和反查必须在同一整数域中进行，尤其负方向右移向下取整，不能简单反转正方向。
+#[inline]
+fn eased_pixel(easing: Easing, from: i32, span: i64, phase: u32) -> i32 {
+    // phase ∈ 0..=65536，立方 ≤ 2^48；有符号 span × eased 的绝对值 < 2^48。
+    let inv = 65_536 - i64::from(phase);
+    let eased = if easing == Easing::QuadOut {
+        65_536 - ((inv * inv) >> 16)
+    } else {
+        65_536 - ((inv * inv * inv) >> 32)
+    };
+    (i64::from(from) + ((span * eased) >> 16)) as i32
+}
+
+/// 尺寸和间隙在应用时钳到零；偏移仍在有符号坐标域变化。
+fn visible_value(prop: AnimProp, raw: i32) -> i32 {
+    match prop {
+        AnimProp::OffsetX | AnimProp::OffsetY => raw,
+        AnimProp::Width | AnimProp::Height | AnimProp::Gap => raw.max(0),
+        AnimProp::Opacity => raw.clamp(0, 255),
+    }
+}
+
+/// 在 Q16.16 相位上找首次不同的像素。连续运动只做两拍前瞻，静止时至多二分 16 次。
+pub(crate) fn eased_deadline(a: &Anim, now: u64, lead: u64, current: i32, end: u64) -> Option<u64> {
+    let current = visible_value(a.prop, current);
+    if current == visible_value(a.prop, a.to) { return Some(end); }
+    let dur = u128::from(a.dur_ns);
+    let mut lo = ((u128::from(now - a.start_ns + lead) << 16) / dur) as u32;
+    let mut hi = 65_536;
+    let span = i64::from(a.to) - i64::from(a.from);
+    let same = |q| visible_value(a.prop, eased_pixel(a.easing, a.from, span, q)) == current;
+    if !same(lo) { return None; }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if same(mid) { lo = mid; } else { hi = mid; }
+    }
+    let elapsed = (u128::from(hi) * dur).div_ceil(65_536);
+    Some(a.start_ns.saturating_add(elapsed as u64).min(end))
 }
 
 /// 区间求值（调用前提：start ≤ now < start+dur 且 dur > 0——完成跳变
 /// 由 tick 完成分支钉板精确 `to`）。
 fn eval_value(a: &Anim, now_ns: u64) -> i32 {
     interp(a.easing, a.from, a.to, now_ns - a.start_ns, a.dur_ns)
+}
+
+/// None（自动尺寸）与 Some(0) 不等价。与实际绘制共享整数取值规则。
+fn matches_value(n: &Node, prop: AnimProp, v: i32) -> bool {
+    use crate::desc::Props;
+    let size = v.max(0) as u32;
+    match (prop, &n.props) {
+        (AnimProp::OffsetX, _) => n.ox == v,
+        (AnimProp::OffsetY, _) => n.oy == v,
+        (AnimProp::Width, Props::Rect(r)) => r.w == Some(size),
+        (AnimProp::Height, Props::Rect(r)) => r.h == Some(size),
+        (AnimProp::Gap, Props::Col(c)) => c.gap == size,
+        (AnimProp::Gap, Props::Row(r)) => r.gap == size,
+        _ => false,
+    }
+}
+
+/// 仅在能证明往后两拍都没有像素变化时才延后自动闹钟。返回 None 代表按原节奏采样。
+/// 新加入且尚未落到节点上的动画不可跳过；终点即使同值也要到期清槽。
+pub(crate) fn quiet_until(a: &Anim, nodes: &[Option<Node>], now: u64, lead: u64) -> Option<u64> {
+    let end = a.start_ns.saturating_add(a.dur_ns);
+    if now < a.start_ns {
+        let (slot, gen) = split_id(a.node);
+        return live(nodes, slot, gen).then_some(a.start_ns);
+    }
+    if end.saturating_sub(now) <= lead { return None; }
+    let span = (i64::from(a.to) - i64::from(a.from)).unsigned_abs();
+    if matches!(a.easing, Easing::QuadOut | Easing::CubicOut) && span != 0 {
+        let (slot, gen) = split_id(a.node);
+        let node = nodes.get(slot)?.as_ref()?;
+        let current = eval_value(a, now);
+        if !node.alive || node.gen != gen || !matches_value(node, a.prop, current) { return None; }
+        return eased_deadline(a, now, lead, current, end);
+    }
+    let due = if a.easing == Easing::StepEnd || span == 0 {
+        end
+    } else if a.easing == Easing::Linear && a.from.min(a.to) <= 0
+        && !matches!(a.prop, AnimProp::OffsetX | AnimProp::OffsetY) && eval_value(a, now) <= 0 {
+        // 负尺寸之间没有可见台阶。向正方向越界时须到原始值 1 才有第一像素。
+        if a.to <= 0 { end } else {
+            let steps = (1 - i64::from(a.from)) as u128;
+            let elapsed = (steps * u128::from(a.dur_ns)).div_ceil(u128::from(span));
+            a.start_ns.saturating_add(elapsed as u64).min(end)
+        }
+    } else if a.easing == Easing::Linear && span.saturating_mul(lead) < a.dur_ns {
+        // 线性插值向零截断，正负两个方向跨过下一整数格的时刻相同。
+        let elapsed = u128::from(now - a.start_ns);
+        let dur = u128::from(a.dur_ns);
+        let steps = u128::from(span);
+        let next = (elapsed * steps / dur + 1) * dur;
+        a.start_ns.saturating_add(next.div_ceil(steps) as u64).min(end)
+    } else { return None; };
+    if due.saturating_sub(now) <= lead { return None; }
+    let (slot, gen) = split_id(a.node);
+    let node = nodes.get(slot)?.as_ref()?;
+    (node.alive && node.gen == gen && matches_value(node, a.prop, eval_value(a, now))).then_some(due)
 }
 
 /// 单条动画应用：分型落点（Transform → ox/oy + paint_dirty；Layout →
@@ -475,12 +720,48 @@ fn apply(
     damage: &mut DamageSet,
     vp: &RectI,
     #[cfg(feature = "s7")] staging: &mut AnimStaging,
+    opacity: &mut [(NodeId, u8)],
+    opacity_n: &mut usize,
 ) {
     let (slot, gen) = split_id(a.node);
     if !live(nodes, slot, gen) {
         return; // 死节点/悬空 id：不应用——tick 侧仍完成移除（防卡死）
     }
+    // 比较实际节点而不是上一帧缓存，外部改值会在下次采样时修正。
+    if a.prop == AnimProp::Opacity {
+        // 透明度走 Ui 的 opacity 侧表（与 set_opacity 同语义：255 = 无条目）；值不在 Node 上，
+        // 所以不走 matches_value 短路，这里自己比对。侧表满 → 丢弃本帧写入（下一帧再试）。
+        let alpha = v.clamp(0, 255) as u8;
+        let k = opacity[..*opacity_n].iter().position(|(n, _)| *n == a.node);
+        match (k, alpha) {
+            (Some(k), 255) => {
+                opacity.copy_within(k + 1..*opacity_n, k);
+                *opacity_n -= 1;
+            }
+            (Some(k), _) => {
+                if opacity[k].1 != alpha {
+                    opacity[k].1 = alpha;
+                } else {
+                    return;
+                }
+            }
+            (None, 255) => return,
+            (None, _) if *opacity_n >= opacity.len() => return,
+            (None, _) => {
+                opacity[*opacity_n] = (a.node, alpha);
+                *opacity_n += 1;
+            }
+        }
+        let r = subtree_abs_rect(nodes, slot, 0);
+        damage_add(damage, &r, vp);
+        if let Some(n) = node_mut(nodes, slot, gen) {
+            n.paint_dirty = true;
+        }
+        return;
+    }
+    if nodes[slot].as_ref().is_some_and(|n| matches_value(n, a.prop, v)) { return; }
     match a.prop {
+        AnimProp::Opacity => {} // 已在上方早返（侧表写入）
         AnimProp::OffsetX | AnimProp::OffsetY => {
             // Transform 型：paint 偏移不重排；damage = 新旧**子树包络**
             //（v1 无 clip：子视觉随偏移走——自身界记账漏子树尾影，
@@ -504,7 +785,7 @@ fn apply(
             // ——dirty/damage 统一走 apply_change，无直写旁路。
             #[cfg(not(feature = "s7"))]
             {
-                let before = abs_rect(nodes, slot);
+                let before = visual_abs_rect(nodes, slot);
                 let mut changed = false;
                 if let Some(n) = node_mut(nodes, slot, gen) {
                     if let crate::desc::Props::Rect(rp) = &mut n.props {
@@ -545,7 +826,7 @@ fn apply(
         AnimProp::Gap => {
             #[cfg(not(feature = "s7"))]
             {
-                let before = abs_rect(nodes, slot);
+                let before = visual_abs_rect(nodes, slot);
                 let mut changed = false;
                 if let Some(n) = node_mut(nodes, slot, gen) {
                     let g = v.max(0) as u32; // i32 → u32 显式 clamp（§0）
@@ -612,7 +893,10 @@ pub(crate) fn tick(
     now_ns: u64,
     vp_w: u32,
     vp_h: u32,
+    budget: crate::MotionBudget,
     #[cfg(feature = "s7")] staging: &mut AnimStaging,
+    opacity: &mut [(NodeId, u8)],
+    opacity_n: &mut usize,
 ) -> bool {
     let vp = RectI::new(
         0,
@@ -625,17 +909,23 @@ pub(crate) fn tick(
         let Some(a) = anims[i] else {
             continue; // Anim: Copy——此处取值副本，槽位仍可写回 None
         };
-        if now_ns < a.start_ns {
+        // 先验代际，再判断延迟。过期节点不能把帧泵拖到遥远的起点。
+        let (slot, gen) = split_id(a.node);
+        if !live(nodes, slot, gen) { anims[i] = None; continue; }
+        if budget.enabled && now_ns < a.start_ns {
             active = true; // 已排程未起始：占帧不应用
             continue;
         }
         let end = a.start_ns.saturating_add(a.dur_ns);
-        let done = a.dur_ns == 0 || now_ns >= end;
+        // cap=0（E0/E1 instant cut——档变更后）也算 done：`a.dur_ns` 是 add 时按旧 budget 算的，
+        // 新 budget 的帽要在此重算，否则 critical 档下旧 anim 要跑完旧时长才出槽
+        //（`thermal_and_power_cut_inflight_motion`：cut 后下一帧 `!anim_active()`）。
+        let done = !budget.enabled || a.dur_ns == 0 || budget.transition_cap_ns == 0 || now_ns >= end;
         let v = if done { a.to } else { eval_value(&a, now_ns) };
         #[cfg(feature = "s7")]
-        apply(&a, v, nodes, damage, &vp, staging);
+        apply(&a, v, nodes, damage, &vp, staging, opacity, opacity_n);
         #[cfg(not(feature = "s7"))]
-        apply(&a, v, nodes, damage, &vp);
+        apply(&a, v, nodes, damage, &vp, opacity, opacity_n);
         if done {
             anims[i] = None; // 完成项移除（§3.7）
         } else {
@@ -649,7 +939,7 @@ pub(crate) fn tick(
 /// `SpringProp::step` 子步积分 → 经同一 `apply` 单源落点（临时 `Anim`
 /// 只借 node/prop 分派面——apply 不读 from/to/dur）；收敛项吸附目标
 /// 后移除；返回 active（弹簧在飞 = 帧循环 RUN 保持——同 tick 语义）。
-/// 死节点 no-op 但照常收敛移除（防 anim_active 卡死的同纪律）。
+/// 失效代际先退表，不再消耗积分子步。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spring_tick(
     springs: &mut [Option<SpringProp>],
@@ -658,7 +948,10 @@ pub(crate) fn spring_tick(
     now_ns: u64,
     vp_w: u32,
     vp_h: u32,
+    budget: crate::MotionBudget,
     #[cfg(feature = "s7")] staging: &mut AnimStaging,
+    opacity: &mut [(NodeId, u8)],
+    opacity_n: &mut usize,
 ) -> bool {
     let vp = RectI::new(
         0,
@@ -671,7 +964,9 @@ pub(crate) fn spring_tick(
         let Some(sp) = &mut springs[i] else {
             continue;
         };
-        let v = sp.step(now_ns);
+        let (slot, gen) = split_id(sp.node);
+        if !live(nodes, slot, gen) { springs[i] = None; continue; }
+        let v = sp.step_budgeted(now_ns, budget);
         let a = Anim {
             node: sp.node,
             prop: sp.prop,
@@ -682,9 +977,9 @@ pub(crate) fn spring_tick(
             easing: Easing::Linear, // 供 s7 staging 分派——apply 不读缓动面
         };
         #[cfg(feature = "s7")]
-        apply(&a, v, nodes, damage, &vp, staging);
+        apply(&a, v, nodes, damage, &vp, staging, opacity, opacity_n);
         #[cfg(not(feature = "s7"))]
-        apply(&a, v, nodes, damage, &vp);
+        apply(&a, v, nodes, damage, &vp, opacity, opacity_n);
         if sp.done() {
             springs[i] = None; // 收敛吸附后移除（终点钉板）
         } else {
@@ -702,12 +997,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fractional_scaled_grid_keeps_exact_phase_across_rate_changes() {
+        for preset in [SpringPreset::Smooth, SpringPreset::Bouncy] {
+            let mut regular = SpringProp::new(NodeId(0), AnimProp::OffsetX, -300, 900, 750, preset);
+            regular.step_monotonic(0);
+            let mut noisy = regular;
+            let mut start = 0u64;
+            for (duration, factor) in [(70_000_003, 1250), (60_000_007, 777), (37_000_001, 2000)] {
+                regular.step_scaled(start + duration, factor);
+                for i in 1..=997 {
+                    noisy.step_scaled(start + duration * i / 997, factor);
+                }
+                assert_eq!((noisy.pos_q, noisy.vel_q, noisy.phase_ns, noisy.scale_rem),
+                           (regular.pos_q, regular.vel_q, regular.phase_ns, regular.scale_rem));
+                start += duration;
+            }
+            let mut limited = regular;
+            limited.step_monotonic(start + 256_000_000);
+            regular.step_monotonic(u64::MAX);
+            assert_eq!((regular.pos_q, regular.vel_q), (limited.pos_q, limited.vel_q));
+        }
+    }
+
+    #[test]
     fn kind_of_classifies_all_props() {
         assert_eq!(kind_of(AnimProp::OffsetX), AnimKind::Transform);
         assert_eq!(kind_of(AnimProp::OffsetY), AnimKind::Transform);
         assert_eq!(kind_of(AnimProp::Width), AnimKind::Layout);
         assert_eq!(kind_of(AnimProp::Height), AnimKind::Layout);
         assert_eq!(kind_of(AnimProp::Gap), AnimKind::Layout);
+    }
+
+    #[test]
+    fn clipped_deadlines_agree_with_layout_at_every_phase() {
+        for prop in [AnimProp::Width, AnimProp::Height, AnimProp::Gap] {
+            for easing in [Easing::QuadOut, Easing::CubicOut] {
+                for (from, to) in [(-400, -1), (-1, 1), (30, -50), (i32::MIN, i32::MAX)] {
+                    let a = Anim { node: NodeId(0), prop, easing, from, to,
+                        start_ns: 57, dur_ns: 65_536 };
+                    let end = a.start_ns + a.dur_ns;
+                    let mut next = end;
+                    let mut after = to.max(0);
+                    for now in (a.start_ns..end).rev() {
+                        let raw = eval_value(&a, now);
+                        if raw.max(0) != after { next = now + 1; }
+                        after = raw.max(0);
+                        if now + 2 < end {
+                            assert_eq!(eased_deadline(&a, now, 2, raw, end), (next > now + 2).then_some(next));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polynomial_deadlines_agree_with_every_fixed_point_phase() {
+        for easing in [Easing::QuadOut, Easing::CubicOut] {
+            for (from, to) in [(0, 1), (0, -17), (-20, 62), (i32::MIN, i32::MAX), (i32::MAX, i32::MIN)] {
+                let a = Anim { node: NodeId(0), prop: AnimProp::OffsetX, easing, from, to,
+                    start_ns: 0, dur_ns: 65_536 };
+                let mut next = a.dur_ns;
+                let mut after = to;
+                for phase in (0..65_536u64).rev() {
+                    let inv = 65_536_i128 - i128::from(phase);
+                    let ease = 65_536 - if easing == Easing::QuadOut { inv.pow(2) >> 16 } else { inv.pow(3) >> 32 };
+                    let value = (i128::from(from) + (((i128::from(to) - i128::from(from)) * ease) >> 16)) as i32;
+                    assert_eq!(eval_value(&a, phase), value);
+                    if value != after { next = phase + 1; }
+                    after = value;
+                    if phase + 2 < a.dur_ns {
+                        let due = eased_deadline(&a, phase, 2, value, a.dur_ns);
+                        assert_eq!(due, (next > phase + 2).then_some(next));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -176,10 +176,11 @@ RE_NOWIN = re.compile(r"^app [A-Z]+: no win 10s", re.M)
 # 文字引擎的观测面（2026-11-30 字体图标线，A10）：console=false 的图形应用把带下面标记的行经 svcmgr
 # 当场转给串口（`app <ID>: <名>: …`）。「字库装上了」每个应用启动时一行——正向标记：门据此断言每个点开的
 # 矢量应用都装了字库，svcmgr 的转发本身坏了也在这里红；「文字退回点阵」「字库装不上」出现即红（启动器
-# 自己的 `launcher: text bitmap fallback` 行直写串口，同一把尺）。终端不走矢量文字，不在名单里。
+# 自己的 `launcher: text bitmap fallback` 行直写串口，同一把尺）。终端经 berry-sdk UiSession 走系统
+# 等宽矢量字库（Mono 缺字自动回落主字库），也在这把尺里（diag 前缀 `terminal`）。
 MARK_TEXT_OK = "vector font ok"
 RE_TEXT_BAD = re.compile(r"text bitmap fallback|vector font bad")
-VECTOR_APPS = ("BROWSER", "CAMERA", "FILES", "MMS", "CONTACTS", "PHOTOS", "SETTINGS")
+VECTOR_APPS = ("BROWSER", "CAMERA", "FILES", "MMS", "CONTACTS", "PHOTOS", "SETTINGS", "TERMINAL")
 
 
 def re_app_it(app: str) -> "re.Pattern[str]":
@@ -283,7 +284,8 @@ FAST_GAP_S = 0.0          # 最快节奏：键与键之间不睡（缺省节奏�
 PREFIX_CELLS = 10         # `bsh> echo ` 的格数：缺省节奏那段命令行墨迹宽减输出行墨迹宽就是它的墨迹宽（竖屏 160、横屏 80）——显示无关的量
 TYPE_CAL_RATIO = 2.7      # 缺省节奏长串段的输出行墨迹宽 ≥ 此值 × 前缀墨迹宽（27 格：三十个字母容两个丢键、丢三个红——期望本身先要可信）
 TYPE_DROP_CELLS = 2.5     # 最快节奏段的输出行墨迹宽 ≥ 期望 − 此值 × 格宽（期望减 2.5 格：丢两个过、三个红；竖屏 474 − 40 = 434、横屏 237 − 20 = 217）
-INK_THR = 40              # 像素亮度 (299R+587G+114B)/1000 大于此算墨：终端黑底、字亮度 178（提示符）与 224（命令与输出），点阵无抗锯齿
+INK_THR = 40              # 像素亮度 (299R+587G+114B)/1000 大于此算墨：终端黑底、字亮度 178（提示符）与 224（命令与输出）；起头比较另按行峰值归一化（见 row_head）
+ROW_HEAD_COV_PCT = 20     # 起头比较的覆盖阈值（峰值墨亮的百分之几）：矢量抗锯齿下按行归一化，白字/绿字同形同判
 ROW_MERGE_GAP = 4         # 行带之间空行数不超过此就并成一行：光标下划线落在提示行字底之下 2 行（竖屏行距 32、字高 20 到 22、行间空 10）
 ROW_THIN_H = 4            # 这么薄（不超过 4 行）的带紧跟一条文字带、空隙不超过两倍 ROW_MERGE_GAP 时当光标或下伸部的碎片并进去
 HEAD_W = 24               # 「起头」窗口的宽（像素）：竖屏 1.5 格、横屏约 3 格——盖住提示符前两三个字，盖不到第四格（bsh> 与 bsh: 只差第四格）
@@ -605,15 +607,29 @@ def row_head(shot, band, h: int) -> bytes:
     比较两行的起头就是比这个：提示行与它变成的命令行同以 bsh 起头、报错行 `bsh: …: not found` 也以 bsh 起头、回显行以
     参数的第一个字母起头。h 由调用方取两行里较矮那一行的高与 HEAD_H 的较小者——行高随字有下伸部、提示行还带着光标，
     窗口必须一样大才比得准。
+
+    墨判按本行峰值墨亮归一化（覆盖 ≥ ROW_HEAD_COV_PCT%）：矢量抗锯齿的像素亮度随字色成正比，同一个字形在
+    白字（亮度 224）与绿字（亮度 178）下固定阈值会切出不同的边缘点阵；归一化后同形同判，点阵实心像素
+    （墨像素=峰值、底=0）仍与旧固定阈值同形。
     """
     w, hh, px = shot
-    y0, x0 = band[0], band[2]
+    y0, y1, x0, x1 = band
+    y1 = min(y1, hh - 1)
+    x1 = min(x1, w - 1)
+    pk = 0
+    for yy in range(y0, y1 + 1):
+        base = (yy * w + x0) * 3
+        for i in range(x1 - x0 + 1):
+            o = base + i * 3
+            v = px[o] * 299 + px[o + 1] * 587 + px[o + 2] * 114
+            if v > pk:
+                pk = v
     out = bytearray()
     for yy in range(y0, min(y0 + h, hh)):
         v = 0
         for i, xx in enumerate(range(x0, min(x0 + HEAD_W, w))):
             o = (yy * w + xx) * 3
-            if px[o] * 299 + px[o + 1] * 587 + px[o + 2] * 114 > INK_THR * 1000:
+            if pk and (px[o] * 299 + px[o + 1] * 587 + px[o + 2] * 114) * 100 >= pk * ROW_HEAD_COV_PCT:
                 v |= 1 << i
         out += v.to_bytes(4, "little")
     return bytes(out)
@@ -2671,10 +2687,12 @@ def self_test(args) -> int:
         expect_error("启动器退回点阵", lambda: verify_text_engine(good + ok_line + "launcher: text bitmap fallback n=1\n", ["BROWSER"]), "文字退回点阵")
         expect_error("字库装不上", lambda: verify_text_engine(good + ok_line + "app FILES: files: vector font bad\n", ["BROWSER"]), "文字退回点阵")
         expect_error("应用 ID 非法", lambda: text_ok_rx("FILE S"), "只许大写字母")
-        # 终端不走矢量文字：只点终端的靴不要求「字库装上了」，坏行照样红。
-        if verify_text_engine(good, ["TERMINAL"]) != {"ok": [], "bad": 0}:
-            raise SmokeError("A10：终端靴不该要求字库标记")
-        expect_error("终端靴里的退回点阵照样红", lambda: verify_text_engine(good + "photos: text bitmap fallback n=2\n", ["TERMINAL"]), "文字退回点阵")
+        # 终端也是矢量应用（berry-sdk UiSession 装系统等宽字库）：只点终端的靴同样要求「字库装上了」。
+        term_ok = "app TERMINAL: terminal: vector font ok bytes=51132\n"
+        if verify_text_engine(good + term_ok, ["TERMINAL"]) != {"ok": ["TERMINAL"], "bad": 0}:
+            raise SmokeError("A10：终端靴字库标记异常")
+        expect_error("终端靴缺字库装上了行", lambda: verify_text_engine(good, ["TERMINAL"]), "整靴没有这几个应用")
+        expect_error("终端靴里的退回点阵照样红", lambda: verify_text_engine(good + term_ok + "photos: text bitmap fallback n=2\n", ["TERMINAL"]), "文字退回点阵")
         # 同形但不是标记的不算：`vector font okx`、`vector font okay`。
         for decoy in ("app BROWSER: browser: vector font okay\n", "app BROWSER: browser: vector font okx\n", "xapp BROWSER: browser: vector font ok\n"):
             expect_error(f"形似而不是：{decoy.strip()}", lambda d=decoy: verify_text_engine(good + d, ["BROWSER"]), "整靴没有这几个应用")
@@ -3349,6 +3367,20 @@ def self_test(args) -> int:
             raise SmokeError("离提示行近的薄带该并进去、还是三行")
         # 命令行起头与提示符不同（提示行没原地变、别处的行凑数）：上面的行原地变了不算，提示行起的第一行不以 bsh 起头才算。
         expect_error("命令行不以提示符起头", lambda: typing_verdict(idle, term(("hi", "out"), ("hi", "out"), (P_, "prm")), TZ, "A9 input：x"), "起头与新提示行")
+        # 抗锯齿 + 字色不同时的起头比较（矢量终端）：同一字形在白字（亮度 224）与绿字（亮度 178）下带 22% 覆盖的
+        # 边缘像素——固定阈值（40）会把白字边缘算墨、绿字边缘不算墨而误判；按行峰值归一化后同形同判。22% 覆盖
+        # 恰落在两色的固定阈值两侧：白 224×0.22≈49 > 40 ≥ 178×0.22≈39。
+        aa = _mk_img(TW, TH, (0, 0, 0))
+        _paint(aa, (34, 160, 10, 14), TWHITE)
+        _paint(aa, (45, 160, 1, 14), (48, 51, 48))    # 白字 22% 覆盖的抗锯齿边
+        _paint(aa, (34, 192, 10, 14), TGREEN)
+        _paint(aa, (45, 192, 1, 14), (21, 51, 27))    # 绿字 22% 覆盖的抗锯齿边
+        hd_w = row_head(aa, (160, 173, 34, 55), 14)
+        hd_g = row_head(aa, (192, 205, 34, 55), 14)
+        if hd_w != hd_g:
+            raise SmokeError("抗锯齿下同形不同字色的行起头该一致（按行峰值归一化）")
+        if hd_w == bytes(14 * 4):
+            raise SmokeError("抗锯齿自检的起头不该是全空")
         ref2 = term_hist(("bsh> echo a", "a"))
         v = typing_verdict(ref2, term_hist(("bsh> echo X", "a"), ("bsh> echo hi", "hi")), TZ, "A9 input：x")
         if len(v["tail_rows"]) != 3 or v["prompt_y"] != TROW0 + 2 * TPITCH or v["rows_before"] != 3 or v["rows_after"] != 5:

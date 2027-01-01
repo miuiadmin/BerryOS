@@ -392,6 +392,8 @@ pub struct V4Info {
     pub fb_owned: bool,
     /// 可见面是 BltOnly GOP（`fb_flags.bit2`）。
     pub fb_is_blt_only: bool,
+    /// `fb_hz` 来自显示键的合法 `@Hz`（面板节拍真值）；false = bootloader 回落 60。
+    pub fb_hz_from_key: bool,
     /// 刷新率（0 = 未递，调用方取 display 键或 60）。
     pub fb_hz: u32,
     /// 装载器日志 `(pa, len)`——门不过或未递即 `None`。
@@ -409,6 +411,7 @@ impl V4Info {
         logo_drawn: false,
         fb_owned: false,
         fb_is_blt_only: false,
+        fb_hz_from_key: false,
         fb_hz: 0,
         loader_log: None,
         logo_rect: [0; 4],
@@ -428,6 +431,7 @@ pub fn v4_info(h: &BerryHandoff) -> V4Info {
         logo_drawn: flags & berry_hofface::FB_FLAG_LOGO_DRAWN != 0,
         fb_owned: flags & berry_hofface::FB_FLAG_FB_OWNED != 0,
         fb_is_blt_only: flags & berry_hofface::FB_FLAG_FB_IS_BLT_ONLY != 0,
+        fb_hz_from_key: flags & berry_hofface::FB_FLAG_FB_HZ_FROM_KEY != 0,
         fb_hz: h.fb_hz,
         loader_log: berry_hofface::loader_log_gate(
             h.loader_log_pa,

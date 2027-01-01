@@ -142,10 +142,12 @@ const _: () = assert!(
 /// 九刀收口线并到一起，svcmgr 平像超旧钉 551 字节，钉位 0x28000→0x2C000
 /// 同值双改；2026-12-04 再抬 176→192KiB——活应用名额四提到六之后余量只剩
 /// 336 字节，调度域小刀四把的 svcmgr 面再长 415 字节，钉位 0x2C000→0x30000
-/// 同值双改）：flat binary 约定输入的体积上限——防调用方手滑把整段 ELF
-/// 塞进来（elf2flat.py `--max 196608` 同值执法；48 页 = 192KiB——此前写作
-/// `160 * PAGE_SIZE` 是 160 页，比产链墙宽了四倍）。
-pub const USER_CODE_MAX: usize = 48 * PAGE_SIZE;
+/// 同值双改；2026-12 第四次再抬 192→208KiB——HEAD 即链接不过（.bss 终点
+/// 0x30F07 超旧钉 0x30000 ≈3.8KB），钉位 0x30000→0x34000 同值双改）：flat
+/// binary 约定输入的体积上限——防调用方手滑把整段 ELF 塞进来（elf2flat.py
+/// `--max 212992` 同值执法；52 页 = 208KiB——此前写作 `160 * PAGE_SIZE` 是
+/// 160 页，比产链墙宽了四倍）。
+pub const USER_CODE_MAX: usize = 52 * PAGE_SIZE;
 
 /// 数据页 canary（非零——good 的「页内容正确」自检依据）。
 pub const USER_MAGIC: u64 = 0x00C0_FFEe_E000_0E10;
@@ -1741,7 +1743,18 @@ core::arch::global_asm!(
     "    movz x0, #0x15",
     "    svc  #0",
     "    cbnz x0, 1f",                // 第二笔失败：以它的负 errno 退出
-    "    mov  x1, x5",                // 两笔都成：以第一笔结果退出（成功 = 0）
+    // 直接以 EL0 的 LDAR 读动效限额（非 VMO 代读）。复用已经回传的栈槽，
+    // VMO 中原寄存器区 [0x1F60,0x2000) 需保持，故压入一个新槽。
+    "    add  x2, x2, #{motion_offset}",
+    "    ldar w6, [x2]",
+    "    str  x6, [sp, #-16]!",
+    "    mov  x2, sp",
+    "    movz x3, #0x110",
+    "    movz x4, #8",
+    "    movz x0, #0x15",
+    "    svc  #0",
+    "    cbnz x0, 1f",
+    "    mov  x1, x5",                // 全部成功：以第一笔结果退出（成功 = 0）
     "    b    2f",
     "1:  mov  x1, x0",                // 失败：以负 errno 退出（内核侧即红带值）
     "2:  movz x0, #0x33",             // process_exit(code)
@@ -1754,6 +1767,7 @@ core::arch::global_asm!(
     // include_bytes! 内嵌 echo/talker 平像——原模板内嵌的 echo 段（268B）与
     // talker 段（936B）随之换轨 user/bins/{echo,talker}）。契约逐字保留
     // （SVC ok/DEMO ok = smoke 第 21/23 标记），见 user_svcmgr_code()。
+    motion_offset = const berry_vdsoface::VDSO_OFF_MOTION,
 );
 
 extern "C" {
@@ -2145,7 +2159,7 @@ impl UserProcess {
     /// 到六后调度域小刀四把的 svcmgr 面超旧钉）：防调用方手滑传整段 ELF——
     /// flat 才是约定输入（elf2flat.py `--max` 同值执法）。
     pub fn build(code: &[u8], data_magic: u64) -> &'static mut Self {
-        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 192KiB 帽（flat 才是约定输入）");
+        assert!(code.len() <= USER_CODE_MAX, "用户代码镜像超 208KiB 帽（flat 才是约定输入）");
         assert!(code.len() % 4 == 0, "用户代码模板须 4 字节对齐长度");
         let code_pages = (code.len() + PAGE_SIZE - 1) / PAGE_SIZE;
         let code_len = code_pages * PAGE_SIZE;

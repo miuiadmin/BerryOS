@@ -364,4 +364,105 @@ user_prog_start:
 .Lbye:
     .ascii "bye\n"
 .Lbye_end:
+# AP user-mode bring-up probe (x86 shared SMP slice 3). Runs only on an AP under
+# an isolated L4: N rounds of SYS_AP_USER_PROBE(69), each reply checked against
+# 3*i+7, then DONE(2) with the round count. The kernel side records which CPU
+# serviced every round; a BSP-serviced round is a routing failure, not a pass.
+.globl ap_user_probe_start
+.type ap_user_probe_start, @function
+ap_user_probe_start:
+    xorl %ebx, %ebx
+1:  movq %rbx, %rdi
+    movq $69, %rax
+    syscall
+    leaq 7(%rbx,%rbx,2), %rsi
+    cmpq %rsi, %rax
+    jne 2f
+    incq %rbx
+    cmpq $64, %rbx
+    jb 1b
+    movq %rbx, %rdi
+    movq $2, %rax
+    syscall
+2:  ud2
+.size ap_user_probe_start, . - ap_user_probe_start
+.globl ap_route_probe_start
+.type ap_route_probe_start, @function
+ap_route_probe_start:
+    # Slice 4: one of N user tasks routed by the production place(); the kernel
+    # records the servicing CPU per task so every AP must appear at least once.
+    xorl %ebx, %ebx
+1:  movq %rbx, %rdi
+    movq $69, %rax
+    syscall
+    leaq 7(%rbx,%rbx,2), %rsi
+    cmpq %rsi, %rax
+    jne 2f
+    incq %rbx
+    cmpq $16, %rbx
+    jb 1b
+    movq %rbx, %rdi
+    movq $2, %rax
+    syscall
+2:  ud2
+.size ap_route_probe_start, . - ap_route_probe_start
+.globl ap_launch_probe_start
+.type ap_launch_probe_start, @function
+ap_launch_probe_start:
+    # Launch-boost probe: one SYS_AP_USER_PROBE(69) immediately at entry — the
+    # kernel samples the serving CPU's wake-boost window on this syscall
+    # boundary — then DONE(2). No stack, no loop.
+    xorl %edi, %edi
+    movq $69, %rax
+    syscall
+    movq $1, %rdi
+    movq $2, %rax
+    syscall
+    ud2
+.size ap_launch_probe_start, . - ap_launch_probe_start
+.globl ap_preempt_probe_start
+.type ap_preempt_probe_start, @function
+ap_preempt_probe_start:
+    # Slice 6: user-mode preemption stress. 8 rounds; each round does a
+    # syscall then a long CPL3 busy loop so the AP timer can interrupt user
+    # mode and the slice-expiry path can switch to a sibling task.
+    xorl %ebx, %ebx
+1:  movq %rbx, %rdi
+    movq $69, %rax
+    syscall
+    leaq 7(%rbx,%rbx,2), %rsi
+    cmpq %rsi, %rax
+    jne 2f
+    # CPL3 busy window: ~8M iterations (tens of ms under TCG).
+    movl $32000000, %ecx
+3:  decq %rcx
+    jnz 3b
+    incq %rbx
+    cmpq $8, %rbx
+    jb 1b
+    movq %rbx, %rdi
+    movq $2, %rax
+    syscall
+2:  ud2
+.size ap_preempt_probe_start, . - ap_preempt_probe_start
+.globl ap_unmap_probe_start
+.type ap_unmap_probe_start, @function
+ap_unmap_probe_start:
+    # Slice 8: concurrent-unmap delivery. Each round does a syscall then reads
+    # the victim page (0x3B0000). The BSP unmaps that page mid-flight and
+    # shoots down the TLB; the read must then fault (#PF, CR2=0x3B0000) and the
+    # kernel must kill only this task, not the machine.
+    xorl %ebx, %ebx
+1:  movq %rbx, %rdi
+    movq $69, %rax
+    syscall
+    leaq 7(%rbx,%rbx,2), %rsi
+    cmpq %rsi, %rax
+    jne 2f
+    movabsq $0x3b0000, %rcx
+    movq (%rcx), %rax
+    incq %rbx
+    jmp 1b
+2:  ud2
+.size ap_unmap_probe_start, . - ap_unmap_probe_start
     .balign 16, 0                # Deterministic padding before the Rust checker.

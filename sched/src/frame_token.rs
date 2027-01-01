@@ -11,7 +11,6 @@
 //! - `report_frame_timing` 与 `reset_focus_pid` 以 `hal::irq_save() + hal::disable_irq()`
 //!   加 [`crate::spin::SpinLock`] 保护原子字段快照读写，遵守 `SpinLock` IRQ 屏蔽窗契约。
 
-use berry_hal_aarch64 as hal;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::spin::SpinLock;

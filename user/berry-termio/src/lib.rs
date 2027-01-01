@@ -207,10 +207,20 @@ impl TermCore {
             }
             b'\r' => {} // 丢弃（bsh 回显词汇表无 \r）
             0x08 => {
-                // \b：删尾段末字节（空尾无操作；BS-空格-BS 三连逐字节
-                // 解释净删一格）。
+                // \b：若尾段末尾为合法多字节 UTF-8 码点则整码点回删，避免把 CJK/框线字
+                // 截断为非法 UTF-8；否则退回删 1 字节。
                 if self.tail_len > 0 {
-                    self.tail_len -= 1;
+                    let mut cut = self.tail_len - 1;
+                    let mut back = 0usize;
+                    while cut > 0 && back < 3 && (self.tail[cut] & 0xC0) == 0x80 {
+                        cut -= 1;
+                        back += 1;
+                    }
+                    if core::str::from_utf8(&self.tail[cut..self.tail_len]).is_ok() {
+                        self.tail_len = cut;
+                    } else {
+                        self.tail_len -= 1;
+                    }
                 }
             }
             _ => {
@@ -222,15 +232,52 @@ impl TermCore {
         }
     }
 
-    /// 完成行入环（软换行）：超 LINE_MAX 按 64B 切多物理行；空行入一条
-    /// 空行（bsh 空命令的回显行形态）。
+    /// 在 `bytes` 中找不超过 `limit` 的最大 UTF-8 字符边界（纯 ASCII 恒返 `limit`；
+    /// 遇非 UTF-8 原始字节且退至 0 时回落 `limit` 保前进）。
+    fn utf8_chunk_end(bytes: &[u8], limit: usize) -> usize {
+        if bytes.len() <= limit {
+            return bytes.len();
+        }
+        let mut end = limit;
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        if end == 0 { limit } else { end }
+    }
+
+    /// 按 UTF-8 字符边界切分尾段为若干 ≤ LINE_MAX 的物理块，并保证末块给光标留出
+    /// 至少 1 字节（即末块长 < LINE_MAX；若最后一段恰好满 LINE_MAX 则追加空尾块）。
+    fn tail_spans(&self) -> ([(usize, usize); 8], usize) {
+        let mut spans = [(0usize, 0usize); 8];
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        while pos < self.tail_len && count < 7 {
+            let take = Self::utf8_chunk_end(&self.tail[pos..self.tail_len], LINE_MAX);
+            spans[count] = (pos, pos + take);
+            count += 1;
+            pos += take;
+        }
+        if count == 0 || (spans[count - 1].1 - spans[count - 1].0) >= LINE_MAX {
+            if count < 8 {
+                spans[count] = (self.tail_len, self.tail_len);
+                count += 1;
+            }
+        }
+        (spans, count)
+    }
+
+    /// 完成行入环（软换行）：超 LINE_MAX 按 UTF-8 码点边界切多物理行（不劈开 CJK/框线）；
+    /// 空行入一条空行（bsh 空命令的回显行形态）。
     pub fn push_line(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             self.push_row(&[]);
             return;
         }
-        for c in bytes.chunks(LINE_MAX) {
-            self.push_row(c);
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let take = Self::utf8_chunk_end(&bytes[pos..], LINE_MAX);
+            self.push_row(&bytes[pos..pos + take]);
+            pos += take;
         }
     }
 
@@ -272,14 +319,14 @@ impl TermCore {
     /// 视图输入行内容 = 尾段末块（UI 层追加光标字节——纯面不持光标字形）。
     /// 末块 + 光标 ≤ LINE_MAX 恒成立（K 的构造律）。
     pub fn input_block(&self) -> &[u8] {
-        let k = self.tail_blocks();
-        &self.tail[(k - 1) * LINE_MAX..self.tail_len]
+        let (spans, k) = self.tail_spans();
+        let (s, e) = spans[k - 1];
+        &self.tail[s..e]
     }
 
-    /// 尾段块数 K（含光标位计：K = ceil((tail_len+1)/LINE_MAX)——末块给
-    /// 输入行留光标位；tail_len=0 → K=1 空块）。
+    /// 尾段块数 K（按 UTF-8 字符边界切块且末块留光标位；tail_len=0 → K=1 空块）。
     fn tail_blocks(&self) -> usize {
-        (self.tail_len + 1 + LINE_MAX - 1) / LINE_MAX
+        self.tail_spans().1
     }
 
     /// 可见行内容（屏顶起第 vi 行，0..cap——cap = [`TermCore::rows`]）：逻辑行序 = 环行居上
@@ -289,7 +336,7 @@ impl TermCore {
         if vi >= self.cap {
             return &[];
         }
-        let k = self.tail_blocks();
+        let (spans, k) = self.tail_spans();
         let ring_cap = self.cap.saturating_sub(k - 1);
         let skip = self.used.saturating_sub(ring_cap);
         let ring_vis = self.used - skip;
@@ -297,10 +344,9 @@ impl TermCore {
             let idx = (self.head + skip + vi) % self.cap;
             &self.rows[idx][..self.lens[idx]]
         } else if vi - ring_vis < k - 1 {
-            // 尾段前 K-1 块（全满块——末块才是输入行）。
+            // 尾段前 K-1 块（按 UTF-8 边界切分——末块才是输入行）。
             let bi = vi - ring_vis;
-            let s = bi * LINE_MAX;
-            let e = (s + LINE_MAX).min(self.tail_len);
+            let (s, e) = spans[bi];
             &self.tail[s..e]
         } else {
             &[]
@@ -1029,5 +1075,24 @@ mod tests {
         for e in &table {
             assert_eq!(e.converge(), DeathVerdict::TerminateThenReap);
         }
+    }
+
+    #[test]
+    fn utf8_cjk_lines_and_backspace_never_split_codepoints() {
+        let mut core = TermCore::new();
+        // 25 个 3 字节汉字 = 75 字节（跨 64B LINE_MAX 边界）
+        let cjk = "中".repeat(25);
+        core.push_line(cjk.as_bytes());
+        let r0 = core.view_row(0);
+        let r1 = core.view_row(1);
+        assert!(r0.len() <= LINE_MAX && r0.len() == 63, "row 0 should hold 21 CJK chars (63B)");
+        assert_eq!(core::str::from_utf8(r0).unwrap().chars().count(), 21);
+        assert_eq!(core::str::from_utf8(r1).unwrap().chars().count(), 4);
+        // 尾段跨 64B + 退格整码点删除
+        core.feed(cjk.as_bytes());
+        assert!(core::str::from_utf8(core.view_row(2)).is_ok());
+        assert!(core::str::from_utf8(core.input_block()).is_ok());
+        core.feed(&[0x08]);
+        assert_eq!(core::str::from_utf8(core.tail()).unwrap().chars().count(), 24);
     }
 }

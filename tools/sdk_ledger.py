@@ -440,7 +440,18 @@ def public_facade_names() -> list[str]:
         for part in payload.split(","):
             names.append(exported_name(part))
     for match in re.finditer(r"^\s*pub\s+use\s+(?!crate::)([^;]+);", text, re.M | re.S):
-        names.append(exported_name(match.group(1).strip()))
+        stmt = match.group(1).strip()
+        # 外部 crate 的花括号组再导出（`berry_guiproto::{Hinge, HINGE_NONE, WmLayout}`）——
+        # 整句 exported_name 取 `rsplit("::")[-1]` 得 `{Hinge, ...}` fullmatch 失败静默丢。
+        # G6 刀 1 抓到：展开为每个名字。
+        if "{" in stmt:
+            inner = stmt[stmt.index("{") + 1 : stmt.rindex("}")]
+            for part in inner.split(","):
+                n = exported_name(part)
+                if n:
+                    names.append(n)
+        else:
+            names.append(exported_name(stmt))
     for match in re.finditer(
         r"^\s*pub\s+(?:const\s+)?(?:fn|struct|enum|type|const|trait)\s+"
         r"([A-Za-z_][A-Za-z0-9_]*)",

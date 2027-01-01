@@ -159,6 +159,7 @@ impl PtrEvent {
 }
 
 /// 手势 referee 状态机（§6 冻结为「per-pointer 状态」不透明体）。
+#[derive(Clone, Copy)]
 pub(crate) struct Gesture {
     slots: [PtrGesture; PTR_MAX],
     /// `MsgBuf` 满（UiError::MsgFull）被丢的 Msg 计数——「定容 8 loud
@@ -185,6 +186,25 @@ impl Gesture {
             lost_events: 0,
             last_click_ts: 0,
             last_click_node: NONE,
+        }
+    }
+
+    // 子树释放后只撤失效的按下点与双击锚；空白按压和其他指针继续跟踪。
+    /// 该节点上是否仍有按下的指针（用于消息缓冲溢出后对账按压视觉）。
+    pub(crate) fn node_is_down(&self, raw: u32) -> bool {
+        self.slots.iter().any(|s| s.active && s.down_node == raw)
+    }
+
+    pub(crate) fn cancel_stale(&mut self, nodes: &[Option<Node>]) {
+        let stale = |raw| raw != NONE && crate::live_slot(nodes, NodeId(raw)).is_err();
+        for slot in &mut self.slots {
+            if slot.active && stale(slot.down_node) {
+                *slot = INACTIVE;
+            }
+        }
+        if stale(self.last_click_node) {
+            self.last_click_node = NONE;
+            self.last_click_ts = 0;
         }
     }
 

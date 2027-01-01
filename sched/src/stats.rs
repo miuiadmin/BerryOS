@@ -33,7 +33,6 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use berry_hal_aarch64 as hal;
 
 use crate::band::BAND_SLOTS;
 use crate::class::TaskClass;

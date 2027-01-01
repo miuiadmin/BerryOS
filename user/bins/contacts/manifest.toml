@@ -3,7 +3,7 @@ id = "CONTACTS"
 version = "0.1.0"
 entry = "bin/contacts"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

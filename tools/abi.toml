@@ -810,7 +810,7 @@ title = "**策略注入 / 遥测**（AI 调度，见 `AI调度设计-v1.0.md`）
 [[group.syscall]]
 num = 0x83
 name = "policy_bind"
-desc = '注册 AI 策略注入通道（共享环，SET_POLICY）。op 域 add-only 扩至 9：op=1 COMMIT / op=2 STATUS / op=3 PROMOTE / op=4 DEMOTE / op=5 UNBIND / op=6 SHADOW_COMMIT / op=7 PROFILE_COMMIT（IntentProfile 六行整表运行时换装）/ op=8 PRESSURE_COMMIT（运行期压力 16B 快照换装 + 即时重投影）/ op=9 BAND_COMMIT（band 位写路——`PolicyBandEntryAbi` 16B 合并式换装：活跃快照整份拷贝 + 逐键改 band，既有键保 weight/EPP/placement、缺席键 band-only 插入，band=0 撤销覆盖；值域 0..=4）；op=7 / op=8 不吃 AI advisor 门（平台档位/设备情况面非 AI 策略注入，资格仍由 auth MANAGE 门把守）；op=9 消费面 = `class_of_task`（`Task.band_hint` 优先于 `intent_effective`——策略面意见高于 intent 派生），berry-sys `PolicyBandEntry` + `berry_policy_bind_band` 包装在册'
+desc = '注册 AI 策略注入通道（共享环，SET_POLICY）。op 域 add-only 扩至 9：op=1 COMMIT / op=2 STATUS / op=3 PROMOTE / op=4 DEMOTE / op=5 UNBIND / op=6 SHADOW_COMMIT / op=7 PROFILE_COMMIT（IntentProfile 六行整表运行时换装）/ op=8 PRESSURE_COMMIT（运行期压力 16B 快照换装 + 即时重投影）/ op=9 BAND_COMMIT（band 位写路——`PolicyBandEntryAbi` 16B 合并式换装：活跃快照整份拷贝 + 逐键改 band，既有键保 weight/EPP/placement、缺席键 band-only 插入，band=0 撤销覆盖；值域 0..=4）/ op=14 POWER_SUPPLY（只报电量 p1 0..=100 + 市电 p2 0/1——`tier::set_power_supply` 部分更新：温控/内存等压力字段保留、同值去抖返 0；p3/rsv≠0 → -EINVAL；K3 电源闭环，berry-power 电池帧的唯一内核入口）；op=7 / op=8 / op=14 不吃 AI advisor 门（平台档位/设备情况面非 AI 策略注入，资格仍由 auth MANAGE 门把守）；op=9 消费面 = `class_of_task`（`Task.band_hint` 优先于 `intent_effective`——策略面意见高于 intent 派生），berry-sys `PolicyBandEntry` + `berry_policy_bind_band` 包装在册'
 stage = "v3"
 implemented = true  # v3 提前实现（六臂全挂派发；2026-11-17 系统审计 S1 随刀补标）
 enforced_since = 2026-11-11  # auth Process RIGHT_MANAGE 三门控（arch-r2 H1 补门，55e08b1e——EL0 裸调全拒）

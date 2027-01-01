@@ -112,7 +112,13 @@ pub(crate) fn next_wakeup(
     }
     // 静默强降闹钟（Run/卡死 Settle 共用兜底）
     let idle_at = last_work_ns.saturating_add(crate::IDLE_AFTER_MS * 1_000_000);
-    let mut t = idle_at.max(now_ns);
+    // Settle 在恰好 IDLE_AFTER_MS 仍有效。过了首个检查点但整数毫秒数
+    // 尚未跨界时，重约下一毫秒而非反复返回当前时间。
+    let mut t = if phase == FramePhase::Settle && now_ns >= idle_at {
+        idle_at.saturating_add(1_000_000).max(now_ns)
+    } else {
+        idle_at.max(now_ns)
+    };
     if phase == FramePhase::Run {
         let vs = next_vsync_tick(now_ns, period_ns, phase_ns);
         if vs < t {

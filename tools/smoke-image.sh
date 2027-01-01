@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # smoke-image：M-G1 V-4 img-boot 独立冒烟关卡（VM 草案 §V-4；smoke-x86 同款
 # 形态——独立关卡，**不并入主 smoke**，ARM64 五跑零扰动；M-G1 收官时另裁
-# 是否升第六跑）。零 -kernel / 零 fw_cfg：AAVMF 固件 + out/berryos.img 挂盘
+# 是否升第六跑）。零 -kernel；AAVMF 固件 + out/berryos.img 挂盘（EFI 发布盘默认生产
+# 形态；本门显式 `opt/berry/ktest=1` 强制测试形态以守 ktest/演示舰队标记面）
 # （qemu-xhci + usb-storage）启动——「盘自己把自己拉起来」的全链自动验收。
 #
 # 断言面（ EFI 十段/接续形态源自 V-3 收官 run；生态 52 = 对抗审查保留日志
@@ -489,13 +490,14 @@ mkfifo "$RX_FIFO" || fail "mkfifo 失败"
 ( sleep 1200 ) > "$RX_FIFO" &
 RX_HOLDER=$!
 
-echo "smoke-image: QEMU 启动（AAVMF + ${IMAGE}——零 -kernel / 零 fw_cfg）"
+echo "smoke-image: QEMU 启动（AAVMF + ${IMAGE}——零 -kernel；ktest 测试形态键）"
 # 与 justfile run-efi 同参除 -m（本路 256M——债 G 修复 74a1e40c6；run-efi 仍 128M）——不挂 virtio（EFI 路无 virtio 面）；ramfb 供 GOP。
 "$QEMU" -machine virt -cpu cortex-a72 -m 256M -nographic \
   -pflash "$AAVMF_CODE" -pflash "$RUN_DIR/vars.fd" \
   -drive if=none,file="$IMAGE",format=raw,id=bb \
   -device qemu-xhci -device usb-storage,drive=bb \
   -device ramfb \
+  -fw_cfg name=opt/berry/ktest,string=1 \
   < "$RX_FIFO" > "$LOG" 2>&1 &
 QEMU_PID=$!
 
@@ -730,6 +732,7 @@ run_boot7() {
     -drive if=none,file="$IMAGE",format=raw,id=bb \
     -device qemu-xhci -device usb-storage,drive=bb \
     -device ramfb \
+    -fw_cfg name=opt/berry/ktest,string=1 \
     "$@" \
     < "$RX_FIFO" > "$LOG7" 2>&1 &
   QEMU_PID=$!

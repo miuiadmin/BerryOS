@@ -326,6 +326,85 @@ pub fn system_font_bytes() -> Option<&'static [u8]> {
     mapped_env(b"BERRY_FONT_VA\0", b"BERRY_FONT_LEN\0", 4 << 20)
 }
 
+/// 系统共享只读资产包视图（`svcmgr::fontgift` `BRYAST01` 目录页 + 旧环境变量向后兼容）。
+///
+/// 物理页全系统一份、进程启动前只读映射；字段按需发现、缺项为 `None`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemAssets {
+    /// 主无衬线矢量字库（`BerrySansSC-Regular.otf`）。
+    pub sans: Option<&'static [u8]>,
+    /// 系统等宽矢量字库（`NotoSansMono-Regular.ttf`）。
+    pub mono: Option<&'static [u8]>,
+    /// 可选衬线矢量字库。
+    pub serif: Option<&'static [u8]>,
+    /// 系统界面符号包（`BerrySymbols-Regular.bin`）。
+    pub symbols: Option<&'static [u8]>,
+}
+
+/// 发现并读取系统共享资产包：优先解 `BERRY_ASSETS_VA` 指向的 `BRYAST01` 目录页，
+/// 缺失项再用旧版 `BERRY_FONT_VA` / `BERRY_SYMBOLS_VA` 补齐（新应用配老 svcmgr 零回归）。
+pub fn system_assets() -> SystemAssets {
+    const PAGE: usize = 4096;
+    const MAGIC: &[u8; 8] = b"BRYAST01";
+    const ASSET_FONT_SANS: u32 = 1;
+    const ASSET_FONT_MONO: u32 = 2;
+    const ASSET_FONT_SERIF: u32 = 3;
+    const ASSET_SYMBOLS: u32 = 5;
+    const MAX_FONT: usize = 4 << 20;
+    const MAX_SYMBOLS: usize = 256 << 10;
+
+    let mut out = SystemAssets::default();
+    if let Some(dir_va) = env_usize(b"BERRY_ASSETS_VA\0") {
+        if dir_va != 0 && dir_va % PAGE == 0 {
+            // SAFETY: 拉起方在进程启动前将 1 页只读资产目录映至 `dir_va`，进程终身有效。
+            let hdr = unsafe { core::slice::from_raw_parts(dir_va as *const u8, 256) };
+            if &hdr[0..8] == MAGIC {
+                let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                let count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+                if ver == 1 && count <= 8 {
+                    for i in 0..count {
+                        let p = 16 + i * 24;
+                        let kind = u32::from_le_bytes([hdr[p], hdr[p + 1], hdr[p + 2], hdr[p + 3]]);
+                        let va = u64::from_le_bytes([
+                            hdr[p + 8], hdr[p + 9], hdr[p + 10], hdr[p + 11],
+                            hdr[p + 12], hdr[p + 13], hdr[p + 14], hdr[p + 15],
+                        ]) as usize;
+                        let len = u64::from_le_bytes([
+                            hdr[p + 16], hdr[p + 17], hdr[p + 18], hdr[p + 19],
+                            hdr[p + 20], hdr[p + 21], hdr[p + 22], hdr[p + 23],
+                        ]) as usize;
+                        let max = if kind == ASSET_SYMBOLS { MAX_SYMBOLS } else { MAX_FONT };
+                        if va == 0 || va % PAGE != 0 || len == 0 || len > max {
+                            continue;
+                        }
+                        // SAFETY: 条目指向同一枚只读资产 VMO 内的页对齐合法区间，进程终身有效。
+                        let slice = unsafe { core::slice::from_raw_parts(va as *const u8, len) };
+                        match kind {
+                            ASSET_FONT_SANS => out.sans = Some(slice),
+                            ASSET_FONT_MONO => out.mono = Some(slice),
+                            ASSET_FONT_SERIF => out.serif = Some(slice),
+                            ASSET_SYMBOLS => out.symbols = Some(slice),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.sans.is_none() {
+        out.sans = system_font_bytes();
+    }
+    if out.symbols.is_none() {
+        out.symbols = system_symbol_pack();
+    }
+    out
+}
+
+/// 系统等宽矢量字库的字节（来自共享只读资产目录 `ASSET_FONT_MONO`；不在位返 `None`）。
+pub fn system_mono_font_bytes() -> Option<&'static [u8]> {
+    system_assets().mono
+}
+
 /// 系统符号包的字节（全系统一份的界面符号，`tools/gensymbols.py` 的产物）。它接在字库
 /// VMO 里字库的后面，范围由 `BERRY_SYMBOLS_VA` 与 `BERRY_SYMBOLS_LEN` 告知。没有这两个
 /// 变量（系统盘里没有符号包、拉起方没给）、值不成一个页对齐的非空范围，都返 `None`——

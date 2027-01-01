@@ -32,20 +32,90 @@ pub fn density() -> Option<Density> {
 }
 
 /// `(w, h)` 的显示规格：密度取现行的；没设过取面板基准密度（等于 `berry_guiproto::display_spec(w, h)`）。
+/// 进程级形态（G5 3b-2 刀 b）：0 未声明 / 1 Watch / 2 Phone / 3 Tablet / 4 Desktop。壳启动时
+/// `set_shell_kind` 一次（内核 `TierReceipt._rsv`），此后所有 [`spec_for`] 吃到——14 个调用点零改。
+/// 两条路径（main.rs 的 `display_spec_at_shell` 与这里的 `spec_for`）必须同值——否则 Desktop 下
+/// 主循环算 nav=0、桌面算 nav=162。
+static SHELL: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn set_shell_kind(shell: u8) {
+    SHELL.store(shell, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn shell_kind() -> u8 {
+    SHELL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Launcher 实际绘制的底栏。Desktop 的 `DisplaySpec::nav_h()` 仍为零，
+/// 任务栏通过 SYSTEM 窗口向 WM 声明，应用读 nav_bottom，不再猜手机导航带。
+pub const DESKTOP_TASKBAR_PORTRAIT_VP: u32 = 44;
+pub const DESKTOP_TASKBAR_LANDSCAPE_VP: u32 = 40;
+
+#[inline]
+pub fn bottom_bar_h(spec: DisplaySpec) -> u32 {
+    if spec.shell == 4 {
+        spec.density.vp(if spec.landscape {
+            DESKTOP_TASKBAR_LANDSCAPE_VP
+        } else {
+            DESKTOP_TASKBAR_PORTRAIT_VP
+        })
+    } else {
+        spec.nav_h()
+    }
+}
+
 pub fn spec_for(w: u32, h: u32) -> DisplaySpec {
     match density() {
-        Some(d) => berry_guiproto::display_spec_at(w, h, d),
-        None => berry_guiproto::display_spec(w, h),
+        Some(d) => berry_guiproto::display_spec_at_shell(w, h, d, shell_kind()),
+        None => {
+            let mut s = berry_guiproto::display_spec(w, h);
+            s.shell = shell_kind();
+            s
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    static DISPLAY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // ── G5 3b-2 刀 b：进程级形态 → spec_for 同源 ───────────────────────────────────
+    #[test]
+    fn spec_for_reads_process_shell_kind() {
+        let _guard = DISPLAY_TEST_LOCK.lock().unwrap();
+        set_shell_kind(0);
+        let base = spec_for(1080, 1920);
+        let (s0, n0) = (base.status_h(), base.nav_h());
+        assert!(n0 > 0, "未声明 = Phone 律");
+        set_shell_kind(4);
+        let dk = spec_for(1080, 1920);
+        assert_eq!((dk.shell, dk.status_h(), dk.nav_h()), (4, 0, 0), "Desktop：14 个调用点经 spec_for 同吃到");
+        set_shell_kind(1);
+        let w = spec_for(454, 454);
+        assert_eq!(w.nav_h(), 0);
+        assert!(w.status_h() > 0 && w.status_h() < s0, "Watch 状态栏矮于 Phone：{} < {s0}", w.status_h());
+        set_shell_kind(3);
+        let t = spec_for(1600, 2560);
+        assert!(t.nav_h() > 0, "Tablet 仍有手势导航");
+        set_shell_kind(0); // 清——别的测试看缺省
+        assert_eq!((spec_for(1080, 1920).status_h(), spec_for(1080, 1920).nav_h()), (s0, n0));
+    }
+
+    #[test]
+    fn desktop_bottom_bar_is_launcher_owned() {
+        let portrait = berry_guiproto::display_spec_at_shell(1080, 1920, Density::THREE, 4);
+        let landscape = berry_guiproto::display_spec_at_shell(1920, 1080, Density::THREE, 4);
+        assert_eq!(portrait.nav_h(), 0, "Desktop 没有额外的手机导航带");
+        assert_eq!(bottom_bar_h(portrait), portrait.density.vp(DESKTOP_TASKBAR_PORTRAIT_VP));
+        assert_eq!(bottom_bar_h(landscape), landscape.density.vp(DESKTOP_TASKBAR_LANDSCAPE_VP));
+    }
+
 
     /// 一个测试函数走完三种状态（进程级的一格，拆成几个测试会互相串）。
     #[test]
     fn spec_follows_the_set_density_and_defaults_to_the_panel_base() {
+        let _guard = DISPLAY_TEST_LOCK.lock().unwrap();
         // 先归零（分子为 0 = 没设过）：这一格是进程级的，别的测试先跑过也不许把下面
         // 「没设过」那一段跳成空测——此前那一段包在 `if density().is_none()` 里。
         set_density(Density { num: 0, den: 0 });

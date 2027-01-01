@@ -6,8 +6,7 @@
 //! 七类全序（S-3 §9.7：SQ > 队列 > REAPQ > 表 > 分配器 > ASID > 打印，KL
 //! 最内/末取）作为先验——物理取锁时校验「地板上已持类 rank ≤ 新类 rank」，
 //! 违序 = fail loud（`LOCKDEP VIOLATION` 直写 UART + 停机，smoke 可 grep）。
-//! RQ0/RQ1 分立类号同 rank + **升序专项**（「双核升序」立法机器化：持 RQ1
-//! 再取 RQ0 = 降序违约）。
+//! RQ 按真实逻辑核号区分，同秩多锁只准升序取得，逆序释放。
 //!
 //! **W3-Q36 单源化**：类号常量/rank 表/三检查面（check_acquire 三检判序/
 //! check_release 两臂/check_irq_exit 配平判）纯函数单源在
@@ -16,8 +15,8 @@
 //! 照旧），物理臂（链槽寻址/记账/violation 报告停机/selftest 活性证）
 //! 留壳在此。
 //!
-//! **持有链数据源**：per-CPU 类栈（[`crate::smp::SmpCpu`] 尾插第四组，
-//! S-5a/G3-1a 同款尾插纪律）——不复用 `Task::held_locks` 位图（位图只盖
+//! **持有链数据源**：per-CPU v2 类栈；[`crate::smp::SmpCpu`] 保留深度和 IRQ
+//! 地板以维持 128B 汇编布局。不复用 `Task::held_locks` 位图（位图只盖
 //! 结构位、随任务走；链须盖 KL/PRINT 且随**执行流**走）。本核独占访问：
 //! 一切取放点恒在 IRQ 屏蔽窗（雷 2 纪律）⇒ 无原子需求。
 //!
@@ -130,40 +129,81 @@ const _: () = {
     }
 };
 
-/// 物理取锁记账 + 三检。**只在物理取点调**（位感知退化支不触——wrapper
-/// 层纪律，见 sched 侧包装组注释）。
+/// SmpCpu 的固定 ABI 仅容 12 个旧类号。扩展链在检测构建里另按核存放；
+/// 保留原 depth/floor，保证 IRQ 入口和执行流共用一个嵌套深度。
+#[repr(align(128))]
+struct ActiveChain {
+    kinds: [LockClassV2; DEPTH_MAX_V2],
+    labels: [u8; DEPTH_MAX_V2],
+}
+static mut CHAINS: [ActiveChain; crate::smp::MAX_CPUS_V2] = [const {
+    ActiveChain { kinds: [LockClassV2::Sq; DEPTH_MAX_V2], labels: [0; DEPTH_MAX_V2] }
+}; crate::smp::MAX_CPUS_V2];
+const _: () = assert!(DEPTH_MAX_V2 >= crate::smp::MAX_CPUS_V2 + 7 && DEPTH_MAX_V2 <= u8::MAX as usize);
+
+#[inline]
+fn active() -> Option<(*mut ActiveChain, *mut u8, *mut u8)> {
+    let (_, depth, floor) = crate::smp::lockdep_slot()?;
+    let cpu = crate::smp::cpu_id();
+    // SAFETY: TPIDR 已钉，本核仅在 IRQ 屏蔽窗内访问独占槽，绝不借用整个数组。
+    let chain = unsafe { core::ptr::addr_of_mut!(CHAINS[cpu]) };
+    Some((chain, depth, floor))
+}
+
+/// 兼容旧日志的 RQ0、RQ1；高位标签 128+n 表示 RQ(n)，不再折叠成 RQ1。
+fn rq_class(cpu: usize) -> (u8, LockClassV2) {
+    assert!(cpu < crate::smp::MAX_CPUS_V2);
+    let label = match cpu { 0 => CLASS_RQ0, 1 => CLASS_RQ1, _ => 0x80 | cpu as u8 };
+    (label, LockClassV2::Rq(cpu as u16))
+}
+
+pub fn acquire_rq(cpu: usize) {
+    let (label, kind) = rq_class(cpu);
+    acquire_kind(label, Some(kind));
+}
+
+pub fn release_rq(cpu: usize) {
+    let (label, kind) = rq_class(cpu);
+    release_kind(label, Some(kind));
+}
+
+/// 物理取锁记账 + 三检。仅在物理取点调用，位感知退化支不触。
 #[inline]
 pub fn acquire(class: u8) {
-    let Some((chain, depth, floor)) = crate::smp::lockdep_slot() else {
-        return; // TPIDR 未立（ktest/极早 boot 窗）——覆盖缺口，模块头注记
-    };
-    // SAFETY: 本核独占写（取放点恒 IRQ 屏蔽窗——雷 2）；裸指针 = SmpCpu
-    // 尾插字段（链栈/深度/地板三元组，lockdep_slot 契约）。检查面切片视图
-    // 窗 [0, DEPTH_MAX) 与链槽同界——纯面单源（berry_lkface），此处只投影。
+    acquire_kind(class, LockClassV2::from_v1(class));
+}
+
+fn acquire_kind(class: u8, kind: Option<LockClassV2>) {
+    let Some((chain, depth, floor)) = active() else { return };
+    // SAFETY: 本核独占写；v2 检查在写入前校验深度、锁秩、重入和 RQ 顺序。
     unsafe {
         let (d, f) = (*depth, *floor);
-        let view = core::slice::from_raw_parts(chain, DEPTH_MAX);
-        if let Some(v) = check_acquire(view, d, f, class) {
-            violation(v.as_bytes(), class, chain, d, f);
+        let labels = core::ptr::addr_of_mut!((*chain).labels).cast::<u8>();
+        let Some(kind) = kind else { violation(b"unknown-class", class, labels, d, f) };
+        if let Some(v) = check_acquire_v2(&(*chain).kinds, d as usize, f as usize, kind) {
+            violation(v.as_bytes(), class, labels, d, f);
         }
-        *chain.add(d as usize) = class;
+        (*chain).kinds[d as usize] = kind;
+        *labels.add(d as usize) = class;
         *depth = d + 1;
     }
 }
 
-/// 物理放锁记账 + 配平检（深度恰减、弹出的恰是本类）。**只在物理放点调**
-/// （位感知退化支不触——同 [`acquire`]）。
+/// 放锁必须和实际逻辑核号逐项逆序匹配。
 #[inline]
 pub fn release(class: u8) {
-    let Some((chain, depth, floor)) = crate::smp::lockdep_slot() else {
-        return;
-    };
-    // SAFETY: 同 [`acquire`]。
+    release_kind(class, LockClassV2::from_v1(class));
+}
+
+fn release_kind(class: u8, kind: Option<LockClassV2>) {
+    let Some((chain, depth, floor)) = active() else { return };
+    // SAFETY: 同 acquire_kind；release 只读链顶，配平后才递减。
     unsafe {
         let (d, f) = (*depth, *floor);
-        let view = core::slice::from_raw_parts(chain, DEPTH_MAX);
-        if let Some(v) = check_release(view, d, f, class) {
-            violation(v.as_bytes(), class, chain, d, f);
+        let labels = core::ptr::addr_of!((*chain).labels).cast::<u8>();
+        let Some(kind) = kind else { violation(b"unknown-class", class, labels, d, f) };
+        if let Some(v) = check_release_v2(&(*chain).kinds, d as usize, f as usize, kind) {
+            violation(v.as_bytes(), class, labels, d, f);
         }
         *depth = d - 1;
     }
@@ -185,13 +225,13 @@ pub fn irq_floor_raise() {
 /// PSTATE.I=1）。
 #[inline]
 pub fn irq_floor_lower() {
-    let Some((chain, depth, floor)) = crate::smp::lockdep_slot() else {
+    let Some((chain, depth, floor)) = active() else {
         return;
     };
     // SAFETY: 同上。
     unsafe {
         if let Some(v) = check_irq_exit(*depth, *floor) {
-            violation(v.as_bytes(), 0, chain, *depth, *floor);
+            violation(v.as_bytes(), 0, core::ptr::addr_of!((*chain).labels).cast(), *depth, *floor);
         }
         *floor = 0;
     }
@@ -208,11 +248,12 @@ pub fn irq_floor_lower() {
 /// boot 窗调用契约：IRQ 屏蔽 + TPIDR 已钉 + 链净态；marker 直写 UART
 /// （`LOCKDEP selftest ok/FAIL`——smoke 门 grep 面；FAIL 不停机，冒烟自然红）。
 pub fn selftest() -> bool {
-    let Some((chain, depth, floor)) = crate::smp::lockdep_slot() else {
+    let Some((active_chain, depth, floor)) = active() else {
         return false; // TPIDR 未钉——调用点契约违（selftest 只许 cpu0_init 后）
     };
     // SAFETY: boot 单线程窗（IRQ 屏蔽）本核链独占；净态由入口判保证。
     unsafe {
+        let chain = core::ptr::addr_of_mut!((*active_chain).labels).cast::<u8>();
         if *depth != 0 || *floor != 0 {
             return false; // 非净态——不破坏现场，拒绝自检
         }
@@ -227,6 +268,21 @@ pub fn selftest() -> bool {
             release(c);
         }
         let balanced = *depth == 0;
+        // 真实检查器曾把 2 号核起全部映射到 RQ1，第三个核就误报重入。
+        acquire(CLASS_SQ);
+        for cpu in 0..crate::smp::MAX_CPUS_V2 { acquire_rq(cpu); }
+        let n = *depth as usize;
+        let highest = (crate::smp::MAX_CPUS_V2 - 1) as u16;
+        let wide = n == crate::smp::MAX_CPUS_V2 + 1
+            && (*active_chain).kinds[n - 1] == LockClassV2::Rq(highest)
+            && check_acquire_v2(&(*active_chain).kinds, n, n - 1, LockClassV2::Rq(highest)).is_some()
+            && check_acquire_v2(&(*active_chain).kinds, n, n - 1, LockClassV2::Rq(0)).is_some()
+            && check_release_v2(&(*active_chain).kinds, n, 0, LockClassV2::Rq(0)).is_some();
+        acquire(CLASS_REAPQ);
+        release(CLASS_REAPQ);
+        for cpu in (0..crate::smp::MAX_CPUS_V2).rev() { release_rq(cpu); }
+        release(CLASS_SQ);
+        let balanced = balanced && wide && *depth == 0;
         // ② 阳性对照：合成态只走纯检查面（毕后复原净态）。切片视图按次
         // 现造——与裸写点不重叠（视图生命周期止于检查调用）。
         *chain.add(0) = CLASS_TABLE;
@@ -325,7 +381,7 @@ fn violation(kind: &[u8], class: u8, chain: *const u8, depth: u8, floor: u8) -> 
     crate::uart::uart_puts(b" chain=[");
     // SAFETY: 只读链快照（停机面前无并发意义）。
     unsafe {
-        for i in 0..depth {
+        for i in 0..depth.min(DEPTH_MAX_V2 as u8) {
             if i != 0 {
                 crate::uart::uart_puts(b" ");
             }

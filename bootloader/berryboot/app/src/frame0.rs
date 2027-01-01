@@ -171,6 +171,8 @@ pub struct Frame0 {
     pub face: u32,
     /// 目标几何（`None` = 定不出：无键且无线性 GOP）。
     pub geom: Option<Geometry>,
+    /// `geom` 的率是否来自显示键的合法 `@Hz`（真值）；false = 回落 60。→ `fb_flags.bit3`。
+    pub geom_hz_truth: bool,
     /// 第 0 帧缓冲 PA 与页数（0 = 未分配）。
     pub buf_pa: u64,
     pub buf_pages: usize,
@@ -208,6 +210,7 @@ impl Frame0 {
             v4: false,
             face,
             geom: None,
+            geom_hz_truth: false,
             buf_pa: 0,
             buf_pages: 0,
             logo_rect: [0; 4],
@@ -249,11 +252,11 @@ impl Frame0 {
     /// 与 `fb_owned` 都取决于 EBS 后 ramfb 编程的结果（见 `final_boot` 的
     /// 终值补写）。
     pub fn fb_flags_pre_ebs(&self) -> u32 {
-        if self.blt_only {
-            FB_FLAG_FB_IS_BLT_ONLY
-        } else {
-            0
+        let mut f = if self.blt_only { FB_FLAG_FB_IS_BLT_ONLY } else { 0 };
+        if self.geom_hz_truth {
+            f |= crate::bootcfg::FB_FLAG_FB_HZ_FROM_KEY;
         }
+        f
     }
 
     /// EBS 后的 `fb_flags` 终值：ramfb 编程成功 → `fb_owned` 置位、画过就

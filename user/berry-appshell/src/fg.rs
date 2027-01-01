@@ -239,6 +239,7 @@ mod tests {
             e[i] = gp::WmEntry { id, layer, flags, ..e[i] };
         }
         gp::WmSnapshot {
+            layout: gp::WmLayout::Fullscreen,
             version: 7,
             disp_w: 800,
             disp_h: 600,

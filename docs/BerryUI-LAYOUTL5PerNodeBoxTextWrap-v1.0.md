@@ -10,6 +10,8 @@
 >
 > 核心裁决：**incoming BoxConstraints 在一次后序 measure walk 中按父容器结构向下投影**；本刀只有显式登记 wrap 的 Text 消费 `max_w`。wrap 是 runtime-only 状态，不进 Node/Props/AST/wire；wrap 未登记的树必须与 L4 逐字节等价。
 
+> 修订：**首刀落地**（第八轮，见 `BerryUI-F2核心盘点-v1.0.md` §6）——按本规格的 §3 状态模型（`set_text_wrap(node, enabled)` opt-in、`TEXT_WRAP_MAX = 32` 侧表）、§5 贪心断行（空格/CJK 码点/紧急断）、§8 的"paint 与 measure 共用同一计划"（计划在 layout 一处算、paint 只消费行切片）实施。**与规格的差距**：§2 的 incoming BoxConstraints 向下投影——第十三轮起 Text 盒宽 = min(固有, 可用) 已落（`final_size`），换行重测仍用"父容器内宽"近似（父是 Row/Grid 时跳过重测，Pad 的双侧投影未做）；§4 `measure_with_box` 未做（宽度仍走 `tm.measure` 三路分派）；§6 TextField shrink-to-width 未做；§9 的 `take_text_wrap`/`text_wrap_iter` 未做（现有 `text_wrap(node)`/`text_rows(node)`）；§10–12 的 10 组测试只落了 7 组（断行四组 + 集成三组），Grid 单 track 投影对拍、Pad 投影对拍、TextField 三组待后续刀。
+
 ---
 
 ## §1 问题

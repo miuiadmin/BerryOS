@@ -319,16 +319,22 @@ fn main() {
     unsafe { core::arch::asm!("dmb ish") };
     wr(regs, vio::mmio::Q_NOTIFY, 0);
     let gw_mac = arp_roundtrip(&mut d, regs, &mac);
-    icmp_roundtrip(&mut d, regs, &mac, &gw_mac);
-    println!("NET ok ping={} slot={}", ICMP_PAYLOAD.len(), slot);
-    // T-c：TCP 自验会话（主动 connect 10.0.2.2:18080——QEMU user 网 10.0.2.2
-    // = host 本机，SLIRP 转发宿主 127.0.0.1 同端口，`tools/echod.py` 回显；
-    // 打 `TCP ok echo=64` = rootfs 相第 19 标记；失败 println 诊断 + trap
-    // loud）。
-    tcp::selftest(&mut d, regs, &mac, &gw_mac);
-    // A2-2 段③：入站自验（hostfwd 环回自连——LISTEN/ACCEPT/POLL 服务面 +
-    // 会话表全链，打 `LSN ok n=7`；失败 println 诊断 + trap loud）。
-    tcp::listen_selftest(&mut d, regs, &mac, &gw_mac);
+    // 生产态（`BERRY_PROD_FORM=1`，由 svcmgr 随 `noktest` 注入）不跑写死宿主端口
+    // 18080（echod.py）/ 18081（evsclient.py）或强依赖网关回应 ICMP 的开发冒烟自验，
+    // 避免无对端开发脚本或网关禁 ping 时 self-trap 把整个网络驱动打死；ktest 冒烟态照旧逐项自验。
+    let prod_form = std::env::var_os("BERRY_PROD_FORM").is_some();
+    if !prod_form {
+        icmp_roundtrip(&mut d, regs, &mac, &gw_mac);
+        println!("NET ok ping={} slot={}", ICMP_PAYLOAD.len(), slot);
+        // T-c：TCP 自验会话（主动 connect 10.0.2.2:18080——QEMU user 网 10.0.2.2
+        // = host 本机，SLIRP 转发宿主 127.0.0.1 同端口，`tools/echod.py` 回显；
+        // 打 `TCP ok echo=64` = rootfs 相第 19 标记；失败 println 诊断 + trap
+        // loud）。
+        tcp::selftest(&mut d, regs, &mac, &gw_mac);
+        // A2-2 段③：入站自验（hostfwd 环回自连——LISTEN/ACCEPT/POLL 服务面 +
+        // 会话表全链，打 `LSN ok n=7`；失败 println 诊断 + trap loud）。
+        tcp::listen_selftest(&mut d, regs, &mac, &gw_mac);
+    }
     // A-8b：自验毕**转常驻**（不再退出——A-7 瞬态探针的 STATUS=0 退出复位
     // 随退出路径消失，复位只在 negotiate 起点用；DMA VMO 服务存续恒用不
     // 回收）。svcmgr 预拉后不 reap（vblk A-4 同款取舍：wait TERMINATED 30s
@@ -528,6 +534,14 @@ fn setup_dma() -> Dma {
         println!("vnet: get_phys / 连续性校验失败");
         trap();
     }
+    // 刷净双环整页（含 `used` 环）至 PoC，避免 `dc zva` 脏零缓存行在非一致性真机
+    // `dc civac` 时冲掉设备 DMA 写回的 `used.idx`。
+    if berry_vmo_cache_op(vmo, VMO_CACHE_OP_CLEAN, RX_RING_PAGE, 4096) != 0
+        || berry_vmo_cache_op(vmo, VMO_CACHE_OP_CLEAN, TX_RING_PAGE, 4096) != 0
+    {
+        println!("vnet: ring cache_op clean 失败");
+        trap();
+    }
     Dma {
         vmo,
         lay,
@@ -597,8 +611,8 @@ fn post_rx(d: &mut Dma) {
             trap(); // 布局几何恒在页内；防御面
         }
     }
-    if berry_vmo_write(d.vmo, ring.as_ptr(), RX_RING_PAGE, 4096) != 0
-        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, RX_RING_PAGE, 4096) != 0
+    if berry_vmo_write(d.vmo, ring.as_ptr(), RX_RING_PAGE, d.lay.used_off) != 0
+        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, RX_RING_PAGE, d.lay.used_off as u64) != 0
         || berry_vmo_cache_op(
             d.vmo,
             VMO_CACHE_OP_INVALIDATE,
@@ -681,8 +695,10 @@ fn tx_send(d: &Dma, regs: *mut u32, frame_len: usize) {
         }
         old.wrapping_add(1)
     };
-    if berry_vmo_write(d.vmo, ring.as_ptr(), TX_RING_PAGE, 4096) != 0
-        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, TX_RING_PAGE, 4096) != 0
+    // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不抹零设备独占的 used 环
+    // （避免第 65,536 帧 `expect == 0` 时与被抹成 0 的 `used.idx` 假命中）。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), TX_RING_PAGE, d.lay.used_off) != 0
+        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, TX_RING_PAGE, d.lay.used_off as u64) != 0
     {
         trap();
     }
@@ -755,8 +771,10 @@ pub(crate) fn tx_flush_batch(d: &Dma, regs: *mut u32, q: &mut TxBatch) {
         }
         old.wrapping_add(n as u16)
     };
-    if berry_vmo_write(d.vmo, ring.as_ptr(), TX_RING_PAGE, 4096) != 0
-        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, TX_RING_PAGE, 4096) != 0
+    // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不抹零设备独占的 used 环
+    // （避免第 65,536 帧 `expect == 0` 时与被抹成 0 的 `used.idx` 假命中）。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), TX_RING_PAGE, d.lay.used_off) != 0
+        || berry_vmo_cache_op(d.vmo, VMO_CACHE_OP_CLEAN, TX_RING_PAGE, d.lay.used_off as u64) != 0
     {
         trap();
     }
@@ -1047,6 +1065,9 @@ fn dns_roundtrip(
                             if ud.sport == DNS_PORT && ud.dport == DNS_SPORT {
                                 if let Some(addr) = np::parse_dns_a_reply(ud.payload, id) {
                                     return DnsRes::Ok(addr);
+                                }
+                                if np::is_dns_negative_reply(ud.payload, id) {
+                                    return DnsRes::Bad;
                                 }
                             }
                         }
@@ -2047,9 +2068,11 @@ impl VnetPort<'_> {
     /// op 的收侧帽。窗内靠后的收口若赶上截止已过，FIN 照发（FIN 入环先于
     /// 帽的判定）、握手不等。
     fn release_deadline(&mut self) -> u64 {
-        let dl = (now() + RELEASE_CLOSE_CAP_NS).max(self.release_dl);
-        self.release_dl = dl;
-        dl
+        let t = now();
+        if t >= self.release_dl {
+            self.release_dl = t + RELEASE_CLOSE_CAP_NS;
+        }
+        self.release_dl
     }
 
     /// ATTACH 臂（裁决单 1a-2；[`VnetPort::dispatch`] 的首臂，先于两个
@@ -2198,7 +2221,17 @@ impl VnetPort<'_> {
                 if self.sess.is_some() {
                     return (ndp::ST_BUSY, 0); // 单会话独占（草案 §8 文档化语义）——可接管的死会话已由分派臂 retire，在席必是活会话
                 }
-                let sport = TCP_SPORT_NEXT.fetch_add(1, Ordering::Relaxed);
+                // 在临时端口区间 [48081..=65535] 内回绕（绝不分配端口 0 或特权端口），
+                // 并避开 `self.table` 已绑定的在用端口。
+                let mut sport = 48081u16;
+                for _ in 0..17455u16 {
+                    let cur = TCP_SPORT_NEXT.fetch_add(1, Ordering::Relaxed);
+                    let cand = 48081u16.wrapping_add(cur.wrapping_sub(48081) % (65535 - 48081 + 1));
+                    if !self.table.has_local_port(cand) {
+                        sport = cand;
+                        break;
+                    }
+                }
                 match tcp::Sess::connect(
                     self.d, self.regs, self.mac, self.gw_mac, self.table, sport, port,
                     now() + TCPS_OPEN_CAP_NS,

@@ -10,6 +10,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-argv"
+version = "0.2.0"
+
+[[package]]
+name = "berry-exec"
+version = "0.2.0"
+dependencies = [
+ "berry-argv",
+ "berry-loader",
+ "berry-spawngeo",
+ "berry-sys",
+ "berry-winplan",
+]
+
+[[package]]
 name = "berry-fsclient"
 version = "0.2.0"
 dependencies = [
@@ -41,6 +56,10 @@ name = "berry-lifecycle"
 version = "0.2.0"
 
 [[package]]
+name = "berry-loader"
+version = "0.2.0"
+
+[[package]]
 name = "berry-mmap"
 version = "0.2.0"
 
@@ -52,6 +71,7 @@ version = "0.2.0"
 name = "berry-sdk"
 version = "0.1.0"
 dependencies = [
+ "berry-exec",
  "berry-fsclient",
  "berry-libc",
  "berry-sys",
@@ -60,6 +80,13 @@ dependencies = [
 [[package]]
 name = "berry-signal"
 version = "0.2.0"
+
+[[package]]
+name = "berry-spawngeo"
+version = "0.2.0"
+dependencies = [
+ "berry-loader",
+]
 
 [[package]]
 name = "berry-strmem"
@@ -75,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "berry-telface"
-version = "0.2.1-beta.13"
+version = "0.2.1-beta.24"
 
 [[package]]
 name = "berry-tls"
@@ -84,3 +111,10 @@ version = "0.2.0"
 [[package]]
 name = "berry-vdsoface"
 version = "0.2.0"
+
+[[package]]
+name = "berry-winplan"
+version = "0.2.0"
+dependencies = [
+ "berry-loader",
+]

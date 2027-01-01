@@ -13,7 +13,6 @@
 //! `util.rs` 同源）：写方限本核、全原子无 `static mut`、写序末位
 //! Release / 读序 N 先 Acquire——详见 `berry-hdrface` 模块头。
 
-use berry_hal_aarch64 as hal;
 
 /// 64B 缓存行对齐的每核直方图槽包装，消除多核并发记录时的跨核伪共享。
 #[repr(C, align(64))]

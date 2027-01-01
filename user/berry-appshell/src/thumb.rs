@@ -342,57 +342,34 @@ pub fn downsample_card(
     })
 }
 
-/// 单遍可分离滑动窗盒滤波（水平 → 垂直），`buf` 原地更新，`tmp` 为同尺寸暂存。
+/// 独立的一行或一列。先备份原始像素，输出写回原位，保留每一遍向下取整的语义。
+fn blur_line(buf: &mut [u32], tmp: &mut [u32], stride: usize, radius: usize) {
+    let n = tmp.len();
+    if n == 1 { return; }
+    for (i, p) in tmp.iter_mut().enumerate() { *p = buf[i * stride]; }
+    let win = 2 * radius as u64 + 1;
+    let channels = |p: u32| [u64::from((p >> 16) & 255), u64::from((p >> 8) & 255), u64::from(p & 255)];
+    // 复制边缘按权重计入；半径远大于行长时也只扫描真实的 n 个像素。
+    let last = radius.min(n - 1);
+    let mut sums = channels(tmp[0]).map(|v| v * (radius as u64 + 1));
+    for &p in &tmp[1..=last] {
+        let rgb = channels(p);
+        for k in 0..3 { sums[k] += rgb[k]; }
+    }
+    let edge = channels(tmp[n - 1]);
+    for k in 0..3 { sums[k] += edge[k] * (radius - last) as u64; }
+    for i in 0..n {
+        let [r, g, b] = sums.map(|v| (v / win) as u32);
+        buf[i * stride] = 0xff00_0000 | (r << 16) | (g << 8) | b;
+        let outgoing = channels(tmp[i.saturating_sub(radius)]);
+        let incoming = channels(tmp[(i + 1).saturating_add(radius).min(n - 1)]);
+        for k in 0..3 { sums[k] = sums[k] - outgoing[k] + incoming[k]; }
+    }
+}
+
 fn box_blur_pass(buf: &mut [u32], tmp: &mut [u32], w: usize, h: usize, radius: usize) {
-    let r = radius as isize;
-    let win = (radius * 2 + 1) as u32;
-    // 水平遍：buf → tmp
-    for y in 0..h {
-        let row = y * w;
-        let mut sr = 0u32;
-        let mut sg = 0u32;
-        let mut sb = 0u32;
-        for k in -r..=r {
-            let x = k.clamp(0, (w - 1) as isize) as usize;
-            let p = buf[row + x];
-            sr += (p >> 16) & 0xFF;
-            sg += (p >> 8) & 0xFF;
-            sb += p & 0xFF;
-        }
-        for x in 0..w {
-            tmp[row + x] = 0xFF00_0000 | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
-            let out_x = (x as isize - r).clamp(0, (w - 1) as isize) as usize;
-            let in_x = (x as isize + r + 1).clamp(0, (w - 1) as isize) as usize;
-            let po = buf[row + out_x];
-            let pi = buf[row + in_x];
-            sr = sr + ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
-            sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
-            sb = sb + (pi & 0xFF) - (po & 0xFF);
-        }
-    }
-    // 垂直遍：tmp → buf
-    for x in 0..w {
-        let mut sr = 0u32;
-        let mut sg = 0u32;
-        let mut sb = 0u32;
-        for k in -r..=r {
-            let y = k.clamp(0, (h - 1) as isize) as usize;
-            let p = tmp[y * w + x];
-            sr += (p >> 16) & 0xFF;
-            sg += (p >> 8) & 0xFF;
-            sb += p & 0xFF;
-        }
-        for y in 0..h {
-            buf[y * w + x] = 0xFF00_0000 | ((sr / win) << 16) | ((sg / win) << 8) | (sb / win);
-            let out_y = (y as isize - r).clamp(0, (h - 1) as isize) as usize;
-            let in_y = (y as isize + r + 1).clamp(0, (h - 1) as isize) as usize;
-            let po = tmp[out_y * w + x];
-            let pi = tmp[in_y * w + x];
-            sr = sr + ((pi >> 16) & 0xFF) - ((po >> 16) & 0xFF);
-            sg = sg + ((pi >> 8) & 0xFF) - ((po >> 8) & 0xFF);
-            sb = sb + (pi & 0xFF) - (po & 0xFF);
-        }
-    }
+    for row in buf.chunks_exact_mut(w) { blur_line(row, &mut tmp[..w], 1, radius); }
+    for x in 0..w { blur_line(&mut buf[x..], &mut tmp[..h], w, radius); }
 }
 
 /// 烘一张预模糊、压暗的多任务背景图（`0xFFRRGGBB`）：两遍滑动窗盒滤波近似高斯虚化，
@@ -415,8 +392,7 @@ pub fn blur_wallpaper(
     blur_wallpaper_in_place(&mut dst[..total], w, h, radius, darken_num, darken_den)
 }
 
-/// [`blur_wallpaper`] 的原地版：在调用方的缓冲上就地做两遍盒滤波与压暗，堆上只另占一份
-/// `tmp`（共两份而不是三份，把 4 MiB 静态堆的峰值暂存省下三分之一）。
+/// 原地两次可分离盒滤波。仅暂存最长一行或一列，申请失败时保持输入原样并返回 false。
 pub fn blur_wallpaper_in_place(
     buf: &mut [u32],
     w: u32,
@@ -430,18 +406,20 @@ pub fn blur_wallpaper_in_place(
         Some(n) if n > 0 && buf.len() >= n => n,
         _ => return false,
     };
-    let den = darken_den.max(1);
-    let num = darken_num.min(den);
+    let den = u64::from(darken_den.max(1));
+    let num = u64::from(darken_num).min(den);
     if radius > 0 {
-        let mut tmp = alloc::vec![0u32; total];
+        let mut tmp = alloc::vec::Vec::new();
+        let len = wu.max(hu);
+        if tmp.try_reserve_exact(len).is_err() { return false; }
+        tmp.resize(len, 0u32);
         let r = radius as usize;
         box_blur_pass(&mut buf[..total], &mut tmp, wu, hu, r);
         box_blur_pass(&mut buf[..total], &mut tmp, wu, hu, r);
     }
     for p in &mut buf[..total] {
-        let r = (((*p >> 16) & 0xFF) * num) / den;
-        let g = (((*p >> 8) & 0xFF) * num) / den;
-        let b = ((*p & 0xFF) * num) / den;
+        let scale = |x: u32| (u64::from(x & 255) * num / den) as u32;
+        let (r, g, b) = (scale(*p >> 16), scale(*p >> 8), scale(*p));
         *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
     }
     true
@@ -598,6 +576,38 @@ mod tests {
         assert!(!downsample_card(&fb, 16, (0, 0, 4, 4), 0, 2, 0, ShadowSpec::NONE, &mut dst));
         assert!(!downsample_card(&fb, 8, (0, 0, 4, 4), 2, 2, 0, ShadowSpec::NONE, &mut dst));
         assert!(!downsample_card(&fb, 16, (0, 0, 4, 4), 4, 4, 0, ShadowSpec::CARD_DEFAULT, &mut dst));
+    }
+
+    #[test]
+    fn row_scratch_agrees_with_direct_clamped_filter() {
+        for (w, h) in [(1usize, 1usize), (1, 9), (8, 1), (7, 3), (13, 16)] {
+            for rad in [1usize, 2, 4, 19] {
+                let mut actual: Vec<u32> = (0..w*h).map(|i| (i as u32).wrapping_mul(0x2483_5071)).collect();
+                let mut expected = actual.clone();
+                for horizontal in [true, false, true, false] {
+                    let src = expected.clone();
+                    for i in 0..w*h {
+                        let (x, y) = (i % w, i / w);
+                        let mut color = 0xff00_0000;
+                        for shift in [0, 8, 16] {
+                            let mut sum = 0u32;
+                            for k in 0..=2*rad {
+                                let clamp = |c: usize, n| (c+k).saturating_sub(rad).min(n);
+                                let j = if horizontal { y*w + clamp(x,w-1) } else { clamp(y,h-1)*w+x };
+                                sum += (src[j] >> shift) & 255;
+                            }
+                            color |= (sum / (2*rad+1) as u32) << shift;
+                        }
+                        expected[i] = color;
+                    }
+                }
+                assert!(blur_wallpaper_in_place(&mut actual, w as u32, h as u32, rad as u32, u32::MAX, u32::MAX));
+                assert_eq!(actual, expected);
+            }
+        }
+        let mut solid = [0xff12_3456; 6];
+        assert!(blur_wallpaper_in_place(&mut solid, 3, 2, u32::MAX, 1, 1));
+        assert_eq!(solid, [0xff12_3456; 6]);
     }
 
     #[test]

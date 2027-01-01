@@ -10,7 +10,7 @@
 //! ## 常驻回路
 //!
 //! 1. 起机独立探针合成三设备帧，检查会话/策略/ACK；生产核只用真实
-//!    `0x40` 快照，首次有效采样前不提交猜测的频点和 hint。
+//!    `0x83/12` 域与停顿率快照（旧协议依次回退 0x83/11、0x40），首次有效采样前不提交猜测的频点和 hint。
 //! 2. 按既有 `MainsServer` 策略采样（50/200/1000 ms，缺事件源时最多退避
 //!    至 1 s），直通 `ingest_util_snapshot_direct`，不做二次 EWMA。
 //! 3. `PowerCore::freq_plan` 计算四簇目标频、Uncore DSU 与 Jank 下限；
@@ -39,10 +39,9 @@
 //! - **窗 2（写回）**：0x65 只写 `CAP_SRC_PM`，与内核压力帽 `CAP_SRC_POWER`
 //!   分席；0x66 写全局 UClamp 下限，不破 per-task `uclamp_max`。
 //! - **窗 3（Jank/停顿输入）**：可选 gift[4] 只收显示完成统计；缺端或过期归零。
-//!   PMU 停顿率遥测未接，`mem_stall_q10` 恒 0。
-//! - **窗 4（簇拓扑真机化）**：运行期 v1 单频域（全部在线 CPU 同簇）；
-//!   真机 1+3+4/四簇表随 EM 注册面（CP-09/CP-19）供表后换
-//!   `single_domain_topology` 输入。
+//!   BPM2 从内核读取活跃访存需求；旧版或无有效停顿计数时不附加提升。
+//! - **窗 4（簇拓扑）**：取当前内核已登记时钟域，不凭核号假定 1+3+4。
+//!   没有真实 OPP 设备表时 QEMU 仍为单域。物理域先独立求频，再按 PM 票槽聚合。
 //! - **窗 5（chargerd 契约位）**：充电限流票只算不投（chargerd 未建）。
 
 #![no_std]
@@ -51,12 +50,12 @@
 use core::fmt::Write as _;
 
 use berry_power::commit::{PowerCommits, SampleState, SampleWindow};
-use berry_power::util::UTIL_NR_CPU;
 use berry_power::{
     AdaptivePollPolicy, CoreEvent, PolicyParams, PowerCore, PowerFormTier, CAP_SRC_LOWBATT,
 };
 use berry_sys::{
     berry_channel_recv, berry_channel_send, berry_clock_read, berry_policy_bind,
+    policy_power_supply as berry_policy_bind_power_supply,
     berry_policy_status, berry_power_cap_commit, berry_power_uclamp_commit,
     berry_object_wait_many, berry_sched_util_snapshot, berry_thread_sleep, berry_thread_yield, Handle,
     PolicyEntry, BERRY_ERR_BUSY, BERRY_ERR_TIMEDOUT, CLOCK_MONOTONIC, POLICY_EPP_HAS,
@@ -85,7 +84,7 @@ const WIRE_CAP: usize = 640;
 #[no_mangle]
 pub extern "C" fn _start(env: Handle) -> ! {
     // —— 入口 env 块（processargs v1.1 消息一）：自解 handle 前缀 ——
-    let mut blob = [0u8; 64];
+    let mut blob = [0u8; 192];
     let mut nb = blob.len();
     let mut hs = [0 as Handle; ENV_HS_MAX];
     let mut nh = hs.len();
@@ -129,19 +128,28 @@ pub extern "C" fn _start(env: Handle) -> ! {
 
     // 探针结束后才建生产核。首次读取失败不注入合成窗账，也不把缺数当空闲。
     let mut core = PowerCore::new(PolicyParams::default_sim());
-    let have_util = read_util(&mut core);
+    let have_util = read_util(&mut core, auth);
     let mut samples = SampleWindow::default();
     samples.observe(have_util, now());
     let util_src = if have_util { 'k' } else { '?' };
+    // 形态通道端到端（G5 §2.10）：0x83/10 回执 `_rsv` 低字节 = ShellKind——读不到就 `?`（老内核/无 auth）。
+    let form: u8 = match auth {
+        0 => 0,
+        a => {
+            let mut r = berry_sys::TierReceiptV1::default();
+            if berry_sys::policy_tier_receipt(a, &mut r) == 0 { r.shell_kind() } else { 0 }
+        }
+    };
     line.reset();
     let _ = write!(
         line,
-        "berry-power: boot applied={} rejected={} acks={} util={}@{}\n",
+        "berry-power: boot applied={} rejected={} acks={} util={}@{} form={}\n",
         applied,
         rejected,
         acks,
         core.util.max_est(),
-        util_src
+        util_src,
+        form
     );
     if !quiet || !have_util || rejected != 0 || applied != 4 || acks != 4 {
         line.flush(console);
@@ -165,7 +173,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
     let mut idle_ticks: u32 = 0;
     loop {
         // ① 失采不当空闲，也不让旧频点在续写时获得无限生命。
-        let complete = read_util(&mut core);
+        let complete = read_util(&mut core, auth);
         let t = now();
         let sample = samples.observe(complete, t);
         core.jank_misses = feedback.drain(
@@ -268,6 +276,18 @@ pub extern "C" fn _start(env: Handle) -> ! {
         // 绝对 deadline = now() + wait_ns（时钟失败按链断处理——simbattery 同律）。
         let active_load = sample == SampleState::Fresh
             && (core.util.max_est() >= 100 || hint_changed || core.jank_misses != 0);
+        // K3 电源闭环：电池帧新鲜就报内核（0x83/14）——内核去抖，其余压力字段保留。
+        // 这是 berry-power 留窗表窗 1 的部分更新形：电量/市电是它**唯一**真知的电源输入。
+        if let Some(b) = core.last_batt {
+            let rc = berry_policy_bind_power_supply(auth, b.capacity_pct, b.ac_online != 0);
+            if rc == 1 && !quiet {
+                // 自证行（K3 电源闭环端到端）：内核确认电量/市电变化——smoke 的 SIMBAT 相查它。
+                // rc<0 不刷屏（老内核无 op 14 → -EINVAL/-EACCES：留窗表窗 1 的"不做假接线"）。
+                line.reset();
+                let _ = write!(line, "PWR ok pct={} ac={}\n", b.capacity_pct, b.ac_online);
+                line.flush(console);
+            }
+        }
         let low_batt = core
             .last_batt
             .map_or(false, |b| b.capacity_pct <= core.policy.lowbatt_cap_pct)
@@ -443,14 +463,11 @@ fn submit_policy4(
     if echo == 0 { Ok(gen_echo) } else { Err(echo) }
 }
 
-/// 0x40 成功返回实写槽数；不接受半份或失败快照，保留上次真实读数。
-fn read_util(core: &mut PowerCore) -> bool {
-    let mut snap = [0u32; UTIL_NR_CPU];
-    if berry_sched_util_snapshot(snap.as_mut_ptr(), snap.len()) != UTIL_NR_CPU as i32 {
-        return false;
-    }
-    core.ingest_util_snapshot_direct(&snap);
-    true
+/// 新协议将在线集合、频段和占空比合入一次只读 SVC，复用原来的轮询时钟。
+fn read_util(core: &mut PowerCore, auth: Handle) -> bool {
+    core.poll_util_v2(auth, berry_sys::policy_pm_sample_v2, berry_sys::policy_pm_sample, |snap| {
+        berry_sched_util_snapshot(snap.as_mut_ptr(), snap.len())
+    })
 }
 
 /// 诊断行缓冲（整行一条 channel 消息——console 单写者拼行契约；

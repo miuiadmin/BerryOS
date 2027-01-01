@@ -676,6 +676,12 @@ pub fn wfi() {
     unsafe { core::arch::asm!("wfi", options(nostack, preserves_flags)) };
 }
 
+/// 带深度的等中断（`idle_wait` 回落口，两 HAL 同名面）：aarch64 的深态在 PSCI 路径
+///（`cpu_suspend_ok` 分支）已处理，回落恒 `wfi`；深度参数在此无语义。
+pub fn wfi_depth(_depth: usize) {
+    wfi();
+}
+
 /// 永久挂起（`wfi` 循环）。DAIF 屏蔽时无中断唤醒 → 真正停；
 /// 解蔽后 IRQ 唤醒 wfi、走完向量再回此循环（idle 主循环）。
 pub fn halt() -> ! {

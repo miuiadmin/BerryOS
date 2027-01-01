@@ -156,7 +156,7 @@ fn current_faulter_boost_hint() -> PagerBoostHint {
     };
     // SAFETY: `current_slot()` 指向本核 `SmpCpu.current`；调用点位于 KL 全谱锁窗内，
     // 非空指针即本核当前运行任务的稳定 TCB（只读字段，不改调度链表）。
-    let cur = unsafe { slot.read_volatile() as *const berry_sched::Task };
+    let cur = slot.load(Ordering::Acquire) as *const berry_sched::Task;
     if cur.is_null() {
         return PagerBoostHint::NONE;
     }
@@ -240,7 +240,7 @@ fn apply_current_pager_boost(hint: PagerBoostHint) {
     };
     // SAFETY: `current_slot()` 指向本核 `SmpCpu.current`；KL 窗内仅修改当前任务的
     // 非链表调度提示字段。
-    let cur = unsafe { slot.read_volatile() as *mut berry_sched::Task };
+    let cur = slot.load(Ordering::Acquire) as *mut berry_sched::Task;
     if cur.is_null() {
         return;
     }
@@ -261,7 +261,7 @@ fn restore_current_pager_boost(remain: PagerBoostHint) {
         return;
     };
     // SAFETY: 同 `apply_current_pager_boost`。
-    let cur = unsafe { slot.read_volatile() as *mut berry_sched::Task };
+    let cur = slot.load(Ordering::Acquire) as *mut berry_sched::Task;
     if cur.is_null() {
         return;
     }

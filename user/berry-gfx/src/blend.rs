@@ -64,6 +64,44 @@ pub fn solid(dst: [u8; 3], src: [u8; 3], c: u8) -> [u8; 3] {
 
 /// 预乘源像素按 alpha 合到目标（SrcOver）。`p` 是预乘后的 RGB（每通道
 /// 不超过 `a`）；违例输入（通道大于 alpha）由饱和夹取兜住，不回绕出彩噪。
+// ── G4 刀 1c：像素级混合模式（Multiply/Screen/Plus）────────────────────────────
+// 单 Cmd 的混合**不需要临时面**——逐像素读 dst 算 src 即可。需要临时面的是"组混合"
+//（PushLayer 带模式——先把一组 Cmd 画到 scratch 再整体混到目标），那是 2b 之后的事。
+// `cov` 是层 alpha：先算混合结果，再按 cov 与 dst 直混（混合 × 覆盖率——与 `solid` 同律）。
+
+/// Multiply：`dst × src / 255`——白色中性（白乘不变）。
+#[inline]
+pub fn multiply(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
+    let m = |d: u8, s: u8| div255(d as u32 * s as u32) as u8;
+    mix_cov(dst, [m(dst[0], src[0]), m(dst[1], src[1]), m(dst[2], src[2])], cov)
+}
+
+/// Screen：`255 − (255 − dst)(255 − src)/255`——黑色中性（黑屏不变）。
+#[inline]
+pub fn screen(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
+    let sc = |d: u8, s: u8| (255 - div255((255 - d as u32) * (255 - s as u32))) as u8;
+    mix_cov(dst, [sc(dst[0], src[0]), sc(dst[1], src[1]), sc(dst[2], src[2])], cov)
+}
+
+/// Plus（线性减淡）：`min(255, dst + src)`。
+#[inline]
+pub fn plus(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
+    let pl = |d: u8, s: u8| (d as u32 + s as u32).min(255) as u8;
+    mix_cov(dst, [pl(dst[0], src[0]), pl(dst[1], src[1]), pl(dst[2], src[2])], cov)
+}
+
+/// 混合结果按层 alpha 与 dst 直混（cov=255 原样、cov=0 不动）。
+#[inline]
+fn mix_cov(dst: [u8; 3], mixed: [u8; 3], cov: u8) -> [u8; 3] {
+    if cov == 255 {
+        return mixed;
+    }
+    if cov == 0 {
+        return dst;
+    }
+    solid(dst, mixed, cov)
+}
+
 #[inline]
 pub fn premul(dst: [u8; 3], p: [u8; 3], a: u8) -> [u8; 3] {
     if a == 255 {
@@ -97,7 +135,10 @@ pub fn srgb_to_linear(v: u8) -> u16 {
 
 /// 线性光（u16，65535 = 1.0）→ sRGB 编码值：取解码表里离 `l` 最近的
 /// 码值（恰在两码值正中时取较大者——与四舍五入同向）。解码表严格递增，
-/// 二分 8 步定位；[`srgb_round_trip`] 钉 `from(to(v)) == v` 全域成立。
+/// 相邻表项最小间隔 = 19 > 16（见 [`SRGB_BUCKET_IDX`]），故用 4096 桶的
+/// 起点索引表 + 至多一次前进比较替代逐像素 8 步二分；结果与二分逐项
+/// 恒等（宿主测试 `linear_to_srgb_bucket_matches_binary` 全域穷举）。
+/// [`srgb_round_trip`] 钉 `from(to(v)) == v` 全域成立。
 pub fn linear_to_srgb(l: u16) -> u8 {
     let t = &SRGB_TO_LINEAR[..];
     if l <= t[0] {
@@ -106,16 +147,14 @@ pub fn linear_to_srgb(l: u16) -> u8 {
     if l >= t[255] {
         return 255;
     }
-    let (mut lo, mut hi) = (0usize, 255usize);
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if t[mid] <= l {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
+    // 桶起点 base = (l>>4)*16 ≤ l < base+16；表项 = 最大 i 使 t[i] ≤ base。
+    // 因相邻阈值差 ≥ 19，桶内至多跨过一条阈值——一次前进即可定位 lo。
+    let mut lo = SRGB_BUCKET_IDX[(l >> 4) as usize] as usize;
+    if lo < 254 && t[lo + 1] <= l {
+        lo += 1;
     }
-    // 不变量：t[lo] ≤ l < t[hi] 且 hi == lo + 1（两端已挡，lo < 255）。
+    let hi = lo + 1;
+    // 不变量：t[lo] ≤ l < t[hi]（hi == lo + 1，lo < 255）。
     if l - t[lo] >= t[hi] - l {
         hi as u8
     } else {
@@ -128,6 +167,23 @@ pub fn linear_to_srgb(l: u16) -> u8 {
 /// cov)) / 255))`。
 #[inline]
 pub fn text(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
+    text_lin(
+        dst,
+        [
+            srgb_to_linear(src[0]),
+            srgb_to_linear(src[1]),
+            srgb_to_linear(src[2]),
+        ],
+        src,
+        cov,
+    )
+}
+
+/// [`text`] 的预解码形：调用方在整段蒙版外只解码一次源色线性值，逐像素
+/// 复用来省掉三个 LUT 读；`src` 仅用于 `cov == 255` 的精确直返原码值。
+/// 结果与 [`text`] 逐位相同（宿主对拍）。
+#[inline]
+pub fn text_lin(dst: [u8; 3], src_lin: [u16; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
     if cov == 255 {
         return src;
     }
@@ -136,11 +192,15 @@ pub fn text(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
     }
     let c = cov as u32;
     let ic = 255 - c;
-    let mix = |d: u8, s: u8| {
-        let l = div255(srgb_to_linear(s) as u32 * c + srgb_to_linear(d) as u32 * ic);
+    let mix = |d: u8, s_lin: u16| {
+        let l = div255(s_lin as u32 * c + srgb_to_linear(d) as u32 * ic);
         linear_to_srgb(l as u16)
     };
-    [mix(dst[0], src[0]), mix(dst[1], src[1]), mix(dst[2], src[2])]
+    [
+        mix(dst[0], src_lin[0]),
+        mix(dst[1], src_lin[1]),
+        mix(dst[2], src_lin[2]),
+    ]
 }
 
 // ────────────────────── sRGB 解码表（编译期 const 求值） ──────────────────────
@@ -149,7 +209,30 @@ pub fn text(dst: [u8; 3], src: [u8; 3], cov: u8) -> [u8; 3] {
 /// round(65535 · lin(v / 255))。表项由 const 求值烘进 .rodata，运行期
 /// 零初始化；`srgb_table_matches_reference` 在宿主测试里用 `powf` 参考
 /// 逐项对拍。
-pub static SRGB_TO_LINEAR: [u16; 256] = build_srgb_to_linear();
+const SRGB_TO_LINEAR_CONST: [u16; 256] = build_srgb_to_linear();
+pub static SRGB_TO_LINEAR: [u16; 256] = SRGB_TO_LINEAR_CONST;
+
+/// [`linear_to_srgb`] 的 4096 桶起点索引：`SRGB_BUCKET_IDX[b]` = 最大 i 使
+/// `SRGB_TO_LINEAR[i] <= b*16`（b=0..4095）。相邻表项最小间隔 19 > 16，
+/// 故每桶至多一条阈值，查表结果再加至多一次比较即与二分精确等价（4KiB
+/// .rodata 换文本混合每通道少 7 次比较/分支——TCG 与 4K 软光栅热路径）。
+pub static SRGB_BUCKET_IDX: [u8; 4096] = build_srgb_bucket_idx();
+
+const fn build_srgb_bucket_idx() -> [u8; 4096] {
+    let t = SRGB_TO_LINEAR_CONST;
+    let mut out = [0u8; 4096];
+    let mut i = 0usize;
+    let mut b = 0usize;
+    while b < 4096 {
+        let base = (b * 16) as u16;
+        while i + 1 < 256 && t[i + 1] <= base {
+            i += 1;
+        }
+        out[b] = i as u8;
+        b += 1;
+    }
+    out
+}
 
 const fn build_srgb_to_linear() -> [u16; 256] {
     let mut t = [0u16; 256];
@@ -267,6 +350,45 @@ mod tests {
         }
         assert_eq!(linear_to_srgb(0), 0);
         assert_eq!(linear_to_srgb(65535), 255);
+    }
+
+    #[test]
+    fn linear_to_srgb_bucket_matches_binary() {
+        let t = &SRGB_TO_LINEAR[..];
+        for i in 0..255u16 {
+            assert!(t[(i + 1) as usize] - t[i as usize] >= 16, "bucket 前缀条件被破坏 i={i}");
+        }
+        for l in 0..=65535u16 {
+            let want = if l <= t[0] {
+                0
+            } else if l >= t[255] {
+                255
+            } else {
+                let (mut lo, mut hi) = (0usize, 255usize);
+                while hi - lo > 1 {
+                    let mid = (lo + hi) / 2;
+                    if t[mid] <= l { lo = mid } else { hi = mid }
+                }
+                if l - t[lo] >= t[hi] - l { hi as u8 } else { lo as u8 }
+            };
+            assert_eq!(linear_to_srgb(l), want, "l={l}");
+        }
+    }
+
+    #[test]
+    fn text_lin_matches_text_all_cov_sample_colors() {
+        for &s in &[0u8, 1, 17, 128, 200, 254, 255] {
+            for &d in &[0u8, 1, 17, 128, 200, 254, 255] {
+                let lin = [srgb_to_linear(s); 3];
+                for c in 0..=255u8 {
+                    assert_eq!(
+                        text([d, d, d], [s, s, s], c),
+                        text_lin([d, d, d], lin, [s, s, s], c),
+                        "s={s} d={d} c={c}"
+                    );
+                }
+            }
+        }
     }
 
     // —— 编码单调（不回退）：线性光越大，码值不减 ——

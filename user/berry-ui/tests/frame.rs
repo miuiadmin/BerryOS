@@ -226,6 +226,58 @@ fn idle_strongarm_beats_pending_settle() {
     ui2.note_submitted();
     let _ = rf(&mut ui2, 2_000_000_000);
     assert_eq!(ui2.frame_phase(), FramePhase::Settle);
+    assert_eq!(ui2.next_wakeup(), Some(2_001_000_000), "越过整毫秒边界，不要原地重试");
+    rf(&mut ui2, 2_000_999_999);
+    assert_eq!(ui2.next_wakeup(), Some(2_001_000_000));
+    rf(&mut ui2, 2_001_000_000);
+    assert_eq!(ui2.next_wakeup(), None);
+}
+
+#[test]
+fn only_expired_slots_are_retired_even_without_an_idle_frame() {
+    let mut ui = UiMain::new(64, 48);
+    ui.root();
+    ui.set_vsync(P, 0);
+    for t in [0, 1_900_000_000, 2_001_000_000] {
+        ui.wake(t);
+        assert!(rf(&mut ui, t).drew);
+        ui.note_submitted();
+    }
+    ui.note_frame_timing(0, 2_100_000_000, 1, FRAME_PRESENTED, 0);
+    assert_eq!(ui.vsync().0, P);
+    ui.note_frame_timing(1, 2_110_000_000, 10_000_000, FRAME_PRESENTED, 1);
+    assert_eq!(ui.vsync().0, 10_000_000);
+    ui.note_frame_timing(2, 2_120_000_000, 12_000_000, FRAME_PRESENTED, 2);
+    assert_eq!(ui.vsync().0, 12_000_000);
+    rf(&mut ui, 2_130_000_000);
+    assert_eq!(ui.next_wakeup(), None);
+}
+
+#[test]
+fn lost_callbacks_do_not_displace_new_submissions_after_idle() {
+    let mut ui = UiMain::new(64, 48);
+    ui.set_vsync(P, 0);
+    ui.root();
+    for at in [P, 2 * P] {
+        ui.wake(at);
+        assert!(rf(&mut ui, at).drew);
+        ui.note_submitted();
+    }
+    let idle = 2 * P + (IDLE_AFTER_MS + 1) * 1_000_000;
+    assert!(!rf(&mut ui, idle).drew);
+    assert_eq!(ui.frame_phase(), FramePhase::Idle);
+    ui.wake(idle + P);
+    let f = rf(&mut ui, idle + P);
+    assert!(f.drew);
+    ui.note_submitted();
+    ui.note_frame_timing(0, idle + 2 * P, 1, FRAME_PRESENTED, 1);
+    assert_eq!(ui.vsync().0, P, "旧回执不得给新会话重新定频");
+    ui.note_frame_timing(3, f.expected_present_ns, 10_000_000, FRAME_PRESENTED, 2);
+    assert_eq!(ui.vsync().0, 10_000_000);
+    assert_eq!(ui.telemetry().last(1).next().unwrap().actual_ns, f.expected_present_ns);
+    assert_eq!(ui.telemetry().deadline_miss(), 0);
+    rf(&mut ui, idle + 3 * P);
+    assert_eq!(ui.frame_phase(), FramePhase::Idle);
 }
 
 // ---------- note_presented：actual 轨 / jank / credits ----------
@@ -336,9 +388,11 @@ fn credits_and_inflight_bookkeeping() {
     for _ in 0..5 {
         ui.note_submitted();
     }
-    // inflight 定容 2：两条同 (seq 0, expected P) 在途——逐条应答清空
+    // 同一帧只能入队一次，回执后重放提交也不再占用在途槽。
     ui.note_presented(0, P + 1_000_000, FRAME_PRESENTED, 2);
+    ui.note_submitted();
     ui.note_presented(0, P + 2_000_000, FRAME_PRESENTED, 0);
+    assert_eq!(ui.telemetry().last(1).next().unwrap().actual_ns, P + 1_000_000);
     // credits_remaining 越帽（>CREDITS_MAX）也不 panic——内部收口
     ui.note_presented(42, 0, FRAME_PRESENTED, 200);
     assert_eq!(ui.telemetry().deadline_miss(), 0);

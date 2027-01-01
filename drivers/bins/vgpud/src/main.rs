@@ -402,7 +402,9 @@ fn ctrl_batch_wait_nodata(d: &Dma, regs: *mut u32, n: usize) {
             trap();
         }
     }
-    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, 4096) != 0 {
+    // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不抹零设备独占的 used 环
+    // （避免第 65,536 次 GPU 命令 `expect == 0` 时假命中未完成槽位）。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, d.lay.used_off) != 0 {
         trap();
     }
     unsafe { core::arch::asm!("dmb ish") };
@@ -500,7 +502,9 @@ fn ctrl_raw<'a>(
         }
         old.wrapping_add(1)
     };
-    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, 4096) != 0 {
+    // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不抹零设备独占的 used 环
+    // （避免第 65,536 次 GPU 命令 `expect == 0` 时假命中未完成槽位）。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, d.lay.used_off) != 0 {
         trap();
     }
     // SAFETY: 纯发布屏障。
@@ -2188,7 +2192,9 @@ fn ctrl_chain(d: &Dma, regs: *mut u32, head_len: usize, entry_pas: &[u64]) {
         }
         old.wrapping_add(1)
     };
-    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, 4096) != 0 {
+    // 仅写驱动独占区 `[0..used_off)`（desc + avail），绝不抹零设备独占的 used 环
+    // （避免第 65,536 次 GPU 命令 `expect == 0` 时假命中未完成槽位）。
+    if berry_vmo_write(d.vmo, ring.as_ptr(), RING_PAGE, d.lay.used_off) != 0 {
         trap();
     }
     // SAFETY: 发布屏障。

@@ -171,11 +171,27 @@ pub fn fill_circle_xrgb(
     }
 }
 
+/// `clip` = `(x, y, w, h)` 像素裁剪矩形（`None` = 不裁）。阴影走回放器时由
+/// `raster::exec` 传入当前 clip 栈顶——G4 刀 1。
 fn blend_round_rect_alpha(
     fb: &mut [u8], stride: usize, x: usize, y: usize, w: usize, h: usize,
     radius: usize, color: Color, alpha: u8,
+    clip: Option<(usize, usize, usize, usize)>,
 ) {
     if alpha == 0 || w == 0 || h == 0 {
+        return;
+    }
+    // 像素循环域 = 几何矩形 ∩ clip——先收窄循环边界，不是逐像素判（阴影外扩区
+    // 常大于 clip，逐像素判会白扫整个外扩环带）。
+    let (x0, y0, x1, y1) = match clip {
+        Some((cx, cy, cw, ch)) => {
+            let (cx1, cy1) = (cx.saturating_add(cw), cy.saturating_add(ch));
+            let (gx1, gy1) = (x.saturating_add(w), y.saturating_add(h));
+            (x.max(cx), y.max(cy), gx1.min(cx1), gy1.min(cy1))
+        }
+        None => (x, y, x.saturating_add(w), y.saturating_add(h)),
+    };
+    if x1 <= x0 || y1 <= y0 {
         return;
     }
     let radius = radius.min(w / 2).min(h / 2);
@@ -183,9 +199,9 @@ fn blend_round_rect_alpha(
     let (Some(gx), Some(gy), Some(gw), Some(gh), Some(gr)) =
         (to_i64(x), to_i64(y), to_i64(w), to_i64(h), to_i64(radius)) else {
             return;
-    };
-    for py in y..y.saturating_add(h) {
-        for px in x..x.saturating_add(w) {
+        };
+    for py in y0..y1 {
+        for px in x0..x1 {
             if let (Some(sx), Some(sy)) = (i64::try_from(px).ok(), i64::try_from(py).ok()) {
                 if rounded_inside(gx, gy, gw, gh, gr, sx, sy) {
                     blend_xrgb(fb, stride, px, py, color, alpha);
@@ -200,9 +216,26 @@ pub fn draw_shadow_xrgb(
     fb: &mut [u8], stride: usize, x: usize, y: usize, w: usize, h: usize,
     radius: usize,
 ) {
+    draw_shadow_xrgb_clipped(fb, stride, x, y, w, h, radius, None, 255);
+}
+
+/// 阴影的裁剪 + 整层透明度变体。`clip` 语义同 [`blend_round_rect_alpha`]；
+/// `alpha_scale` 是回放环的整层不透明度（255 = 原样），两层阴影各按它折算。
+/// 投影两层相对本体 rect 的 (dx, dy) 像素偏移（外层、内层）。阴影的视觉外界 =
+/// 本体 ∪ 本体平移这些偏移——berry-ui 的 damage/剔除据此扩界（`anim::visual_rect`），
+/// 改这里就是改 UI 的脏区契约。
+pub const SHADOW_OFFSETS_PX: [(usize, usize); 2] = [(5, 9), (3, 5)];
+
+pub fn draw_shadow_xrgb_clipped(
+    fb: &mut [u8], stride: usize, x: usize, y: usize, w: usize, h: usize,
+    radius: usize, clip: Option<(usize, usize, usize, usize)>, alpha_scale: u8,
+) {
     let black = Color { r: 0, g: 0, b: 0 };
-    blend_round_rect_alpha(fb, stride, x.saturating_add(5), y.saturating_add(9), w, h, radius, black, 18);
-    blend_round_rect_alpha(fb, stride, x.saturating_add(3), y.saturating_add(5), w, h, radius, black, 30);
+    let a1 = (18u16 * alpha_scale as u16 / 255) as u8;
+    let a2 = (30u16 * alpha_scale as u16 / 255) as u8;
+    let [(dx1, dy1), (dx2, dy2)] = SHADOW_OFFSETS_PX;
+    blend_round_rect_alpha(fb, stride, x.saturating_add(dx1), y.saturating_add(dy1), w, h, radius, black, a1, clip);
+    blend_round_rect_alpha(fb, stride, x.saturating_add(dx2), y.saturating_add(dy2), w, h, radius, black, a2, clip);
 }
 
 #[cfg(test)]

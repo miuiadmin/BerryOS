@@ -281,11 +281,21 @@ pub struct SchedAttr {
     pub policy: u8,
     pub intent: u8,
     pub freeze_clock: u8,
+    /// K4 刀 1：AI 负载阶段类（wire 字节 15——原 `reserved0`，老程序恒 0 = None）。
+    /// 0 None / 1 Compute / 2 MemoryBound / 3 IoBound / 4 Display。生效位 `SA_FLAG_PHASE`（bit 8）。
+    /// 与 `intent`（时效意图）正交：intent 说"多急"，phase 说"在干什么"。
+    pub phase: u8,
     pub min_ns: u64,
     pub max_ns: u64,
     pub deadline_ns: u64,
     pub budget_ns: u64,
     pub period_ns: u64,
+    /// CPU 亲和掩码（bit i = 可在 CPU i 运行；0 = 无约束）。生效位 `SA_FLAG_AFFINITY`（bit 9）。
+    /// **wire v2**：位于 v1 布局（56B）之后的字节 56..60（LE u32）；v1 程序 size=56 不带此字段。
+    /// 内核语义：`place()`/唤醒选核/偷取目标三处与 online ∩ EAS 候选取交集，全空时回退 mask
+    /// 内最闲核（亲和是硬约束，EAS 是偏好）。与 `spread`（可跨核）正交：spread=false 的任务
+    /// 恒 CPU0，亲和位被忽略。
+    pub affinity: u32,
 }
 
 /// `SchedAttr.flags` 位（ABI §7.2；与 berry-sys 侧同名位语义一致）。
@@ -297,6 +307,22 @@ pub const SA_FLAG_FREEZE_READY: u16 = 1 << 4;
 pub const SA_FLAG_RESERVE: u16 = 1 << 5;
 pub const SA_FLAG_DEADLINE: u16 = 1 << 6;
 pub const SA_FLAG_BUDGET: u16 = 1 << 7;
+/// K4 刀 1：`phase` 字段生效位（bit 8——byte 15 的 pad 零成本激活，56B 不动）。
+pub const SA_FLAG_PHASE: u16 = 1 << 8;
+/// CPU 亲和生效位（wire v2：字节 56..60 = `affinity`）。
+pub const SA_FLAG_AFFINITY: u16 = 1 << 9;
+/// wire v1 布局长（老程序 `size`）。
+pub const SCHED_ATTR_V1_SIZE: usize = 56;
+/// wire v2 布局长（v1 + affinity u32 + 4B 保留恒 0）。
+pub const SCHED_ATTR_V2_SIZE: usize = 64;
+
+/// K4 刀 1：`SchedAttr.phase` 合法上界（含）。
+pub const SA_PHASE_MAX: u8 = 4;
+pub const SA_PHASE_NONE: u8 = 0;
+pub const SA_PHASE_COMPUTE: u8 = 1;
+pub const SA_PHASE_MEMORY_BOUND: u8 = 2;
+pub const SA_PHASE_IO_BOUND: u8 = 3;
+pub const SA_PHASE_DISPLAY: u8 = 4;
 
 impl SchedAttr {
     /// Process 默认 ∪ Thread 覆盖：位置位取覆盖值，未置位继承默认；
@@ -308,6 +334,8 @@ impl SchedAttr {
         if over.flags & SA_FLAG_INTENT != 0 { out.intent = over.intent; }
         if over.flags & SA_FLAG_POLICY != 0 { out.policy = over.policy; }
         if over.flags & SA_FLAG_FREEZE_CLOCK != 0 { out.freeze_clock = over.freeze_clock; }
+        if over.flags & SA_FLAG_PHASE != 0 { out.phase = over.phase; }
+        if over.flags & SA_FLAG_AFFINITY != 0 { out.affinity = over.affinity; }
         if over.flags & SA_FLAG_RESERVE != 0 {
             out.min_ns = over.min_ns;
             out.max_ns = over.max_ns;
@@ -884,20 +912,24 @@ mod tests {
     #[test]
     fn sched_attr_merge_bit_selection() {
         let base = SchedAttr {
-            flags: 0, weight: 1, policy: 1, intent: 1, freeze_clock: 1,
+            flags: 0, weight: 1, policy: 1, intent: 1, freeze_clock: 1, phase: 1,
+            affinity: 0,
             min_ns: 1, max_ns: 1, deadline_ns: 1, budget_ns: 1, period_ns: 1,
         };
         let over = SchedAttr {
-            flags: 0b1110_1111, // bit0..3+5..7 全开（bit4 FREEZE_READY 不置——特判位）
-            weight: 2, policy: 2, intent: 2, freeze_clock: 2,
+            flags: 0b11_1110_1111, // bit0..3+5..9 全开（bit4 FREEZE_READY 不置——特判位；bit8 PHASE）
+            weight: 2, policy: 2, intent: 2, freeze_clock: 2, phase: 2,
+            affinity: 0b1010,
             min_ns: 2, max_ns: 2, deadline_ns: 2, budget_ns: 2, period_ns: 2,
         };
         let eff = SchedAttr::merge(base, over);
-        assert_eq!(eff.flags, 0b1110_1111);
+        assert_eq!(eff.flags, 0b11_1110_1111, "含 bit8 PHASE、bit9 AFFINITY");
+        assert_eq!(eff.affinity, 0b1010, "亲和刀：SA_FLAG_AFFINITY 位置位取覆盖值");
         assert_eq!(eff.weight, 2, "位置位取覆盖值");
         assert_eq!(eff.intent, 2);
         assert_eq!(eff.policy, 2);
         assert_eq!(eff.freeze_clock, 2);
+        assert_eq!(eff.phase, 2, "K4 刀 1：SA_FLAG_PHASE 位置位取覆盖值");
         assert_eq!(eff.min_ns, 2);
         assert_eq!(eff.max_ns, 2);
         assert_eq!(eff.deadline_ns, 2);
@@ -911,6 +943,18 @@ mod tests {
     }
 
     /// V5-b：`flags=0` = 清除覆盖回默认（ktest ATTR-K 同款断言）。
+    #[test]
+    fn sched_attr_merge_phase_respects_flag() {
+        let base = SchedAttr { flags: SA_FLAG_PHASE, phase: SA_PHASE_COMPUTE, ..SchedAttr::default() };
+        // over 无 PHASE 位 → 保留 base 的 phase（继承语义同 intent）
+        let over = SchedAttr { flags: SA_FLAG_WEIGHT, weight: 5, ..SchedAttr::default() };
+        assert_eq!(SchedAttr::merge(base, over).phase, SA_PHASE_COMPUTE, "无位继承 base");
+        // over 有 PHASE 位 → 取 over
+        let over = SchedAttr { flags: SA_FLAG_PHASE, phase: SA_PHASE_MEMORY_BOUND, ..SchedAttr::default() };
+        assert_eq!(SchedAttr::merge(base, over).phase, SA_PHASE_MEMORY_BOUND, "有位取覆盖");
+        assert_eq!(SchedAttr::merge(base, over).flags & SA_FLAG_PHASE, SA_FLAG_PHASE, "位 |= 合并");
+    }
+
     #[test]
     fn sched_attr_merge_zero_over() {
         let base = SchedAttr {

@@ -1255,11 +1255,10 @@ mod guest {
         }
         let mut msg = [0u8; 256];
         let mut rep = [0u8; gp::INPUT_REP_MAX];
-        // recv 收口容量 4（协议随行 handle 定值 0 + 富余——P6 A-4 纪律：
-        // 恰按定值收时垃圾消息的容量不足 -EINVAL 会误入 trap 杀服务）
-        let mut hs = [0 as Handle; 4];
-        // push 路收口同口径（快照应答零随行 + 富余）
-        let mut phs = [0 as Handle; 4];
+        // recv 收口容量 8（对齐内核 CHAN_HND_MAX=8，防止 5..8 句柄消息触发 -EINVAL 杀服务）
+        let mut hs = [0 as Handle; 8];
+        // push 路收口同口径
+        let mut phs = [0 as Handle; 8];
         let mut sub_delivery: Option<u8> = None;
         // serve 内 pointer / kb 以 `&mut Option<&mut Dev>` 持有（serve_poll 每次取
         // 重借用，回环顶的收割面共用同一门控；pointer 为 None = 没有指针设备，

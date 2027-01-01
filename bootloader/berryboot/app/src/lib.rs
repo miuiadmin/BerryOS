@@ -1448,12 +1448,18 @@ pub extern "C" fn efi_main(
         if let Some(rs) = efi_ext::runtime_services(st) { timeout_zero(rs); }
     }
     let mut display: Option<bootcfg::Geometry> = None;
+    // 显示键的 `@Hz` 是否显式且合法（面板节拍真值）——进交接帧 `fb_flags.bit3`；内核据此
+    // 决定 `fb_hz` 是真值还是回落 60（回落不得压制 form 声明的面板能力）。
+    let mut display_hz_truth = false;
     let face;
     let mut ramfb_select: Option<u16> = None;
     if fwcfg_present {
         let mut dbuf = [0u8; 64];
         if let Some(n) = fwcfg_mmio::read_small(&mut fwdev, "opt/berry/display", &mut dbuf) {
-            display = parse_display(&dbuf[..n]);
+            if let Some((g, truth)) = bootcfg::parse_display_with_truth(&dbuf[..n]) {
+                display = Some(g);
+                display_hz_truth = truth;
+            }
         }
         let mut bbuf = [0u8; 32];
         let bootmode = fwcfg_mmio::read_small(&mut fwdev, "opt/berry/bootmode", &mut bbuf);
@@ -1590,6 +1596,8 @@ pub extern "C" fn efi_main(
     f0.fdt_pa = fdt_pa;
     f0.ramfb_select = ramfb_select;
     f0.geom = Frame0::decide_geometry(display, &gop_facts);
+    // 真值只跟显示键走：无键时 decide_geometry 回落 GOP 当前模式 + 60（非真值）。
+    f0.geom_hz_truth = display.is_some() && display_hz_truth;
     marks.mark(MS_DISPLAY, &clock, cntvct());
 
     // 行 4–7：SFS 开卷四段——LoadedImage(image handle) → DeviceHandle

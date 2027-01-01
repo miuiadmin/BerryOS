@@ -276,6 +276,34 @@ fn reference_lines(ui: &UiMain, text: &[u8]) -> Vec<Vec<u8>> {
     lines
 }
 
+/// 同一位置反复换输入框：每次都应能写入，新一代不继承前一代的内容或焦点。
+#[test]
+fn remove_and_replace_input_past_text_capacity() {
+    let (mut ui, mut inp) = input_scene(b"", 16, InputKind::Text);
+    let root = ui.root();
+    let spec = vspec(
+        ViewKind::Input,
+        Props::Input(InputProps { placeholder: TextBuf::new(b"").unwrap(), max_len: 16, input_kind: InputKind::Text }),
+    );
+    for _ in 0..berry_ui::INPUT_TEXT_MAX {
+        ui.set_input_text(inp, b"old").unwrap();
+        ui.set_focus(Some(inp)).unwrap();
+        ui.remove(inp).unwrap();
+        let new = ui.add(root, spec).unwrap();
+        assert_ne!(new, inp);
+        assert_eq!(ui.focus(), None);
+        assert_eq!(ui.input_text(inp), None);
+        assert_eq!(ui.input_text(new), None);
+        assert_eq!(ui.input_caret(new), None);
+        inp = new;
+    }
+    ui.set_input_text(inp, b"W").expect("换代不应耗尽输入侧表");
+    ui.set_focus(Some(inp)).unwrap();
+    ui.layout();
+    let (dl, _) = paint(&mut ui, false);
+    assert_eq!(caret(&dl), (ZONE_X + width(&ui, b"W"), 16));
+}
+
 /// 有内容的输入框：文字从区带左沿起排，光标紧跟在文字右沿。
 #[test]
 fn typed_text_starts_where_the_empty_caret_sits() {

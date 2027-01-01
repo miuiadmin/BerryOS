@@ -19,6 +19,37 @@ pub mod storage;
 #[cfg(feature = "ui")]
 pub mod window;
 
+/// 目录与元数据只读门面（文件浏览器等受控 fs 应用）：`berry-fsclient` 的列目录 /
+/// `stat` / `statfs` 原语与礼物句柄访问器；文件读写仍走 [`storage::Storage`] 门面。
+pub mod fsdir {
+    pub use berry_fsclient::{
+        readdir_each, resolve_path, stat, statfs, FsErr, Statfs, NAME_MAX, PATH_DEPTH_MAX,
+        PATH_MAX, RPC_BUF, TYPE_DIR,
+    };
+
+    /// 本进程 fs 礼物句柄（`0` = 未授权）。
+    #[cfg(target_env = "musl")]
+    pub fn fs_handle() -> u32 {
+        berry_libc::io::fs_h()
+    }
+
+    /// 本进程 fs 礼物句柄（host 占位 `0`）。
+    #[cfg(not(target_env = "musl"))]
+    pub fn fs_handle() -> u32 {
+        0
+    }
+}
+
+/// 子进程与通道原语收口（musl 设备侧）：spawn / 管道 / 句柄终止等原子积木。
+#[cfg(target_env = "musl")]
+pub mod process;
+
+/// 常驻不退出（`fail` 收口用：设备侧 park，进程被 svcmgr 监督）。
+#[cfg(target_env = "musl")]
+pub fn park() -> ! {
+    berry_libc::park()
+}
+
 /// 应用生命周期与状态保存门面（`lifecycle_poll` / `state_restore` / `state_save`）。
 #[cfg(target_env = "musl")]
 pub mod lifecycle {
@@ -33,9 +64,12 @@ pub mod ui {
 
 pub use app::{AppContext, CRT0_ANCHOR};
 #[cfg(feature = "ui")]
-pub use gui::{classify_event, clip_area, Area, FrameView, InputItem, Phase, PhaseError, PresentSeq, SharedPixels};
+pub use gui::{
+    classify_event, clip_area, AppConfig, Area, BandRect, FontPolicy, FramePass, FrameView,
+    InputItem, Phase, PhaseError, PresentSeq, SharedPixels, WaitArm, WaitSource, wait_source_for,
+};
 #[cfg(all(feature = "ui", target_env = "musl"))]
-pub use gui::session::{Gui, GuiError, VoteHint};
+pub use gui::session::{BeginPresent, FramePoll, FramePresent, Gui, GuiError, UiSession, VoteHint};
 #[cfg(feature = "ui")]
 pub use metrics::{SafeInsets, ShellKind, SizeClass, WindowMetrics};
 pub use storage::{FsErr, Storage, StorageErr};

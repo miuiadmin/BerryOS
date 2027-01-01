@@ -4,7 +4,7 @@ use crate::spin::SpinLock;
 use crate::task::Task;
 use berry_ringface::eevdf_math::DlServer;
 use berry_ringface::ilist::RingStore;
-use berry_tickface::{TeoIdleGovernor, DEFAULT_ARM_CSTATES};
+use berry_tickface::{active_cstates_for, TeoIdleGovernor};
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -235,6 +235,15 @@ impl Runqueue {
     /// 放本队列自旋锁（先清持有位后放——位与锁恒同窗，见 `sched::rq_unlock_of`）。
     pub(crate) fn lock_release(&self) {
         self.lock.release();
+    }
+
+    /// # Safety
+    /// `rq` 指向存活、对齐的队列。调用者无需拥有该环；只访问原子字段。
+    #[inline]
+    pub(crate) unsafe fn peer_load(rq: *const Self) -> (usize, bool) {
+        let len = unsafe { &*core::ptr::addr_of!((*rq).len) };
+        let misfit = unsafe { &*core::ptr::addr_of!((*rq).misfit_count) };
+        (len.load(Ordering::Relaxed), misfit.load(Ordering::Relaxed) != 0)
     }
 
     /// 环长（走查对账用；Relaxed 免锁读——c-2b slice 3 原子化，跨核读者
@@ -507,6 +516,7 @@ impl Runqueue {
         if (*t).misfit_up.load(Ordering::Relaxed) {
             self.misfit_count_add(1);
         }
+        self.rq_check("link_back", t);
     }
 
     /// 把 `task` 从环上摘下（任意位置）。若 `task == head`，游标前移到 `next`。
@@ -518,6 +528,49 @@ impl Runqueue {
     ///
     /// # Safety
     /// 同 [`link_back`]。
+    /// 刀 15 抓手（`rq-check` 特性）：len/环一致性——走环数点（帽 4096 步防环断裂死循环）与
+    /// `len` 计数比对，不一致打印现场（不断言：要看第一现场之后系统怎么演化）。
+    #[cfg(feature = "rq-check")]
+    fn rq_check(&self, site: &str, t: *mut Task) {
+        let mut walked = 0usize;
+        let mut cur = self.head.get();
+        let start = cur.map(|n| n.as_ptr() as usize);
+        while let Some(n) = cur {
+            walked += 1;
+            if walked > 4096 {
+                break;
+            }
+            let p = n.as_ptr();
+            // SAFETY: 走环只读链接字段；调用方持 rq 锁（link_back/unlink 内）。
+            cur = unsafe { (*p).rq_next.get() };
+            if cur.map(|c| c.as_ptr() as usize) == start {
+                break;
+            }
+        }
+        let len = self.len.load(Ordering::Relaxed);
+        if walked != len {
+            let name: &[u8] = unsafe { (*t).name };
+            hal::uart_puts(b"RQ-DESYNC site=");
+            hal::uart_puts(site.as_bytes());
+            hal::uart_puts(b" len=");
+            hal::uart_put_dec(len as u64);
+            hal::uart_puts(b" walked=");
+            hal::uart_put_dec(walked as u64);
+            hal::uart_puts(b" head=");
+            hal::uart_put_dec(self.head.get().map_or(0, |h| h.as_ptr() as usize) as u64);
+            hal::uart_puts(b" task=");
+            hal::uart_puts(name);
+            hal::uart_puts(b" tprev=");
+            hal::uart_put_dec(unsafe { (*t).rq_prev.get().map_or(0, |p| p.as_ptr() as usize) } as u64);
+            hal::uart_puts(b" tnext=");
+            hal::uart_put_dec(unsafe { (*t).rq_next.get().map_or(0, |p| p.as_ptr() as usize) } as u64);
+            hal::uart_puts(b"
+");
+        }
+    }
+    #[cfg(not(feature = "rq-check"))]
+    #[inline]
+    fn rq_check(&self, _site: &str, _t: *mut Task) {}
     pub(crate) unsafe fn unlink(&self, task: NonNull<Task>) {
         let t = task.as_ptr();
         // 幂等早退（不在环上）：先记在环与否——run_unlink 内形状分流同判。
@@ -584,6 +637,7 @@ impl Runqueue {
         if (*t).misfit_up.load(Ordering::Relaxed) {
             self.misfit_count_add(-1);
         }
+        self.rq_check("unlink", t);
     }
 
     /// 机会五③（2026-11-19）带档重登：在环任务 intent 结算改档时两计数槽
@@ -772,7 +826,8 @@ impl Runqueue {
     #[inline]
     pub fn select_idle_cstate(&self, next_timer_ns: u64, lat_constraint_ns: u64) -> usize {
         let gov = self.teo_idle.get();
-        gov.select_cstate(&DEFAULT_ARM_CSTATES, next_timer_ns, lat_constraint_ns)
+        // per-cluster 空闲表：按本核取簇表（簇外落全局——零漂移）。
+        gov.select_cstate(active_cstates_for(hal::smp::cpu_id()), next_timer_ns, lat_constraint_ns)
     }
 
     /// Scheduler v2.1：空闲唤醒后向本核 TEO/Menu 预测器回喂实测睡眠时长与唤醒来源，
@@ -781,7 +836,7 @@ impl Runqueue {
     pub fn record_idle_wake(&self, measured_ns: u64, expected_ns: u64, non_timer_irq: bool) {
         let mut gov = self.teo_idle.get();
         gov.record_wake(
-            &DEFAULT_ARM_CSTATES,
+            active_cstates_for(hal::smp::cpu_id()),
             measured_ns,
             expected_ns,
             non_timer_irq,

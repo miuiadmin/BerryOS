@@ -84,7 +84,7 @@ fn set_insets_noop_relayout_and_readback() {
     assert_eq!(ui.layout(), LayoutStat { measured: 0, placed: 0 }, "unchanged insets must not relayout");
 
     // 改值：返回旧值、新值可读回、damage 置 FULL、触发重排。
-    let a = Insets { top: 117, right: 12, bottom: 135, left: 16 };
+    let a = Insets { top: 117, right: 12, bottom: 135, left: 16, hinge: None };
     let prev = ui.set_insets(a);
     assert_eq!(prev, Insets::ZERO);
     assert_eq!(ui.insets(), a);
@@ -102,7 +102,7 @@ fn set_insets_noop_relayout_and_readback() {
     assert_eq!(ui.layout(), LayoutStat { measured: 0, placed: 0 });
 
     // 再次改值：返回上一次值 a。
-    let b = Insets { top: 44, right: 0, bottom: 44, left: 0 };
+    let b = Insets { top: 44, right: 0, bottom: 44, left: 0, hinge: None };
     let prev = ui.set_insets(b);
     assert_eq!(prev, a);
     assert_eq!(ui.insets(), b);
@@ -257,9 +257,9 @@ fn hit_transparent_cap_reclaim_and_stale_generation() {
 #[test]
 fn page_matrix_four_viewports_times_two_themes() {
     let cases: &[(u32, u32, Insets)] = &[
-        (1088, 1920, Insets { top: 117, right: 0, bottom: 135, left: 0 }),
+        (1088, 1920, Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None }),
         (1088, 1920, Insets::ZERO),
-        (800, 600, Insets { top: 44, right: 0, bottom: 44, left: 0 }),
+        (800, 600, Insets { top: 44, right: 0, bottom: 44, left: 0, hinge: None }),
         (800, 600, Insets::ZERO),
     ];
     let themes = [Theme::Light, Theme::Dark];
@@ -427,7 +427,7 @@ fn page_zero_insets_matches_scaffold_geometry_zero_drift() {
 #[test]
 fn page_left_right_insets_apply_to_content_only() {
     let mut ui = UiMain::new(1088, 1920);
-    let insets = Insets { top: 117, right: 32, bottom: 135, left: 24 };
+    let insets = Insets { top: 117, right: 32, bottom: 135, left: 24, hinge: None };
     ui.set_insets(insets);
     let root = ui.root();
     let t = Tokens::pick(Theme::Light);
@@ -479,7 +479,7 @@ fn page_fab_without_bottom_bar_and_overlay_hit_passthrough() {
     // 无底栏形态（BottomBarStyle::None）：Fab 落在 insets.bottom 之上右下角。
     {
         let mut ui = UiMain::new(1088, 1920);
-        let insets = Insets { top: 117, right: 0, bottom: 135, left: 0 };
+        let insets = Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None };
         ui.set_insets(insets);
         let root = ui.root();
         let pg = pattern::page(
@@ -508,7 +508,7 @@ fn page_fab_without_bottom_bar_and_overlay_hit_passthrough() {
 
     // 带底栏 + 滚动内容 + Fab：Fab 承载层命中透明，点击穿透到滚动内容与底栏，点 Fab 自身触发事件。
     let mut ui = UiMain::new(800, 600);
-    ui.set_insets(Insets { top: 44, right: 0, bottom: 44, left: 0 });
+    ui.set_insets(Insets { top: 44, right: 0, bottom: 44, left: 0, hinge: None });
     let root = ui.root();
     let pg = pattern::page(
         &mut ui,
@@ -587,7 +587,7 @@ fn page_no_top_bar_bottom_bg_override_ink_and_resize() {
 
     // 浅主题 + 自定义深底栏：状态栏深墨（false）、导航带浅墨（true）；无顶栏内容从 insets.top 起。
     let mut ui = UiMain::new(1088, 1920);
-    ui.set_insets(Insets { top: 117, right: 16, bottom: 135, left: 20 });
+    ui.set_insets(Insets { top: 117, right: 16, bottom: 135, left: 20, hinge: None });
     let root = ui.root();
     let pg = pattern::page(
         &mut ui,
@@ -717,7 +717,7 @@ fn page_floating_bottom_bar_capsule_and_hit_passthrough() {
     ];
     let light = Tokens::pick(Theme::Light);
     let mut ui = UiMain::new(1088, 1920);
-    let insets = Insets { top: 117, right: 0, bottom: 135, left: 0 };
+    let insets = Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None };
     ui.set_insets(insets);
     let root = ui.root();
     let pg = pattern::page(

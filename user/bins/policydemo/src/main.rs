@@ -45,9 +45,9 @@ const FAIL_BIND: &[u8] = b"POLICYDEMO FAIL bind\n";
 #[no_mangle]
 pub extern "C" fn _start(env: Handle) -> ! {
     // ---- console 经 env 块 gift[0] 迁入（hello 同款）----
-    let mut blob = [0u8; 64];
+    let mut blob = [0u8; 192];
     let mut nb = blob.len();
-    let mut hs = [0 as Handle; 6];
+    let mut hs = [0 as Handle; 8];
     let mut nh = hs.len();
     if berry_channel_recv(env, blob.as_mut_ptr(), &mut nb, hs.as_mut_ptr(), &mut nh) != 0
         || nh < 1

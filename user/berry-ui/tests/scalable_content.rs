@@ -112,12 +112,12 @@ fn text_px_tlv_roundtrip_and_rejects() {
 #[test]
 fn rational_density_matrix_scales_widgets_and_scaffold_cleanly() {
     let densities = [
-        (Density::FIVE_THIRDS, 800u32, 600u32, Insets { top: 40, right: 0, bottom: 67, left: 0 }),
-        (Density::TWO, 720, 1280, Insets { top: 78, right: 0, bottom: 90, left: 0 }),
-        (Density::new(9, 4), 1280, 800, Insets { top: 54, right: 0, bottom: 90, left: 0 }),
-        (Density::THREE, 1080, 1920, Insets { top: 117, right: 0, bottom: 135, left: 0 }),
-        (Density::new(18, 5), 1080, 1920, Insets { top: 140, right: 0, bottom: 162, left: 0 }),
-        (Density::FOUR, 1440, 2560, Insets { top: 156, right: 0, bottom: 180, left: 0 }),
+        (Density::FIVE_THIRDS, 800u32, 600u32, Insets { top: 40, right: 0, bottom: 67, left: 0, hinge: None }),
+        (Density::TWO, 720, 1280, Insets { top: 78, right: 0, bottom: 90, left: 0, hinge: None }),
+        (Density::new(9, 4), 1280, 800, Insets { top: 54, right: 0, bottom: 90, left: 0, hinge: None }),
+        (Density::THREE, 1080, 1920, Insets { top: 117, right: 0, bottom: 135, left: 0, hinge: None }),
+        (Density::new(18, 5), 1080, 1920, Insets { top: 140, right: 0, bottom: 162, left: 0, hinge: None }),
+        (Density::FOUR, 1440, 2560, Insets { top: 156, right: 0, bottom: 180, left: 0, hinge: None }),
     ];
     let mut prev_btn_h = 0u32;
     let t = Tokens::pick(Theme::Light);

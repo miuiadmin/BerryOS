@@ -52,6 +52,10 @@ struct WarmCard {
     to: Rect4,
 }
 
+/// 当前叠层最后一次成功提交的整数几何。暖卡矩形包括阴影，冷卡另记图标和圆角。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Placed { rect: Rect4, radius: u16, icon_px: u32 }
+
 /// 放大动画的在途实例（存在 = 正在放大，或正留着占位等应用第一帧）。
 pub struct Opening {
     pub app: RecentsApp,
@@ -70,6 +74,7 @@ pub struct Opening {
     /// 冷启动卡的底色（取自图标底板；暖卡不用）。
     cold_bg: Color,
     pub zoom: OpenZoom,
+    placed: Option<Placed>,
     pub spawned: bool,
     /// 发 spawn 的时刻（等应用第一帧的帽从它起算）。
     pub spawn_ns: Option<u64>,
@@ -123,6 +128,7 @@ fn tile_color(id: u16) -> Option<Color> {
 /// （调用方照旧直接入队 spawn，没有动画，不留孤儿节点）。
 pub fn start(
     ui: &mut UiMain,
+    pane_host: NodeId,
     wm_h: Handle,
     app: RecentsApp,
     icon_id: Option<u16>,
@@ -146,8 +152,7 @@ pub fn start(
         from.2,
         from.3
     );
-    let ui_root = ui.root();
-    let root = match stack(ui, ui_root) {
+    let root = match stack(ui, pane_host) {
         Ok(r) => r,
         Err(_) => {
             if warm.is_some() {
@@ -233,6 +238,7 @@ pub fn start(
             }
         };
         let mut op = Opening {
+            placed: None,
             app,
             root,
             card,
@@ -328,15 +334,14 @@ pub fn drop_capture(cap: Captured) {
 
 /// 起收起：卡面是应用最后一帧，先摆在应用窗位（进度 1），之后收向 `to`（桌面上的图标位）。叠层、接住面、
 /// 命中透明与放大那一套相同（放大期间吞内容带点击，导航键照旧可点）。建不出来整棵回滚、返 `None`。
-pub fn start_close(ui: &mut UiMain, cap: Captured, to: Rect4, t_now: u64) -> Option<Opening> {
+pub fn start_close(ui: &mut UiMain, pane_host: NodeId, cap: Captured, to: Rect4, t_now: u64) -> Option<Opening> {
     let (vw, vh) = ui.viewport();
     if vw < 8 || vh < 16 {
         wallcache::thumb_clear_all();
         return None;
     }
     let nav_h = crate::desktop::nav_bar_h(vw, vh);
-    let ui_root = ui.root();
-    let Ok(root) = stack(ui, ui_root) else {
+    let Ok(root) = stack(ui, pane_host) else {
         wallcache::thumb_clear_all();
         return None;
     };
@@ -361,6 +366,7 @@ pub fn start_close(ui: &mut UiMain, cap: Captured, to: Rect4, t_now: u64) -> Opt
         )?;
         ui.set_hit_transparent(card, true)?;
         let mut op = Opening {
+            placed: None,
             app: cap.app,
             root,
             card,
@@ -394,9 +400,17 @@ pub fn start_close(ui: &mut UiMain, cap: Captured, to: Rect4, t_now: u64) -> Opt
 
 /// 推进一拍：更新卡的几何；到门槛时报一次 [`ZoomStep::Spawn`]。
 pub fn step(ui: &mut UiMain, op: &mut Opening, t_now: u64) -> ZoomStep {
-    if op.zoom.tick(t_now) {
-        let _ = place(ui, op);
-        ui.wake(t_now);
+    let changed = op.zoom.tick_budgeted(t_now, ui.motion_budget());
+    if changed {
+        match place(ui, op) {
+            Ok(true) => ui.wake(t_now),
+            Ok(false) => {} // 时间照走，不能让空损伤 wake 退化为 FULL。
+            Err(_) => {
+                // 目标失效不再等待无效动画，下面的门仍保证只发一次 spawn。
+                op.zoom.finish_motion();
+                ui.wake(t_now);
+            }
+        }
     }
     if op.closing {
         // 收起没有 spawn 那一步：弹簧走到图标位就完。
@@ -415,6 +429,12 @@ pub fn note_spawned(op: &mut Opening, t_now: u64) {
     op.spawn_ns = Some(t_now);
 }
 
+/// 被显示树事务替换的叠层已随旧树摘除。只回收图槽；未发的启动意图仍交给原入队口。
+pub fn retire_for_display(op: Opening) -> Option<RecentsApp> {
+    if op.warm.is_some() { wallcache::thumb_clear_all(); }
+    (!op.closing && !op.spawned).then_some(op.app)
+}
+
 /// 整棵摘掉并唤醒整帧重画（前台态下这次唤醒只出带内帧——占位卡的像素留到应用第一帧盖上）。
 pub fn finish(ui: &mut UiMain, op: Opening) {
     let _ = ui.remove(op.root);
@@ -425,57 +445,208 @@ pub fn finish(ui: &mut UiMain, op: Opening) {
     ui.wake(berry_appshell::rpc::now());
 }
 
-/// 按当前进度摆卡（冷启动连正中的图标）。
-fn place(ui: &mut UiMain, op: &mut Opening) -> Result<(), UiError> {
-    let t = op.zoom.progress();
+/// 下一次必须执行的装饰性采样。调用者仍需叠加系统截止和输入。
+pub(crate) fn zoom_due(ui: &UiMain, op: &Opening, first: u64, interval: u64) -> u64 {
+    let Some(current) = op.placed else { return first };
+    let budget = ui.motion_budget();
+    if interval == 0 || op.zoom.done() || !budget.springs || !budget.enabled
+        || ui.kind_of(op.card).is_err() || op.icon.is_some_and(|ic| ui.kind_of(ic).is_err()) {
+        return first;
+    }
+    let mut preview = op.zoom.clone();
+    let mut due = first;
+    // 最多预览七个同像素采样；跨拍不超过 100ms，防止长停追赶截断。
+    // 每次从实际提交的锚点计算，和 step 在未来时刻直接推进一致。
+    let gate = if op.warm.is_some() { OPEN_ZOOM_SPAWN_WARM } else { OPEN_ZOOM_SPAWN_COLD };
+    let cap = preview.motion_deadline(budget).unwrap_or(u64::MAX);
+    for _ in 0..7 {
+        if due >= cap { return cap.min(due); }
+        preview.tick_budgeted(due, budget);
+        if preview.done() || (!op.closing && !op.spawned && preview.progress() >= gate)
+            || geometry(ui, op, preview.progress()) != current { break; }
+        let next = due.saturating_add(interval);
+        if next.saturating_sub(first).saturating_add(interval) > 100_000_000 { break; }
+        due = next.min(cap);
+        preview = op.zoom.clone();
+    }
+    due
+}
+
+/// 预测和实际提交共用同一份分区坐标、阴影、圆角和图标整数化规则。
+fn geometry(ui: &UiMain, op: &Opening, t: f32) -> Placed {
     let (vw, vh) = ui.viewport();
-    match op.warm.as_ref() {
-        Some(wm) => {
-            // 暖卡直追应用窗在屏上的真实矩形（铺到边窗为整屏，非铺到边窗在安全区内），
-            // 位图连投影留边一起按卡面缩放比放大、摆在外圈。
-            let (x, y, w, h) = zoom_rect(op.from, wm.to, t);
-            let s = w as f32 / (wm.cw as f32);
-            let px = (wm.pad_x as f32 * s + 0.5) as i32;
-            let pt = (wm.pad_top as f32 * s + 0.5) as i32;
-            let pb = (wm.pad_bot as f32 * s + 0.5) as i32;
-            ui.set_props(
-                op.card,
-                Props::Image(ImageProps {
-                    res: wallcache::THUMB_RES_BASE + THUMB_SLOT as u16,
-                    w: Some((w as i32 + px * 2).max(1) as u32),
-                    h: Some((h as i32 + pt + pb).max(1) as u32),
-                }),
-            )?;
-            ui.set_offset(op.card, x - px, y - pt)?;
-        }
-        None => {
-            let (x, y, w, h) = zoom_rect(op.from, (0, 0, vw, vh), t);
-            let radius = zoom_radius(op.from_r, t) as u16;
-            ui.set_props(op.card, Props::Rect(RectProps { bg: op.cold_bg, w: Some(w), h: Some(h), radius }))?;
-            ui.set_offset(op.card, x, y)?;
-            if let Some(ic) = op.icon {
-                let px = zoom_icon_px(op.icon_px, t);
-                if px == 0 {
-                    let _ = ui.remove(ic);
-                    op.icon = None;
-                } else {
-                    ui.set_props(
-                        ic,
-                        Props::Icon(IconProps {
-                            id: op.icon_id,
-                            fg: Color { r: 255, g: 255, b: 255 },
-                            w: Some(px),
-                            h: Some(px),
-                        }),
-                    )?;
-                    ui.set_offset(
-                        ic,
-                        x + ((w.saturating_sub(px)) / 2) as i32,
-                        y + ((h.saturating_sub(px)) / 2) as i32,
-                    )?;
-                }
+    // bounds 和 WM 快照均为物理坐标。挂在分区容器下的偏移只扣一次分区原点。
+    let pane = ui.display_rect();
+    let local = |r: Rect4| (r.0.saturating_sub(pane.x), r.1.saturating_sub(pane.y), r.2, r.3);
+    if let Some(wm) = &op.warm {
+        let (x, y, w, h) = zoom_rect(local(op.from), local(wm.to), t);
+        let scale = w as f32 / wm.cw.max(1) as f32;
+        let pad = |v: u32| (v as f32 * scale + 0.5) as i32;
+        let (px, pt, pb) = (pad(wm.pad_x), pad(wm.pad_top), pad(wm.pad_bot));
+        Placed { rect: (x.saturating_sub(px), y.saturating_sub(pt),
+            w.saturating_add((px as u32).saturating_mul(2)).max(1),
+            h.saturating_add(pt as u32).saturating_add(pb as u32).max(1)), radius: 0, icon_px: 0 }
+    } else {
+        Placed { rect: zoom_rect(local(op.from), (0, 0, vw, vh), t),
+            radius: zoom_radius(op.from_r, t) as u16,
+            icon_px: if op.icon.is_some() { zoom_icon_px(op.icon_px, t) } else { 0 } }
+    }
+}
+
+/// 按当前进度摆卡（冷启动连正中的图标）。
+fn place(ui: &mut UiMain, op: &mut Opening) -> Result<bool, UiError> {
+    let warm = op.warm.is_some();
+    let next = geometry(ui, op, op.zoom.progress());
+    // 同像素快退前仍要检查代际，避免摘树后的旧句柄拖延启动。
+    ui.kind_of(op.card)?;
+    if let Some(ic) = op.icon { ui.kind_of(ic)?; }
+    if op.placed == Some(next) { return Ok(false); }
+    let (x, y, w, h) = next.rect;
+    if op.placed.is_none_or(|p| (p.rect.2, p.rect.3, p.radius) != (w, h, next.radius)) {
+        let props = if warm {
+            Props::Image(ImageProps { res: wallcache::THUMB_RES_BASE + THUMB_SLOT as u16,
+                                      w: Some(w), h: Some(h) })
+        } else {
+            Props::Rect(RectProps { bg: op.cold_bg, w: Some(w), h: Some(h), radius: next.radius })
+        };
+        ui.set_props(op.card, props)?;
+    }
+    let mut offsets = [(op.card, x, y); 2];
+    let mut count = 1;
+    if let Some(ic) = op.icon {
+        let px = next.icon_px;
+        if px == 0 {
+            ui.remove(ic)?;
+            op.icon = None;
+        } else {
+            if op.placed.is_none_or(|p| p.icon_px != px) {
+                ui.set_props(ic, Props::Icon(IconProps { id: op.icon_id, fg: Color { r: 255, g: 255, b: 255 },
+                                                        w: Some(px), h: Some(px) }))?;
             }
+            offsets[1] = (ic, x.saturating_add((w.saturating_sub(px) / 2) as i32),
+                               y.saturating_add((h.saturating_sub(px) / 2) as i32));
+            count = 2;
         }
     }
-    Ok(())
+    ui.set_offsets(&offsets[..count])?;
+    op.placed = Some(next);
+    Ok(true)
+}
+
+#[test]
+fn near_full_zoom_skips_identical_ticks_but_preserves_spawn() {
+    let mut ui = UiMain::new(1080, 1920);
+    let root = ui.root();
+    let card = ui.add(root, ViewSpec { kind: ViewKind::Rect, key: 0,
+        props: Props::Rect(RectProps { bg: COLD_BG, w: Some(1), h: Some(1), radius: 0 }) }).unwrap();
+    let mut op = Opening {
+        placed: None, app: RecentsApp { id: [0;24], id_len: 0 }, root, card, icon: None,
+        icon_id: 0, icon_px: 80, from: (1, 1, 1078, 1918), from_r: 0, cold_bg: COLD_BG,
+        zoom: OpenZoom::new(0), spawned: false, spawn_ns: None, closing: false, warm: None,
+    };
+    place(&mut ui, &mut op).unwrap();
+    ui.layout();
+    ui.drain_damage();
+    let period = 8_333_333;
+    let mut now = 0;
+    let mut skipped = 0;
+    let mut reference = op.zoom.clone();
+    while !op.zoom.done() {
+        let first = now + period;
+        let due = zoom_due(&ui, &op, first, period);
+        assert!((first..=first + 7*period).contains(&due));
+        for at in (first..due).step_by(period as usize) {
+            reference.tick_budgeted(at, ui.motion_budget());
+            assert!(!reference.done());
+            assert_eq!(zoom_rect(op.from, (0, 0, 1080, 1920), reference.progress()), op.placed.unwrap().rect);
+            skipped += 1;
+        }
+        reference.tick_budgeted(due, ui.motion_budget());
+        let event = step(&mut ui, &mut op, due);
+        assert_eq!(op.zoom.done(), reference.done());
+        assert_eq!(event, if reference.done() { ZoomStep::Spawn } else { ZoomStep::Idle });
+        assert!(due < 1_000_000_000);
+        now = due;
+    }
+    assert!(skipped > 0, "identical zoom ticks were not deferred");
+    assert_eq!(step(&mut ui, &mut op, now + period), ZoomStep::Idle);
+}
+
+#[test]
+fn warm_close_keeps_shadow_and_does_not_ignore_stale_nodes() {
+    let mut ui = UiMain::new(1080, 1920);
+    let root = ui.root();
+    let card = ui.add(root, ViewSpec { kind: ViewKind::Image, key: 0,
+        props: Props::Image(ImageProps { res: wallcache::THUMB_RES_BASE + THUMB_SLOT as u16,
+                                        w: Some(1), h: Some(1) }) }).unwrap();
+    let mut op = Opening {
+        placed: None, app: RecentsApp { id: [0;24], id_len: 0 }, root, card, icon: None,
+        icon_id: 0, icon_px: 90, from: (180, 240, 90, 90), from_r: 0, cold_bg: COLD_BG,
+        zoom: OpenZoom::reverse(0), spawned: false, spawn_ns: None, closing: true,
+        warm: Some(WarmCard { cw: 360, ch: 600, pad_x: 4, pad_top: 3, pad_bot: 7,
+                              to: (0, 60, 1080, 1800) }),
+    };
+    assert_eq!(place(&mut ui, &mut op), Ok(true));
+    ui.layout();
+    assert_eq!(ui.bounds(card).unwrap(), berry_ui::damage::RectI::new(-12, 51, 1104, 1830));
+    ui.drain_damage();
+    let due = zoom_due(&ui, &op, 100_000, 100_000);
+    assert!(due > 100_000 && due <= 800_000);
+    assert_eq!(op.zoom.progress(), 1.0, "preview must not advance the real close");
+    assert_eq!(zoom_due(&ui, &op, 8_333_333, 8_333_333), 8_333_333);
+    assert_eq!(step(&mut ui, &mut op, 100_000), ZoomStep::Idle);
+    assert!(ui.damage().is_empty());
+    assert_eq!(step(&mut ui, &mut op, 50_000_000), ZoomStep::Idle);
+    assert!(!ui.damage().is_empty());
+    ui.remove(card).unwrap();
+    assert_eq!(zoom_due(&ui, &op, 50_000_001, 1_000_000), 50_000_001);
+    assert_eq!(place(&mut ui, &mut op), Err(UiError::NodeBad));
+    assert_eq!(step(&mut ui, &mut op, 50_000_001), ZoomStep::Finished);
+    assert!(!op.spawned);
+}
+
+#[test]
+fn cold_card_refresh_invariance_and_single_spawn_in_right_pane() {
+    use berry_ui::sdk::{DisplayArea, DisplayFeature, PanePreference, RectI};
+    let run = |hz: u64| {
+        let mut ui = UiMain::new(2184, 1920);
+        ui.set_display_area(DisplayArea::new(&[DisplayFeature::Hinge(RectI::new(1080, 0, 24, 1920))],
+            PanePreference::At { x: 1500, y: 500 }).unwrap());
+        ui.set_vsync(1_000_000_000 / hz, 0);
+        let root = ui.root();
+        let card = ui.add(root, ViewSpec { kind: ViewKind::Rect, key: 0,
+            props: Props::Rect(RectProps { bg: COLD_BG, w: Some(80), h: Some(80), radius: 18 }) }).unwrap();
+        let mut op = Opening {
+            placed: None,
+            app: RecentsApp { id: [0; 24], id_len: 0 }, root, card, icon: None, icon_id: 0,
+            icon_px: 80, from: (1300, 530, 80, 80), warm: None, from_r: 18, cold_bg: COLD_BG,
+            zoom: OpenZoom::new(0), spawned: false, spawn_ns: None, closing: false,
+        };
+        place(&mut ui, &mut op).unwrap();
+        ui.layout();
+        assert_eq!(ui.bounds(card).unwrap(), RectI::new(1300, 530, 80, 80));
+        ui.drain_damage();
+        assert_eq!(step(&mut ui, &mut op, 100_000), ZoomStep::Idle);
+        assert!(op.zoom.progress() > 0.0);
+        assert!(ui.damage().is_empty(), "same pixel zoom redrew");
+        let mut samples = [RectI::new(0, 0, 0, 0); 4];
+        let mut spawns = 0;
+        for frame in 1..=hz / 2 {
+            let now = frame * 1_000_000_000 / hz;
+            if step(&mut ui, &mut op, now) == ZoomStep::Spawn {
+                assert!(op.zoom.done());
+                note_spawned(&mut op, now);
+                spawns += 1;
+            }
+            ui.layout();
+            if now % 100_000_000 == 0 && now <= 400_000_000 {
+                samples[(now / 100_000_000 - 1) as usize] = ui.bounds(card).unwrap();
+            }
+        }
+        assert_eq!(spawns, 1);
+        assert_eq!(samples[3], RectI::new(1104, 0, 1080, 1920));
+        samples
+    };
+    let reference = run(30);
+    for hz in [60, 90, 120] { assert_eq!(run(hz), reference); }
 }

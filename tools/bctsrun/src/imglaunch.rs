@@ -135,6 +135,8 @@ pub fn qemu_argv(
         "usb-storage,drive=bb".into(),
         "-device".into(),
         "ramfb".into(),
+        "-fw_cfg".into(),
+        "name=opt/berry/ktest,string=1".into(),
     ]
 }
 
@@ -146,7 +148,7 @@ pub fn holder_seconds(img_deadline: u64) -> u64 {
 /// 真源 :701 启动回显行（stdout）。
 pub fn launch_line(image_file: &str, img_deadline: u64) -> String {
     format!(
-        "bcts: 镜像腿 QEMU 启动（AAVMF + {image_file}——零 -kernel/零 fw_cfg；boot 相等待帽 {img_deadline}s〔TCG 实测全链 ~115s 起〕）"
+        "bcts: 镜像腿 QEMU 启动（AAVMF + {image_file}——零 -kernel；ktest 测试形态键；boot 相等待帽 {img_deadline}s〔TCG 实测全链 ~115s 起〕）"
     )
 }
 
@@ -297,7 +299,7 @@ mod tests {
             vec![
                 "QEMU", "-machine", "virt", "-cpu", "cortex-a72", "-m", "128M", "-nographic", "-pflash", "FW", "-pflash", "VARS",
                 "-drive", "if=none,file=IMG,format=raw,id=bb", "-device", "qemu-xhci", "-device", "usb-storage,drive=bb",
-                "-device", "ramfb",
+                "-device", "ramfb", "-fw_cfg", "name=opt/berry/ktest,string=1",
             ]
         );
     }
@@ -343,7 +345,7 @@ mod tests {
     fn launch_line_wording() {
         assert_eq!(
             launch_line("/w/x.img", 360),
-            "bcts: 镜像腿 QEMU 启动（AAVMF + /w/x.img——零 -kernel/零 fw_cfg；boot 相等待帽 360s〔TCG 实测全链 ~115s 起〕）"
+            "bcts: 镜像腿 QEMU 启动（AAVMF + /w/x.img——零 -kernel；ktest 测试形态键；boot 相等待帽 360s〔TCG 实测全链 ~115s 起〕）"
         );
     }
 

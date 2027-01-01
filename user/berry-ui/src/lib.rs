@@ -65,15 +65,19 @@ pub mod components;
 pub mod damage;
 pub mod dep;
 pub mod desc;
+mod display_area;
 pub mod diagnostic;
 /// 逐行装页：没有滚动容器的页面按量出来的行高分页。
 pub mod flow;
 pub mod frame;
 pub mod hit;
+mod interaction;
+pub use interaction::InteractionState;
 pub mod layout;
 #[cfg(feature = "s7")]
 pub mod mask;
 pub mod metrics;
+pub use motion::MotionBudget;
 mod navigation;
 pub mod paint;
 #[cfg(feature = "vector")]
@@ -93,10 +97,12 @@ pub mod symbols;
 #[path = "symbol_sweep.rs"]
 mod symbol_sweep;
 pub mod step;
+pub mod scroll;
 pub mod swipe;
 pub mod telemetry;
 pub mod text_edit;
 pub mod time;
+pub mod motion;
 // arena 内嵌本文件（Node/槽表私有——§6）；NodeId 在 desc.rs 公开。
 
 // 扁平面 re-export：门面签名里不限定模块路径的名字（§6 用法对齐）。
@@ -121,12 +127,47 @@ pub const MAX_NODES: usize = 512;
 pub const TEXT_INLINE: usize = 64;
 pub const MSG_MAX: usize = 8;
 pub const ANIM_MAX: usize = 16;
-/// S7 anim staging 帽（§6/D1）：与动画槽帽 ANIM_MAX 同源——单 tick 应用
-/// 的 Layout 型动画 ≤ 槽数 → staging 条数结构性不触帽（满 = 既有 loud
-/// 形态 debug_assert 防御面）。B 面（cfg s7）编译——A 面无 staging。
+
+/// 运行期动画策略：由 launcher/host 根据 RuntimePressure、Reduce Motion、刷新率和
+/// tier receipt 注入；UI 核心只消费这份无分配、可复制的策略，不依赖内核 crate。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionPolicy {
+    /// 总开关：false = 动效整体关停（动画入表即置完成态）。"全禁动效"走这里，不走 `max_active=0`。
+    pub enabled: bool,
+    /// 整体压到直切（a11y）。
+    pub reduce_motion: bool,
+    /// 时长缩放（‰，1000 = 原速）。**0 是非法值**，`normalized` 钳到 1‰——不把 0 当"零时长直切"，
+    /// 那是 `enabled=false` / `reduce_motion` 的职责；上限 2000‰。
+    pub duration_permille: u16,
+    /// 同时在飞动效上限（policy ∩ tier 帽）。**0 是非法值**，`normalized` 钳到 1——不把 0 当"全禁"。
+    pub max_active: u8,
+}
+impl MotionPolicy {
+    pub const fn adaptive() -> Self {
+        Self { enabled: true, reduce_motion: false, duration_permille: 1000, max_active: MOTION_MAX as u8 }
+    }
+
+    pub const fn normalized(self) -> Self {
+        let duration_permille = match self.duration_permille {
+            0 => 1,
+            1..=2000 => self.duration_permille,
+            _ => 2000,
+        };
+        let max_active = match self.max_active {
+            0 => 1,
+            n if n as usize > MOTION_MAX => MOTION_MAX as u8,
+            n => n,
+        };
+        Self { duration_permille, max_active, ..self }
+    }
+}
+/// 时间线和弹簧各有 ANIM_MAX 个独立槽；同帧最坏情况会一起进入布局暂存表。
+pub const MOTION_MAX: usize = ANIM_MAX * 2;
 #[cfg(feature = "s7")]
-pub const ANIM_STAGING_MAX: usize = ANIM_MAX;
+pub const ANIM_STAGING_MAX: usize = MOTION_MAX;
 pub const INPUT_BUF_MAX: usize = 8;
+/// 同时维护重采样滑窗的指针数（超出抢槽 0）。
+pub const INPUT_PTRS: usize = 2;
 pub const DEP_EDGES_MAX: usize = 64;
 /// 手指闲散（按下点到判定为拖拽的欧氏距离阈，px）：紧凑档 8 像素
 /// （800×600 一类调试档，@1 密度）。引擎的 [`Ui::new`] 按视口档位取缺省
@@ -633,6 +674,9 @@ pub const HIT_TRANSPARENT_MAX: usize = 64;
 /// 节点不透明度侧表容量（运行期为节点登记整层不透明度，[`Ui::set_opacity`]）；
 /// 满 → [`UiError::NodeFull`] loud，与命中透明表同族。
 pub const OPACITY_MAX: usize = 64;
+/// G4 刀 2a'：投影侧表容量（稀疏——同 OPACITY_MAX 的设计：多数节点无投影）。
+/// G4 刀 2a'：投影羽化半径上限（px）——再大软渲染的 `draw_shadow` 代价非线性涨；要更大的走图层模糊。
+pub const SHADOW_BLUR_MAX: u8 = 24;
 
 /// 主轴弹性权重侧表容量（运行期为 Col/Row 非 Spacer 子节点附弹性权重；
 /// 满 → [`UiError::NodeFull`] loud）。
@@ -680,10 +724,10 @@ fn widget_value_ok(p: &Props) -> bool {
         Props::Step(s) => {
             s.step > 0 && s.min <= s.max && s.value >= s.min && s.value <= s.max
         }
-        Props::Seg(s) => s.segment_count > 0 && s.active < s.segment_count,
+        Props::Seg(s) => s.segment_count > 0 && s.segment_count <= crate::desc::SEGMENT_COUNT_MAX && s.active < s.segment_count,
         // 波2 批 A：Tabs 零页/active 越页（AST BadValue 同律）、Sbar
         // thumb 两端 permille 域 + start≤end、Scroll offset ≤ content。
-        Props::Tabs(t) => t.tab_count > 0 && t.active < t.tab_count,
+        Props::Tabs(t) => t.tab_count > 0 && t.tab_count <= crate::desc::TAB_COUNT_MAX && t.active < t.tab_count,
         Props::Sbar(s) => {
             s.thumb_start <= PERMILLE_MAX
                 && s.thumb_end <= PERMILLE_MAX
@@ -724,7 +768,7 @@ fn widget_value_ok(p: &Props) -> bool {
 // ---------- const 断言族（D10——冻结形态编译期钉死） ----------
 
 /// Node 冻结 19 字段 = 144B（GUI-3 §2.2——字段一字不改的执法面）。
-const _: () = assert!(core::mem::size_of::<Node>() == 144, "Node 冻结 19 字段 = 144B（§2.2）");
+const _: () = assert!(core::mem::size_of::<Node>() == 144, "Node 20 字段 = 144B（fill_w 落填充位，§2.2 尺寸不变）");
 
 /// builder 深帽 < arena 深帽（D11/D29 自洽——构建期帽先行收敛，运行期
 /// 帽兜底；倒挂即两帽分工破坏）。
@@ -763,6 +807,8 @@ pub enum UiError {
     /// 定容族。
     AnimFull,
     DepFull,
+    /// inset 绑定 spacer 表满（[`Ui::bind_inset_spacer`]，`INSET_SPACER_MAX`）。
+    InsetSpacerFull,
     MsgFull,
     /// 需先 `root()`。
     NoRoot,
@@ -777,6 +823,8 @@ pub(crate) struct Node {
     pub gen: u16,
     pub alive: bool,
     pub kind: desc::ViewKind,
+    /// 交叉轴拉伸 opt-in（`set_fill_width`）：落 kind 后的对齐填充位，Node 仍 144B。
+    pub fill_w: bool,
     pub key: u64,
     pub props: desc::Props,
     pub parent: u32,
@@ -793,6 +841,8 @@ pub(crate) struct Node {
     pub paint_dirty: bool,
     pub ox: i32,
     pub oy: i32, // paint 偏移（Transform 动画）
+    /// G4 刀 2a'：投影羽化半径（px；0 = 无）。paint 的 Rect 分支读——见 [`Ui::set_shadow`]。
+    pub shadow_blur: u8,
 }
 
 // ---------- Ui 门面 ----------
@@ -804,6 +854,8 @@ pub(crate) struct Node {
 pub struct Ui<const N: usize> {
     nodes: [Option<Node>; N],
     gens: [u16; N], // 每槽代数（free 时 +1——悬空 id 判据单源）
+    /// 节点级字体脸覆写侧表（`metrics::FACE_INHERIT` = 继承 `Ui` 默认字体族；不增大 `Node` 144B 冻结体积）。
+    node_faces: [u8; N],
     free_stack: [u32; N],
     free_count: usize,
     root_slot: u32,
@@ -812,6 +864,29 @@ pub struct Ui<const N: usize> {
     /// 四边安全区（像素；[`Ui::set_insets`] 设，默认 [`Insets::ZERO`]；运行期侧值，
     /// 不进 AST/wire，随视口/密度同级，不随 `reset_arena` 清零）。
     insets: Insets,
+    // 分区只改变有效边距，WM 原始值独立保存，IME 收起可恢复此前分区。
+    system_insets: Insets,
+    /// 拓扑 panel0 的 inset 原值（[`Ui::set_topology`] 设）。有效边距 = system_insets
+    /// 与它的合成（[`Insets::with_panel`]）——此前 set_topology 把合成值写回
+    /// system_insets，换一块无铰链/窄边距的面板时旧面板的铰链与边距被 `.or`/`max`
+    /// 遗留下来。
+    panel_insets: Insets,
+    /// 多行 Edit 的命中几何（paint 每帧经 `PaintSide` 拷回；[`Ui::place_input_caret`] 按
+    /// Release 的 (x, y) 选行）。见 [`text_edit::EditGeo`]。
+    edit_geo: [Option<text_edit::EditGeo>; text_edit::EDIT_GEO_SLOTS],
+    /// inset 绑定的留白（见 [`Ui::bind_inset_spacer`]）：构造期把 `insets()` 烧进定尺寸
+    /// spacer 的地方（骨架顶/底/侧留白、浮动栏四边、FAB 基线）改登记到这里，有效 inset
+    /// 变化（键盘弹出、横屏侧 cutout、面板合成）时统一改尺寸——此前只在构造时读一次。
+    inset_spacers: [Option<InsetSpacer>; INSET_SPACER_MAX],
+    /// 换行 Text 的计划表（[`Ui::set_text_wrap`]，L5 首刀）：layout 按父容器内宽重测、paint 按行发射。
+    text_wrap: [Option<layout::WrapEntry>; layout::TEXT_WRAP_MAX],
+    display_area: layout::DisplayArea,
+    // 记录明确写入，而非仅变化。各分量分开，重建失败后可区分旧值和新确认。
+    display_updates: [u32; 3],
+    /// 显示顺时针旋转步数（0..4 环，[`Ui::rotate_display_cw`] 每次 +1）。UI 核全程在逻辑
+    /// 坐标系工作；`push_pointer` 据此把物理采样反旋转成逻辑坐标再入输入环。与
+    /// `display_updates`（写入戳，`set_display_area` 也递增）**不是一回事**——首版误读戳当步数。
+    display_rotation: u32,
     /// 组件密度（有理数 [`Density`]，`Density::MIN..=Density::MAX`；[`Ui::set_density`] 设——
     /// 组件 kind 的内在尺寸、内部像素与标签字号都按它换算；`Density::ONE` = 老行为零漂移）。
     density: Density,
@@ -829,23 +904,39 @@ pub struct Ui<const N: usize> {
     /// 手指闲散（px；[`crate::DRAG_SLOP_PX`] 与 [`crate::DRAG_SLOP_BIG_PX`] 域）：
     /// `new` 按视口档位取缺省，[`Ui::set_drag_slop_px`] 改。
     drag_slop_px: i64,
-    move_hist: [Sample; INPUT_BUF_MAX], // 活跃 MOVE 滑窗（重采样消费）
-    hist_len: usize,
+    // 活跃 MOVE 滑窗（重采样消费），**按指针分窗**（最多 2 指）。此前单窗混采所有
+    // 指针的 MOVE：两指各静止移动一次，重采样把第二指插值到第一指的位置上（110px
+    // 跳变）误发 DragStart。指针 id 绑定到槽；第三指到来时抢槽 0。
+    move_hist: [[Sample; INPUT_BUF_MAX]; INPUT_PTRS],
+    hist_len: [usize; INPUT_PTRS],
+    hist_ptr: [u16; INPUT_PTRS],
     anims: [Option<anim::Anim>; ANIM_MAX],
     /// 弹簧表（维三最小刀）：与 anims 平行的第二动画面——SpringProp
     /// 定点弹簧；定容零分配，帽/错位与 anims 同源（满 = AnimFull）。
     springs: [Option<anim::SpringProp>; ANIM_MAX],
+    /// G1 刀 1：应用自定义动效槽——`next_wakeup` 链上 active sink 的 deadline，
+    /// 帧推进对每个 active sink 调 `apply`。静态定容，帽/错位与 anims 同源。
+    motion_sinks: [Option<&'static mut dyn motion::MotionSink>; motion::MOTION_SINKS_MAX],
+    motion_policy: MotionPolicy,
+    motion_limits: motion::Limits,
+    motion_feedback: bool,
+    /// G1：设备档 + 系统动效帽——`motion_budget()` 四方投影的两个输入（None = 未设）。
+    render_plan: Option<berry_gfx::caps::TierRenderPlan>,
+    system_motion_ceiling: Option<berry_gfx::tier::MotionCeiling>,
+    /// G6：当前面板拓扑（`set_topology`/`set_topology_dual` 存）——`display_topology()` 投影给
+    /// 应用读（几块面板、铰链角度、形态）。`None` = 宿主没装过 = 单屏。
+    topology: Option<crate::display_area::DisplayTopology>,
     phase: frame::FramePhase,
     last_work_ns: u64,
     last_now_ns: u64, // next_wakeup 的「当前时刻」锚（引擎无钟——最近帧时刻）
     vsync_period_ns: u64,
     vsync_phase_ns: u64,
     credits: frame::Credits, // 背压簿记单源 frame.rs（outstanding 口径）
-    inflight: [(u32, u64); 2], // (seq, expected_ns)——CREDITS_MAX=2 在途位
+    inflight: [(u32, u64, u64); 2], // (seq, expected_ns, render_ns)——CREDITS_MAX=2 在途位
     inflight_n: usize,
     seq: u32,
     last_input_ts_ns: u64,
-    last_frame_seq: u32,
+    submission: Option<u32>, // 最近一次实际绘制的未记账序号；每帧最多消费一次。
     last_expected_ns: u64,
     spinup_anchor: Option<u64>, // wake 时刻的下一 tick（起振延迟遥测锚）
     deps: dep::DepTable, // 依赖边表单源 dep.rs（幂等去重 + unbind/clear）
@@ -903,8 +994,52 @@ fn metrics_of<'a>(engine: &'a Option<&'static mut dyn TextEngine>, tm: &'static 
 
 // —— 内部小工具（零 panic：全 checked/饱和/先验界内） ——
 
+/// inset 绑定留白的表容量（每个骨架最多 7 个：顶/底/左/右 + 浮动栏 3 + FAB 2）。
+pub const INSET_SPACER_MAX: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InsetSpacer {
+    node: NodeId,
+    edge: pattern::InsetEdge,
+    pad: u32,
+    vertical: bool,
+}
+
+/// 子树高度（节点自身 = 1；叶子空槽 = 0）。递归深度 ≤ TREE_DEPTH_MAX、访问数受 `budget`
+/// 钳制（环/结构异常时保守停，已计高度为准）。
+fn subtree_height(nodes: &[Option<Node>], slot: u32, depth: u32, budget: &mut usize) -> u32 {
+    if slot == NONE || *budget == 0 || depth > TREE_DEPTH_MAX {
+        return 0;
+    }
+    *budget -= 1;
+    let Some(Some(n)) = nodes.get(slot as usize) else { return 0 };
+    if !n.alive {
+        return 0;
+    }
+    let mut best = depth;
+    let mut c = n.first_child;
+    while c != NONE {
+        let h = subtree_height(nodes, c, depth + 1, budget);
+        if h > best {
+            best = h;
+        }
+        let Some(Some(ch)) = nodes.get(c as usize) else { break };
+        c = ch.next_sib;
+    }
+    best
+}
+
 fn pack_id(idx: usize, gen: u16) -> NodeId {
     NodeId(((gen as u32) << 16) | ((idx as u32) & 0xFFFF))
+}
+
+/// 只借 arena，供删除和事务恢复在压实各张侧表时按完整代际判活。
+fn live_slot(nodes: &[Option<Node>], id: NodeId) -> Result<usize, UiError> {
+    let idx = (id.0 & 0xFFFF) as usize;
+    match nodes.get(idx) {
+        Some(Some(n)) if n.alive && n.gen == (id.0 >> 16) as u16 => Ok(idx),
+        _ => Err(UiError::NodeBad),
+    }
 }
 
 /// 校验 `ViewKind` 与 `Props` 变体一一配对（全 41 种穷举，`add`、`set_props` 与 `DescBuilder` 共用单源）。
@@ -1076,6 +1211,14 @@ fn props_geom_equal(a: &Props, b: &Props) -> bool {
     }
 }
 
+/// 活输入侧表的只读借用；光标按 UTF-8 字节计，不是屏幕坐标或码点数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInputState<'a> {
+    pub text: &'a [u8],
+    pub caret: usize,
+    pub focused: bool,
+}
+
 /// 输入内容侧表的一条：输入框的文本、光标（文本里的字节偏移，落在码点边界上）与它
 /// 自己的键序列重组态（导航键的 ESC 序列会分几帧到，各输入框各记各的）。
 #[derive(Debug, Clone, Copy)]
@@ -1094,7 +1237,142 @@ impl InputSlot {
     }
 }
 
+/// G1 刀 1：`Ui` 作为 sink 的写目标——只开动画写回用的三个面。
+impl<const N: usize> motion::MotionTarget for Ui<N> {
+    fn set_offset(&mut self, node: NodeId, ox: i32, oy: i32) {
+        let _ = Ui::set_offset(self, node, ox, oy);
+    }
+    fn set_opacity(&mut self, node: NodeId, alpha: u8) {
+        let _ = Ui::set_opacity(self, node, alpha);
+    }
+    fn now_ns(&self) -> u64 {
+        self.last_now_ns
+    }
+}
+
 impl<const N: usize> Ui<N> {
+    /// 原地初始化 `Ui<N>`（零大栈帧构造）：直接向 `MaybeUninit<Self>` 逐字段写入，
+    /// 避免 `Box::new(UiMain::new(...))` 在调用方（`main()`）栈上保留整份 >200 KiB 的
+    /// `UiMain` 临时槽从而把 256 KiB（`stack_pages = 64`）用户栈撑爆（`exit -14`）。
+    #[inline(never)]
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>, viewport_w: u32, viewport_h: u32) {
+        use core::ptr::{addr_of_mut, write};
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` 指向有效且对齐的 `MaybeUninit<Self>`；以下覆盖全部字段恰好一次，
+        // 不读未初始化内存；完成全部字段写入后调用方可安全 `assume_init()`。
+        unsafe {
+            let nodes_ptr = addr_of_mut!((*p).nodes) as *mut Option<Node>;
+            let gens_ptr = addr_of_mut!((*p).gens) as *mut u16;
+            let faces_ptr = addr_of_mut!((*p).node_faces) as *mut u8;
+            let free_ptr = addr_of_mut!((*p).free_stack) as *mut u32;
+            let mut i = 0usize;
+            while i < N {
+                write(nodes_ptr.add(i), None);
+                write(gens_ptr.add(i), 0);
+                write(faces_ptr.add(i), metrics::FACE_INHERIT);
+                write(free_ptr.add(i), N as u32 - 1 - i as u32);
+                i += 1;
+            }
+            write(addr_of_mut!((*p).free_count), N);
+            write(addr_of_mut!((*p).root_slot), NONE);
+            write(addr_of_mut!((*p).vp_w), viewport_w);
+            write(addr_of_mut!((*p).vp_h), viewport_h);
+            write(addr_of_mut!((*p).insets), Insets::ZERO);
+            write(addr_of_mut!((*p).system_insets), Insets::ZERO);
+            write(addr_of_mut!((*p).panel_insets), Insets::ZERO);
+            write(addr_of_mut!((*p).edit_geo), [None; text_edit::EDIT_GEO_SLOTS]);
+            write(addr_of_mut!((*p).inset_spacers), [None; INSET_SPACER_MAX]);
+            let wrap_ptr = addr_of_mut!((*p).text_wrap) as *mut Option<layout::WrapEntry>;
+            let mut w = 0usize;
+            while w < layout::TEXT_WRAP_MAX {
+                write(wrap_ptr.add(w), None);
+                w += 1;
+            }
+            write(addr_of_mut!((*p).display_area), layout::DisplayArea::default());
+            write(addr_of_mut!((*p).display_updates), [0; 3]);
+            write(addr_of_mut!((*p).display_rotation), 0);
+            write(addr_of_mut!((*p).density), Density::ONE);
+            write(addr_of_mut!((*p).font_scale), tokens::FONT_SCALE_DEFAULT);
+            write(addr_of_mut!((*p).radius_scale), tokens::RADIUS_SCALE_DEFAULT);
+            write(addr_of_mut!((*p).theme), theme::Theme::Light);
+            write(addr_of_mut!((*p).damage), damage::DamageSet::new());
+            write(addr_of_mut!((*p).input_buf), [None; INPUT_BUF_MAX]);
+            write(addr_of_mut!((*p).input_n), 0);
+            write(addr_of_mut!((*p).gesture), hit::Gesture::new());
+            write(
+                addr_of_mut!((*p).drag_slop_px),
+                drag_slop_px_for(big_tier_by_viewport(viewport_w, viewport_h)) as i64,
+            );
+            write(
+                addr_of_mut!((*p).move_hist),
+                [[Sample { ts_ns: 0, x: 0, y: 0 }; INPUT_BUF_MAX]; INPUT_PTRS],
+            );
+            write(addr_of_mut!((*p).hist_len), [0; INPUT_PTRS]);
+            write(addr_of_mut!((*p).hist_ptr), [u16::MAX; INPUT_PTRS]);
+            write(addr_of_mut!((*p).anims), [None; ANIM_MAX]);
+            write(addr_of_mut!((*p).springs), [None; ANIM_MAX]);
+            write(addr_of_mut!((*p).motion_sinks), [const { None }; motion::MOTION_SINKS_MAX]);
+            write(addr_of_mut!((*p).motion_policy), MotionPolicy::adaptive());
+            write(addr_of_mut!((*p).motion_limits), motion::Limits::new());
+            write(addr_of_mut!((*p).motion_feedback), false);
+            write(addr_of_mut!((*p).render_plan), None);
+            write(addr_of_mut!((*p).system_motion_ceiling), None);
+            write(addr_of_mut!((*p).topology), None);
+            write(addr_of_mut!((*p).phase), frame::FramePhase::Idle);
+            write(addr_of_mut!((*p).last_work_ns), 0);
+            write(addr_of_mut!((*p).last_now_ns), 0);
+            write(addr_of_mut!((*p).vsync_period_ns), DEFAULT_VSYNC_PERIOD_NS);
+            write(addr_of_mut!((*p).vsync_phase_ns), 0);
+            write(addr_of_mut!((*p).credits), frame::Credits::new());
+            write(addr_of_mut!((*p).inflight), [(0, 0, 0); 2]);
+            write(addr_of_mut!((*p).inflight_n), 0);
+            write(addr_of_mut!((*p).seq), 0);
+            write(addr_of_mut!((*p).last_input_ts_ns), 0);
+            write(addr_of_mut!((*p).submission), None);
+            write(addr_of_mut!((*p).last_expected_ns), 0);
+            write(addr_of_mut!((*p).spinup_anchor), None);
+            write(addr_of_mut!((*p).deps), dep::DepTable::new());
+            write(addr_of_mut!((*p).telem), telemetry::Telemetry::new());
+            write(addr_of_mut!((*p).tm), &DEFAULT_TEXT_METRICS);
+            write(addr_of_mut!((*p).icons), &DEFAULT_ICON_SOURCE);
+            write(addr_of_mut!((*p).symbols), None);
+            write(addr_of_mut!((*p).te), None);
+            write(addr_of_mut!((*p).text_store_used), 0);
+            write(addr_of_mut!((*p).text_store_serial), next_text_store_serial());
+            write(addr_of_mut!((*p).text_tally), paint::TextTally::default());
+            write(addr_of_mut!((*p).a11y), [None; A11Y_MAX]);
+            write(
+                addr_of_mut!((*p).press_map),
+                [PressEntry {
+                    trigger: NodeId(0),
+                    visual: NodeId(0),
+                    saved_bg: None,
+                    active: false,
+                }; PRESS_MAP_MAX],
+            );
+            write(addr_of_mut!((*p).press_map_n), 0);
+            write(addr_of_mut!((*p).hit_transparent), [NodeId(0); HIT_TRANSPARENT_MAX]);
+            write(addr_of_mut!((*p).hit_transparent_n), 0);
+            write(addr_of_mut!((*p).opacity), [(NodeId(0), 0); OPACITY_MAX]);
+            write(addr_of_mut!((*p).opacity_n), 0);
+            write(addr_of_mut!((*p).flex_map), [(NodeId(0), 0); FLEX_MAP_MAX]);
+            write(addr_of_mut!((*p).flex_map_n), 0);
+            write(addr_of_mut!((*p).paint_scope), None);
+            write(addr_of_mut!((*p).bleed), [NodeId(0); BLEED_MAX]);
+            write(addr_of_mut!((*p).bleed_n), 0);
+            write(addr_of_mut!((*p).focus), None);
+            let ib_ptr = addr_of_mut!((*p).input_bufs) as *mut Option<InputSlot>;
+            let mut b = 0usize;
+            while b < INPUT_TEXT_MAX {
+                write(ib_ptr.add(b), None);
+                b += 1;
+            }
+            write(addr_of_mut!((*p).input_buf_n), 0);
+            write(addr_of_mut!((*p).widget_events), EventBuf::new());
+            write(addr_of_mut!((*p).lost_widget_events), 0);
+        }
+    }
+
     pub fn new(viewport_w: u32, viewport_h: u32) -> Self {
         let mut free_stack = [0u32; N];
         let mut i = 0usize;
@@ -1105,12 +1383,21 @@ impl<const N: usize> Ui<N> {
         Ui {
             nodes: [None; N],
             gens: [0; N],
+            node_faces: [metrics::FACE_INHERIT; N],
             free_stack,
             free_count: N,
             root_slot: NONE,
             vp_w: viewport_w,
             vp_h: viewport_h,
             insets: Insets::ZERO,
+            system_insets: Insets::ZERO,
+            panel_insets: Insets::ZERO,
+            edit_geo: [None; text_edit::EDIT_GEO_SLOTS],
+            inset_spacers: [None; INSET_SPACER_MAX],
+            text_wrap: [None; layout::TEXT_WRAP_MAX],
+            display_area: layout::DisplayArea::default(),
+            display_updates: [0; 3],
+            display_rotation: 0,
             density: Density::ONE,
             font_scale: tokens::FONT_SCALE_DEFAULT,
             radius_scale: tokens::RADIUS_SCALE_DEFAULT,
@@ -1120,21 +1407,29 @@ impl<const N: usize> Ui<N> {
             input_n: 0,
             gesture: hit::Gesture::new(),
             drag_slop_px: drag_slop_px_for(big_tier_by_viewport(viewport_w, viewport_h)) as i64,
-            move_hist: [Sample { ts_ns: 0, x: 0, y: 0 }; INPUT_BUF_MAX],
-            hist_len: 0,
+            move_hist: [[Sample { ts_ns: 0, x: 0, y: 0 }; INPUT_BUF_MAX]; INPUT_PTRS],
+            hist_len: [0; INPUT_PTRS],
+            hist_ptr: [u16::MAX; INPUT_PTRS],
             anims: [None; ANIM_MAX],
             springs: [None; ANIM_MAX],
+            motion_sinks: [const { None }; motion::MOTION_SINKS_MAX],
+            motion_policy: MotionPolicy::adaptive(),
+            motion_limits: motion::Limits::new(),
+            motion_feedback: false,
+            render_plan: None,
+            system_motion_ceiling: None,
+            topology: None,
             phase: frame::FramePhase::Idle,
             last_work_ns: 0,
             last_now_ns: 0,
             vsync_period_ns: DEFAULT_VSYNC_PERIOD_NS,
             vsync_phase_ns: 0,
             credits: frame::Credits::new(),
-            inflight: [(0, 0); 2],
+            inflight: [(0, 0, 0); 2],
             inflight_n: 0,
             seq: 0,
             last_input_ts_ns: 0,
-            last_frame_seq: 0,
+            submission: None,
             last_expected_ns: 0,
             spinup_anchor: None,
             deps: dep::DepTable::new(),
@@ -1164,8 +1459,9 @@ impl<const N: usize> Ui<N> {
             bleed: [NodeId(0); BLEED_MAX],
             bleed_n: 0,
             focus: None,
-            input_bufs: [None; INPUT_BUF_MAX],
-            input_buf_n: 0,            widget_events: EventBuf::new(),
+            input_bufs: [None; INPUT_TEXT_MAX],
+            input_buf_n: 0,
+            widget_events: EventBuf::new(),
             lost_widget_events: 0,
         }
     }
@@ -1197,15 +1493,7 @@ impl<const N: usize> Ui<N> {
     }
 
     fn slot_of(&self, id: NodeId) -> Result<usize, UiError> {
-        let idx = (id.0 & 0xFFFF) as usize;
-        let gen = (id.0 >> 16) as u16;
-        if idx >= N {
-            return Err(UiError::NodeBad);
-        }
-        match self.nodes[idx].as_ref() {
-            Some(n) if n.alive && n.gen == gen => Ok(idx),
-            _ => Err(UiError::NodeBad),
-        }
+        live_slot(&self.nodes, id)
     }
 
     fn child_tail(&self, parent_idx: usize) -> u32 {
@@ -1350,20 +1638,30 @@ impl<const N: usize> Ui<N> {
         self.paint_scope = None; // 同理整清（旧树槽位全作废）
         self.bleed_n = 0; // 同理整清（铺到边表随树生命周期）
         self.focus = None; // 焦点随树清（批 D——悬空 id 无义）
-        self.input_bufs = [None; INPUT_BUF_MAX]; // 内容侧表同理整清
+        self.input_bufs = [None; INPUT_TEXT_MAX]; // 内容侧表同理整清
         self.input_buf_n = 0;
         self.widget_events = EventBuf::new(); // 同理整清（组件事件随树生命周期——旧 NodeId 悬空无义）
         self.lost_widget_events = 0;
         self.input_n = 0;
-        self.hist_len = 0;
+        self.hist_len = [0; INPUT_PTRS];
+        self.hist_ptr = [u16::MAX; INPUT_PTRS];
         self.gesture = hit::Gesture::new(); // 旧树 NodeId 全悬空——手势态随之归零
+        self.node_faces = [metrics::FACE_INHERIT; N];
     }
 
     // —— 视口 ——
 
     pub fn set_viewport(&mut self, w: u32, h: u32) {
+        // 尺寸真变（旋转/分屏/自由窗）时旧坐标系作废：按 cancel_display_contacts 的
+        // 合同撤销活动指针与按压视觉——否则按下后旋转，MOVE/UP 仍按旧坐标命中。
+        // 同尺寸重设（inset 更新等）不打断进行中的触摸。
+        if w != self.vp_w || h != self.vp_h {
+            self.cancel_display_contacts();
+        }
+        self.display_updates[0] = self.display_updates[0].wrapping_add(1);
         self.vp_w = w;
         self.vp_h = h;
+        self.insets = self.display_area.effective_insets(w, h, self.system_insets);
         let mut i = 0usize;
         while i < N {
             if let Some(n) = self.nodes[i].as_mut() {
@@ -1377,10 +1675,8 @@ impl<const N: usize> Ui<N> {
     /// 内容视口：根的子默认落在安全区之内，这里给的是让开四边安全区之后的宽高——
     /// 应用拿它排版、算滚动范围与点击判据。安全区全零时等于整幅。整幅见 [`Ui::frame_size`]。
     pub fn viewport(&self) -> (u32, u32) {
-        (
-            self.vp_w.saturating_sub(self.insets.left.saturating_add(self.insets.right)),
-            self.vp_h.saturating_sub(self.insets.top.saturating_add(self.insets.bottom)),
-        )
+        let r = self.display_rect().to_wire();
+        (r.w, r.h)
     }
 
     /// 整幅（显示面的宽高）：铺到边的页面骨架、栏的背景与浮层定位用它。
@@ -1418,21 +1714,55 @@ impl<const N: usize> Ui<N> {
     }
 
     /// 节点是否登记了铺到边（观测面；悬空句柄恒假）。
+    /// 交叉轴拉伸 opt-in：叶子（Button/Text）在父容器给的交叉轴可用宽上**吃满**
+    /// （默认只夹不拉——Col/Stack 里的按钮是内在尺寸设计，9 个既有测试钉住）。
+    /// 竖排按钮等宽等场景用。落 Node 填充位，尺寸不变。
+    pub fn set_fill_width(&mut self, node: NodeId, on: bool) -> Result<(), UiError> {
+        let idx = self.slot_of(node)?;
+        if let Some(n) = self.nodes[idx].as_mut() {
+            if n.fill_w != on {
+                n.fill_w = on;
+                self.damage.add_full();
+                self.mark_ancestors_dirty(idx as u32);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fill_width(&self, node: NodeId) -> bool {
+        self.slot_of(node).ok().and_then(|i| self.nodes[i].as_ref()).is_some_and(|n| n.fill_w)
+    }
+
     pub fn bleeds(&self, node: NodeId) -> bool {
         self.slot_of(node).is_ok() && self.bleed[..self.bleed_n].contains(&node)
     }
 
     // —— 安全区（系统栏让位——2026-12-03） ——
 
-    /// 设四边安全区（像素），返旧值。语义对齐 [`Self::set_viewport`]：值变了
+    /// 设系统四边安全区（像素），返旧系统值。语义对齐 [`Self::set_viewport`]：有效边距变了
     /// 才把全树置 `layout_dirty` 并置 FULL damage（下一帧整帧重排重画——
     /// 认安全区的配方如 [`pattern::page`] 读 [`Self::insets`] 算几何，重排
     /// 即跟随）；值没变是空操作（零脏帧）。不进 AST/wire、不随 `reset_arena`
     /// 清零——它是环境值不是树的属性。
     pub fn set_insets(&mut self, insets: Insets) -> Insets {
-        let old = self.insets;
-        if insets != old {
-            self.insets = insets;
+        let old = self.system_insets;
+        self.display_updates[2] = self.display_updates[2].wrapping_add(1);
+        self.system_insets = insets;
+        self.refresh_display_insets();
+        old
+    }
+
+    fn refresh_display_insets(&mut self) {
+        let insets = self.system_insets.with_panel(&self.panel_insets);
+        let effective = self.display_area.effective_insets(self.vp_w, self.vp_h, insets);
+        if effective != self.insets {
+            let old = self.insets;
+            self.insets = effective;
+            // 连续角度采样只更新元数据，分区不动时由实际动效节点自己提交 damage。
+            if (old.top, old.right, old.bottom, old.left)
+                == (effective.top, effective.right, effective.bottom, effective.left)
+            { return; }
+            self.sync_inset_spacers();
             let mut i = 0usize;
             while i < N {
                 if let Some(n) = self.nodes[i].as_mut() {
@@ -1442,10 +1772,71 @@ impl<const N: usize> Ui<N> {
             }
             self.damage.add_full();
         }
-        old
     }
 
-    /// 当前安全区（默认全零）。
+    /// 把一个定尺寸 Col（[`pattern::spacer`] 形态）登记为**跟随 inset** 的留白：`edge` 侧的
+    /// 有效 inset + `pad` 就是它沿 `vertical` 轴的尺寸（横向留白 `vertical = false`：
+    /// w = inset + pad、h = 1；纵向反之）。有效 inset 变化时自动改尺寸并标脏；节点被删
+    /// 后登记自动失效。同一节点重复登记 = 覆盖。
+    pub fn bind_inset_spacer(&mut self, node: NodeId, edge: pattern::InsetEdge, pad: u32, vertical: bool) -> Result<(), UiError> {
+        let idx = self.slot_of(node)? as usize;
+        if !matches!(self.nodes[idx].as_ref().map(|n| &n.props), Some(desc::Props::Col(_))) {
+            return Err(UiError::BadParent);
+        }
+        let entry = InsetSpacer { node, edge, pad, vertical };
+        let mut free = None;
+        let mut i = 0usize;
+        while i < INSET_SPACER_MAX {
+            match self.inset_spacers[i] {
+                Some(e) if e.node == node => {
+                    self.inset_spacers[i] = Some(entry);
+                    return Ok(());
+                }
+                None if free.is_none() => free = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        let i = free.ok_or(UiError::InsetSpacerFull)?;
+        self.inset_spacers[i] = Some(entry);
+        Ok(())
+    }
+
+    fn sync_inset_spacers(&mut self) {
+        let ins = self.insets;
+        let mut i = 0usize;
+        while i < INSET_SPACER_MAX {
+            if let Some(e) = self.inset_spacers[i] {
+                let size = match e.edge {
+                    pattern::InsetEdge::Top => ins.top,
+                    pattern::InsetEdge::Right => ins.right,
+                    pattern::InsetEdge::Bottom => ins.bottom,
+                    pattern::InsetEdge::Left => ins.left,
+                }
+                .saturating_add(e.pad);
+                let (w, h) = if e.vertical { (1, size) } else { (size, 1) };
+                let props = desc::Props::Col(desc::ColProps { gap: 0, w: Some(w), h: Some(h), cross: layout::CrossAlign::Stretch });
+                if self.set_props(e.node, props).is_err() {
+                    self.inset_spacers[i] = None; // 节点已删：登记失效
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// 当前有效安全区（包含所选分区之外的区域）；默认无特征时等于系统四边。
+    /// G6 刀 1：当前面板拓扑——`None` = 未装（单屏）。应用据此决定双栏/单栏、避铰链带。
+    pub fn display_topology(&self) -> Option<crate::display_area::DisplayTopology> {
+        self.topology
+    }
+
+    /// 当前形态（G6/G5 共用——从拓扑推）：有铰链 = 折叠屏（再按角度分 Open/Half/Closed）；
+    /// 无拓扑或无铰链 = 单屏。`FormFactor` 本体是 G5 刀 2 的产物——这里先给 `FoldState`，
+    /// 不造空壳枚举。
+    pub fn fold_state(&self) -> Option<crate::display_area::FoldState> {
+        self.topology.map(|t| t.fold_state())
+    }
+
     pub fn insets(&self) -> Insets {
         self.insets
     }
@@ -1571,6 +1962,35 @@ impl<const N: usize> Ui<N> {
         self.opacity[..self.opacity_n].iter().find(|(n, _)| *n == node).map_or(255, |(_, a)| *a)
     }
 
+    /// G4 刀 2a'：给节点加投影（`blur` = 羽化半径 px，≤ [`SHADOW_BLUR_MAX`]；0 = 清除）。
+    /// 存在 `Node.shadow_blur`（像 `ox/oy`——Transform 时代的先例：视觉修饰是节点属性不是
+    /// props，不动 `RectProps` 的 ~100 构造点和 wire golden）。只对 `Rect` 有视觉效果——
+    /// `paint::emit_node` 的 Rect 分支读它先发 `Cmd::DrawShadow`（gfx 刀 1a）；其他 kind 设了无害。
+    pub fn set_shadow(&mut self, node: NodeId, blur: u8) -> Result<(), UiError> {
+        let idx = self.slot_of(node)? as usize;
+        let blur = blur.min(SHADOW_BLUR_MAX);
+        let Some(n) = self.nodes[idx].as_mut() else { return Err(UiError::NodeBad) };
+        if n.shadow_blur == blur {
+            return Ok(());
+        }
+        let old = n.shadow_blur;
+        n.shadow_blur = blur;
+        n.paint_dirty = true;
+        // 投影外扩——damage 要覆盖前后两次的 blur 带宽（gfx 的 DrawShadow 右下偏移 + 羽化）
+        // subtree_abs_rect 已按新旧 blur 中较大者含视觉外界？——不：它按**当前** blur 扩界，
+        // 这里补旧 blur 的外界（去掉投影时要把旧阴影区也标脏）。
+        let r = anim::subtree_abs_rect(&self.nodes, idx, 0);
+        let pad = i32::from(old.max(blur)) * 2;
+        self.damage_rect(anim::visual_rect(damage::RectI::new(r.x - pad, r.y - pad, r.w + pad * 2, r.h + pad * 2), old.max(blur)));
+        Ok(())
+    }
+
+    pub fn shadow(&self, node: NodeId) -> u8 {
+        self.slot_of(node).ok().and_then(|i| self.nodes[i as usize].as_ref()).map_or(0, |n| n.shadow_blur)
+    }
+
+    /// G4 刀 2a''：垂直渐变（顶 → 底）。`None` = 清除（回 `bg` 纯色）。只对 `Rect` 且 `radius == 0`
+    /// 生效——圆角矩形走 `fill_rounded`（单色）；要圆角渐变的用 `Stack` 叠两层。同值幂等。
     // —— 主轴弹性权重（运行期侧表——2026-12-03） ——
 
     /// 给 Col/Row 的任意子节点附主轴弹性权重（`weight` > 0 吃余量；0 = 取消，
@@ -1664,6 +2084,16 @@ impl<const N: usize> Ui<N> {
     }
 
     /// 当前组件密度（缺省 `Density::ONE`）。
+    /// 按钮固有宽（与布局 `final_size` 的 Button 公式同源）：标签宽 + 横向内边距，取最小宽。
+    /// 调用方据此在构造期决定横排/竖排（如 dialog 按钮放不下时竖排，Material 同律）。
+    pub fn button_width(&self, label: &[u8]) -> u32 {
+        let d = self.density;
+        let tier = label_tier(d);
+        let em = label_text_em(d, self.font_scale).em;
+        let w = if em > 0 { self.tm.measure_px(label, em).0 } else { self.tm.measure(label, tier).0 };
+        (u64::from(w) + u64::from(crate::vp(BUTTON_PAD_X, d))).max(u64::from(crate::vp(BUTTON_MIN_W, d))) as u32
+    }
+
     pub fn density(&self) -> Density {
         self.density
     }
@@ -1760,6 +2190,54 @@ impl<const N: usize> Ui<N> {
         self.te.as_deref().map_or(0, |te| te.font_face())
     }
 
+    /// 按语义字体族（[`tokens::FontFamily`]）切换整个 `Ui` 的默认字体脸（Sans=0 / Mono=1 / Serif=2）；
+    /// 目标槽位未装载时返 `false`（保持原脸不变）。
+    pub fn set_font_family(&mut self, family: tokens::FontFamily) -> bool {
+        self.set_font_face(metrics::face_for_family(family))
+    }
+
+    /// 当前 `Ui` 默认活动字体族。
+    pub fn font_family(&self) -> tokens::FontFamily {
+        metrics::family_for_face(self.font_face())
+    }
+
+    /// 为单个节点覆写字体族（同一棵树里可自由混排 Sans 标题、Mono 终端/代码块与自定义字体）。
+    pub fn set_node_font_family(&mut self, node: NodeId, family: tokens::FontFamily) -> Result<(), UiError> {
+        self.set_node_font_face(node, metrics::face_for_family(family) as u8)
+    }
+
+    /// 为单个节点覆写字体脸槽位（传 [`metrics::FACE_INHERIT`] 恢复继承 `Ui` 默认脸）。
+    pub fn set_node_font_face(&mut self, node: NodeId, face: u8) -> Result<(), UiError> {
+        let idx = self.slot_of(node)? as usize;
+        if self.node_faces[idx] == face {
+            return Ok(());
+        }
+        let p = {
+            let Some(n) = self.nodes[idx].as_mut() else {
+                return Err(UiError::NodeBad);
+            };
+            n.layout_dirty = true;
+            n.paint_dirty = true;
+            n.parent
+        };
+        self.node_faces[idx] = face;
+        let r = self.abs_rect_of(idx);
+        self.damage_rect(r);
+        if p != NONE {
+            let pr = self.abs_rect_of(p as usize);
+            self.damage_rect(pr);
+            self.mark_ancestors_dirty(p);
+        }
+        Ok(())
+    }
+
+    /// 查询单个节点的字体脸覆写（`metrics::FACE_INHERIT` = 继承 `Ui` 默认脸）。
+    pub fn node_font_face(&self, node: NodeId) -> u8 {
+        self.slot_of(node)
+            .ok()
+            .map_or(metrics::FACE_INHERIT, |i| self.node_faces[i as usize])
+    }
+
     // —— 手指闲散档（按下点多少像素之内的 MOVE 仍算点击）——
 
     /// 当前闲散（px）。
@@ -1808,8 +2286,9 @@ impl<const N: usize> Ui<N> {
         self.nodes[idx] = Some(Node {
             gen,
             alive: true,
+            fill_w: false,
             kind: ViewKind::Root,
-            key: 0,
+                        key: 0,
             props: Props::Root,
             parent: NONE,
             first_child: NONE,
@@ -1825,7 +2304,9 @@ impl<const N: usize> Ui<N> {
             paint_dirty: true,
             ox: 0,
             oy: 0,
+            shadow_blur: 0,
         });
+        self.node_faces[idx] = metrics::FACE_INHERIT;
         self.root_slot = idx as u32;
         pack_id(idx, gen)
     }
@@ -1937,8 +2418,9 @@ impl<const N: usize> Ui<N> {
         self.nodes[idx] = Some(Node {
             gen,
             alive: true,
+            fill_w: false,
             kind: spec.kind,
-            key: spec.key,
+                        key: spec.key,
             props: spec.props,
             parent: pidx as u32,
             first_child: NONE,
@@ -1954,13 +2436,96 @@ impl<const N: usize> Ui<N> {
             paint_dirty: true,
             ox: 0,
             oy: 0,
+            shadow_blur: 0,
         });
+        self.node_faces[idx] = metrics::FACE_INHERIT;
         self.link_child(pidx, idx as u32);
         // 容器重排 + 既有兄弟位移面 damage（超集覆盖——正确性优先）。
         let pr = self.abs_rect_of(pidx);
         self.damage_rect(pr);
         self.mark_ancestors_dirty(idx as u32);
         Ok(pack_id(idx, gen))
+    }
+
+    /// G3 刀 3：把 `node` 连子树一起挂到 `new_parent` 尾部——节点身份（`NodeId`/gen/key）、
+    /// 子树、动画槽位全保留，只换父链。跨屏拖拽的底：窗口从面板 a 容器拖到 b 容器，
+    /// 不重建节点、不丢动画、不丢 a11y。
+    ///
+    /// 拒：`node` 是 root、`new_parent == node`、`new_parent` 是 `node` 的后代（成环——沿
+    /// new_parent 的 parent 链上溯碰 node 即拒）。同父幂等 OK（移到尾部——Z 序最后 = 最上）。
+    /// damage：旧父绝对矩形 + 新父绝对矩形；`layout_dirty` 向新旧两条祖先链。
+    /// 容器白名单不重查——`link_child` 不查 kind，非容器当父的后果由下次 `layout` 的
+    /// 容器 match 兜（它 never 产合法 rect）；若要严格复用 `add` 的白名单，另开 `check_parent`。
+    pub fn reparent(&mut self, node: NodeId, new_parent: NodeId) -> Result<(), UiError> {
+        let idx = self.slot_of(node)? as usize;
+        let npidx = self.slot_of(new_parent)? as usize;
+        if idx as u32 == self.root_slot || npidx == idx {
+            return Err(UiError::BadParent);
+        }
+        let mut cur = self.nodes[npidx].as_ref().map(|n| n.parent).unwrap_or(NONE);
+        while cur != NONE {
+            if cur == idx as u32 {
+                return Err(UiError::BadParent);
+            }
+            cur = self.nodes[cur as usize].as_ref().map(|n| n.parent).unwrap_or(NONE);
+        }
+        // 挂入约束与 `add` 同源（此前 reparent 绕过：第二个节点可移进已满的 1×1 Grid——下次
+        // layout 撞 debug_assert；也可把子树挂到 TREE_DEPTH_MAX 之下）。
+        if let Some(Props::Grid(g)) = self.nodes[npidx].as_ref().map(|n| &n.props) {
+            let cap = u32::from(g.cols) * u32::from(g.rows);
+            let mut cnt = 0u32;
+            let mut cur = self.nodes[npidx].as_ref().map(|n| n.first_child).unwrap_or(NONE);
+            let mut hops = 0usize;
+            while cur != NONE && hops <= N {
+                hops += 1;
+                match self.nodes.get(cur as usize) {
+                    Some(Some(c)) if c.alive => {
+                        cnt += 1;
+                        cur = c.next_sib;
+                    }
+                    _ => break,
+                }
+            }
+            if cap == 0 || cnt >= cap {
+                return Err(UiError::BadParent);
+            }
+        }
+        let subtree_h = subtree_height(&self.nodes, idx as u32, 1, &mut (N + 1));
+        let mut chain = 0u32;
+        let mut cur = npidx as u32;
+        let mut hops = 0usize;
+        while hops <= N {
+            hops += 1;
+            let Some(n) = self.nodes.get(cur as usize).and_then(|o| o.as_ref()) else {
+                break; // 链断（结构异常）：以已计深度为准保守放行
+            };
+            chain += 1;
+            if n.parent == NONE {
+                break;
+            }
+            cur = n.parent;
+        }
+        if chain.saturating_add(subtree_h) > TREE_DEPTH_MAX {
+            return Err(UiError::NodeBad); // 超深 loud（同 add：NodeBad 兼任）
+        }
+        let old_parent = self.nodes[idx].as_ref().map(|n| n.parent).unwrap_or(NONE);
+        self.damage_rect(self.abs_rect_of(idx));
+        if old_parent != NONE {
+            self.damage_rect(self.abs_rect_of(old_parent as usize));
+            self.mark_ancestors_dirty(old_parent);
+        }
+        self.unlink(idx);
+        if let Some(n) = self.nodes[idx].as_mut() {
+            n.parent = npidx as u32;
+            n.prev_sib = NONE;
+            n.next_sib = NONE;
+            n.layout_dirty = true;
+            n.paint_dirty = true;
+        }
+        self.link_child(npidx, idx as u32);
+        self.damage_rect(self.abs_rect_of(npidx));
+        self.mark_ancestors_dirty(idx as u32);
+        Ok(())
     }
 
     pub fn remove(&mut self, node: NodeId) -> Result<(), UiError> {
@@ -1992,155 +2557,23 @@ impl<const N: usize> Ui<N> {
             self.damage_rect(pr);
         }
         self.unlink(idx);
-        // 依赖边随子树解绑——**先于 free_slot**（gen 推进前以当前
-        // NodeId 精确解绑，表侧 unbind_node 全清该节点边；挪到 free
-        // 之后则须靠悬空 id 扫描兜——两形等价但先验解绑无扫描面）。
-        let mut i = 0usize;
-        while i < cnt {
-            if let Some(n) = self.nodes[list[i] as usize].as_ref() {
-                self.deps.unbind_node(pack_id(list[i] as usize, n.gen));
+        for &s in &list[..cnt] {
+            let slot = s as usize;
+            if let Some(n) = &self.nodes[slot] {
+                self.deps.unbind_node(pack_id(slot, n.gen));
             }
-            i += 1;
-        }
-        let mut i = 0usize;
-        while i < cnt {
-            self.free_slot(list[i] as usize);
-            i += 1;
-        }
-        // 随行动画清理（悬空 id 判据 = slot_of 失败——gen 已推进）。
-        let mut i = 0usize;
-        while i < ANIM_MAX {
-            if let Some(a) = self.anims[i] {
-                if self.slot_of(a.node).is_err() {
-                    self.anims[i] = None;
-                }
-            }
-            i += 1;
-        }
-        // 随行弹簧同清理（同判据同纪律——remove 后无悬挂双面一体）。
-        let mut i = 0usize;
-        while i < ANIM_MAX {
-            if let Some(sp) = self.springs[i] {
-                if self.slot_of(sp.node).is_err() {
-                    self.springs[i] = None;
-                }
-            }
-            i += 1;
+            self.free_slot(slot);
         }
         if parent != NONE {
             self.mark_ancestors_dirty(parent);
         }
-        // D12 生命周期①：子树连带清 a11y 条目（槽位匹配——旧 gen 残项
-        // 同清，「remove 后无悬挂」钉板对象；条目仅创建于活节点，槽位
-        // 命中即本子树成员或既有残项，两清皆正确）。
-        let mut k = 0usize;
-        while k < A11Y_MAX {
-            let hit = self.a11y[k]
-                .as_ref()
-                .map(|e| list[..cnt].contains(&(e.node.0 & 0xFFFF)))
-                .unwrap_or(false);
-            if hit {
-                self.a11y[k] = None;
-            }
-            k += 1;
-        }
-        // 批 D 侧表同律随子树清（状态泄漏修复）：input_bufs 条目槽位命
-        // 中被删子树 → 剔除（紧凑表就地压实——set_input_text 追加写法
-        // 的不变量是 [..n] 无洞；槽位匹配同 a11y——旧 gen 残项/复用槽
-        // 两清皆正确，否则槽位复用后 input_text 串读新节点内容）；focus
-        // 指向被删子树 → 置 None（悬空 id 无还原义——clear() 整清同源；
-        // 焦点环视觉已随子树界 damage 收口）。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.input_buf_n {
-            let hit = match self.input_bufs[r] {
-                Some(slot) => list[..cnt].contains(&(slot.node.0 & 0xFFFF)),
-                None => false, // 防御：紧凑不变量破洞原样保位
-            };
-            if !hit {
-                self.input_bufs[w] = self.input_bufs[r];
-                w += 1;
-            }
-            r += 1;
-        }
-        while w < self.input_buf_n {
-            self.input_bufs[w] = None;
-            w += 1;
-        }
-        self.input_buf_n = w;
-        if let Some(f) = self.focus {
-            if list[..cnt].contains(&(f.0 & 0xFFFF)) {
-                self.focus = None;
-            }
-        }
-        // 命中透明表随子树清（槽位匹配——旧 gen 残项/复用槽两清皆正确；
-        // 压实保持 [..n] 无洞）。悬空句柄本就不会误中复用槽（hit_walk 按
-        // 完整 NodeId 含代数比对），清表是回收帽位。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.hit_transparent_n {
-            let n = self.hit_transparent[r];
-            if !list[..cnt].contains(&(n.0 & 0xFFFF)) {
-                self.hit_transparent[w] = n;
-                w += 1;
-            }
-            r += 1;
-        }
-        self.hit_transparent_n = w;
-        // 不透明度表同律随子树清（登记的节点走了，它的条目跟着走；帽位回收）。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.opacity_n {
-            let e = self.opacity[r];
-            if !list[..cnt].contains(&(e.0 .0 & 0xFFFF)) {
-                self.opacity[w] = e;
-                w += 1;
-            }
-            r += 1;
-        }
-        self.opacity_n = w;
-        // 铺到边表同律随子树清。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.bleed_n {
-            let n = self.bleed[r];
-            if !list[..cnt].contains(&(n.0 & 0xFFFF)) {
-                self.bleed[w] = n;
-                w += 1;
-            }
-            r += 1;
-        }
-        self.bleed_n = w;
-        // 弹性侧表同律随子树清。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.flex_map_n {
-            let e = self.flex_map[r];
-            if !list[..cnt].contains(&(e.0 .0 & 0xFFFF)) {
-                self.flex_map[w] = e;
-                w += 1;
-            }
-            r += 1;
-        }
-        self.flex_map_n = w;
-        // 按压映射表同律随子树清：trigger 或 visual 任一被删即摘除，防复用槽位继承旧按压态。
-        let mut w = 0usize;
-        let mut r = 0usize;
-        while r < self.press_map_n {
-            let e = self.press_map[r];
-            let dead = list[..cnt].contains(&(e.trigger.0 & 0xFFFF))
-                || list[..cnt].contains(&(e.visual.0 & 0xFFFF));
-            if dead {
-                if e.active {
-                    self.restore_press_visual(e.visual, e.saved_bg);
-                }
-            } else {
-                self.press_map[w] = e;
-                w += 1;
-            }
-            r += 1;
-        }
-        self.press_map_n = w;
+        // 代数已经推进。统一按活性保序压实，避免每一项再线性搜索整棵被删子树。
+        self.prune_interaction();
+        let live = |id| live_slot(&self.nodes, id).is_ok();
+        self.hit_transparent_n = interaction::compact(&mut self.hit_transparent[..self.hit_transparent_n], |id| live(*id));
+        self.opacity_n = interaction::compact(&mut self.opacity[..self.opacity_n], |e| live(e.0));
+        self.bleed_n = interaction::compact(&mut self.bleed[..self.bleed_n], |id| live(*id));
+        self.flex_map_n = interaction::compact(&mut self.flex_map[..self.flex_map_n], |e| live(e.0));
         if let Some(sc) = self.paint_scope {
             if sc.touches_any(&list[..cnt]) {
                 self.paint_scope = None;
@@ -2191,27 +2624,40 @@ impl<const N: usize> Ui<N> {
     /// 像素量宽，0 走档位量宽——与布局量宽同一条分叉。比例供件下等长不蕴含等宽
     /// （"ii" 18 ≠ "WW" 60）：等宽才是纯 PAINT；等宽供件下两侧恒等，判据退化为 v1 行为。
     #[cfg(feature = "s7")]
-    fn same_intrinsic_width(&self, em: u16, tier: u8, a: &[u8], b: &[u8]) -> bool {
+    fn same_intrinsic_width(&self, em: u16, tier: u8, face: u8, a: &[u8], b: &[u8]) -> bool {
+        let tm = self.metrics();
         if em > 0 {
-            self.metrics().measure_px(a, em) == self.metrics().measure_px(b, em)
+            if face != metrics::FACE_INHERIT {
+                tm.measure_px_face(a, em, u16::from(face)) == tm.measure_px_face(b, em, u16::from(face))
+            } else {
+                tm.measure_px(a, em) == tm.measure_px(b, em)
+            }
+        } else if face != metrics::FACE_INHERIT {
+            tm.measure_face(a, tier, u16::from(face)) == tm.measure_face(b, tier, u16::from(face))
         } else {
-            self.metrics().measure(a, tier) == self.metrics().measure(b, tier)
+            tm.measure(a, tier) == tm.measure(b, tier)
         }
     }
 
     /// Text 等长换文的内在宽比对：em 取「连续像素字号 × 全局字号比例」，0 = 仍走
     /// `scale` 档位。
     #[cfg(feature = "s7")]
-    fn text_same_intrinsic_width(&self, scale: FontSize, px_size: u16, a: &[u8], b: &[u8]) -> bool {
+    fn text_same_intrinsic_width(&self, scale: FontSize, px_size: u16, face: u8, a: &[u8], b: &[u8]) -> bool {
         let em = text_px_scaled(scale, px_size, self.font_scale);
-        self.same_intrinsic_width(em, crate::desc::scale_to_u8(scale), a, b)
+        self.same_intrinsic_width(em, crate::desc::scale_to_u8(scale), face, a, b)
     }
 
     /// 带标签件（Chip）等长换文的内在宽比对：em 与行框取 [`label_text_em`]——标签的
     /// 量宽、行框与落笔同吃这一份；整数密度默认比例下 em = 0，走 [`label_tier`] 档位。
     #[cfg(feature = "s7")]
     fn label_same_intrinsic_width(&self, a: &[u8], b: &[u8]) -> bool {
-        self.same_intrinsic_width(label_text_em(self.density, self.font_scale).em, label_tier(self.density), a, b)
+        self.same_intrinsic_width(
+            label_text_em(self.density, self.font_scale).em,
+            label_tier(self.density),
+            metrics::FACE_INHERIT,
+            a,
+            b,
+        )
     }
 
     pub fn set_props(&mut self, node: NodeId, props: desc::Props) -> Result<(), UiError> {
@@ -2264,6 +2710,7 @@ impl<const N: usize> Ui<N> {
         {
             let mut m = mask::props_diff(&old, &props);
             if let (Props::Text(a), Props::Text(b)) = (&old, &props) {
+                let face = self.node_faces[idx];
                 // 等长换文（D3 同型）：props_diff 只看字节长度，把等长判成纯
                 // PAINT——前提是度量等宽。比例供件下等长不等宽，宽变即内在变，
                 // 补 W|H 走重排；漏了就是不重测：界滞留旧宽、兄弟不让位，而
@@ -2271,7 +2718,7 @@ impl<const N: usize> Ui<N> {
                 // em 与布局量宽同一份。
                 if a.text.as_bytes() != b.text.as_bytes()
                     && !m.intersects(mask::ChangeMask::GEOM)
-                    && !self.text_same_intrinsic_width(a.style.scale, a.style.px_size, a.text.as_bytes(), b.text.as_bytes())
+                    && !self.text_same_intrinsic_width(a.style.scale, a.style.px_size, face, a.text.as_bytes(), b.text.as_bytes())
                 {
                     m = m.union(mask::ChangeMask::W).union(mask::ChangeMask::H);
                 }
@@ -2340,8 +2787,9 @@ impl<const N: usize> Ui<N> {
         // cell_w），判据退化为 v1 行为零漂移（R2-8 钉板不松）。
         #[cfg(feature = "s7")]
         {
+            let face = self.node_faces[idx];
             let old = match self.nodes[idx].as_ref().map(|n| &n.props) {
-                Some(Props::Text(tp)) => (tp.text, tp.style.scale, tp.style.px_size),
+                Some(Props::Text(tp)) => (tp.text, tp.style.scale, tp.style.px_size, face),
                 _ => return Err(UiError::NodeBad), // unreachable（is_text 已验）——loud 防御
             };
             let m = if old.0.as_bytes() == buf.as_bytes() {
@@ -2350,7 +2798,7 @@ impl<const N: usize> Ui<N> {
                 // 等长换文：内在宽比对（比例供件下等长可不等宽——宽变
                 // 即 GEOM 追加重测；等宽供件下恒等 = v1 纯 PAINT 原状）。
                 // 比对单源 [`Self::text_same_intrinsic_width`]（set_props 同用）。
-                if self.text_same_intrinsic_width(old.1, old.2, old.0.as_bytes(), buf.as_bytes()) {
+                if self.text_same_intrinsic_width(old.1, old.2, old.3, old.0.as_bytes(), buf.as_bytes()) {
                     mask::ChangeMask::TEXT.union(mask::ChangeMask::BG) // 等长等宽：纯 PAINT
                 } else {
                     mask::ChangeMask::TEXT
@@ -2398,7 +2846,8 @@ impl<const N: usize> Ui<N> {
         // 视图级重绘（old+new 界进 damage——bounds 含 ox/oy，当前界即两者锚）。
         let idx = self.slot_of(node)? as usize;
         let r = self.abs_rect_of(idx);
-        self.damage_rect(r);
+        let blur = self.nodes[idx].as_ref().map_or(0, |n| n.shadow_blur);
+        self.damage_rect(anim::visual_rect(r, blur));
         if let Some(n) = self.nodes[idx].as_mut() {
             n.paint_dirty = true;
         }
@@ -2410,11 +2859,84 @@ impl<const N: usize> Ui<N> {
         self.damage_rect(r);
     }
 
+    /// 同一帧一次提交最多 16 条绝对偏移。先验证全部代际，任一无效返回
+    /// NodeBad，超长返回 NodeFull，失败不改偏移和损伤。重复句柄最后一条生效。
+    /// 返回实际修改的节点数。只记录整批提交前后的子树范围，不提交中间位置。
+    pub fn set_offsets(&mut self, changes: &[(NodeId, i32, i32)]) -> Result<usize, UiError> {
+        const MAX: usize = 16;
+        if changes.len() > MAX { return Err(UiError::NodeFull); }
+        let mut slots = [0usize; MAX];
+        let mut changed = 0u16;
+        for (i, &(id, x, y)) in changes.iter().enumerate() {
+            let slot = self.slot_of(id)?;
+            slots[i] = slot;
+            if changes[i+1..].iter().any(|entry| entry.0 == id) { continue; }
+            if self.nodes[slot].as_ref().is_some_and(|n| (n.ox, n.oy) != (x, y)) {
+                changed |= 1 << i;
+            }
+        }
+        if changed == 0 { return Ok(0); }
+        // 被覆盖位：批次中存在严格祖先也在变化集里。祖先的子树包络已含
+        // 本节点，单独再算一遍只是重复遍历同一棵子树；写偏移仍须执行。
+        let mut covered = 0u16;
+        let mut probe = changed;
+        while probe != 0 {
+            let i = probe.trailing_zeros() as usize;
+            probe &= probe - 1;
+            let mut cur = self.nodes[slots[i]].as_ref().map(|n| n.parent);
+            let mut hops = 0;
+            while let Some(p) = cur {
+                if p == NONE { break; }
+                hops += 1;
+                if hops > self.nodes.len() { break; }
+                let mut j = changed;
+                let mut hit = false;
+                while j != 0 {
+                    let k = j.trailing_zeros() as usize;
+                    j &= j - 1;
+                    if k != i && slots[k] == p as usize { hit = true; break; }
+                }
+                if hit { covered |= 1 << i; break; }
+                cur = self.nodes[p as usize].as_ref().map(|n| n.parent);
+            }
+        }
+        let damage_set = changed & !covered;
+        // 所有旧界必须在首个写入前读取；父子同时移动也不会产生虚假的途经区域。
+        let mut before = [damage::RectI::new(0, 0, 0, 0); MAX];
+        let mut mask = damage_set;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            before[i] = anim::subtree_abs_rect(&self.nodes, slots[i], 0);
+        }
+        mask = changed;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(node) = self.nodes[slots[i]].as_mut() {
+                (_, node.ox, node.oy) = changes[i];
+                node.paint_dirty = true;
+            }
+        }
+        mask = damage_set;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let after = anim::subtree_abs_rect(&self.nodes, slots[i], 0);
+            self.damage_rect(before[i].envelope(&after));
+        }
+        Ok(changed.count_ones() as usize)
+    }
+
     /// offset 公开面（GUI-6 D31）：内部走 anim Transform 同路径——直写
     /// ox/oy 不重排 + 新旧**子树包络** damage（经 D17 clip helper 收口）
     /// ——SwipePager 跟手与 app 直控共用，无第三套 dirty 语义。
     pub fn set_offset(&mut self, node: NodeId, ox: i32, oy: i32) -> Result<(), UiError> {
         let idx = self.slot_of(node)? as usize;
+        // 起拍、慢速尾段、重复触摸采样可能落在同一个像素；其它来源的脏区保持不变。
+        if self.nodes[idx].as_ref().is_some_and(|n| (n.ox, n.oy) == (ox, oy)) {
+            return Ok(());
+        }
         let before = anim::subtree_abs_rect(&self.nodes, idx, 0);
         if let Some(n) = self.nodes[idx].as_mut() {
             n.ox = ox;
@@ -2433,18 +2955,8 @@ impl<const N: usize> Ui<N> {
     /// [`UiError::NodeFull`] loud（D30 容量族——侧表满兼任「Ui 容量域满」）。
     /// 标签 > `TEXT_INLINE` → `TextTooLong` loud。
     pub fn set_a11y(&mut self, node: NodeId, role: u8, label: &[u8]) -> Result<(), UiError> {
-        self.slot_of(node)?; // 活性先验（悬空 id 拒登记——防发射面残项）
-        let buf = desc::TextBuf::new(label)?;
-        if let Some(e) = self.a11y.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.node == node)) {
-            *e = Some(A11yEntry { node, role, label: buf });
-            return Ok(()); // in-place 覆写：不占新槽（33 帽语义只数唯一节点）
-        }
-        let slot = match self.a11y.iter().position(|e| e.is_none()) {
-            Some(i) => i,
-            None => return Err(UiError::NodeFull),
-        };
-        self.a11y[slot] = Some(A11yEntry { node, role, label: buf });
-        Ok(())
+        self.slot_of(node)?;
+        interaction::upsert(&mut self.a11y, node, role, label)
     }
 
     /// a11y 条目摘除（D12）：命中返 true；未登记/已摘返 false（幂等面）。
@@ -2478,7 +2990,15 @@ impl<const N: usize> Ui<N> {
         points: &[(u32, u32)],
         out: &mut [diagnostic::HitDumpEntry],
     ) -> Result<usize, UiError> {
-        diagnostic::hit_test(&self.nodes, self.root_slot, points, out)
+        let len = diagnostic::hit_test(&self.nodes, self.root_slot, points, out)?;
+        for entry in &mut out[..len] {
+            if !self.accepts_display_point(entry.x, entry.y) {
+                entry.node = None;
+                entry.kind = None;
+                entry.bounds = None;
+            }
+        }
+        Ok(len)
     }
 
     /// 按需导出调用方缓冲装得下的 52B P0 记录，不额外分配。
@@ -2804,6 +3324,26 @@ impl<const N: usize> Ui<N> {
         self.focus
     }
 
+    /// 读取活树文本属性；非文本节点或失效节点返回 None。
+    pub fn text_content(&self, node: NodeId) -> Option<&[u8]> {
+        let idx = self.slot_of(node).ok()? as usize;
+        match self.nodes[idx].as_ref().map(|n| &n.props) {
+            Some(Props::Text(p)) => Some(p.text.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// 同一槽读取文本、光标与焦点；不物化空槽，不把静态文本冒充输入框。
+    pub fn text_input_state(&self, node: NodeId) -> Option<TextInputState<'_>> {
+        self.input_node(node).ok()?;
+        let slot = self.input_bufs[self.input_slot_of(node)?].as_ref()?;
+        Some(TextInputState {
+            text: slot.text.as_bytes(),
+            caret: slot.caret.into(),
+            focused: self.focus() == Some(node),
+        })
+    }
+
     /// 读输入内容（侧表——props 只载约束）。没写过内容的输入框返回 None。
     pub fn input_text(&self, node: NodeId) -> Option<&[u8]> {
         let k = self.input_slot_of(node)?;
@@ -2912,13 +3452,13 @@ impl<const N: usize> Ui<N> {
             Some(Props::Input(p)) => text_edit::Limits {
                 cap: (p.max_len as usize).min(TEXT_INLINE),
                 kind: p.input_kind,
-                max_lines: 1,
+                                max_lines: 1,
                 readonly: false,
             },
             Some(Props::Edit(p)) => text_edit::Limits {
                 cap: (p.max_len as usize).min(TEXT_INLINE),
                 kind: desc::InputKind::Text,
-                max_lines: p.max_lines,
+                                max_lines: p.max_lines,
                 readonly: p.readonly,
             },
             _ => return text_edit::KeyAct::Ignored,
@@ -2967,9 +3507,45 @@ impl<const N: usize> Ui<N> {
 
     /// 点一下输入框：光标落到离击点最近的字界上（每个字界的横坐标按落笔同一套量宽算；
     /// 密码框按星号算）。没写过内容的输入框光标本来就在 0，无事可做。
-    fn place_input_caret(&mut self, node: NodeId, x: u32) {
+    fn place_input_caret(&mut self, node: NodeId, x: u32, y: u32) {
         let Ok((idx, _)) = self.input_node(node) else { return };
         let Some(k) = self.input_slot_of(node) else { return };
+        // 多行 Edit：按 paint 记录的行几何选行（y），再在行内按 x 选字节。此前只传 x，
+        // 点第二行左端会选中首行 0。没有几何记录（尚未绘过）时退回单行逻辑。
+        if matches!(self.nodes[idx].as_ref().map(|n| &n.props), Some(Props::Edit(p)) if p.max_lines != 1) {
+            let geo = self.edit_geo.iter().copied().flatten().find(|g| g.node == node);
+            if let Some((_, s, e)) = geo.and_then(|g| g.row_at(y as i32)) {
+                let zone_x = geo.map_or(0, |g| g.zone_x);
+                let local = i32::try_from(x).unwrap_or(i32::MAX).saturating_sub(zone_x).max(0);
+                let mut best = s;
+                let mut best_d = i32::MAX;
+                {
+                    let Some(slot) = self.input_bufs[k].as_ref() else { return };
+                    let text = slot.text.as_bytes();
+                    let (s, e) = (s.min(text.len()), e.min(text.len()));
+                    let mut i = s;
+                    while i <= e {
+                        let d = i32::try_from(self.label_text_width(&text[s..i])).unwrap_or(i32::MAX).saturating_sub(local).abs();
+                        if d < best_d {
+                            best_d = d;
+                            best = i;
+                        }
+                        if i >= e {
+                            break;
+                        }
+                        i = (i + text_edit::cp_step(text[i])).min(e);
+                    }
+                    best = best.min(text.len());
+                }
+                if let Some(slot) = self.input_bufs[k].as_mut() {
+                    if usize::from(slot.caret) != best {
+                        slot.caret = u8::try_from(best).unwrap_or(u8::MAX);
+                        let _ = self.invalidate(node);
+                    }
+                }
+                return;
+            }
+        }
         let password = matches!(self.nodes[idx].as_ref().map(|n| n.props), Some(Props::Input(p)) if p.input_kind == desc::InputKind::Password);
         let mask = [b'*'; TEXT_INLINE];
         let (shown, shown_caret, cp_offsets) = {
@@ -3247,15 +3823,16 @@ impl<const N: usize> Ui<N> {
                     _ => {}
                 }
             }
-            Msg::Release { node, x, .. } => {
+            Msg::Release { node, x, y, .. } => {
                 let idx = match self.slot_of(node) {
                     Ok(i) => i as usize,
                     Err(_) => return,
                 };
                 match self.nodes[idx].as_ref().map(|n| n.props) {
                     Some(Props::Input(_)) | Some(Props::Edit(_)) => {
-                        // 点一下输入框：光标落到离击点最近的字界上（Click 臂随后置焦）。
-                        self.place_input_caret(node, x);
+                        // 点一下输入框：光标落到离击点最近的字界上（Click 臂随后置焦）；
+                        // 多行 Edit 先按 y 选行（paint 记录的行几何）。
+                        self.place_input_caret(node, x, y);
                     }
                     Some(Props::Step(p)) => {
                         let r = self.abs_rect_of(idx);
@@ -3394,6 +3971,24 @@ impl<const N: usize> Ui<N> {
         self.metrics().measure_px(text, crate::text_px_scaled(FontSize::S8x16, em_px, self.font_scale)).0
     }
 
+    /// 指定字体脸、四档字号的一段文字量宽（layout 同源口径：用户字号比例同乘一次；
+    /// 无矢量引擎或该脸缺席时按现役度量/主脸回落）。终端按等宽脸实测 64 列宽即用此面。
+    pub fn text_width_face(&self, text: &[u8], scale: FontSize, face: u16) -> u32 {
+        let tm = self.metrics();
+        if self.font_scale == tokens::FONT_SCALE_DEFAULT {
+            tm.measure_face(text, crate::desc::scale_to_u8(scale), face).0
+        } else {
+            tm.measure_em_face(text, metrics::TextEm::tier(scale, self.font_scale), face).0
+        }
+    }
+
+    /// 指定字体脸、连续像素 em（设计像素）的一段文字量宽：用户字号比例同乘一次，
+    /// 与 `TextStyle::px` 的布局量宽同源。
+    pub fn text_width_px_face(&self, text: &[u8], em_px: u16, face: u16) -> u32 {
+        let scaled = crate::text_px_scaled(FontSize::S8x16, em_px, self.font_scale);
+        self.metrics().measure_px_face(text, scaled, face).0
+    }
+
     fn label_text_width(&self, text: &[u8]) -> u32 {
         let em = label_text_em(self.density, self.font_scale).em;
         if em > 0 {
@@ -3522,6 +4117,54 @@ impl<const N: usize> Ui<N> {
 
     // —— 布局 / 脏区 ——
 
+    /// 让一个 Text 节点按**父容器内宽**贪心断行（L5 首刀，显式 opt-in）：拉丁在空格后断、
+    /// CJK 码点前可断、单词超宽时紧急断；节点 w = min(最宽行, 可用宽)、h = 行数 × 行高，
+    /// paint 逐行发射。父是 Row/Flow（横向容器）时不重测。文本或父宽变化自动重测。
+    pub fn set_text_wrap(&mut self, node: NodeId, enabled: bool) -> Result<(), UiError> {
+        let idx = self.slot_of(node)? as usize;
+        if !matches!(self.nodes[idx].as_ref(), Some(n) if n.alive && n.kind == ViewKind::Text) {
+            return Err(UiError::BadParent);
+        }
+        if !enabled {
+            if let Some(i) = self.text_wrap.iter().position(|e| e.as_ref().is_some_and(|e| e.node == node)) {
+                self.text_wrap[i] = None;
+                if let Some(n) = self.nodes[idx].as_mut() {
+                    n.layout_dirty = true;
+                }
+                let p = self.nodes[idx].as_ref().map(|n| n.parent).unwrap_or(u32::MAX);
+                if p != u32::MAX {
+                    self.mark_ancestors_dirty(p);
+                }
+                self.damage_rect(self.abs_rect_of(idx));
+            }
+            return Ok(());
+        }
+        let entry = layout::WrapEntry::empty(node);
+        match self.text_wrap.iter().position(|e| e.is_none() || e.as_ref().is_some_and(|e| e.node == node)) {
+            Some(i) => self.text_wrap[i] = Some(entry),
+            None => return Err(UiError::AnimFull), // 表满：复用 AnimFull 族（侧表满）
+        }
+        if let Some(n) = self.nodes[idx].as_mut() {
+            n.layout_dirty = true;
+        }
+        let p = self.nodes[idx].as_ref().map(|n| n.parent).unwrap_or(u32::MAX);
+        if p != u32::MAX {
+            self.mark_ancestors_dirty(p);
+        }
+        self.damage_rect(self.abs_rect_of(idx));
+        Ok(())
+    }
+
+    /// 该 Text 是否登记了换行。
+    pub fn text_wrap(&self, node: NodeId) -> bool {
+        self.text_wrap.iter().flatten().any(|e| e.node == node)
+    }
+
+    /// 换行计划当前行数（未登记或尚未重测 → None）。
+    pub fn text_rows(&self, node: NodeId) -> Option<u8> {
+        self.text_wrap.iter().flatten().find(|e| e.node == node && e.fp != 0).map(|e| e.rows_n)
+    }
+
     pub fn layout(&mut self) -> layout::LayoutStat {
         // 脏子树重排；新界进 damage（freed = 当前空闲槽清单——removal 面
         // 的陈旧缓存跳过依据）。GUI-6 D28：tm/icons 从供给槽取传（门面
@@ -3530,6 +4173,7 @@ impl<const N: usize> Ui<N> {
         let metrics = metrics_of(&self.te, self.tm);
         layout::relayout(
             &mut self.nodes,
+            &self.node_faces,
             self.vp_w,
             self.vp_h,
             &mut self.damage,
@@ -3542,12 +4186,10 @@ impl<const N: usize> Ui<N> {
             self.font_scale,
             &self.flex_map[..self.flex_map_n],
             &layout::RootGuide {
-                left: self.insets.left as i32,
-                top: self.insets.top as i32,
-                right: self.insets.right as i32,
-                bottom: self.insets.bottom as i32,
+                insets: self.insets,
                 bleed: &self.bleed[..self.bleed_n],
             },
+            &mut self.text_wrap,
         )
     }
 
@@ -3572,12 +4214,13 @@ impl<const N: usize> Ui<N> {
         let (pressed, texts) = (self.pressed_snapshot(), self.input_texts_snapshot());
         paint::paint(
             &self.nodes,
+            &self.node_faces,
             self.root_slot,
             self.paint_scope.as_ref(),
             &self.opacity[..self.opacity_n],
             (self.vp_w, self.vp_h),
             &self.damage,
-            paint::Scratch::new(scratch, TextScratch::none(), None, 0, 0, self.density, self.font_scale, self.radius_scale),
+            paint::Scratch::new(scratch, TextScratch::none(), None, 0, 0, self.density, self.font_scale, self.radius_scale, [None; layout::TEXT_WRAP_MAX]),
             enc,
             self.icons, // D28 槽取传（门面签名不变）
             self.symbols,
@@ -3605,6 +4248,7 @@ impl<const N: usize> Ui<N> {
         let engine = self.te.as_deref_mut();
         let (rep, side) = paint::paint(
             &self.nodes,
+            &self.node_faces,
             self.root_slot,
             self.paint_scope.as_ref(),
             &self.opacity[..self.opacity_n],
@@ -3619,6 +4263,7 @@ impl<const N: usize> Ui<N> {
                 self.density,
                 self.font_scale,
                 self.radius_scale,
+                self.text_wrap,
             ),
             enc,
             self.icons,
@@ -3628,6 +4273,7 @@ impl<const N: usize> Ui<N> {
             &texts,
             &theme::Tokens::pick(self.theme),
         );
+        self.edit_geo = side.edit_geo;
         self.text_store_used = side.store_used;
         self.text_tally.runs += side.tally.runs;
         self.text_tally.merged += side.tally.merged;
@@ -3637,6 +4283,13 @@ impl<const N: usize> Ui<N> {
 
     // —— 输入 ——
 
+    /// 喂一个指针事件（坐标 = 当前显示方向的逻辑坐标 = 触摸 IC 按当前方向报的采样）。
+    ///
+    /// **旋转模型（勘误前两轮）**：`rotate_display_cw` 是"物理屏转了 90°、内容按新方向**重排**"
+    /// （launcher 测试的用法：转后 `default_layout` 重建横屏桌面），不是"画布转、内容整幅贴"。
+    /// 触摸 IC 报的坐标已是新方向（硬件随设备转向），输入**直通**，无反旋转。
+    /// [`Self::physical_to_logical`] 保留给"内容不重排、整幅转贴"的合成器场景（如取景器），
+    /// 与本入口无关。
     pub fn push_pointer(&mut self, ev: hit::PtrEvent) -> Result<(), UiError> {
         // 缓冲 ≤INPUT_BUF_MAX（满 → MsgFull loud——不自陷不静默丢）。
         if self.input_n >= INPUT_BUF_MAX {
@@ -3651,9 +4304,23 @@ impl<const N: usize> Ui<N> {
     /// 目标轨（host 测试确定性缝——合成场景手工钉 target 值级断言）。
     /// 生产消费面（embedder 帧循环）一律走 [`Self::pump_input_at`]——
     /// C′ 目标新鲜推导 + A′ pump→wake 内建时序，本面不自动起振。
+    /// 指针 id → 滑窗槽：已绑定则复用，否则取空槽，都满则抢槽 0（清窗）。
+    fn hist_slot_for(&mut self, pointer_id: u16) -> usize {
+        if let Some(k) = (0..INPUT_PTRS).find(|&k| self.hist_ptr[k] == pointer_id) {
+            return k;
+        }
+        let k = (0..INPUT_PTRS).find(|&k| self.hist_ptr[k] == u16::MAX).unwrap_or(0);
+        if self.hist_ptr[k] != pointer_id {
+            self.hist_ptr[k] = pointer_id;
+            self.hist_len[k] = 0;
+        }
+        k
+    }
+
     pub fn pump_input(&mut self, expected_present_ns: u64) -> desc::MsgBuf {
         // 帧头：referee + 重采样 + 消费（P7 输入同拍）。
         let mut out = desc::MsgBuf::new();
+        let lost_before = self.gesture.lost_msgs;
         let target = resample::target_from_expected(expected_present_ns);
         let n = self.input_n;
         let mut i = 0usize;
@@ -3665,18 +4332,21 @@ impl<const N: usize> Ui<N> {
             if ev.ts_ns > self.last_input_ts_ns {
                 self.last_input_ts_ns = ev.ts_ns;
             }
+            // 跨过分区边界必须收尾已有按压，直接丢 UP 会留下活手势。
+            if !self.accepts_display_point(ev.x, ev.y) {
+                ev.phase = berry_guiproto::PHASE_CANCEL;
+            }
             let mut did_resample = false;
             if ev.phase == PHASE_MOVE {
                 // 活跃 MOVE 滑窗维护（非单调/跨度断裂由 resample 内部拒）。
-                if self.hist_len >= INPUT_BUF_MAX {
-                    self.move_hist.copy_within(1..INPUT_BUF_MAX, 0);
-                    self.hist_len = INPUT_BUF_MAX - 1;
+                let k = self.hist_slot_for(ev.pointer_id);
+                let win = &mut self.move_hist[k];
+                if self.hist_len[k] >= INPUT_BUF_MAX {
+                    win.copy_within(1..INPUT_BUF_MAX, 0);
+                    self.hist_len[k] = INPUT_BUF_MAX - 1;
                 }
-                self.move_hist[self.hist_len] =
-                    Sample { ts_ns: ev.ts_ns, x: ev.x as i64, y: ev.y as i64 };
-                self.hist_len += 1;
-                // D15 速度环入环点：resample **替换前**的原始 (ts,x,y)
-                //（resampled 样本不入环——防速度低估；§7.1）。
+                win[self.hist_len[k]] = Sample { ts_ns: ev.ts_ns, x: ev.x as i64, y: ev.y as i64 };
+                self.hist_len[k] += 1;
                 self.gesture.note_sample(
                     ev.pointer_id,
                     ev.ts_ns,
@@ -3684,19 +4354,18 @@ impl<const N: usize> Ui<N> {
                     hit::u32_to_i32_sat(ev.y),
                 );
                 let s = {
-                    let h: &[Sample] = &self.move_hist[..self.hist_len];
+                    let h: &[Sample] = &self.move_hist[k][..self.hist_len[k]];
                     resample::resample_to_target(h, target)
                 };
-                if let Some(smp) = s {
-                    // 目标推导 = expected − LATENCY（Android 同式，§3.9
-                    // ——单源 resample::target_from_expected）；重采样坐
-                    // 标替换入事件。
+                if let Some(smp) = s.filter(|p| self.accepts_display_point(clamp_u32(p.x), clamp_u32(p.y))) {
                     ev.x = clamp_u32(smp.x);
                     ev.y = clamp_u32(smp.y);
                     did_resample = true;
                 }
             } else {
-                self.hist_len = 0; // 流断裂（DOWN/UP/CANCEL）——窗清零
+                // 流断裂（DOWN/UP/CANCEL）——只清该指针自己的窗，另一指的滑窗不受影响。
+                let k = self.hist_slot_for(ev.pointer_id);
+                self.hist_len[k] = 0;
             }
             if self.root_slot != NONE {
                 let n_before = out.len();
@@ -3735,7 +4404,26 @@ impl<const N: usize> Ui<N> {
             i += 1;
         }
         self.input_n = 0;
+        if self.gesture.lost_msgs != lost_before {
+            self.reconcile_press_after_loss();
+        }
         out
+    }
+
+    /// 消息缓冲溢出（`MSG_MAX`）后对账按压视觉：被丢的可能是 Release/Cancel/DragStart——
+    /// 手势槽已释放但 `press_react` 没见到消息，按压底色会一直残留（300 ms 内三连点
+    /// 的第三组即可复现）。凡是手势里已无按下指针的活动按压项，一律还原。
+    fn reconcile_press_after_loss(&mut self) {
+        let mut i = 0usize;
+        while i < self.press_map_n {
+            let e = self.press_map[i];
+            if e.active && !self.gesture.node_is_down(e.trigger.0) {
+                self.press_map[i].active = false;
+                self.press_map[i].saved_bg = None;
+                self.restore_press_visual(e.visual, e.saved_bg);
+            }
+            i += 1;
+        }
     }
 
     /// 触摸响应设计 v1.0 **C′ + A′**：以**当前时刻**推导重采样目标的
@@ -3764,6 +4452,9 @@ impl<const N: usize> Ui<N> {
     }
 
     pub fn node_at(&self, x: u32, y: u32) -> Option<NodeId> {
+        if !self.accepts_display_point(x, y) {
+            return None;
+        }
         // topmost 优先——单源委托 hit::node_at（z 序逆走 = 兄弟链尾侧先
         // 探；公共查询与 pump 消费两入口单一结论；环/死槽防御同源）。
         hit::node_at(
@@ -3777,31 +4468,146 @@ impl<const N: usize> Ui<N> {
 
     // —— 动画 ——
 
-    pub fn anim_add(&mut self, a: anim::Anim) -> Result<(), UiError> {
-        let mut i = 0usize;
-        while i < ANIM_MAX {
-            if self.anims[i].is_none() {
-                self.anims[i] = Some(a);
-                return Ok(());
-            }
-            i += 1;
-        }
-        Err(UiError::AnimFull)
+    pub fn motion_policy(&self) -> MotionPolicy {
+        self.motion_policy
     }
 
-    /// 弹簧入表（维三最小刀）：与 `anim_add` 同帽同错——表满
-    /// `AnimFull` loud；推进 = `render_frame` 内 `anim::spring_tick`
-    /// （与 anim tick 同帧同时钟）。
-    pub fn spring_add(&mut self, sp: anim::SpringProp) -> Result<(), UiError> {
-        let mut i = 0usize;
-        while i < ANIM_MAX {
-            if self.springs[i].is_none() {
-                self.springs[i] = Some(sp);
-                return Ok(());
-            }
-            i += 1;
+    pub fn set_motion_policy(&mut self, policy: MotionPolicy) -> MotionPolicy {
+        let old = self.motion_policy;
+        self.motion_policy = policy.normalized();
+        self.tighten_spring_budgets();
+        // 动效被整体关掉（Reduce Motion / enabled=false）时，在飞的 sink 立刻交终态并
+        // 释放——否则它们继续 active，`next_wakeup` 以"立刻交付终态"返回 last_now，
+        // 只按截止驱动而不渲染的宿主会在同一时戳上空转。
+        if !self.motion_budget().enabled {
+            self.step_motion_sinks(u64::MAX);
         }
-        Err(UiError::AnimFull)
+        old
+    }
+
+    fn motion_active_count(&self) -> usize {
+        self.anims.iter().filter(|a| a.is_some()).count()
+            + self.springs.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn admit_motion(&mut self, node: NodeId, spring: bool) -> Result<MotionBudget, UiError> {
+        let budget = self.motion_budget();
+        let limit = budget.max_active as usize;
+        let table_full = if spring { self.springs.iter().all(Option::is_some) }
+                         else { self.anims.iter().all(Option::is_some) };
+        if table_full || (limit < MOTION_MAX && self.motion_active_count() >= limit) {
+            // 旧树迟到的回调仍可按原接口入表，但不应挤掉同帧的新树交互。
+            // 只为有效请求在背压时回收，活条目之间仍严格执行两表总帽。
+            if self.slot_of(node).is_err() { return Err(UiError::AnimFull); }
+            self.prune_motion();
+            if self.motion_active_count() >= limit { return Err(UiError::AnimFull); }
+        }
+        Ok(budget)
+    }
+
+    /// 补间入场（契约不变）：只找空槽插入，同一 (node, prop) 上已有的补间**共存**（每帧按槽序
+    /// 后者覆盖，容量测试/Reduce Motion 两表测试以此为契约）。要"同属性新动画顶掉旧动画"
+    ///（对标 iOS UIView 动画 / Android Animator）用 `anim_replace`（跳到调用方的 from）或
+    /// `anim_add_from_current`（从呈现值无跳变改目标）。
+    pub fn anim_add(&mut self, mut a: anim::Anim) -> Result<(), UiError> {
+        let budget = self.admit_motion(a.node, false)?;
+        if !budget.enabled {
+            a.start_ns = 0;
+        }
+        a.dur_ns = budget.duration(a.dur_ns);
+        let slot = self.anims.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(a);
+        Ok(())
+    }
+    /// 补间替换：移除同一 (node, prop) 上在跑的补间后入场，`from` 按调用方显式值
+    ///（跳到 from 是契约）。替换不吃并发帽（同键不算并发）。
+    pub fn anim_replace(&mut self, mut a: anim::Anim) -> Result<(), UiError> {
+        self.anim_drop_same(a.node, a.prop, None);
+        let budget = self.admit_motion(a.node, false)?;
+        if !budget.enabled {
+            a.start_ns = 0;
+        }
+        a.dur_ns = budget.duration(a.dur_ns);
+        let slot = self.anims.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(a);
+        Ok(())
+    }
+    /// 补间改目标（无跳变）：以同一 (node, prop) 上旧补间在 `now_ns` 的**呈现值**为新动画的
+    /// `from`（旧动画未起跑则取其 from），再替换之；没有旧补间时等同 `anim_add`。
+    /// 返回是否发生了"从呈现值起跑"。
+    pub fn anim_add_from_current(&mut self, mut a: anim::Anim, now_ns: u64) -> Result<bool, UiError> {
+        let present = self.anim_drop_same(a.node, a.prop, Some(now_ns));
+        let retargeted = present.is_some();
+        if let Some(v) = present {
+            a.from = v;
+        }
+        let budget = self.admit_motion(a.node, false)?;
+        if !budget.enabled {
+            a.start_ns = 0;
+        }
+        a.dur_ns = budget.duration(a.dur_ns);
+        let slot = self.anims.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(a);
+        Ok(retargeted)
+    }
+    /// 移除同一 (node, prop) 上的补间；给了 `now_ns` 则返回旧补间在该时刻的呈现值
+    ///（未起跑取 from，已过期取 to，中间按缓动插值；多条同键时取最后一条——它是上一帧的赢家）。
+    fn anim_drop_same(&mut self, node: NodeId, prop: anim::AnimProp, now_ns: Option<u64>) -> Option<i32> {
+        let mut present = None;
+        for s in self.anims.iter_mut() {
+            if let Some(old) = s.as_ref() {
+                if old.node == node && old.prop == prop {
+                    if let Some(now) = now_ns {
+                        let elapsed = now.saturating_sub(old.start_ns);
+                        let v = if elapsed >= old.dur_ns {
+                            old.to
+                        } else {
+                            anim::interp(old.easing, old.from, old.to, elapsed, old.dur_ns)
+                        };
+                        present = Some(v);
+                    }
+                    *s = None;
+                }
+            }
+        }
+        present
+    }
+
+    /// 关闭弹簧时仍用独立槽提交终点，避免占用已满的普通动画表。
+    pub fn spring_add(&mut self, mut sp: anim::SpringProp) -> Result<(), UiError> {
+        sp.tighten(self.admit_motion(sp.node, true)?);
+        let slot = self.springs.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(sp);
+        Ok(())
+    }
+    /// 弹簧替换：移除同一 (node, prop) 上在跑的弹簧后入场（`spring_add` 本身仍是共存契约，
+    /// 两条同键弹簧会互相拉扯——与补间侧 `anim_replace` 对称）。
+    pub fn spring_replace(&mut self, mut sp: anim::SpringProp) -> Result<(), UiError> {
+        for s in self.springs.iter_mut() {
+            if let Some(old) = s.as_ref() {
+                if old.node == sp.node && old.prop == sp.prop {
+                    *s = None;
+                }
+            }
+        }
+        sp.tighten(self.admit_motion(sp.node, true)?);
+        let slot = self.springs.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(sp);
+        Ok(())
+    }
+    /// 弹簧改目标（iOS 式，保留当前速度与位置）：同一 (node, prop) 上有在跑的弹簧则就地
+    /// `retarget`，返回 true；没有则 false（调用方决定是否 `spring_add`）。不占新槽、不吃并发帽。
+    pub fn spring_retarget(&mut self, node: NodeId, prop: anim::AnimProp, target: i32) -> bool {
+        let mut hit = false;
+        for s in self.springs.iter_mut() {
+            if let Some(sp) = s.as_mut() {
+                if sp.node == node && sp.prop == prop {
+                    sp.retarget(target);
+                    hit = true;
+                }
+            }
+        }
+        hit
     }
 
     pub fn anim_clear(&mut self) {
@@ -3813,10 +4619,150 @@ impl<const N: usize> Ui<N> {
         }
     }
 
+    /// 直接子项的**内容延展** (w, h)：max(child.x + child.w)，同 y——子项的 x/y 本就是父相对摆位；
+    /// 子项溢出父盒时（Row 盒被 Scroll 夹到视口宽、格却排到 300）用它算真实滚动边界。
+    pub fn content_extent(&self, node: NodeId) -> Result<(i32, i32), UiError> {
+        let n = self.slot_of(node).ok().and_then(|i| self.nodes[i].as_ref()).ok_or(UiError::NodeBad)?;
+        let (mut w, mut h) = (0i32, 0i32);
+        let mut cur = n.first_child;
+        let mut guard = 0usize;
+        while cur != NONE && guard <= self.nodes.len() {
+            guard += 1;
+            let Some(c) = self.nodes.get(cur as usize).and_then(|o| o.as_ref()) else { break };
+            w = w.max(c.x.saturating_add(c.w));
+            h = h.max(c.y.saturating_add(c.h));
+            cur = c.next_sib;
+        }
+        Ok((w, h))
+    }
+    /// `node` 是否在 `ancestor` 的子树内（含自身）。ScrollController 判定"按下点在内容里"用。
+    pub fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
+        let mut cur = node;
+        for _ in 0..=self.nodes.len() {
+            if cur == ancestor {
+                return true;
+            }
+            let Some(n) = self.slot_of(cur).ok().and_then(|i| self.nodes[i].as_ref()) else {
+                return false;
+            };
+            if n.parent == u32::MAX || NodeId(n.parent) == cur {
+                return false;
+            }
+            cur = NodeId(n.parent);
+        }
+        false
+    }
+    /// 节点当前 paint 偏移 (ox, oy)——含动画/弹簧写到此刻的值（ScrollView 惯性跟读用）。
+    pub fn paint_offset(&self, node: NodeId) -> Result<(i32, i32), UiError> {
+        match self.slot_of(node).ok().and_then(|i| self.nodes[i].as_ref()) {
+            Some(n) => Ok((n.ox, n.oy)),
+            None => Err(UiError::NodeBad),
+        }
+    }
+    /// 取消同一 (node, prop) 上的全部补间与弹簧，返回取消条数（新触摸停下惯性用）。
+    pub fn cancel_motion_of(&mut self, node: NodeId, prop: anim::AnimProp) -> usize {
+        let mut n = 0;
+        for a in self.anims.iter_mut() {
+            if a.as_ref().is_some_and(|a| a.node == node && a.prop == prop) {
+                *a = None;
+                n += 1;
+            }
+        }
+        for sp in self.springs.iter_mut() {
+            if sp.as_ref().is_some_and(|sp| sp.node == node && sp.prop == prop) {
+                *sp = None;
+                n += 1;
+            }
+        }
+        n
+    }
+    /// 在跑的 (补间, 弹簧) 条数——测试/诊断读面（槽占用与背压判断）。
+    /// 引擎无钟——最近一帧的时刻（render/tick 写入）。需要 `start_ns` 的补间兜底（如无弹簧档
+    /// 下的列表惯性）以它为锚；从未渲染过 = 0。
+    pub fn now_ns(&self) -> u64 {
+        self.last_now_ns
+    }
+    /// 该节点该属性上是否有在途运动（补间或弹簧）——组件判断"我的运动还在跑"用，不看全局计数
+    /// （全局弹簧数为 0 不等于本节点没在动：无弹簧档下组件可能已换成补间）。
+    pub fn motion_active_on(&self, node: NodeId, prop: anim::AnimProp) -> bool {
+        self.anims.iter().any(|a| a.as_ref().is_some_and(|a| a.node == node && a.prop == prop))
+            || self.springs.iter().any(|s| s.as_ref().is_some_and(|s| s.node == node && s.prop == prop))
+    }
+    pub fn motion_counts(&self) -> (usize, usize) {
+        (
+            self.anims.iter().filter(|a| a.is_some()).count(),
+            self.springs.iter().filter(|s| s.is_some()).count(),
+        )
+    }
     pub fn anim_active(&self) -> bool {
         // 两表任一在飞 = 动画占用帧（弹簧在飞不得落 Idle——同 anims
-        // 语义；空表零动静，现状路径逐字保持）。
-        self.anims.iter().any(|a| a.is_some()) || self.springs.iter().any(|s| s.is_some())
+        // 语义；空表零动静，现状路径逐字保持）。G1：active sink 同算在飞。
+        self.anims.iter().any(|a| a.is_some())
+            || self.springs.iter().any(|s| s.is_some())
+            || self.motion_sinks.iter().filter_map(|s| s.as_deref()).any(|s| s.active())
+    }
+
+    /// G1 刀 1：注册应用自定义动效。`sink` 是 `'static mut`——`no_std` 无堆，应用侧
+    /// 放 `static mut`（独占移交：注册后只有 `Ui` 推进它）。满槽返 `AnimFull`（与
+    /// `anims[]` 同错误码——同一个"动画面满"语义）。
+    pub fn register_motion(&mut self, sink: &'static mut dyn motion::MotionSink) -> Result<(), UiError> {
+        // 已完成/0 时长的 sink 不占槽：此前 4 个 0 时长 LinearTween 就能把槽占满，
+        // 之后的动效 `AnimFull` 永远注册不进来。
+        if !sink.active() {
+            return Ok(());
+        }
+        let slot = self.motion_sinks.iter_mut().find(|s| s.is_none()).ok_or(UiError::AnimFull)?;
+        *slot = Some(sink);
+        Ok(())
+    }
+
+    /// 帧提交前的折叠线：从当前拓扑取得带的 x/y/w，向首个铰链 sink 请求当前
+    /// 插值角度。返回 9B `OP_WM_HINGE`（含 opcode）；无拓扑、无铰链 sink 或
+    /// 非铰链动效时返回 None。调用方可把结果直接发给 WM，不需要知道 sink 的
+    /// 具体类型；同一 `now_ns` 也会被随后 `render_text_frame` 的 sink tick 使用。
+    pub fn wm_hinge_req(&self, now_ns: u64, out: &mut [u8; 9]) -> Option<usize> {
+        let band = self.display_topology()?.hinge;
+        for sink in self.motion_sinks.iter().filter_map(|s| s.as_deref()) {
+            if let Some(wire) = sink.wm_hinge_req(&band, now_ns) {
+                out.copy_from_slice(&wire);
+                return Some(out.len());
+            }
+        }
+        None
+    }
+
+    /// 从 WM/传感器回灌当前折叠角；返回实际 retarget 的 sink 数量。
+    pub fn retarget_hinge(&mut self, angle_deg: u16, now_ns: u64) -> usize {
+        let mut n = 0;
+        for sink in self.motion_sinks.iter_mut().filter_map(|s| s.as_deref_mut()) {
+            if sink.retarget_hinge(angle_deg, now_ns) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// G1 刀 1：帧推进——对每个 active sink 调 `apply`，完成的 sink `finish` 后出槽。
+    /// 返回是否有 sink 在飞（参与 `anim_on`——有 sink 时帧算"动效占用"）。
+    /// `take` 出槽再 `apply(&mut *self)`——sink 指向应用侧 static，不与 self 别名；
+    /// 取出后 `self` 的 `&mut` 不与 `motion_sinks[i]` 冲突。
+    pub(crate) fn step_motion_sinks(&mut self, now_ns: u64) -> bool {
+        let mut any = false;
+        for i in 0..motion::MOTION_SINKS_MAX {
+            let Some(sink) = self.motion_sinks[i].take() else { continue };
+            if !sink.active() {
+                continue; // 已死的 sink 直接释放槽（不再放回）
+            }
+            let target: &mut dyn motion::MotionTarget = self;
+            sink.apply(target, now_ns);
+            if sink.active() {
+                self.motion_sinks[i] = Some(sink);
+                any = true;
+            } else {
+                sink.finish();
+            }
+        }
+        any
     }
 
     // —— 帧循环 ——
@@ -3835,12 +4781,11 @@ impl<const N: usize> Ui<N> {
         if self.vsync_period_ns == 0 {
             return 0;
         }
-        let hz = 1_000_000_000u64 / self.vsync_period_ns;
-        if hz > 255 {
-            255
-        } else {
-            hz as u8
-        }
+        let hz = (1_000_000_000u64 + self.vsync_period_ns / 2) / self.vsync_period_ns;
+        let b = self.motion_budget();
+        let cap = u64::from(b.fps_cap);
+        let cap = if !b.enabled { 0 } else if cap == 0 { u64::MAX } else { cap };
+        hz.min(cap).min(u64::from(u8::MAX)) as u8
     }
 
     pub fn render_frame<'a>(
@@ -3877,6 +4822,17 @@ impl<const N: usize> Ui<N> {
         text: Option<TextScratch<'a>>,
         enc: &mut CommandEncoder<'a>,
     ) -> frame::FrameOutcome {
+        // 输入与回执可跨队列抵达；过时采样不倒放时间线，不让下拍重复积分。
+        let now_ns = now_ns.max(self.last_now_ns);
+        // 逐槽终止失联回执，不依赖真正进过 Idle：持续动画或新输入也可能跨过截止。
+        // 只收回遥测匹配槽，不虚构服务端信用。交换删除后复核换来的槽。
+        let mut i = 0;
+        while i < self.inflight_n {
+            if now_ns.saturating_sub(self.inflight[i].2) / 1_000_000 > IDLE_AFTER_MS {
+                self.inflight_n -= 1;
+                self.inflight[i] = self.inflight[self.inflight_n];
+            } else { i += 1; }
+        }
         // doFrame 序列（§3.8）：anim tick → layout → paint → 遥测 → 相位推进。
         // D17：anim damage 经 viewport clip——tick 收 vp_w/vp_h。
         // B 面（S7 段E D1）：Layout 型动画产 (slot, mask) 入 staging——
@@ -3884,7 +4840,7 @@ impl<const N: usize> Ui<N> {
         // 漏斗 dirty/damage 无第三套语义；A 面 tick 直写现状保持。
         #[cfg(feature = "s7")]
         let mut staging = anim::AnimStaging::new();
-        #[cfg(feature = "s7")]
+        let budget = self.motion_budget();
         let anim_on = anim::tick(
             &mut self.anims,
             &mut self.nodes,
@@ -3892,20 +4848,12 @@ impl<const N: usize> Ui<N> {
             now_ns,
             self.vp_w,
             self.vp_h,
+            budget,
+            #[cfg(feature = "s7")]
             &mut staging,
+            &mut self.opacity,
+            &mut self.opacity_n,
         );
-        #[cfg(not(feature = "s7"))]
-        let anim_on = anim::tick(
-            &mut self.anims,
-            &mut self.nodes,
-            &mut self.damage,
-            now_ns,
-            self.vp_w,
-            self.vp_h,
-        );
-        // 弹簧推进（维三最小刀）：与 anim tick 同帧同时钟、同一 apply
-        // 落点；空表零动静（现状 golden 路径零漂移）。
-        #[cfg(feature = "s7")]
         let spring_on = anim::spring_tick(
             &mut self.springs,
             &mut self.nodes,
@@ -3913,18 +4861,15 @@ impl<const N: usize> Ui<N> {
             now_ns,
             self.vp_w,
             self.vp_h,
+            budget,
+            #[cfg(feature = "s7")]
             &mut staging,
+            &mut self.opacity,
+            &mut self.opacity_n,
         );
-        #[cfg(not(feature = "s7"))]
-        let spring_on = anim::spring_tick(
-            &mut self.springs,
-            &mut self.nodes,
-            &mut self.damage,
-            now_ns,
-            self.vp_w,
-            self.vp_h,
-        );
-        let anim_on = anim_on || spring_on;
+        // G1 刀 1：应用动效 sink 与 anim/spring 同帧推进——在 tick 之后、damage 判定之前。
+        let sink_on = self.step_motion_sinks(now_ns);
+        let anim_on = anim_on || spring_on || sink_on;
         #[cfg(feature = "s7")]
         for k in 0..staging.n {
             let (slot, m) = staging.items[k];
@@ -3933,6 +4878,7 @@ impl<const N: usize> Ui<N> {
         let metrics = metrics_of(&self.te, self.tm);
         let _stat = layout::relayout(
             &mut self.nodes,
+            &self.node_faces,
             self.vp_w,
             self.vp_h,
             &mut self.damage,
@@ -3945,12 +4891,10 @@ impl<const N: usize> Ui<N> {
             self.font_scale,
             &self.flex_map[..self.flex_map_n],
             &layout::RootGuide {
-                left: self.insets.left as i32,
-                top: self.insets.top as i32,
-                right: self.insets.right as i32,
-                bottom: self.insets.bottom as i32,
+                insets: self.insets,
                 bleed: &self.bleed[..self.bleed_n],
             },
+            &mut self.text_wrap,
         );
         let drew = !self.damage.is_empty(); // 无 damage 不提交（对齐条 6）
         let report = if drew && self.root_slot != NONE {
@@ -3961,6 +4905,7 @@ impl<const N: usize> Ui<N> {
             let text = text.unwrap_or(TextScratch::none());
             let (report, side) = paint::paint(
                 &self.nodes,
+                &self.node_faces,
                 self.root_slot,
                 self.paint_scope.as_ref(),
                 &self.opacity[..self.opacity_n],
@@ -3975,6 +4920,7 @@ impl<const N: usize> Ui<N> {
                     self.density,
                     self.font_scale,
                     self.radius_scale,
+                    self.text_wrap,
                 ),
                 enc,
                 self.icons, // D28 槽取传
@@ -3985,6 +4931,7 @@ impl<const N: usize> Ui<N> {
                 &theme::Tokens::pick(self.theme), // 双档取色（维八暗色刀）
             );
             self.text_store_used = side.store_used;
+            self.edit_geo = side.edit_geo;
             self.text_tally.runs += side.tally.runs;
             self.text_tally.merged += side.tally.merged;
             self.text_tally.fallbacks += side.tally.fallbacks;
@@ -4020,7 +4967,7 @@ impl<const N: usize> Ui<N> {
             jank: false,
         };
         self.telem.record(rec);
-        self.last_frame_seq = self.seq;
+        self.submission = drew.then_some(self.seq);
         self.last_expected_ns = expected;
         self.seq = self.seq.wrapping_add(1);
         if drew || anim_on || self.input_n > 0 {
@@ -4057,19 +5004,88 @@ impl<const N: usize> Ui<N> {
         self.phase
     }
 
+    // 延迟和整数平台期仅持有下一变化闹钟；近两拍保留起振提前量，
+    // 避免短序列切换 sticky 票。任何一个需要逐拍采样的轨道都可否决休眠。
+    fn deferred_motion(&self) -> Option<u64> {
+        if self.phase != frame::FramePhase::Run || self.input_n != 0 || self.spinup_anchor.is_some()
+            || !self.damage.is_empty() || self.gesture.any_dragging() || !self.anim_active() { return None; }
+        let budget = self.motion_budget();
+        if !budget.enabled { return None; }
+        let now = self.last_now_ns;
+        // lead = 2×vsync——"距下一变化 ≤ lead 就该醒，否则睡到那个变化"。**不用**
+        // `motion_interval_ns()`（含 30Hz 落画门 33.3ms——lead 会变 66ms 吞掉慢弹簧的
+        // 50ms 首像素）。`slow_spring_defers_until_a_real_pixel`：50ms > 33ms → 睡到 50ms；
+        // `run_wakeup_min`：anim 期限 ≤ lead → 让位给主路径。
+        let lead = self.vsync_period_ns.saturating_mul(2);
+        // None = 没有轨道给出期限；Some(MAX) = 真实的饱和时间线终点。
+        // 两者混用会让极慢动画每帧空醒，或让没有期限的 sink 永远不再推进。
+        let mut next: Option<u64> = None;
+        for a in self.anims.iter().flatten() {
+            let due = anim::quiet_until(a, &self.nodes, now, lead)?;
+            next = Some(next.map_or(due, |t| t.min(due)));
+        }
+        for sp in self.springs.iter().flatten() {
+            let due = sp.quiet_until(&self.nodes, now, budget)?;
+            if due.saturating_sub(now) <= lead { return None; }
+            next = Some(next.map_or(due, |t| t.min(due)));
+        }
+        // 活跃自定义 sink 没有明确的静默承诺时，不能只跟随另一条慢动画睡眠。
+        for s in self.motion_sinks.iter().filter_map(|s| s.as_deref()).filter(|s| s.active()) {
+            let due = s.next_change_ns(now)?;
+            next = Some(next.map_or(due, |t| t.min(due)));
+        }
+        next.filter(|t| t.saturating_sub(now) > lead)
+    }
+
+    /// 帧泵的自动采样门。未到期且无新输入、无脏区时不让其它事件提前消费动效帧。
+    /// 显式 render_frame 始终按调用者给定的时刻求值。
+    pub fn can_defer_motion_frame(&self, now_ns: u64) -> bool {
+        self.phase == frame::FramePhase::Run && self.input_n == 0 && self.spinup_anchor.is_none()
+            && self.damage.is_empty() && !self.gesture.any_dragging() && self.anim_active()
+            && self.next_wakeup().is_some_and(|deadline| now_ns < deadline)
+    }
+
     pub fn next_wakeup(&self) -> Option<u64> {
         // None = IDLE（撤软 vsync 定时器、睡事件——R3 对策）。单源委托
         // frame::next_wakeup：Run = min(vsync 拍点, 动画期限, 强降闹钟)、
         // Settle = 强降闹钟（在途回调迟到的兜底醒——§3.8）。
-        let anim_deadline = self
-            .anims
-            .iter()
-            .flatten()
-            .map(|a| a.start_ns.saturating_add(a.dur_ns))
+        if let Some(start) = self.deferred_motion() { return Some(start); }
+        let budget = self.motion_budget();
+        let anim_deadline = self.anims.iter().flatten().map(|a| {
+            // 混合时间线不让低频采样越过临近的首帧；同一时刻已采样则等终点。
+            if a.start_ns > self.last_now_ns { a.start_ns } else { a.start_ns.saturating_add(a.dur_ns) }
+        }).chain(self.springs.iter().flatten().filter_map(|sp| sp.deadline(budget)))
+            .chain(self.motion_sinks.iter().filter_map(|s| s.as_deref()).filter(|s| s.active()).filter_map(|s| s.next_change_ns(self.last_now_ns)))
             .min();
+        // 单改投票不会减少软件时钟唤醒。降帧仅约束自动动画，输入和主动 wake 仍即时响应。
+        let sampled_motion = self.phase == frame::FramePhase::Run && self.input_n == 0
+            && self.spinup_anchor.is_none() && self.damage.is_empty() && self.anim_active();
+        if sampled_motion {
+            let b = budget;
+            if anim_deadline.is_some_and(|end| end <= self.last_now_ns) { return Some(self.last_now_ns); }
+            if !b.enabled || (!b.springs && self.springs.iter().any(Option::is_some)) {
+                return Some(self.last_now_ns); // 降级收口：立刻交付终态
+            }
+            if b.fps_cap != 0 && b.fps_cap != u16::MAX {
+                let min_interval = 1_000_000_000 / u64::from(b.fps_cap);
+                if min_interval > self.vsync_period_ns {
+                    let due = self.last_now_ns.saturating_add(min_interval);
+                    return Some(due.min(anim_deadline.unwrap_or(u64::MAX)).max(self.last_now_ns));
+                }
+            }
+        }
+        // next_vsync_tick 含沿，适合起振；已采过的动画须从拍沿后再找下一拍。
+        let mut now = self.last_now_ns;
+        if sampled_motion {
+            if self.vsync_period_ns == 0 {
+                let due = now.saturating_add(DEFAULT_VSYNC_PERIOD_NS);
+                return Some(due.min(anim_deadline.unwrap_or(u64::MAX)).max(now));
+            }
+            now = now.saturating_add(1);
+        }
         frame::next_wakeup(
             self.phase,
-            self.last_now_ns,
+            now,
             self.last_work_ns,
             self.vsync_period_ns,
             self.vsync_phase_ns,
@@ -4086,6 +5102,7 @@ impl<const N: usize> Ui<N> {
     /// 既有矩形集，**确无任何 damage 才兜底 FULL**（「不欠拍」节奏契约
     /// ——点壁纸等无视觉变化面仍出一帧，起振遥测口径不漂）。
     pub fn wake(&mut self, now_ns: u64) {
+        let now_ns = now_ns.max(self.last_now_ns);
         // IDLE→Run 立即渲不欠拍 + 起振遥测。
         if self.phase == frame::FramePhase::Idle {
             self.telem.bump_idle_exits();
@@ -4110,9 +5127,11 @@ impl<const N: usize> Ui<N> {
         // 门由 embedder 提交前自查——backpressure 是义务不是建议）；帽
         // 满时 outstanding 不再增，漂移由 note_presented 应答重同步收口
         // （显示服务报的剩余信用是真值源）。
+        let Some(seq) = self.submission.take() else { return };
+        if self.inflight[..self.inflight_n].iter().any(|&(s, _, _)| s == seq) { return; }
         let _ = self.credits.submit();
         if self.inflight_n < self.inflight.len() {
-            self.inflight[self.inflight_n] = (self.last_frame_seq, self.last_expected_ns);
+            self.inflight[self.inflight_n] = (seq, self.last_expected_ns, self.last_now_ns);
             self.inflight_n += 1;
         }
     }
@@ -4135,6 +5154,9 @@ impl<const N: usize> Ui<N> {
                 Some(d) => presented_ns > d,
                 None => false,
             };
+            if status == FRAME_PRESENTED {
+                self.motion_limits.presented(presented_ns, expected, jank);
+            }
             self.telem.fill_presented(
                 seq,
                 presented_ns,
@@ -4164,7 +5186,10 @@ impl<const N: usize> Ui<N> {
         // 主源（60↔120 切档 deadline 差一倍）；actual 轨用回执拍点而非
         // embedder 本地读钟——呈现时刻单源化。refresh_ns=0 = 服务端无
         // 真相值（防御面）——不采纳，仅回填。
-        if refresh_ns != 0 {
+        if refresh_ns != 0 && status == FRAME_PRESENTED
+            && self.motion_limits.newer(presented_ns)
+            && self.inflight[..self.inflight_n].iter().any(|&(s, _, _)| s == seq)
+        {
             self.vsync_period_ns = refresh_ns as u64;
         }
         self.note_presented(seq, presented_ns, status, credits_remaining);
@@ -4176,12 +5201,22 @@ impl<const N: usize> Ui<N> {
         // 行中（interacting 第三信号——非拖按住不算）/ 帧循环 Idle；随票
         // 携渲染域像素数（B2b——高像素域 ballot_for 内 preferred/max 钳
         // 60，120 档在软渲染下结构性不可达）。
-        frame::ballot_for(
+        let mut vote = frame::ballot_for(
             self.anim_active(),
             self.gesture.any_dragging(),
-            self.phase == frame::FramePhase::Idle,
+            self.phase == frame::FramePhase::Idle || self.deferred_motion().is_some(),
             self.vp_w as u64 * self.vp_h as u64,
-        )
+        );
+        // 两个 0 要分：`enabled=false` 的 0（E0 熄屏/Reduce Motion）= 刷 0 帧；
+        // `enabled=true` 的 0（未设 plan）= 不帽。
+        let b = self.motion_budget();
+        let (cap, capped) = if !b.enabled { (0u16, true) } else if b.fps_cap == 0 { (0, false) } else { (b.fps_cap, true) };
+        if capped {
+            vote.max_hz = vote.max_hz.min(cap);
+            vote.preferred_hz = vote.preferred_hz.min(cap);
+            vote.min_hz = vote.min_hz.min(cap);
+        }
+        vote
     }
 
     // —— AST 双入口（入口②） ——
@@ -4262,7 +5297,7 @@ mod opacity_tests {
     fn rect(r: u8, g: u8, b: u8) -> ViewSpec {
         ViewSpec {
             kind: ViewKind::Rect,
-            key: 0,
+                        key: 0,
             props: Props::Rect(RectProps { bg: Color { r, g, b }, w: Some(8), h: Some(8), radius: 0 }),
         }
     }
@@ -4480,6 +5515,124 @@ mod opacity_tests {
         assert_eq!(sole_rect_color(&mut ui, 500), INK, "subsequent tap restores original bg");
     }
 
+    /// Viewport size change (rotation / split / free-form window) invalidates the pointer
+    /// coordinate space: an active press must be restored and the orphaned finger must
+    /// not produce Release/Click on lift. Same-size set_viewport (inset-only update)
+    /// must not disturb an in-flight press.
+    #[test]
+    fn viewport_resize_cancels_active_contacts() {
+        let mut ui = Ui::<32>::new(100, 100);
+        let root = ui.root();
+        let a = ui.add(root, flat_rect()).unwrap();
+        ui.layout();
+        let _ = ui.drain_damage();
+        ui.set_press_map(&[(a, a)]).unwrap();
+        pump(&mut ui, berry_guiproto::PHASE_DOWN, 5, 5, 1);
+        assert_eq!(sole_rect_color(&mut ui, 100), PRESSED_COLOR);
+        ui.set_viewport(100, 100);
+        assert_eq!(sole_rect_color(&mut ui, 150), PRESSED_COLOR, "same-size set_viewport keeps the press");
+        ui.set_viewport(160, 100);
+        ui.wake(200);
+        assert_eq!(sole_rect_color(&mut ui, 200), INK, "resize restores the pressed face");
+        let m = pump(&mut ui, berry_guiproto::PHASE_UP, 5, 5, 2);
+        assert!(m.is_empty(), "no Release/Click for a contact cancelled by resize: {m:?}");
+        // A fresh press in the new coordinate space works normally.
+        pump(&mut ui, berry_guiproto::PHASE_DOWN, 5, 5, 3);
+        assert_eq!(sole_rect_color(&mut ui, 300), PRESSED_COLOR);
+        pump(&mut ui, berry_guiproto::PHASE_UP, 5, 5, 4);
+        ui.wake(400);
+        assert_eq!(sole_rect_color(&mut ui, 400), INK);
+    }
+
+    /// One pump buffers at most MSG_MAX messages. Three quick taps on one node emit
+    /// Press/Release/Click ×2 + Press + Release + Click = 9, so the third Release/Click
+    /// overflow; the gesture slot is released but press_react never saw the Release —
+    /// the face stayed pressed forever. Lost messages now reconcile press visuals
+    /// against the gesture's live contacts.
+    #[test]
+    fn triple_click_in_one_pump_restores_the_pressed_face() {
+        let mut ui = Ui::<32>::new(100, 100);
+        let root = ui.root();
+        let a = ui.add(root, flat_rect()).unwrap();
+        ui.layout();
+        let _ = ui.drain_damage();
+        ui.set_press_map(&[(a, a)]).unwrap();
+        let mut ts = 1u64;
+        for _ in 0..3 {
+            ui.push_pointer(crate::hit::PtrEvent::from_wire(berry_guiproto::PHASE_DOWN, 0, 5, 5, ts, 0, 0)).unwrap();
+            ts += 1;
+            ui.push_pointer(crate::hit::PtrEvent::from_wire(berry_guiproto::PHASE_UP, 0, 5, 5, ts, 0, 0)).unwrap();
+            ts += 1;
+        }
+        let msgs = ui.pump_input(0);
+        assert_eq!(msgs.len(), crate::MSG_MAX, "buffer saturated by the triple tap");
+        ui.wake(100);
+        assert_eq!(sole_rect_color(&mut ui, 100), INK, "overflowed Release must not leave the face pressed");
+        // A later plain tap still presses and restores.
+        pump(&mut ui, berry_guiproto::PHASE_DOWN, 5, 5, 10);
+        assert_eq!(sole_rect_color(&mut ui, 200), PRESSED_COLOR);
+        pump(&mut ui, berry_guiproto::PHASE_UP, 5, 5, 11);
+        ui.wake(300);
+        assert_eq!(sole_rect_color(&mut ui, 300), INK);
+    }
+
+    /// Two fingers never share a resampling window: while pointer B drags right (214 → 260),
+    /// a static MOVE from pointer A at x=10 lands between B's samples; with one shared
+    /// window the resampler interpolated B's MOVE towards A (x < 214 — the drag jumped
+    /// backwards) and polluted the DragMove coordinates.
+    #[test]
+    fn two_pointers_keep_separate_resampling_windows() {
+        let mut ui = Ui::<32>::new(400, 400);
+        let root = ui.root();
+        // Fill the viewport (flat_rect is 8x8): both fingers must land on the node.
+        let a = ui
+            .add(
+                root,
+                ViewSpec { kind: ViewKind::Rect, key: 0, props: Props::Rect(RectProps { bg: INK, w: None, h: None, radius: 0 }) },
+            )
+            .unwrap();
+        ui.layout();
+        let _ = ui.drain_damage();
+        ui.set_press_map(&[(a, a)]).unwrap();
+        let ms = 1_000_000u64;
+        let t0 = 1_000_000_000u64;
+        let mut all: Vec<crate::desc::Msg> = Vec::new();
+        let ev = |ui: &mut Ui<32>, phase: u8, ptr: u16, x: u32, ts: u64| {
+            ui.push_pointer(crate::hit::PtrEvent::from_wire(phase, ptr, x, 5, ts, 0, 0)).unwrap();
+        };
+        ev(&mut ui, berry_guiproto::PHASE_DOWN, 0, 10, t0);
+        ev(&mut ui, berry_guiproto::PHASE_DOWN, 1, 210, t0);
+        let m1: Vec<crate::desc::Msg> = ui.pump_input(0).iter().copied().collect();
+        assert!(m1.len() == 2, "two DOWNs -> two Press: {m1:?}");
+        all.extend(m1);
+        ev(&mut ui, berry_guiproto::PHASE_MOVE, 1, 214, t0 + 10 * ms);
+        ev(&mut ui, berry_guiproto::PHASE_MOVE, 1, 230, t0 + 11 * ms);
+        let m2: Vec<crate::desc::Msg> = ui.pump_input(0).iter().copied().collect();
+        all.extend(m2);
+        // Strictly increasing timestamps (a non-monotonic window is refused wholesale
+        // by the resampler, which would mask the bug): B moves back, A is static in
+        // between, B moves on.
+        ev(&mut ui, berry_guiproto::PHASE_MOVE, 1, 214, t0 + 12 * ms);
+        ev(&mut ui, berry_guiproto::PHASE_MOVE, 0, 10, t0 + 13 * ms);
+        ev(&mut ui, berry_guiproto::PHASE_MOVE, 1, 260, t0 + 14 * ms);
+        // target = expected_present - RESAMPLE_LATENCY_MS = t0 + 13.5 ms: between A's and B's last samples.
+        let m3: Vec<crate::desc::Msg> = ui.pump_input(t0 + 18 * ms + 500_000).iter().copied().collect();
+        all.extend(m3);
+        let moves: Vec<u32> = all
+            .iter()
+            .filter_map(|m| match m {
+                crate::desc::Msg::DragMove { x, .. } => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert!(all.iter().any(|m| matches!(m, crate::desc::Msg::DragStart { .. })), "B must be dragging: {all:?}");
+        assert!(moves.len() >= 2, "drag emits moves: {all:?}");
+        // B's last MOVE (214 -> 260) must interpolate between B's own samples (~248);
+        // a shared window would pull it towards A's x=10 (~135).
+        assert!(*moves.last().unwrap() >= 214, "B's drag must never be pulled towards A's position: {moves:?} (all: {all:?})");
+        let _ = a;
+    }
+
     /// Removing a pressed widget must clean press_map so a new widget reusing the slot is not painted pressed.
     #[test]
     fn remove_cleans_press_map_before_slot_reuse() {
@@ -4487,7 +5640,7 @@ mod opacity_tests {
         let root = ui.root();
         let btn_spec = || ViewSpec {
             kind: ViewKind::Button,
-            key: 0,
+                        key: 0,
             props: Props::Button(crate::desc::ButtonProps {
                 label: crate::desc::TextBuf::new(b"OK").unwrap(),
                 style: crate::desc::ButtonStyle::Filled,
@@ -4547,7 +5700,7 @@ mod opacity_tests {
                 root,
                 ViewSpec {
                     kind: ViewKind::Input,
-                    key: 0,
+                                        key: 0,
                     props: Props::Input(crate::desc::InputProps {
                         placeholder: crate::desc::TextBuf::new(b"").unwrap(),
                         max_len: 32,
@@ -4558,14 +5711,14 @@ mod opacity_tests {
             .unwrap();
         ui.set_input_text(inp, b"abcd").unwrap();
         ui.set_input_caret(inp, 0).unwrap();
-        ui.place_input_caret(inp, 6);
+        ui.place_input_caret(inp, 6, 0); // 单行 Input 忽略 y
         assert_eq!(ui.input_caret(inp), Some(0), "negative zone_w must not shift caret past 0");
 
         // Case B: truncated UTF-8 tail byte [b'a', 0xE5] in laid-out input: clicking far right reaches len=2.
         ui.layout();
         ui.set_input_text(inp, &[b'a', 0xE5]).unwrap();
         ui.set_input_caret(inp, 0).unwrap();
-        ui.place_input_caret(inp, 180);
+        ui.place_input_caret(inp, 180, 0);
         assert_eq!(ui.input_caret(inp), Some(2), "truncated UTF-8 tail must still allow caret at end");
     }
 
@@ -4621,7 +5774,7 @@ mod opacity_tests {
                 r0,
                 ViewSpec {
                     kind: ViewKind::Col,
-                    key: 0,
+                                        key: 0,
                     props: Props::Col(crate::desc::ColProps {
                         gap: 0,
                         w: Some(200),
@@ -4669,13 +5822,13 @@ mod opacity_tests {
         let free_before = ui.free_count;
         let bad_col = ViewSpec {
             kind: ViewKind::Col,
-            key: 0,
+                        key: 0,
             props: Props::Rect(RectProps { bg: INK, w: Some(10), h: Some(10), radius: 0 }),
         };
         assert_eq!(ui.add(root, bad_col), Err(crate::UiError::NodeBad), "Col kind with Rect props rejected");
         let bad_rect = ViewSpec {
             kind: ViewKind::Rect,
-            key: 0,
+                        key: 0,
             props: Props::Col(crate::desc::ColProps {
                 gap: 0,
                 w: None,
@@ -4697,7 +5850,7 @@ mod opacity_tests {
                 root,
                 ViewSpec {
                     kind: ViewKind::Button,
-                    key: 42,
+                                        key: 42,
                     props: Props::Button(crate::desc::ButtonProps {
                         label: TextBuf::new(b"Run").unwrap(),
                         style: crate::desc::ButtonStyle::Filled,
@@ -4717,7 +5870,7 @@ mod opacity_tests {
             first_child: None,
             next_sibling: None,
             kind: ViewKind::Col,
-            key: 0,
+                        key: 0,
             depth: 0,
             x: 0,
             y: 0,
@@ -4737,7 +5890,7 @@ mod opacity_tests {
             y: 0,
             node: None,
             kind: None,
-            bounds: None,
+                        bounds: None,
         }; 2];
         let n_hits = ui.dump_hits(&[(10, 10), (300, 220)], &mut hits_out).unwrap();
         assert_eq!(n_hits, 2);
@@ -4787,5 +5940,72 @@ mod opacity_tests {
         assert_eq!(regs[0].label_len as usize, sem::A11Y_LABEL_MAX);
         assert_eq!(regs[0].label, exact_label);
         assert!(sem::a11y_region_roundtrip(&regs[0]));
+    }
+}
+
+#[cfg(test)]
+mod motion_policy_tests {
+    use super::{anim, MotionPolicy, NodeId, Ui};
+
+    #[test]
+    fn policy_scales_duration_and_folds_reduce_motion() {
+        let mut ui = Ui::<16>::new(320, 640);
+        let a = anim::Anim {
+            node: NodeId(0),
+            prop: anim::AnimProp::OffsetX,
+            from: 0,
+            to: 100,
+            start_ns: 10,
+            dur_ns: 1_000_000,
+            easing: anim::Easing::Linear,
+        };
+        ui.set_motion_policy(MotionPolicy { enabled: true, reduce_motion: false, duration_permille: 500, max_active: 2 });
+        ui.anim_add(a).unwrap();
+        assert_eq!(ui.anims[0].unwrap().dur_ns, 500_000);
+        ui.anim_clear();
+        ui.set_motion_policy(MotionPolicy { enabled: true, reduce_motion: true, duration_permille: 2000, max_active: 2 });
+        ui.anim_add(a).unwrap();
+        assert_eq!(ui.anims[0].unwrap().dur_ns, 0, "Reduce Motion 必须折叠到终点帧");
+    }
+
+    #[test]
+    fn policy_caps_active_animation_backpressure() {
+        let mut ui = Ui::<16>::new(320, 640);
+        ui.set_motion_policy(MotionPolicy { enabled: true, reduce_motion: false, duration_permille: 1000, max_active: 1 });
+        let a = anim::Anim {
+            node: NodeId(0),
+            prop: anim::AnimProp::OffsetY,
+            from: 0,
+            to: 10,
+            start_ns: 0,
+            dur_ns: 100,
+            easing: anim::Easing::Linear,
+        };
+        ui.anim_add(a).unwrap();
+        assert!(ui.anim_add(a).is_err(), "动画并发帽必须形成背压");
+        // 同键替换（anim_replace）不吃并发帽：替换后仍只有一条在跑。
+        ui.anim_replace(a).unwrap();
+        assert_eq!(ui.anims.iter().filter(|s| s.is_some()).count(), 1, "同键替换：只剩一条");
+    }
+
+    #[test]
+    fn init_in_place_matches_new() {
+        let mut slot = Box::<Ui<32>>::new_uninit();
+        Ui::<32>::init_in_place(&mut slot, 1088, 1920);
+        // SAFETY: `init_in_place` 已写入全部字段。
+        let in_place = unsafe { slot.assume_init() };
+        let direct = Ui::<32>::new(1088, 1920);
+        assert_eq!(in_place.free_count, direct.free_count);
+        assert_eq!(in_place.free_stack, direct.free_stack);
+        assert_eq!(in_place.gens, direct.gens);
+        assert_eq!(in_place.root_slot, direct.root_slot);
+        assert_eq!((in_place.vp_w, in_place.vp_h), (direct.vp_w, direct.vp_h));
+        assert_eq!(in_place.drag_slop_px, direct.drag_slop_px);
+        assert_eq!(in_place.font_scale, direct.font_scale);
+        assert_eq!(in_place.radius_scale, direct.radius_scale);
+        assert_eq!(in_place.density, direct.density);
+        assert_eq!(in_place.text_store_used, direct.text_store_used);
+        assert_eq!(in_place.hist_ptr, direct.hist_ptr);
+        assert_eq!(in_place.nodes.iter().filter(|n| n.is_some()).count(), 0);
     }
 }

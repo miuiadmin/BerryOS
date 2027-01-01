@@ -265,10 +265,113 @@ fn remove_node_drops_attached_anims() {
 }
 
 #[test]
+fn remove_subtree_cancels_pending_anim_and_running_spring_immediately() {
+    use berry_ui::anim::{SpringPreset, SpringProp};
+    use berry_ui::desc::{StackAlign, StackProps};
+
+    let mut ui = Ui::<16>::new(100, 100);
+    let root = ui.root();
+    let group = ui.add(root, ViewSpec {
+        kind: ViewKind::Stack,
+        key: 0,
+        props: Props::Stack(StackProps { align: StackAlign::Start }),
+    }).unwrap();
+    let child = ui.add(group, rect_spec(10, 10)).unwrap();
+    ui.anim_add(Anim {
+        node: child,
+        prop: AnimProp::OffsetX,
+        from: 0,
+        to: 30,
+        start_ns: 50_000_000,
+        dur_ns: 20_000_000,
+        easing: Easing::Linear,
+    }).unwrap();
+    ui.spring_add(SpringProp::new(child, AnimProp::OffsetY, 0, 80, 0, SpringPreset::Smooth)).unwrap();
+    frame(&mut ui, 0);
+    frame(&mut ui, 16_000_000);
+    assert!(ui.bounds(child).unwrap().y > 0);
+    ui.remove(group).unwrap();
+    assert!(!ui.anim_active(), "无须等下一帧，动画和弹簧都应当已撤");
+    let new = ui.add(root, rect_spec(10, 10)).unwrap();
+    assert_ne!(new, child);
+    frame(&mut ui, 70_000_000);
+    assert_eq!(ui.bounds(new).unwrap(), berry_ui::damage::RectI::new(0, 0, 10, 10));
+}
+
+
+#[test]
+fn remove_subtree_reclaims_all_runtime_side_tables() {
+    use berry_ui::desc::{InputKind, InputProps};
+    let mut ui = Ui::<24>::new(100, 100);
+    let root = ui.root();
+    let group = ui.add(root, ViewSpec { kind: ViewKind::Stack, key: 0, props: Props::Stack(berry_ui::desc::StackProps { align: berry_ui::desc::StackAlign::Start }) }).unwrap();
+    let child = ui.add(group, ViewSpec {
+        kind: ViewKind::Input,
+        key: 0,
+        props: Props::Input(InputProps { placeholder: berry_ui::TextBuf::new(b"").unwrap(), max_len: 32, input_kind: InputKind::Text }),
+    }).unwrap();
+    let visual = ui.add(group, rect_spec(20, 20)).unwrap();
+    ui.set_a11y(child, berry_ui::ROLE_BUTTON, b"child").unwrap();
+    ui.replace_press_map(&[(child, visual)]).unwrap();
+    ui.set_focus(Some(child)).unwrap();
+    ui.set_input_text(child, b"draft").unwrap();
+    ui.anim_add(Anim { node: child, prop: AnimProp::OffsetX, from: 0, to: 10, start_ns: 0, dur_ns: 100_000, easing: Easing::Linear }).unwrap();
+    ui.spring_add(berry_ui::anim::SpringProp::new(child, AnimProp::OffsetY, 0, 10, 0, berry_ui::anim::SpringPreset::Smooth)).unwrap();
+    assert_eq!(ui.focus(), Some(child));
+    assert_eq!(ui.input_text(child), Some(&b"draft"[..]));
+    assert!(ui.anim_active());
+
+    ui.remove(group).unwrap();
+    assert_eq!(ui.focus(), None);
+    assert_eq!(ui.input_text(child), None);
+    assert_eq!(ui.a11y_iter().count(), 0);
+    assert!(!ui.anim_active());
+}
+
+#[test]
+fn interaction_state_restore_keeps_live_focus() {
+    use berry_ui::desc::{InputKind, InputProps};
+    let mut ui = Ui::<12>::new(100, 100);
+    let root = ui.root();
+    let input = ui.add(root, ViewSpec { kind: ViewKind::Input, key: 0, props: Props::Input(InputProps { placeholder: berry_ui::TextBuf::new(b"").unwrap(), max_len: 16, input_kind: InputKind::Text }) }).unwrap();
+    ui.set_focus(Some(input)).unwrap();
+    let state = ui.interaction_state();
+    ui.set_focus(None).unwrap();
+    ui.restore_interaction_state(state);
+    assert_eq!(ui.focus(), Some(input));
+}
+
+#[test]
+fn interaction_state_restore_drops_dead_focus() {
+    use berry_ui::desc::{InputKind, InputProps};
+    let mut ui = Ui::<12>::new(100, 100);
+    let root = ui.root();
+    let input = ui.add(root, ViewSpec { kind: ViewKind::Input, key: 0, props: Props::Input(InputProps { placeholder: berry_ui::TextBuf::new(b"").unwrap(), max_len: 16, input_kind: InputKind::Text }) }).unwrap();
+    ui.set_focus(Some(input)).unwrap();
+    let state = ui.interaction_state();
+    ui.remove(input).unwrap();
+    ui.restore_interaction_state(state);
+    assert_eq!(ui.focus(), None);
+}
+#[test]
+fn interaction_state_drops_reused_slot_side_tables() {
+    let mut ui = Ui::<12>::new(100, 100);
+    let root = ui.root();
+    let old = ui.add(root, rect_spec(10, 10)).unwrap();
+    ui.replace_press_map(&[(old, old)]).unwrap();
+    ui.anim_add(Anim { node: old, prop: AnimProp::OffsetX, from: 0, to: 8, start_ns: 0, dur_ns: 1000, easing: Easing::Linear }).unwrap();
+    let state = ui.interaction_state();
+    ui.remove(old).unwrap();
+    let _fresh = ui.add(root, rect_spec(10, 10)).unwrap();
+    ui.restore_interaction_state(state);
+    assert!(!ui.anim_active(), "旧generation动画不得恢复到复用槽");
+}
+
+#[test]
 fn offset_damage_envelopes_descendant_footprint() {
     // v1 无裁剪：子显式宽可越父分配（Col 十字轴吃满父给、子 explicit w
-    // 优先）——动画祖先 Offset 的 damage 必须覆盖**子树视觉足迹**（子
-    // 随祖先挪动；只记动画节点自身界会漏子树尾影——§3.4 残像素对策）
+    // 优先）——动画祖先 Offset 的 damage 必须覆盖子树视觉足迹（子
+    // 随祖先挪动；只记动画节点自身界会漏子树尾影）。
     let mut ui = Ui::<16>::new(100, 100);
     let root = ui.root();
     let col = ui
@@ -299,6 +402,132 @@ fn offset_damage_envelopes_descendant_footprint() {
     assert!(out.drew);
     assert_eq!(out.damage.count, 1);
     assert_eq!(out.damage.rects[0], berry_guiproto::Rect { x: 0, y: 0, w: 100, h: 20 });
+}
+
+#[test]
+fn offset_batch_validates_before_writing_and_collapses_duplicates() {
+    let mut ui = Ui::<16>::new(256, 128);
+    let root = ui.root();
+    let a = ui.add(root, rect_spec(16, 16)).unwrap();
+    let stale = ui.add(root, rect_spec(16, 16)).unwrap();
+    ui.remove(stale).unwrap();
+    let b = ui.add(root, rect_spec(16, 16)).unwrap();
+    ui.layout();
+    ui.drain_damage();
+    ui.invalidate_rect(berry_ui::damage::RectI::new(240, 80, 8, 8));
+    let initial = *ui.damage();
+    let x = ui.bounds(a).unwrap();
+    let y = ui.bounds(b).unwrap();
+    assert_eq!(ui.set_offsets(&[(a, 20, 7), (b, 3, 5), (stale, 1, 5)]), Err(UiError::NodeBad));
+    assert_eq!(ui.set_offsets(&[(a, 5, 0); 17]), Err(UiError::NodeFull));
+    assert_eq!(ui.set_offsets(&[]), Ok(0));
+    assert_eq!(ui.set_offsets(&[(a, 80, 0), (a, 0, 0)]), Ok(0));
+    assert_eq!(*ui.damage(), initial);
+    assert_eq!(ui.bounds(a).unwrap(), x);
+    assert_eq!(ui.bounds(b).unwrap(), y);
+    ui.drain_damage();
+    let mut batch = [(a, 90, 10); 16];
+    batch[14] = (b, 7, 6);
+    batch[15] = (a, 5, 4);
+    assert_eq!(ui.set_offsets(&batch), Ok(2));
+    assert_eq!(ui.bounds(a).unwrap().x, x.x + 5);
+    assert_eq!(ui.bounds(b).unwrap().y, y.y + 6);
+    assert_eq!(ui.layout(), LayoutStat { measured: 0, placed: 0 });
+    assert!(ui.damage().envelope().unwrap().w < 90);
+    ui.drain_damage();
+    assert_eq!(ui.set_offsets(&batch), Ok(0));
+    assert!(ui.damage().is_empty());
+}
+
+#[test]
+fn offset_batch_parent_and_child_use_only_committed_geometry() {
+    let mut ui = Ui::<16>::new(400, 200);
+    let root = ui.root();
+    let parent = ui.add(root, ViewSpec { kind: ViewKind::Col, key: 0,
+        props: Props::Col(ColProps { gap: 0, w: Some(20), h: Some(20),
+            cross: berry_ui::layout::CrossAlign::Stretch }) }).unwrap();
+    let child = ui.add(parent, rect_spec(20, 20)).unwrap();
+    ui.layout();
+    ui.set_offset(child, 100, 0).unwrap();
+    ui.drain_damage();
+    let before = ui.bounds(child).unwrap();
+    assert_eq!(ui.set_offsets(&[(parent, 100, 0), (child, 0, 0)]), Ok(2));
+    assert_eq!(ui.bounds(child).unwrap(), before);
+    assert_eq!(ui.damage().envelope().unwrap().w, 120);
+}
+
+#[test]
+fn offset_batch_ancestor_coverage_matches_per_node_envelope() {
+    // 三层嵌套，叶子显式宽溢出中间层；批次含中间层与叶子但不含根。
+    // 叶子的包络被中间层覆盖，优化后跳过其单独遍历；最终损伤须与
+    // 逐节点 set_offset 的包络完全一致。
+    let build = || {
+        let mut ui = Ui::<16>::new(400, 200);
+        let root = ui.root();
+        let mid = ui.add(root, ViewSpec { kind: ViewKind::Col, key: 0,
+            props: Props::Col(ColProps { gap: 0, w: Some(20), h: Some(20),
+                cross: berry_ui::layout::CrossAlign::Stretch }) }).unwrap();
+        let leaf = ui.add(mid, rect_spec(200, 10)).unwrap();
+        ui.layout();
+        ui.drain_damage();
+        (ui, mid, leaf)
+    };
+    // 参考：逐节点版本，先 mid 后 leaf。
+    let (mut a, mid_a, leaf_a) = build();
+    a.set_offset(mid_a, 30, 5).unwrap();
+    a.set_offset(leaf_a, 30, 5).unwrap();
+    let expected = *a.damage();
+    // 批量版本：mid 与 leaf 同批。
+    let (mut b, mid_b, leaf_b) = build();
+    assert_eq!(b.set_offsets(&[(mid_b, 30, 5), (leaf_b, 30, 5)]), Ok(2));
+    assert_eq!(b.bounds(leaf_b).unwrap(), a.bounds(leaf_a).unwrap());
+    assert_eq!(b.damage().envelope(), expected.envelope());
+    assert_eq!(b.damage().count, expected.count);
+    // 只有叶子在批次里（中间层未动）时，叶子的包络必须单独提交。
+    let (mut c, _, leaf_c) = build();
+    assert_eq!(c.set_offsets(&[(leaf_c, 30, 5)]), Ok(1));
+    assert!(c.damage().envelope().unwrap().w >= 200);
+}
+
+#[test]
+fn offset_batch_ancestor_coverage_only_counts_changed_ancestors() {
+    // 祖先在批次里但偏移未变（被 changed 排除）时，后代不得被标记为 covered：
+    // 祖先没动，它的包络不会进入损伤集，后代必须单独提交。
+    let mut ui = Ui::<16>::new(400, 200);
+    let root = ui.root();
+    let mid = ui.add(root, ViewSpec { kind: ViewKind::Col, key: 0,
+        props: Props::Col(ColProps { gap: 0, w: Some(20), h: Some(20),
+            cross: berry_ui::layout::CrossAlign::Stretch }) }).unwrap();
+    let leaf = ui.add(mid, rect_spec(200, 10)).unwrap();
+    ui.layout();
+    ui.drain_damage();
+    // mid 的偏移写成 (0,0)——与当前相同，不进 changed；leaf 真动。
+    assert_eq!(ui.set_offsets(&[(mid, 0, 0), (leaf, 30, 5)]), Ok(1));
+    let w = ui.damage().envelope().unwrap().w;
+    assert!(w >= 200, "unchanged ancestor must not swallow leaf damage: w={w}");
+}
+
+#[test]
+fn offset_batch_root_ancestor_covers_all_descendants() {
+    // 根在批次里时，任何后代都被根的包络覆盖；损伤只提交根一次。
+    let mut ui = Ui::<16>::new(400, 200);
+    let root = ui.root();
+    let a = ui.add(root, rect_spec(50, 50)).unwrap();
+    let b = ui.add(root, rect_spec(50, 50)).unwrap();
+    ui.layout();
+    ui.drain_damage();
+    assert_eq!(ui.set_offsets(&[(root, 0, 0), (a, 10, 10), (b, 20, 20)]), Ok(2));
+    // 根偏移未变(0,0)→不在 changed；a、b 各自提交，无覆盖。
+    // a、b 移动后的包络可能相交被 try_merge 并成一个，count 不是提交次数；
+    // adds 记录 pre-merge 入集尝试，才是"提交了几次"。
+    let d = *ui.damage();
+    assert_eq!(d.adds, 2, "two independent subtrees must each submit damage");
+    let env = d.envelope().unwrap();
+    assert!(env.w >= 60 && env.h >= 60, "envelope must cover both moved subtrees");
+    ui.drain_damage();
+    // 根真动、a、b 也动：三者都进 changed，但 a、b 被根覆盖，损伤只记根一次。
+    assert_eq!(ui.set_offsets(&[(root, 5, 5), (a, 15, 15), (b, 25, 25)]), Ok(3));
+    assert_eq!(ui.damage().adds, 1, "root envelope must absorb both descendants");
 }
 
 #[test]
@@ -404,4 +633,188 @@ fn quad_cubic_out_fixed_point_pins() {
         assert_eq!(ui.bounds(a).unwrap(), berry_ui::damage::RectI::new(1000, 0, 10, 10));
         assert!(!ui.anim_active());
     }
+}
+
+#[test]
+fn anim_replace_drops_same_node_prop_tween_but_keeps_others() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    let anim = |prop: AnimProp, from: i32, to: i32| Anim {
+        node: a,
+        prop,
+        from,
+        to,
+        start_ns: 1000,
+        dur_ns: 10_000,
+        easing: Easing::Linear,
+    };
+    ui.anim_add(anim(AnimProp::OffsetX, 0, 10)).unwrap();
+    ui.anim_add(anim(AnimProp::OffsetY, 0, 10)).unwrap(); // 另一属性：不被替换
+    ui.anim_replace(anim(AnimProp::OffsetX, 4, 20)).unwrap(); // 同属性：顶掉 0→10
+    // 中点 now=6000：只有新 OffsetX 在跑 → ox = 4 + 16/2 = 12（anim_add 共存契约会按槽序覆盖）；
+    // OffsetY 仍在 → oy = 5。
+    frame(&mut ui, 6000);
+    assert_eq!(ui.bounds(a).unwrap(), berry_ui::damage::RectI::new(12, 5, 10, 10));
+}
+
+#[test]
+fn anim_add_from_current_starts_at_present_value_without_jump() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    ui.anim_add(Anim {
+        node: a,
+        prop: AnimProp::OffsetX,
+        from: 0,
+        to: 10,
+        start_ns: 0,
+        dur_ns: 10_000,
+        easing: Easing::Linear,
+    })
+    .unwrap();
+    frame(&mut ui, 5000); // 呈现值 5
+    // 改目标到 30：from 被改为呈现值 5（调用方给的 -100 被忽略），从 now 起跑无跳变。
+    let retargeted = ui
+        .anim_add_from_current(
+            Anim {
+                node: a,
+                prop: AnimProp::OffsetX,
+                from: -100,
+                to: 30,
+                start_ns: 5000,
+                dur_ns: 1000,
+                easing: Easing::Linear,
+            },
+            5000,
+        )
+        .unwrap();
+    assert!(retargeted, "有旧补间 → 应从呈现值起跑");
+    frame(&mut ui, 5000);
+    assert_eq!(ui.bounds(a).unwrap(), berry_ui::damage::RectI::new(5, 0, 10, 10), "起点帧无跳变");
+    frame(&mut ui, 6000);
+    assert_eq!(ui.bounds(a).unwrap(), berry_ui::damage::RectI::new(30, 0, 10, 10), "终点 30");
+    // 没有旧补间：等同 anim_add，返回 false，from 按调用方。
+    let fresh = ui
+        .anim_add_from_current(
+            Anim {
+                node: a,
+                prop: AnimProp::OffsetX,
+                from: 0,
+                to: 7,
+                start_ns: 7000,
+                dur_ns: 1000,
+                easing: Easing::Linear,
+            },
+            6500,
+        )
+        .unwrap();
+    assert!(!fresh);
+    frame(&mut ui, 8000);
+    assert_eq!(ui.bounds(a).unwrap(), berry_ui::damage::RectI::new(7, 0, 10, 10));
+}
+
+fn spring(node: berry_ui::NodeId, prop: AnimProp, from: i32, target: i32) -> berry_ui::anim::SpringProp {
+    berry_ui::anim::SpringProp::new(node, prop, from, target, 0, berry_ui::anim::SpringPreset::Smooth)
+}
+
+#[test]
+fn spring_replace_drops_same_key_and_keeps_others() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    ui.spring_add(spring(a, AnimProp::OffsetX, 0, 20)).unwrap();
+    ui.spring_add(spring(a, AnimProp::OffsetY, 0, 30)).unwrap();
+    ui.spring_replace(spring(a, AnimProp::OffsetX, 0, -10)).unwrap();
+    assert_eq!(ui.motion_counts(), (0, 2), "同键只剩一条 + 另属性一条 = 2 条弹簧");
+    // 跑到静止：OffsetX 终值 -10（新目标）、OffsetY 终值 30（未被误删）。
+    for now in [50_000_000u64, 400_000_000, 2_000_000_000] {
+        frame(&mut ui, now);
+    }
+    let b = ui.bounds(a).unwrap();
+    assert!((b.x + 10).abs() <= 1 && (b.y - 30).abs() <= 1, "替换后新目标生效、另属性保留：{:?}", (b.x, b.y));
+}
+
+#[test]
+fn spring_retarget_keeps_position_and_velocity_in_place() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    ui.spring_add(spring(a, AnimProp::OffsetX, 0, 100)).unwrap();
+    // 让弹簧先跑一段：首帧只是起点（dt=0），第二帧起有位移与速度。
+    frame(&mut ui, 30_000_000);
+    frame(&mut ui, 90_000_000);
+    let before = ui.bounds(a).unwrap().x;
+    assert!(before > 0 && before < 100, "中途位置 0..100，实得 {before}");
+    assert!(!ui.spring_retarget(a, AnimProp::OffsetY, 5), "无此键 → false");
+    assert!(ui.spring_retarget(a, AnimProp::OffsetX, 100), "同目标也命中（retarget 自身 no-op）");
+    assert!(ui.spring_retarget(a, AnimProp::OffsetX, -40), "改目标命中");
+    assert_eq!(ui.motion_counts().1, 1, "不占新槽");
+    // 改目标后从当前位置附近继续（不跳回 from=0，也不跳到 -40）。
+    frame(&mut ui, 90_000_001);
+    frame(&mut ui, 150_000_000);
+    let after = ui.bounds(a).unwrap().x;
+    assert!(after <= before + 12 && after > before - 40, "保留位置/速度的连续性：{before} → {after}");
+    // 最终收敛到新目标 -40（弹簧静止阈值 ±1px）。
+    for now in [400_000_000u64, 1_500_000_000, 4_000_000_000] {
+        frame(&mut ui, now);
+    }
+    let end = ui.bounds(a).unwrap().x;
+    assert!((end + 40).abs() <= 1, "收敛到 -40，实得 {end}");
+}
+
+#[test]
+fn paint_offset_reads_anim_value_and_cancel_motion_of_stops_it() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    assert_eq!(ui.paint_offset(a).unwrap(), (0, 0));
+    ui.anim_add(Anim {
+        node: a,
+        prop: AnimProp::OffsetX,
+        from: 0,
+        to: 10,
+        start_ns: 0,
+        dur_ns: 10_000,
+        easing: Easing::Linear,
+    })
+    .unwrap();
+    ui.spring_add(spring(a, AnimProp::OffsetY, 0, 50)).unwrap();
+    frame(&mut ui, 5000);
+    assert_eq!(ui.paint_offset(a).unwrap().0, 5, "读到补间此刻的值");
+    // 取消 X：补间移除、值停在 5；Y 弹簧不受影响。
+    assert_eq!(ui.cancel_motion_of(a, AnimProp::OffsetX), 1);
+    assert_eq!(ui.motion_counts(), (0, 1));
+    frame(&mut ui, 9000);
+    assert_eq!(ui.paint_offset(a).unwrap().0, 5, "取消后不再推进");
+    assert_eq!(ui.cancel_motion_of(a, AnimProp::OffsetY), 1, "弹簧同键也能取消");
+    assert_eq!(ui.motion_counts(), (0, 0));
+}
+
+#[test]
+fn opacity_tween_writes_side_table_with_damage_and_clears_at_255() {
+    let mut ui = Ui::<16>::new(100, 100);
+    let a = settled(&mut ui);
+    assert_eq!(ui.opacity(a), 255);
+    let anim = |from: i32, to: i32, start_ns: u64| Anim {
+        node: a,
+        prop: AnimProp::Opacity,
+        from,
+        to,
+        start_ns,
+        dur_ns: 1000,
+        easing: Easing::Linear,
+    };
+    ui.anim_add(anim(255, 0, 0)).unwrap();
+    let out = frame(&mut ui, 500);
+    assert!(out.drew && out.damage.count >= 1, "透明度变化伤及子树");
+    assert_eq!(ui.opacity(a), 128, "中点 ≈ 128（255 → 0 线性）");
+    frame(&mut ui, 1000);
+    assert_eq!(ui.opacity(a), 0, "终点 0");
+    assert_eq!(ui.motion_counts(), (0, 0), "完成移除");
+    // 回 255：与 set_opacity 同语义——条目移除，等价完全不透明。
+    ui.anim_add(anim(0, 255, 2000)).unwrap();
+    frame(&mut ui, 3000);
+    assert_eq!(ui.opacity(a), 255);
+    // 同键替换不叠两条（anim_replace）。
+    ui.anim_replace(anim(255, 10, 4000)).unwrap();
+    ui.anim_replace(anim(10, 200, 4000)).unwrap();
+    assert_eq!(ui.motion_counts().0, 1);
+    frame(&mut ui, 4500);
+    assert_eq!(ui.opacity(a), 105, "第二条生效：10 → 200 中点");
 }

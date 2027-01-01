@@ -1,0 +1,132 @@
+name: E2E Nightly & Release Qualification
+
+# L2 每日构建 / 发版前质量门禁（生产镜像黑盒 E2E + 软件包 + 宏观性能 + 混沌长稳 + 兼容矩阵）。
+#
+# 与 L1 PR 门禁（public-ci.yml / host-tests.yml）分离：
+# - 定时每晚触发，也支持手动 workflow_dispatch 选加速模式与压测时长；
+# - 推荐使用固定硬件自托管 runner（macOS arm64 HVF 或 Linux KVM）以开启真实耗时回归门禁
+#   （enforce_timing=true）；在 GitHub 托管 ubuntu-24.04（TCG）上只强制执行确定性计数与
+#   内存泄漏斜率门禁，不以 TCG 绝对耗时误报。
+
+on:
+  schedule:
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner label (ubuntu-24.04 or self-hosted)'
+        required: false
+        default: 'ubuntu-24.04'
+      accel:
+        description: 'QEMU accelerator (tcg / hvf / kvm / auto)'
+        required: false
+        default: 'tcg'
+      churn_rounds:
+        description: 'Macro perf app open/close churn rounds'
+        required: false
+        default: '12'
+      soak_seconds:
+        description: 'Chaotic soak duration in seconds'
+        required: false
+        default: '300'
+      enforce_timing:
+        description: 'Fail on >30% timing regression (enable on fixed HVF/KVM hardware)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e-qualification:
+    name: Production E2E · Pkg · Perf · Soak · Compat
+    if: github.repository == 'miuiadmin/BerryOS'
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 安装 QEMU >= 10 与 just（托管 Linux runner）
+        if: runner.os == 'Linux'
+        run: bash tools/hosted-ci-setup.sh
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.97.0
+          targets: aarch64-unknown-none,aarch64-unknown-linux-musl,x86_64-unknown-none
+
+      - name: 工具链地板与 E2E 框架自检
+        run: |
+          bash tools/floor-check.sh
+          just e2e-selftest
+
+      - name: 构建同步内核、用户态、.bap 软件包与 GPT 生产镜像
+        run: |
+          just build
+          bash tools/check-guest-apps.sh
+          just check-bap-all
+          just image-gpt
+
+      - name: Track 1 · 生产镜像黑盒用户旅程 E2E（J1~J11）
+        env:
+          AAVMF_CODE: ${{ runner.os == 'Linux' && '/home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd' || '/opt/homebrew/share/qemu/edk2-aarch64-code.fd' }}
+        run: |
+          just e2e-prod --image out/gpt/berryos.img --accel "${{ inputs.accel || 'tcg' }}" --journeys J1,J2,J3,J4,J5,J6,J7,J8,J9,J10,J11
+
+      - name: Track 2 · 软件包（.bap）端到端测试（P1~P5）
+        run: |
+          just e2e-pkg --suites P1,P2,P3,P4,P5
+
+      - name: Track 3a · 宏观性能与内存/进程泄漏斜率门禁
+        env:
+          AAVMF_CODE: ${{ runner.os == 'Linux' && '/home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd' || '/opt/homebrew/share/qemu/edk2-aarch64-code.fd' }}
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.enforce_timing }}" = "true" ]; then
+            EXTRA="--enforce-timing"
+          fi
+          just perf-e2e --image out/gpt/berryos.img --accel "${{ inputs.accel || 'tcg' }}" \
+            --churn-rounds "${{ inputs.churn_rounds || '12' }}" --record-history $EXTRA
+
+      - name: Track 3b · 低配多核混沌长稳压测（256M RAM + 2 核）
+        env:
+          AAVMF_CODE: ${{ runner.os == 'Linux' && '/home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd' || '/opt/homebrew/share/qemu/edk2-aarch64-code.fd' }}
+        run: |
+          just soak-e2e --image out/gpt/berryos.img --accel "${{ inputs.accel || 'tcg' }}" \
+            --mem 256M --smp 2 --duration "${{ inputs.soak_seconds || '300' }}"
+
+      - name: Track 4 · 正交兼容性矩阵（多核/多分辨率/ramfb/POSIX）
+        env:
+          AAVMF_CODE: ${{ runner.os == 'Linux' && '/home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd' || '/opt/homebrew/share/qemu/edk2-aarch64-code.fd' }}
+        run: |
+          just e2e-compat --image out/gpt/berryos.img --cells C1,C2,C3,C4,C5,C6
+
+      - name: 汇总性能与兼容报告到 Job Summary
+        if: always()
+        run: |
+          for f in out/logs/e2e-perf/*/report.md out/logs/e2e-compat/*/matrix.md; do
+            if [ -f "$f" ]; then
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+              printf '\n---\n\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: 归档 E2E 回执与失败取证包
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-qualification-evidence
+          retention-days: 30
+          if-no-files-found: ignore
+          path: |
+            out/logs/e2e-prod
+            out/logs/e2e-pkg
+            out/logs/e2e-perf
+            out/logs/e2e-soak
+            out/logs/e2e-compat
+            out/perf-history

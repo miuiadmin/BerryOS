@@ -59,6 +59,8 @@
 use crate::damage::{i64_to_i32_sat, subtract_one, DamageSet, RectI, RectSet};
 use crate::desc::{ButtonStyle, Orientation, Props, ViewKind};
 use crate::metrics::{Coverage, GlyphGeom, IconSource, ProportionalTextMetrics, TextEngine, TextMetrics, TextScratch};
+#[cfg(feature = "vector")]
+use crate::metrics::Placed;
 use crate::symbols::SymbolPack;
 use crate::{Node, NodeId};
 use berry_gfx::cmd::{Color, CommandEncoder, GlyphPos, GlyphRun, ImageSrc, Mask, MaskBlend, MaskRef, Rect as GfxRect};
@@ -124,6 +126,7 @@ fn px(v: i32, di: crate::Density) -> i32 {
 /// normal/pressed/disabled（[`NodeVisState`]——disabled 优先于
 /// pressed，禁用件不表达按压反馈；写侧 set_disabled 挂 lib.rs 面后
 /// 续刀，本面只立查表机制）。
+#[derive(Clone, Copy)]
 pub struct PressedVis {
     pub slots: [u32; 32],
     pub n: usize,
@@ -292,6 +295,8 @@ pub struct TextTally {
 pub(crate) struct PaintSide {
     pub store_used: usize,
     pub tally: TextTally,
+    /// 本帧记录的多行 Edit 命中几何（原样拷回 [`crate::Ui::edit_geo`]）。
+    pub edit_geo: [Option<crate::text_edit::EditGeo>; crate::text_edit::EDIT_GEO_SLOTS],
 }
 
 /// 一帧的作画暂存区。`'a` 与 encoder 同源——命令表里的引用钉在它上面：点阵
@@ -301,6 +306,69 @@ pub(crate) struct PaintSide {
 /// 并引用字形存储区里已经写定的字节。`engine` = 矢量文字引擎（`None` = 文字
 /// 走点阵），它的借用 `'e` 只活到这一次作画结束——引擎不往外借字节，命令表
 /// 不引用它。
+/// 测量探针（仅 test 构建）：`draw_text` 三个子阶段的调用次数与累计纳秒。
+/// 生产构建零开销。读法：`paint::timing_snapshot()` 返回 (plan, collect, emit)。
+#[cfg(feature = "timing")]
+pub mod timing {
+    //! 测量探针（feature `timing`，host-only）：`draw_text` 三个子阶段的调用
+    //! 次数与累计纳秒。生产构建零开销。读法：`timing::snapshot()` → (plan, collect, emit)。
+    extern crate std;
+    use std::cell::Cell;
+    #[derive(Default, Clone, Copy, Debug)]
+    pub struct Bucket {
+        pub calls: u64,
+        pub ns: u64,
+    }
+    std::thread_local! {
+        static PLAN: Cell<Bucket> = Cell::new(Bucket::default());
+        static COLLECT: Cell<Bucket> = Cell::new(Bucket::default());
+        static EMIT: Cell<Bucket> = Cell::new(Bucket::default());
+        static CULL: Cell<Bucket> = Cell::new(Bucket::default());
+        static NODE: Cell<Bucket> = Cell::new(Bucket::default());
+    }
+    pub enum Phase { Plan, Collect, Emit, Cull, Node }
+    pub struct Guard(Phase, std::time::Instant);
+    fn enter(phase: Phase) -> Guard {
+        Guard(phase, std::time::Instant::now())
+    }
+    pub fn plan() -> Guard { enter(Phase::Plan) }
+    pub fn collect() -> Guard { enter(Phase::Collect) }
+    pub fn emit() -> Guard { enter(Phase::Emit) }
+    pub fn cull() -> Guard { enter(Phase::Cull) }
+    pub fn node() -> Guard { enter(Phase::Node) }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let dt = self.1.elapsed().as_nanos() as u64;
+            let bump = |c: &Cell<Bucket>| {
+                let mut b = c.get();
+                b.calls += 1;
+                b.ns += dt;
+                c.set(b);
+            };
+            match self.0 {
+                Phase::Plan => PLAN.with(bump),
+                Phase::Collect => COLLECT.with(bump),
+                Phase::Emit => EMIT.with(bump),
+                Phase::Cull => CULL.with(bump),
+                Phase::Node => NODE.with(bump),
+            }
+        }
+    }
+    pub fn snapshot() -> (Bucket, Bucket, Bucket) {
+        (PLAN.with(|c| c.get()), COLLECT.with(|c| c.get()), EMIT.with(|c| c.get()))
+    }
+    pub fn snapshot_walk() -> (Bucket, Bucket) {
+        (CULL.with(|c| c.get()), NODE.with(|c| c.get()))
+    }
+    pub fn reset() {
+        PLAN.with(|c| c.set(Bucket::default()));
+        COLLECT.with(|c| c.set(Bucket::default()));
+        EMIT.with(|c| c.set(Bucket::default()));
+        CULL.with(|c| c.set(Bucket::default()));
+        NODE.with(|c| c.set(Bucket::default()));
+    }
+}
+
 pub(crate) struct Scratch<'a, 'e> {
     glyphs: &'a mut [GlyphPos],
     bytes: &'a mut [u8],
@@ -318,6 +386,18 @@ pub(crate) struct Scratch<'a, 'e> {
     font_scale: u16,
     /// 全局主题圆角系数（千分比，1000 = 100%；0 = 全直角）：组件外形的圆角按它缩放。
     radius_scale: u16,
+    /// 帧内排位缓存：收集遍为每个文字节点排好的位留给落笔遍复用（同一 text 切片、
+    /// 同一 em/x 两遍结果相同，省一次 `plan`）。key 用 text 切片地址——同一帧内
+    /// `nodes[slot].text` 的地址不变。只在 store 在位（收集遍存在）时有内容。
+    #[cfg(feature = "vector")]
+    plan_cache: alloc::vec::Vec<((u64, usize, i32, u32), usize, alloc::vec::Vec<Placed>)>,
+    /// 多行 Edit 的命中几何记录（见 [`crate::text_edit::EditGeo`]）：每帧 paint 写、
+    /// render_frame 拷回 Ui，输入侧 Release(x,y) 选行用。槽内按节点复用，否则轮转。
+    edit_geo: [Option<crate::text_edit::EditGeo>; crate::text_edit::EDIT_GEO_SLOTS],
+    edit_geo_next: usize,
+    /// 换行 Text 的计划表（[`crate::Ui::set_text_wrap`]）：Text 分支按行切片发射。
+    /// 按值拷入（2.5 KB/帧）——借用 `&self.text_wrap` 活不到字形缓冲的 `'a`。
+    wrap: [Option<crate::layout::WrapEntry>; crate::layout::TEXT_WRAP_MAX],
 }
 
 impl<'a, 'e> Scratch<'a, 'e> {
@@ -333,6 +413,7 @@ impl<'a, 'e> Scratch<'a, 'e> {
         density: crate::Density,
         font_scale: u16,
         radius_scale: u16,
+        wrap: [Option<crate::layout::WrapEntry>; crate::layout::TEXT_WRAP_MAX],
     ) -> Scratch<'a, 'e> {
         let TextScratch { bytes, glyphs: records } = text;
         let store = match engine {
@@ -349,6 +430,11 @@ impl<'a, 'e> Scratch<'a, 'e> {
             density: crate::Density::new(density.num, density.den),
             font_scale,
             radius_scale,
+            #[cfg(feature = "vector")]
+            plan_cache: alloc::vec::Vec::new(),
+            edit_geo: [None; crate::text_edit::EDIT_GEO_SLOTS],
+            edit_geo_next: 0,
+            wrap,
         }
     }
 }
@@ -440,6 +526,7 @@ impl<'a> GlyphStore<'a> {
 /// （[`node_alpha`]），每个叶子带着自己的有效值发射——见 [`paint_once`]。
 pub(crate) fn paint<'a, 'e>(
     nodes: &[Option<Node>],
+    node_faces: &[u8],
     root: u32,
     scope: Option<&PaintScope>,
     opac: &[(NodeId, u8)],
@@ -466,13 +553,15 @@ pub(crate) fn paint<'a, 'e>(
                 Some(store) => store.phase = StorePhase::Collect,
                 None => break,
             }
-            paint_once(nodes, root, scope, opac, vp, damage, &mut scratch, enc, icons, symbols, pressed, focus_slot, texts, tokens);
+            paint_once(nodes, node_faces, root, scope, opac, vp, damage, &mut scratch, enc, icons, symbols, pressed, focus_slot, texts, tokens);
             *enc = CommandEncoder::new(); // 收集那一遍录的命令不作数
             let store = scratch.store.as_mut().unwrap();
             if !store.wall {
                 break;
             }
             store.clear();
+            #[cfg(feature = "vector")]
+            scratch.plan_cache.clear();
             scratch.engine.as_deref_mut().map(|e| e.forget());
             if store.retried {
                 store.failed = true;
@@ -491,9 +580,9 @@ pub(crate) fn paint<'a, 'e>(
             scratch.store = None;
         }
     }
-    let rep = paint_once(nodes, root, scope, opac, vp, damage, &mut scratch, enc, icons, symbols, pressed, focus_slot, texts, tokens);
+    let rep = paint_once(nodes, node_faces, root, scope, opac, vp, damage, &mut scratch, enc, icons, symbols, pressed, focus_slot, texts, tokens);
     store_used = scratch.store.as_ref().map_or(store_used, |s| s.used);
-    (rep, PaintSide { store_used, tally: scratch.tally })
+    (rep, PaintSide { store_used, tally: scratch.tally, edit_geo: scratch.edit_geo })
 }
 
 /// 遍历 `r` 扣掉此前 damage 后的余片，互不相交且不扩张并集。跳过不相交的
@@ -517,6 +606,7 @@ fn each_unpainted(r: RectI, mut prior: &[RectI], emit: &mut impl FnMut(&RectI)) 
 /// 再逐片裁剪。`scope` = 绘制作用域（`None` = 整棵树）。
 fn paint_once<'a, 'e>(
     nodes: &[Option<Node>],
+    node_faces: &[u8],
     root: u32,
     scope: Option<&PaintScope>,
     opac: &[(NodeId, u8)],
@@ -569,7 +659,13 @@ fn paint_once<'a, 'e>(
     // 一个片段中的叶子仍按整界发射，必须夹到当前片段，不能写进包络内的其他位置。
     // 多矩形的输入可以相交（例如浪费帽拒并的十字形）；先消重再裁剪，避免重复 SrcOver。
     let clip_each = n_dmgs > 1;
+    // 收集遍（文字引擎缺字形时）的唯一目的是让可见文字叶子经过 draw_text 收字形；
+    // 非文字编码在 471 行整表丢弃。把 enc 重绑定到本地 sink，emit_node 的内部
+    // 逻辑（含文字 x 的计算、alpha 状态机）一字不改，只是录进的表不同。
+    let collecting = rest.store.as_ref().is_some_and(|s| s.phase == StorePhase::Collect);
+    let mut sink = CommandEncoder::new();
     let mut emit = |d: &RectI| {
+        let enc: &mut CommandEncoder<'_> = if collecting { &mut sink } else { enc };
         let clipped = clip_each && enc.push_clip(GfxRect::new(d.x, d.y, d.w, d.h)).is_ok();
         if clipped {
             rep.cmds += 1;
@@ -582,10 +678,14 @@ fn paint_once<'a, 'e>(
         let mut n_order = 0usize;
         let mut overflow = false;
         let culled_before = rep.culled;
-        cull_walk(
-            nodes, root, scope, opac, 255, 0, 0, d, &mut covered, &mut order, &mut bnds, &mut alphas,
-            &mut n_order, &mut rep.culled, &mut overflow, 0,
-        );
+        {
+            #[cfg(feature = "timing")]
+            let _g = timing::cull();
+            cull_walk(
+                nodes, root, scope, opac, 255, 0, 0, d, &mut covered, &mut order, &mut bnds, &mut alphas,
+                &mut n_order, &mut rep.culled, &mut overflow, 0,
+            );
+        }
         if overflow {
             // 病态巨树回退（>ORDER_CAP 可见叶子）：本 damage 矩形整段重走
             // ——前序直发射、无遮挡剔除、无序缓冲（painter 序由走查序
@@ -596,7 +696,7 @@ fn paint_once<'a, 'e>(
             rep.culled = culled_before;
             // 回退走查同样带着整层不透明度（`cur` 记回放的当前值，只在变化时录）。
             let mut cur = 255u8;
-            emit_walk_all(nodes, root, scope, opac, 255, &mut cur, 0, 0, d, &vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, &mut *rest, enc, &mut rep, 0);
+            emit_walk_all(nodes, node_faces, root, scope, opac, 255, &mut cur, 0, 0, d, &vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, &mut *rest, enc, &mut rep, 0);
             if cur != 255 && enc.set_alpha(255).is_ok() {
                 rep.cmds += 1;
             }
@@ -627,7 +727,9 @@ fn paint_once<'a, 'e>(
                             rep.cmds += 1;
                             cur_alpha = a;
                         }
-                        emit_node(nodes, slot, &bnds[k], &vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, &mut *rest, enc, &mut rep);
+                        #[cfg(feature = "timing")]
+                        let _g = timing::node();
+                        emit_node(nodes, node_faces, slot, &bnds[k], &vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, &mut *rest, enc, &mut rep);
                     }
                 }
             }
@@ -957,24 +1059,31 @@ fn emit_vector_text_px<'a>(
     rep: &mut PaintReport,
 ) -> bool {
     let tier = crate::desc::scale_to_u8(scale);
-    // 先量后画：量宽只借一下引擎，画的时候再独占。
+    // 先量后画：量宽只借一下引擎，画的时候再独占。量宽（一次完整排版）**只在
+    // 居中时需要**——非居中文字的 x/y 由字号常量推出，不排版。
     let (x, baseline_y) = {
         let Some(engine) = rest.engine.as_deref() else { return false };
         // 三种取法，对应文字的三种来源：用户比例下的档位文字（行框三样同乘比例）、连续像素字号
         // （按 em 推）、默认比例的档位文字（档位原值）。
-        let (measure_w, label_h, baseline) = if let Some(te) = scaled {
-            (engine.measure_px(text, te.em).0, te.line_h as i64, i64::from(te.baseline))
+        let (label_h, baseline) = if let Some(te) = scaled {
+            (te.line_h as i64, i64::from(te.baseline))
         } else if em_px > 0 {
             (
-                engine.measure_px(text, em_px).0,
                 i64::from(crate::metrics::line_height_for_em(em_px)),
                 i64::from(crate::metrics::baseline_for_em(em_px)),
             )
         } else {
-            (engine.measure(text, tier).0, scale.cell_h() as i64, i64::from(scale.baseline_px()))
+            (scale.cell_h() as i64, i64::from(scale.baseline_px()))
         };
         let (x, y) = match center {
             Some((x0, zone_w, h)) => {
+                let measure_w = if let Some(te) = scaled {
+                    engine.measure_px(text, te.em).0
+                } else if em_px > 0 {
+                    engine.measure_px(text, em_px).0
+                } else {
+                    engine.measure(text, tier).0
+                };
                 let x = x0 + (zone_w - measure_w as i64).max(0) / 2;
                 let y = y + (h - label_h).max(0) / 2;
                 (x, y)
@@ -1070,14 +1179,39 @@ fn emit_text_stored_px<'a>(
     enc: &mut CommandEncoder<'a>,
     rep: &mut PaintReport,
 ) -> bool {
-    let planned = rest.engine.as_deref_mut().and_then(|e| {
-        if em_px > 0 {
-            e.plan_px(text, em_px, x)
-        } else {
-            e.plan(text, tier, x)
-        }
-    });
     let collecting = rest.store.as_ref().is_some_and(|s| s.phase == StorePhase::Collect);
+    // 缓存键按文本字节内容指纹（FNV-1a 64 位）而非栈指针地址建键，避免 3 个以上
+    // 同类栈上格式化控件（Step/Badge/Select/Gauge 等）复用同一栈地址时经 swap_remove
+    // 互换排位文本；同时使用 FIFO remove 保持相同内容节点的确定性消费顺序。
+    #[cfg(feature = "vector")]
+    let face_tag = rest.engine.as_deref().map_or(0u32, |e| u32::from(e.font_face()));
+    #[cfg(feature = "vector")]
+    let key = (crate::layout::text_fp(text), text.len(), x, (face_tag << 24) | (u32::from(em_px) << 8) | u32::from(tier));
+    // 落笔遍（plan cache——vector 引擎专属：依赖 alloc 的 Vec 排位缓存；默认构建
+    // 无 alloc，走下面的 plan）。
+    #[cfg(feature = "vector")]
+    if !collecting {
+        let cached = rest.plan_cache.iter().position(|(k, _, _)| *k == key).map(|i| rest.plan_cache.remove(i));
+        if let Some((_, n, line)) = cached {
+            if n == 0 { return true; }
+            if rest.engine.as_deref_mut().is_some_and(|e| e.restore_line(line)) {
+                #[cfg(feature = "timing")]
+                let _g = timing::emit();
+                return emit_glyph_records(rest, n, baseline_y, fg, enc, rep);
+            }
+        }
+    }
+    let planned = {
+        #[cfg(feature = "timing")]
+        let _g = timing::plan();
+        rest.engine.as_deref_mut().and_then(|e| {
+            if em_px > 0 {
+                e.plan_px(text, em_px, x)
+            } else {
+                e.plan(text, tier, x)
+            }
+        })
+    };
     let Some(n) = planned else { return collecting };
     // 排位把空白字符跳过去之后，只含空白的段排出来零枚字：没有要画的，这一段就算画成了
     // （输入框里敲进一个空格就是这种段）——不算退回，不然每个渲染帧都记一笔退回点阵、
@@ -1086,10 +1220,21 @@ fn emit_text_stored_px<'a>(
         return true;
     }
     if collecting {
+        #[cfg(feature = "timing")]
+        let _g = timing::collect();
         collect_glyphs(rest, n);
+        // collect_glyphs 读完 placed 之后再取走排位留给落笔遍。
+        #[cfg(feature = "vector")]
+        if let Some(line) = rest.engine.as_deref_mut().and_then(|e| e.take_line()) {
+            rest.plan_cache.push((key, n, line));
+        }
         return true;
     }
-    emit_glyph_records(rest, n, baseline_y, fg, enc, rep)
+    {
+        #[cfg(feature = "timing")]
+        let _g = timing::emit();
+        emit_glyph_records(rest, n, baseline_y, fg, enc, rep)
+    }
 }
 
 /// 收集那一遍：这一行的字形凡是登记表里没有的，光栅后写进存储区的空尾（从
@@ -1606,7 +1751,9 @@ fn cull_walk(
         return; // 作用域帧里的借道祖先：子树画完了，自己不落笔、不计遮挡
     }
     let b = RectI::new(i64_to_i32_sat(bx), i64_to_i32_sat(by), n.w, n.h);
-    let vis = b.intersect(d);
+    // 剔除按视觉外界：damage 只碰到右下阴影区时本体矩形与之不相交，节点被整棵跳过，
+    // 阴影不重画（gfx 阴影按 damage 裁剪，裁不到就不画）。
+    let vis = crate::anim::visual_rect(b, n.shadow_blur).intersect(d);
     if vis.is_empty() || covered.is_covered(&vis) {
         *culled += 1; // §3.5：可见区空 → skip（culled++）
         return;
@@ -1647,6 +1794,7 @@ fn node_alpha(opac: &[(NodeId, u8)], slot: u32, alpha_in: u8) -> u8 {
 #[allow(clippy::too_many_arguments)]
 fn emit_walk_all<'a>(
     nodes: &[Option<Node>],
+    node_faces: &[u8],
     slot: u32,
     scope: Option<&PaintScope>,
     opac: &[(NodeId, u8)],
@@ -1736,7 +1884,7 @@ fn emit_walk_all<'a>(
                     rep.cmds += 1;
                     *cur = alpha;
                 }
-                emit_node(nodes, slot, &b, vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, rest, enc, rep);
+                emit_node(nodes, node_faces, slot, &b, vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, rest, enc, rep);
             }
         }
         ViewKind::Root
@@ -1770,7 +1918,7 @@ fn emit_walk_all<'a>(
             }
             match nodes.get(c as usize) {
                 Some(Some(ch)) if ch.alive => {
-                    emit_walk_all(nodes, c, scope, opac, alpha, cur, bx, by, &child_eff, vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, rest, enc, rep, hops + 1);
+                    emit_walk_all(nodes, node_faces, c, scope, opac, alpha, cur, bx, by, &child_eff, vp_rect, icons, symbols, pressed, focus_slot, texts, tokens, rest, enc, rep, hops + 1);
                     c = ch.next_sib;
                 }
                 _ => return, // 链上死槽 = 树结构异常，防御放弃余段
@@ -1797,8 +1945,134 @@ fn emit_walk_all<'a>(
 /// `emit_widget_text` / `emit_text_at` 按随密度的字号档落笔。**不随密度**的：Rect
 /// 的 `radius`（调用方给的像素）、Text 的字号档、Image/Icon 的尺寸、Divider 的
 /// inset、Card 的 `corner_radius`、Col/Row/Pad 的分配面——它们是应用给的像素。
+/// 一行文字的发射（Text 节点一行 = 一次调用）：矢量引擎路径或点阵回退，`y` = 行顶。
+/// 文本行宽（px），与 [`emit_text_line`] 同源的字体选择：矢量引擎在位走引擎测量，
+/// 否则点阵 atlas 步进累加。尾省略的预算计算用。
+fn text_line_w_px(rest: &Scratch<'_, '_>, p: &crate::desc::TextProps, text: &[u8]) -> u32 {
+    let scaled_tier = (p.style.px_size == 0 && rest.font_scale != crate::tokens::FONT_SCALE_DEFAULT)
+        .then(|| crate::metrics::TextEm::tier(p.style.scale, rest.font_scale));
+    let em_px = crate::text_px_scaled(p.style.scale, p.style.px_size, rest.font_scale);
+    if let Some(engine) = rest.engine.as_deref() {
+        let w = if let Some(te) = scaled_tier {
+            engine.measure_px(text, te.em).0
+        } else if em_px > 0 {
+            engine.measure_px(text, em_px).0
+        } else {
+            engine.measure(text, crate::desc::scale_to_u8(p.style.scale)).0
+        };
+        return u32::try_from(w.max(0)).unwrap_or(u32::MAX);
+    }
+    let font = if rest.font_scale == crate::tokens::FONT_SCALE_DEFAULT || em_px == 0 {
+        p.style.scale
+    } else {
+        crate::metrics::tier(crate::metrics::nearest_tier_for_em(em_px))
+    };
+    let atlas = font.atlas();
+    text.iter().map(|&c| atlas.advance(c) as u32).fold(0u32, u32::saturating_add)
+}
+
+/// 在给定宽度预算内求最长可装入前缀（UTF-8 按字符边界步进，绝不把多字节汉字截断成半个
+/// UTF-8 导致矢量引擎拒绝并退回点阵乱码；非 UTF-8 输入才退回逐字节步进）。
+fn fit_prefix_utf8(bytes: &[u8], budget: u32, mut measure: impl FnMut(&[u8]) -> u32) -> (usize, u32) {
+    let mut fit = 0usize;
+    let mut fit_w = 0u32;
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        for (idx, ch) in s.char_indices() {
+            let next = idx + ch.len_utf8();
+            let w = measure(&bytes[..next]);
+            if w > budget {
+                break;
+            }
+            fit = next;
+            fit_w = w;
+        }
+    } else {
+        while fit < bytes.len() {
+            let w = measure(&bytes[..fit + 1]);
+            if w > budget {
+                break;
+            }
+            fit += 1;
+            fit_w = w;
+        }
+    }
+    (fit, fit_w)
+}
+
+/// 单行文本比盒子宽时的尾省略：最长前缀 + "..."（预算 = 盒宽 − 省略号宽），整段裁到盒子
+/// （`PushClip`/`PopClip`，只在溢出时发生——测量取整误差也不会压过右邻）。
+fn emit_text_ellipsized<'a>(
+    rest: &mut Scratch<'a, '_>,
+    p: &crate::desc::TextProps,
+    text: &[u8],
+    b: &RectI,
+    enc: &mut CommandEncoder<'a>,
+    rep: &mut PaintReport,
+) {
+    let box_w = b.w.max(0) as u32;
+    let ell: &[u8] = b"...";
+    let ell_w = text_line_w_px(rest, p, ell);
+    let budget = box_w.saturating_sub(ell_w);
+    let (fit, fit_w) = fit_prefix_utf8(text, budget, |prefix| text_line_w_px(rest, p, prefix));
+    let clipped = enc.push_clip(GfxRect::new(b.x, b.y, b.w, b.h)).is_ok();
+    if clipped {
+        rep.cmds += 1;
+    }
+    if fit > 0 {
+        emit_text_line(rest, p, &text[..fit], b.x, b.y, enc, rep);
+    }
+    if fit < text.len() {
+        emit_text_line(rest, p, ell, b.x.saturating_add(fit_w as i32), b.y, enc, rep);
+    }
+    if clipped && enc.pop_clip().is_ok() {
+        rep.cmds += 1;
+    }
+}
+
+fn emit_text_line<'a>(
+    rest: &mut Scratch<'a, '_>,
+    p: &crate::desc::TextProps,
+    text: &[u8],
+    x: i32,
+    y: i32,
+    enc: &mut CommandEncoder<'a>,
+    rep: &mut PaintReport,
+) {
+    let scaled_tier = (p.style.px_size == 0 && rest.font_scale != crate::tokens::FONT_SCALE_DEFAULT)
+        .then(|| crate::metrics::TextEm::tier(p.style.scale, rest.font_scale));
+    let em = scaled_tier.map_or_else(|| crate::text_px_scaled(p.style.scale, p.style.px_size, rest.font_scale), |te| te.em);
+    if rest.engine.is_some() {
+        let drawn = emit_vector_text_px(rest, text, p.style.scale, em, scaled_tier, i64::from(x), i64::from(y), None, p.style.fg, enc, rep);
+        if drawn {
+            return;
+        }
+    }
+    let take = text.len().min(rest.glyphs.len());
+    if take == 0 {
+        return;
+    }
+    let Some(piece) = take_scratch(rest, take) else { return };
+    let font = if rest.font_scale == crate::tokens::FONT_SCALE_DEFAULT || em == 0 {
+        p.style.scale
+    } else {
+        crate::metrics::tier(crate::metrics::nearest_tier_for_em(em))
+    };
+    let atlas = font.atlas();
+    let mut gx = i64::from(x);
+    for i in 0..take {
+        piece[i] = GlyphPos { ch: text[i], x: i64_to_i32_sat(gx), y };
+        gx += atlas.advance(text[i]) as i64;
+    }
+    let glyphs: &'a [GlyphPos] = piece; // 冻结为共享——run 引用钉调用方缓冲
+    let run = GlyphRun { atlas, glyphs, fg: p.style.fg, bg: p.style.bg };
+    if enc.draw_glyph_run(run).is_ok() {
+        rep.cmds += 1;
+    }
+}
+
 fn emit_node<'a>(
     nodes: &[Option<Node>],
+    node_faces: &[u8],
     slot: u32,
     b: &RectI,
     vp_rect: &RectI,
@@ -1817,6 +2091,12 @@ fn emit_node<'a>(
     let di = d;
     match &n.props {
         Props::Rect(p) => {
+            // G4 刀 2a'：投影先于本体（gfx 的 DrawShadow 右下偏移——本体盖住左上角）
+            if n.shadow_blur > 0 {
+                if enc.draw_shadow(GfxRect::new(b.x, b.y, b.w, b.h), scaled_r(rest, n.shadow_blur as u32).max(1) as u32).is_ok() {
+                    rep.cmds += 1;
+                }
+            }
             // radius 是调用方给的像素，不随密度（密度由应用按档位算——vp()），但乘全局主题
             // 圆角系数（`Ui::set_radius_scale`；默认 1000 即原样）。
             // radius=0 单条 fill_rect。radius>0：真圆角档（缺省）一条抗锯齿圆角
@@ -1826,7 +2106,9 @@ fn emit_node<'a>(
             // 无 libm——整数牛顿 isqrt（ceil 形 = isqrt(n-1)+1）零浮点。
             let r = scaled_r(rest, p.radius as u32).min((b.w.min(b.h).max(0) as u32) / 2) as i32;
             if r <= 0 {
-                if enc.fill_rect(GfxRect::new(b.x, b.y, b.w, b.h), p.bg).is_ok() {
+                // G4 刀 2a''：有渐变走 FillRectGradientV（直角矩形）；无则纯色
+                let ok = enc.fill_rect(GfxRect::new(b.x, b.y, b.w, b.h), p.bg).is_ok();
+                if ok {
                     rep.cmds += 1;
                 }
             } else if true_corners() {
@@ -1903,91 +2185,55 @@ fn emit_node<'a>(
             emit_image(icons, symbols, true, p.id, p.fg, p.w, p.h, b.x, b.y, enc, rep);
         }
         Props::Text(p) => {
-            let mut drawn = false;
-            // 文字节点自己的四档在用户比例下：行框三样同乘比例（默认比例或连续像素字号时 `None`）。
-            let scaled_tier = (p.style.px_size == 0 && rest.font_scale != crate::tokens::FONT_SCALE_DEFAULT)
-                .then(|| crate::metrics::TextEm::tier(p.style.scale, rest.font_scale));
-            // 生效 em：用户比例下的档位文字取三元组里乘过比例的 em（没有引擎的位图兜底也按它折最近档），
-            // 连续像素字号取乘过比例的设计 em，默认比例的档位文字是 0。
-            let em = scaled_tier.map_or_else(
-                || crate::text_px_scaled(p.style.scale, p.style.px_size, rest.font_scale),
-                |te| te.em,
-            );
+            // 节点级字体脸覆写：临时切到节点指定的脸（如 Mono），本节点画完恢复原默认脸。
+            let node_face = node_faces.get(slot as usize).copied().unwrap_or(crate::metrics::FACE_INHERIT);
+            let prev_face = if node_face != crate::metrics::FACE_INHERIT {
+                rest.engine.as_deref_mut().and_then(|e| {
+                    let prev = e.font_face();
+                    let want = u16::from(node_face);
+                    (prev != want && e.set_font_face(want)).then_some(prev)
+                })
+            } else {
+                None
+            };
             if rest.engine.is_some() {
-                // 矢量字体面在位：经文字引擎落笔（字形蒙版 → FillMask），衬底
-                // 先铺；点阵那条路（字形位置片 → glyph run）不走。引擎没画上
-                //（作画暂存区装不下这一段文字）才退回点阵。
                 if let Some(bg) = p.style.bg {
                     if enc.fill_rect(GfxRect::new(b.x, b.y, b.w, b.h), bg).is_ok() {
                         rep.cmds += 1;
                     }
                 }
-                drawn = emit_vector_text_px(
-                    rest,
-                    &p.text.bytes[..usize::from(p.text.len)],
-                    p.style.scale,
-                    em,
-                    scaled_tier,
-                    i64::from(b.x),
-                    i64::from(b.y),
-                    None,
-                    p.style.fg,
-                    enc,
-                    rep,
-                );
             }
-            if !drawn {
-            // run 截断到 scratch 余量（容量不足的尾部字形丢弃——调用
-            // 方 scratch 尺寸义务见 §7 用例）
-            let take = (usize::from(p.text.len)).min(rest.glyphs.len());
-            if take > 0 {
-                if let Some(piece) = take_scratch(rest, take) {
-                    // 逐字形累计推进（痛点⑥根修 03 号 §1.3-3）：推进量经
-                    // GlyphAtlas::advance——三档点阵缺省 = cell_w()，与旧
-                    // `i * cw` 等宽推进逐值恒等（零漂移）；HD 档覆写读
-                    // ADVANCE_HD 比例表（「i」9px 而非 32px——观感劣化
-                    // 根因消除）。测量面配套 = ProportionalTextMetrics
-                    //（metrics.rs，布局/渲染同源）。
-                    // 位图兜底的档位：默认比例是节点自己的字号档；比例不是 100% 时取
-                    // 有效字号折到的最近档位（与布局量宽同一次折算）。
-                    let font = if rest.font_scale == crate::tokens::FONT_SCALE_DEFAULT || em == 0 {
-                        p.style.scale
-                    } else {
-                        crate::metrics::tier(crate::metrics::nearest_tier_for_em(em))
-                    };
-                    let atlas = font.atlas();
-                    let mut x = b.x as i64;
-                    for i in 0..take {
-                        piece[i] = GlyphPos {
-                            ch: p.text.bytes[i],
-                            x: i64_to_i32_sat(x),
-                            y: b.y,
-                        };
-                        x += atlas.advance(p.text.bytes[i]) as i64;
+            let len = usize::from(p.text.len);
+            let fp = crate::layout::text_fp(&p.text.bytes[..len]);
+            let id = crate::pack_id(slot as usize, n.gen);
+            let entry = rest.wrap.iter().flatten().find(|e| e.fp != 0 && e.fp == fp && e.node == id).copied();
+            match entry {
+                // 换行（L5 首刀）：按计划逐行切片、行距 = meas_h。
+                Some(e) => {
+                    let mut r = 0usize;
+                    while r < usize::from(e.rows_n) {
+                        let (a, z) = (usize::from(e.starts[r]), usize::from(e.starts[r + 1]).min(len));
+                        if z > a {
+                            emit_text_line(rest, p, &p.text.bytes[a..z], b.x, b.saturating_add_row(r, n.meas_h), enc, rep);
+                        }
+                        r += 1;
                     }
-                    let glyphs: &'a [GlyphPos] = piece; // 冻结为共享——run 引用钉调用方缓冲
-                    let run = GlyphRun {
-                        atlas,
-                        glyphs,
-                        fg: p.style.fg,
-                        bg: p.style.bg,
-                    };
-                    if enc.draw_glyph_run(run).is_ok() {
-                        rep.cmds += 1;
+                }
+                None => {
+                    let text = &p.text.bytes[..len];
+                    if text_line_w_px(rest, p, text) > b.w.max(0) as u32 {
+                        emit_text_ellipsized(rest, p, text, b, enc, rep);
+                    } else {
+                        emit_text_line(rest, p, text, b.x, b.y, enc, rep);
                     }
                 }
             }
+            if let Some(prev) = prev_face {
+                if let Some(e) = rest.engine.as_deref_mut() {
+                    let _ = e.set_font_face(prev);
+                }
             }
         }
-        // 组件件（Phase 2 两批——固定色板 + 已有原语组合，见模块头
-        // 色板块）：Button = 底/描边 + 居中标签；Toggle = 胶囊轨道 +
-        // 滑块；Slider = 轨道线 + 填充 + 拖动圆；Progress = 轨道 +
-        // 填充条（style Circular/Indeterminate v1 统一线性渲染——圆/
-        // 动画面挂后续刀，数据已随 props 携载）；Check = 方框描边 +
-        // 选中双矩形勾；Radio = 八片环 + 选中内圆；Step = 三段底 +
-        // 加减号/值字形（S8x16 同档）；Seg = 等分底 + active 高亮 +
-        // 段间分隔线；Divider = 单 fill_rect 带 inset（走向随容器主轴
-        // ——v1 恒横线，纵线面挂后续刀）。
         Props::Button(p) => {
             // 设计圆角由形状令牌 `shape::BUTTON` 定（现役 full 即胶囊——OH ButtonType.Capsule 的缺省形），
             // 走解析抗锯齿的圆角填充，圆边有过渡色；描边厚随密度。经 `surface_radius` 乘主题圆角系数：
@@ -2159,7 +2405,9 @@ fn emit_node<'a>(
         // active 段换禁用底灰（ tokens.w.track_dim 底上 washed 观感）。
         Props::Seg(p) => {
             fill(enc, b.x, b.y, b.w, b.h, tokens.w.track_dim, rep);
-            let cnt = p.segment_count.max(1) as i64;
+            // Defense in depth: props_valid/desc already bound the count; clamp
+            // again so a stray value can never turn one frame into a billion-fill loop.
+            let cnt = p.segment_count.clamp(1, crate::desc::SEGMENT_COUNT_MAX) as i64;
             let sw = b.w as i64 / cnt;
             if sw > 0 {
                 // 末段宽吃整数余数（b.w − sw×(cnt−1)）——整除时与 sw 同
@@ -2221,7 +2469,7 @@ fn emit_node<'a>(
             // 段宽 = w/tab_count（下取整）；active 段底缘指示条。末段宽
             // 吃整数余数（Seg 同式——b.w − seg_w×(n−1)，整除零漂移、非
             // 整除补齐右缘）。
-            let n_tabs = p.tab_count.max(1) as i64;
+            let n_tabs = p.tab_count.clamp(1, crate::desc::TAB_COUNT_MAX) as i64;
             let seg_w = b.w as i64 / n_tabs;
             let act = p.active.min(p.tab_count.saturating_sub(1)) as i64;
             let ind_w = if act == n_tabs - 1 {
@@ -2540,6 +2788,31 @@ fn emit_node<'a>(
                     if row == caret_row {
                         caret_x = line.caret_x;
                     }
+                }
+                // 命中几何：可视行的 y 区间 + 字节范围 + 文本区 x/w。行模型依赖引擎测量，
+                // 输入侧只能消费这里记录的结果（此前 Release 只传 x，点第二行选中首行 0）。
+                {
+                    use crate::text_edit::{EditGeo, EditGeoRow, EDIT_GEO_ROWS};
+                    let mut rows = [EditGeoRow { y0: 0, y1: 0, start: 0, end: 0 }; EDIT_GEO_ROWS];
+                    let mut rows_n = 0u8;
+                    for row in scroll..plan.rows().min(scroll.saturating_add(rows_fit)) {
+                        if rows_n as usize >= EDIT_GEO_ROWS {
+                            break;
+                        }
+                        let (s, e) = plan.line(row);
+                        let y = b.y + px(EDIT_ROW0, di) + (row - scroll) as i32 * step;
+                        rows[rows_n as usize] = EditGeoRow { y0: y, y1: y.saturating_add(step), start: s as u16, end: e as u16 };
+                        rows_n += 1;
+                    }
+                    let (zone_x, zone_w) = text_zone(b.x, b.w, di);
+                    let id = crate::pack_id(slot as usize, n.gen);
+                    let geo = EditGeo { node: id, zone_x, zone_w, rows, rows_n };
+                    let pos = rest.edit_geo.iter().position(|g| g.is_some_and(|g| g.node == id)).unwrap_or_else(|| {
+                        let p = rest.edit_geo_next;
+                        rest.edit_geo_next = (p + 1) % crate::text_edit::EDIT_GEO_SLOTS;
+                        p
+                    });
+                    rest.edit_geo[pos] = Some(geo);
                 }
                 if focused {
                     let cy = b.y + px(EDIT_ROW0, di) + (caret_row - scroll) as i32 * step;
@@ -2942,6 +3215,59 @@ fn emit_text_at<'a>(
     }
 }
 
+/// 控件标签宽（px）：与 [`emit_widget_text`] 同源的字体选择——矢量引擎在位走引擎测量，
+/// 否则按 atlas 步进累加。
+fn widget_label_w(rest: &Scratch<'_, '_>, bytes: &[u8], font: FontSize, em: u16, scaled: Option<crate::metrics::TextEm>) -> u32 {
+    if let Some(engine) = rest.engine.as_deref() {
+        let w = if let Some(te) = scaled {
+            engine.measure_px(bytes, te.em).0
+        } else if em > 0 {
+            engine.measure_px(bytes, em).0
+        } else {
+            engine.measure(bytes, crate::desc::scale_to_u8(font)).0
+        };
+        return u32::try_from(w.max(0)).unwrap_or(u32::MAX);
+    }
+    let atlas = font.atlas();
+    bytes.iter().map(|&c| atlas.advance(c) as u32).fold(0u32, u32::saturating_add)
+}
+
+/// 控件标签单行左对齐发射（尾省略的前缀/省略号用）：矢量引擎在位走引擎（不居中），
+/// 否则点阵 atlas 步进。
+fn emit_widget_text_line<'a>(
+    rest: &mut Scratch<'a, '_>,
+    bytes: &[u8],
+    font: FontSize,
+    em: u16,
+    scaled: Option<crate::metrics::TextEm>,
+    x: i32,
+    y: i32,
+    fg: Color,
+    enc: &mut CommandEncoder<'a>,
+    rep: &mut PaintReport,
+) {
+    if rest.engine.is_some()
+        && emit_vector_text_px(rest, bytes, font, em, scaled, i64::from(x), i64::from(y), None, fg, enc, rep)
+    {
+        return;
+    }
+    let take = bytes.len().min(rest.glyphs.len());
+    if take == 0 {
+        return;
+    }
+    let Some(piece) = take_scratch(rest, take) else { return };
+    let atlas = font.atlas();
+    let mut gx = x as i64;
+    for i in 0..take {
+        piece[i] = GlyphPos { ch: bytes[i], x: i64_to_i32_sat(gx), y };
+        gx += atlas.advance(bytes[i]) as i64;
+    }
+    let run = GlyphRun { atlas, glyphs: piece, fg, bg: None };
+    if enc.draw_glyph_run(run).is_ok() {
+        rep.cmds += 1;
+    }
+}
+
 fn emit_widget_text<'a>(
     bytes: &[u8],
     x0: i32,
@@ -2958,6 +3284,29 @@ fn emit_widget_text<'a>(
     let scaled = label_scaled(rest);
     let em = if scaled.is_some() { 0 } else { label_em };
     let label_h = font.cell_h() as i64;
+    // 标签比区域宽（按钮被挤窄 / 格子比字窄）→ 尾省略 + 裁到区域，与 Text 节点同一纪律
+    //（此前从 x0 起直接压出按钮）。预算 = 区宽 − "..." 宽；省略号放不下就只剩裁剪。
+    let zone = zone_w.max(0) as u32;
+    if widget_label_w(rest, bytes, font, em, scaled) > zone {
+        let ell: &[u8] = b"...";
+        let budget = zone.saturating_sub(widget_label_w(rest, ell, font, em, scaled));
+        let (fit, fit_w) = fit_prefix_utf8(bytes, budget, |prefix| widget_label_w(rest, prefix, font, em, scaled));
+        let y = i64_to_i32_sat(y0 as i64 + (h as i64 - label_h).max(0) / 2);
+        let clipped = enc.push_clip(GfxRect::new(x0, y0, zone_w, h)).is_ok();
+        if clipped {
+            rep.cmds += 1;
+        }
+        if fit > 0 {
+            emit_widget_text_line(rest, &bytes[..fit], font, em, scaled, x0, y, fg, enc, rep);
+        }
+        if fit < bytes.len() {
+            emit_widget_text_line(rest, ell, font, em, scaled, x0.saturating_add(fit_w as i32), y, fg, enc, rep);
+        }
+        if clipped && enc.pop_clip().is_ok() {
+            rep.cmds += 1;
+        }
+        return;
+    }
     if rest.engine.is_some() {
         // 矢量字体面在位：标签宽度由引擎量，经 FillMask 落笔；没画上退回点阵。
         if emit_vector_text_px(
@@ -3324,6 +3673,7 @@ mod tests {
         Node {
             gen: 0,
             alive: true,
+            fill_w: false,
             kind,
             key: 0,
             props,
@@ -3341,6 +3691,7 @@ mod tests {
             paint_dirty: false,
             ox: 0,
             oy: 0,
+            shadow_blur: 0,
         }
     }
 
@@ -3384,12 +3735,13 @@ mod tests {
         let icons = EmptyIconSource;
         let rep = paint(
             nodes,
+            &[],
             0,
             None,
             opac,
             (240, 300),
             &DamageSet { full: true, ..DamageSet::new() },
-            Scratch::new(&mut scr, TextScratch::none(), None, 0, 0, crate::Density::ONE, crate::tokens::FONT_SCALE_DEFAULT, crate::tokens::RADIUS_SCALE_DEFAULT),
+            Scratch::new(&mut scr, TextScratch::none(), None, 0, 0, crate::Density::ONE, crate::tokens::FONT_SCALE_DEFAULT, crate::tokens::RADIUS_SCALE_DEFAULT, [None; crate::layout::TEXT_WRAP_MAX]),
             &mut enc,
             &icons,
             None,
@@ -3999,6 +4351,7 @@ mod tests {
         let icons = EmptyIconSource;
         let _ = paint(
             &nodes,
+            &[],
             0,
             None,
             &[],
@@ -4013,6 +4366,7 @@ mod tests {
                 crate::Density::ONE,
                 crate::tokens::FONT_SCALE_DEFAULT,
                 crate::tokens::RADIUS_SCALE_DEFAULT,
+                [None; crate::layout::TEXT_WRAP_MAX],
             ),
             &mut enc,
             &icons,
@@ -4097,6 +4451,7 @@ mod tests {
         let icons = EmptyIconSource;
         let _ = paint(
             &nodes,
+            &[],
             0,
             None,
             &[],
@@ -4111,6 +4466,7 @@ mod tests {
                 crate::Density::ONE,
                 crate::tokens::FONT_SCALE_DEFAULT,
                 crate::tokens::RADIUS_SCALE_DEFAULT,
+                [None; crate::layout::TEXT_WRAP_MAX],
             ),
             &mut enc,
             &icons,
@@ -4216,6 +4572,7 @@ mod tests {
         let icons = EmptyIconSource;
         let (_, side) = paint(
             &nodes,
+            &[],
             0,
             None,
             &[],
@@ -4230,6 +4587,7 @@ mod tests {
                 crate::Density::ONE,
                 crate::tokens::FONT_SCALE_DEFAULT,
                 crate::tokens::RADIUS_SCALE_DEFAULT,
+                [None; crate::layout::TEXT_WRAP_MAX],
             ),
             &mut enc,
             &icons,
@@ -4259,5 +4617,28 @@ mod tests {
             _ => None,
         });
         assert_eq!(bitmap_len, Some(4), "glyph scratch must not be consumed during Collect");
+    }
+
+    #[test]
+    fn fit_prefix_utf8_never_splits_multibyte_cjk() {
+        // 模拟 Recents 窄标题裁窗测量语义：合法 UTF-8 每个汉字宽 42px，半截非法 UTF-8 返 0。
+        // 旧版按字节 `fit + 1` 步进会在 "文件" (6B) 的 budget=22px 下把 fit 停在 2（半截 UTF-8），
+        // 进而触发矢量字体引擎拒收并报 `text bitmap fallback`。
+        let cjk = "文件管理".as_bytes();
+        let measure = |prefix: &[u8]| -> u32 {
+            match core::str::from_utf8(prefix) {
+                Ok(s) => (s.chars().count() as u32) * 42,
+                Err(_) => 0,
+            }
+        };
+        for budget in [0u32, 22, 41, 42, 83, 84, 126, 200] {
+            let (fit, fit_w) = fit_prefix_utf8(cjk, budget, measure);
+            let s = core::str::from_utf8(&cjk[..fit]).expect("fit_prefix_utf8 must land on a UTF-8 char boundary");
+            assert_eq!(fit_w, (s.chars().count() as u32) * 42);
+            assert!(fit_w <= budget, "budget={budget} fit_w={fit_w}");
+        }
+        assert_eq!(fit_prefix_utf8(cjk, 22, measure), (0, 0));
+        assert_eq!(fit_prefix_utf8(cjk, 50, measure), ("文".len(), 42));
+        assert_eq!(fit_prefix_utf8(cjk, 90, measure), ("文件".len(), 84));
     }
 }

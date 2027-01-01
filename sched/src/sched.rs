@@ -8,13 +8,12 @@
 //! 承载不变式（plan Bug 2）：`switch` 永不在 `PSTATE.I=0`（中断解蔽）时到达——
 //! `yield_now`/`exit_current` 均先 `disable_irq` 再切。
 
-use crate::class::{class_of_task, dl_grant, Fair, SchedClass, TaskClass};
+use crate::class::{class_of_task, dl_grant, Fair, TaskClass};
 use crate::runqueue::{Runqueue, Topo};
 use crate::spin::SpinLock;
 use crate::task::{
     Task, TaskState, WakeReason, HELD_RQ0, HELD_RQ1, HELD_REAPQ, HELD_SQ, HELD_TABLE,
 };
-use berry_hal_aarch64 as hal;
 use berry_reapface::PushVerdict;
 use core::cell::Cell;
 use core::ptr::{addr_of, addr_of_mut, NonNull};
@@ -118,30 +117,19 @@ fn bump_switches() -> bool {
 /// 当前在 CPU 上跑的任务。S-2b 起为**回落位**：主位 = 本核 `SmpCpu.current`
 ///（TPIDR_EL1 寻址，经 [`current_task`]/[`set_current`] 存取）；boot 起 =
 /// `&IDLE_TASK`（由 [`init`] 设）。
-static mut CURRENT: *mut Task = core::ptr::null_mut();
+static CURRENT: AtomicU64 = AtomicU64::new(0);
 
-/// CURRENT per-CPU 读（S-2b §2.3）：本核 `SmpCpu.current` 槽 Some → volatile
-/// 读主位；None（TPIDR_EL1 未装——ktest/`cpu0_init` 前防御窗）→ 回落本 static
-///（与 `last_vct_slot` 同款契约，单核语义逐位对齐）。副核 park 态 = null
-/// 空哨兵（空态契约：消费点 = `on_irq_tick` 判空走 park 派发 / SVC 面
-/// `svc_window` 等 null 跳过——副核 park 期无任务即无 SVC）。
+/// 未装 per-CPU 块时只在 CPU0 使用回落槽；park 时返回 null。
+/// 本核读者和 owner ACK 读者采用同一原子访问协议。跨核读者不解引用任务。
 #[inline]
 unsafe fn current_task() -> *mut Task {
-    match hal::smp::current_slot() {
-        // SAFETY: 槽非零即本核钉入的 SmpCpu.current 字段地址（本核独占写，
-        // 切换原语锁窗内单写者；读点全在锁窗/屏蔽窗）。
-        Some(p) => p.read_volatile() as *mut Task,
-        None => CURRENT,
-    }
+    hal::smp::current_slot().unwrap_or(&CURRENT).load(Ordering::Acquire) as *mut Task
 }
 
-/// CURRENT per-CPU 写（`current_task` 的写侧同款契约）。
+/// 仅本核在切换锁窗写入；发布清空前的调度状态对排空观察者可见。
 #[inline]
 unsafe fn set_current(t: *mut Task) {
-    match hal::smp::current_slot() {
-        Some(p) => p.write_volatile(t as u64),
-        None => CURRENT = t,
-    }
+    hal::smp::current_slot().unwrap_or(&CURRENT).store(t as u64, Ordering::Release);
 }
 
 // ---- G3-1a（P-A 抢占点加密基座，草案 §8.A.3/§8.C）：per-CPU preempt_count ----
@@ -301,6 +289,44 @@ static mut PER_CPU_RQ: [Runqueue; berry_balface::PERCPU_SLOTS] =
 /// 单核默认 `[1024, 0]` 同构占位，QEMU virt 双核 1024/1024，真差异容量 =
 /// EAS 面 v2+）。
 static mut TOPO: Topo = Topo::single();
+// 物理拓扑独立于运行期 online 集合。只在 boot 写入，对热插拔取交集而不破坏原图。
+static SMT_PEERS: [AtomicU32; berry_balface::PERCPU_SLOTS] =
+    [const { AtomicU32::new(0) }; berry_balface::PERCPU_SLOTS];
+static HAS_SMT: AtomicBool = AtomicBool::new(false);
+
+/// 启动期一次性安装同核心逻辑线程。先验证整张等价关系表，拒绝单向、自环及非传递分组。
+///
+/// # Safety
+/// 仅允许在副核启动前、无并发调度读者的 IRQ 屏蔽窗口内调用。
+pub unsafe fn boot_smt_peers(peers: &[u32]) -> bool {
+    if peers.is_empty() || peers.len() > SMT_PEERS.len() { return false; }
+    let all = u32::MAX >> (32 - peers.len());
+    let mut active = false;
+    for (cpu, &mask) in peers.iter().enumerate() {
+        let group = mask | (1 << cpu);
+        if mask & !all != 0 || mask == group { return false; }
+        active |= mask != 0;
+        let mut bits = mask;
+        while bits != 0 {
+            let other = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if peers[other] != group & !(1 << other) { return false; }
+        }
+    }
+    for (cpu, slot) in SMT_PEERS.iter().enumerate() {
+        slot.store(peers.get(cpu).copied().unwrap_or(0), Ordering::Relaxed);
+    }
+    HAS_SMT.store(active, Ordering::Release);
+    true
+}
+
+/// 当前可运行的同胞掩码，排除自身；未描述 SMT、查询核不在线或越界均为空。
+pub fn smt_siblings(cpu: usize) -> u32 {
+    if cpu >= SMT_PEERS.len() || !HAS_SMT.load(Ordering::Acquire) { return 0; }
+    let online = schedulable_cpu_mask();
+    if online & (1 << cpu) == 0 { return 0; }
+    online & SMT_PEERS[cpu].load(Ordering::Relaxed)
+}
 /// **CP-19 reserved 位（Wave 2CW）**：bootparams `reserved_cpu` 的内核侧
 /// 落点（`u32::MAX` = 无保留核；boot 单线程写一次，此后只读）。
 static RESERVED_CPU: core::sync::atomic::AtomicU32 =
@@ -334,6 +360,8 @@ static mut IDLE_TASK: Task = Task {
     intent_hop: 0,
     intent_since: 0,
     intent_acc: 0,
+    phase: 0,
+    affinity: 0,
     timer_slack_ns: u64::MAX,
     proc_tag: 0,
     policy_key: 0,
@@ -387,6 +415,7 @@ static mut IDLE_TASK: Task = Task {
     misfit_up: AtomicBool::new(false),
     // Scheduler v2.1：每任务物理能耗归因、生产唤醒延迟与 FrameToken 跨代句柄默认值。
     energy_uj: AtomicU64::new(0),
+    energy_remainder: 0,
     wake_ts_vct: AtomicU64::new(0),
     wake_wait_ticks: AtomicU64::new(0),
     wake_run_ticks: AtomicU64::new(0),
@@ -425,23 +454,27 @@ unsafe fn claim_next_on_cpu(next: *mut Task) {
     }
 }
 
-/// 取**本核** runqueue 的 `&mut`（静态单例；KERN_LOCK 窗内跨核互斥、单核
-/// 顺序访问，借用不重叠）。
+/// 只借用本核队列，访问非原子成员仍须遵守本核独占或 RQ 锁窗契约。
 #[inline]
-unsafe fn rq() -> &'static mut Runqueue {
+unsafe fn rq() -> &'static Runqueue {
     rq_of(hal::smp::cpu_id())
 }
 
-/// 取指定核 runqueue（S-3b：放置路由/唤醒入队的跨核目标；调用侧须在
-/// KERN_LOCK 窗内——数组槽位 per-CPU 独立，互斥仍靠全量锁）。`cpu` 越界
-/// = 调用面违约（现役内部核号 0/1，槽宽 `PERCPU_SLOTS`），未设防。
+/// # Safety
+/// `cpu` 是有效逻辑槽。环结构和普通 Cell 不允许锁外跨核读写；对核
+/// 可以同时读取负载原子字和竞争锁，因此即使在持锁期间也不独占整条队列。
 #[inline]
-unsafe fn rq_of(cpu: usize) -> &'static mut Runqueue {
-    // Wave 0 W0-5：用裸指针单槽偏移替代 `&mut *addr_of_mut!(PER_CPU_RQ)`，
-    // 避免跨核/偷取路径同时持有两槽 `&mut Runqueue` 时物化整数组
-    // `&mut [Runqueue; PERCPU_SLOTS]` 引发的 Rust 别名 UB。
+unsafe fn rq_of(cpu: usize) -> &'static Runqueue {
     debug_assert!(cpu < berry_balface::PERCPU_SLOTS);
-    &mut *(addr_of_mut!(PER_CPU_RQ) as *mut Runqueue).add(cpu)
+    &*addr_of!(PER_CPU_RQ).cast::<Runqueue>().add(cpu)
+}
+
+/// 只读取原子负载计数，不能用 rq_of 在对核持锁时额外生成 &mut Runqueue。
+#[inline]
+fn peer_load(cpu: usize) -> (usize, bool) {
+    assert!(cpu < berry_balface::PERCPU_SLOTS);
+    // SAFETY: 静态定容队列，已经核实下标，不解引用环或任务。
+    unsafe { Runqueue::peer_load(core::ptr::addr_of!(PER_CPU_RQ).cast::<Runqueue>().add(cpu)) }
 }
 
 /// Wave 2AE：per-RQ misfit 账本增量（消费面 = `class.rs::
@@ -467,13 +500,18 @@ unsafe fn topo() -> &'static Topo {
 /// 位图与在线核掩码取交（离线核不进 LLC 域——拓扑面只描述**当前在线**
 /// 的共享关系）。
 fn fill_llc_mask(t: &mut Topo) {
-    let nr = (t.nr_cpus as usize).min(berry_balface::PERCPU_SLOTS);
-    let online_mask = if nr >= 32 {
-        u32::MAX
+    let online_mask = crate::sched::schedulable_cpu_mask();
+    let nr = if online_mask == 0 {
+        0
     } else {
-        (1u32 << nr).wrapping_sub(1)
+        (32 - online_mask.leading_zeros() as usize)
+            .min(berry_balface::PERCPU_SLOTS)
     };
     for c in 0..nr {
+        if (online_mask & (1u32 << c)) == 0 {
+            t.llc_mask[c] = 0;
+            continue;
+        }
         t.llc_mask[c] = crate::em::em_domain_summary(c)
             .map(|(_, mask, _, _, _)| mask & online_mask)
             .unwrap_or(0);
@@ -665,7 +703,7 @@ unsafe fn klock_acquire_switch(task: *mut Task) {
 /// SVC_WINDOW 槽，kernel main 装）。KL 由 HAL 侧类内末取/先放（3-1b 终态
 /// 正序——KL 最内）；本对只管结构位集：
 /// enter —— 位集升序物理取（SQ→RQ0…RQ(n−1)→REAPQ；RQ 类位一律**在线环**
-/// 升序全取——至少 0、1 两条，`envelope_rings`；掩码记进 `Task::rq_held`）
+/// 升序全取——含 Draining，按 [`envelope_mask`] 记进 `Task::rq_held`）
 ///   + `held_locks |= class` 记账 + `svc_mask = class` 声明。入口预取位让
 ///   handler 体内层窗（sq_lock/rq_lock/reapq 等）全退化（位已置 → 跳物理
 ///   取放、位不清）——位归本对收口，穿越体内全部内层窗直达舞蹈切点。
@@ -690,14 +728,15 @@ pub unsafe extern "C" fn svc_window(class: u8, enter: bool) {
             sq_acquire();
         }
         if class & (HELD_RQ0 | HELD_RQ1) != 0 {
-            // RQ 类位（`berry_svcface` 的四个带 RQ 的类里两位恒成对）：在线环
-            // 升序全取，至少 0、1 两条——单核 / 双核与旧「双核升序全取」逐位相同；
-            // 多核原先只取这两条，2 号起的环在包络里被当成已持有而不持锁访问。
-            let rings = envelope_rings();
-            for cpu in 0..rings {
+            // 结构锁保护的是已有任务，不是新放置资格。一次抓取目标集，按逻辑核号升序取锁。
+            let held_rq_mask = envelope_mask();
+            let mut pending = held_rq_mask;
+            while pending != 0 {
+                let cpu = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
                 rq_acquire(cpu);
             }
-            (*cur).rq_held |= ring_mask(rings);
+            (*cur).rq_held |= held_rq_mask;
         }
         if class & HELD_REAPQ != 0 {
             reapq_acquire();
@@ -706,9 +745,9 @@ pub unsafe extern "C" fn svc_window(class: u8, enter: bool) {
         (*cur).svc_mask = class;
     } else {
         if !hal::kern_lock::svc_exit_clean((*cur).held_locks, class) {
-            berry_hal_aarch64::uart_puts(b"[svm-x name=");
-            berry_hal_aarch64::uart_puts((*cur).name);
-            berry_hal_aarch64::uart_puts(b" held=");
+            hal::uart_puts(b"[svm-x name=");
+            hal::uart_puts((*cur).name);
+            hal::uart_puts(b" held=");
             let mut buf = [0u8; 10];
             buf[0] = b'0'; buf[1] = b'x';
             let mut n = (*cur).held_locks as usize;
@@ -717,8 +756,8 @@ pub unsafe extern "C" fn svc_window(class: u8, enter: bool) {
                 buf[2 + i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
                 n >>= 4;
             }
-            berry_hal_aarch64::uart_puts(&buf);
-            berry_hal_aarch64::uart_puts(b" class=");
+            hal::uart_puts(&buf);
+            hal::uart_puts(b" class=");
             let mut n = class as usize; let mut buf2 = [0u8; 10];
             buf2[0] = b'0'; buf2[1] = b'x';
             for i in (0..8).rev() {
@@ -726,8 +765,8 @@ pub unsafe extern "C" fn svc_window(class: u8, enter: bool) {
                 buf2[2 + i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
                 n >>= 4;
             }
-            berry_hal_aarch64::uart_puts(&buf2);
-            berry_hal_aarch64::uart_puts(b" mask=");
+            hal::uart_puts(&buf2);
+            hal::uart_puts(b" mask=");
             let mut n = (*cur).svc_mask as usize; let mut buf3 = [0u8; 10];
             buf3[0] = b'0'; buf3[1] = b'x';
             for i in (0..8).rev() {
@@ -735,8 +774,8 @@ pub unsafe extern "C" fn svc_window(class: u8, enter: bool) {
                 buf3[2 + i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
                 n >>= 4;
             }
-            berry_hal_aarch64::uart_puts(&buf3);
-            berry_hal_aarch64::uart_puts(b"]\n");
+            hal::uart_puts(&buf3);
+            hal::uart_puts(b"]\n");
         }
         // 只比锁位：两位状态位（bit6 冻结、bit7 限流）不是锁，可以在系统调用
         // 体中间变——拷贝段局部解蔽窗里 tick 的带限流执法（`throttle_all`）
@@ -842,12 +881,27 @@ fn held_rq_bit(cpu: usize) -> Option<u8> {
     }
 }
 
-/// 结构包络罩住的环数：至少 0、1 两条（单核 / 双核形态与旧「双核升序全取」
-/// 逐位相同），多核按在线核数。包络 = 带 RQ 类位的 SVC 窗、[`kill_env_enter`]、
-/// [`kill_envelope_fill_all`]。
+/// SVC 与延迟退出的结构锁包络。Draining 仍有旧队列、迁移和退出事务；
+/// 只有在 Quiesced 后才能从结构锁集合移除。位图保留稀疏核号。
 #[inline]
-fn envelope_rings() -> usize {
-    hal::smp::nr_cpus().max(2).min(berry_balface::PERCPU_SLOTS)
+fn envelope_mask() -> u32 {
+    reap_target_cpu_mask() & ring_mask(berry_balface::PERCPU_SLOTS)
+}
+
+/// 结构扫描使用的 RQ 掩码：并行运行时严格受当前逻辑锁包络约束；
+/// boot/ktest 单写者没有跨核竞争，可遍历完整槽宽。offline 事务完成前，
+/// 不对未持有的离线环裸访，避免冻结路径反向取得新锁破坏 SQ→RQ→REAPQ→KL 锁序。
+#[inline]
+fn rq_scan_mask() -> u32 {
+    if !hal::smp::par_enabled() {
+        return ring_mask(berry_balface::PERCPU_SLOTS);
+    }
+    let held = rq_held_get() & ring_mask(berry_balface::PERCPU_SLOTS);
+    if held != 0 {
+        held
+    } else {
+        envelope_mask()
+    }
 }
 
 /// RQ 持有掩码的容量钉板：掩码是 `u32`、位 = 核号——槽宽升过 32 须先换
@@ -856,6 +910,7 @@ const _: () = assert!(
     berry_balface::PERCPU_SLOTS <= 32,
     "RQ 持有掩码 u32 最多容 32 槽——升宽先换 Task::rq_held"
 );
+
 
 /// `rings` 条环（0..rings）的掩码。全掩码计算一律 u64 移位后截断（升宽检查单
 /// ②）：`rings == 32` 不再是移位溢出点，≥ 32 即全 1（`const fn` 里不能调
@@ -1036,18 +1091,14 @@ fn reapq_release() {
     REAPQ_LOCK.release();
 }
 
-/// 指定核 RQ 锁物理取（lockdep 类号只有 RQ0 / RQ1 两个——2 号起同记 RQ1 类）。
+/// 指定核 RQ 锁物理取，lockdep 通过 Rq(idx) 检查真实核号和升序。
 ///
 /// # Safety
 /// 同 [`rq_lock_of`]（IRQ 屏蔽；`idx` < `PERCPU_SLOTS`）。
 #[inline]
 unsafe fn rq_acquire(idx: usize) {
     #[cfg(feature = "lockdep")]
-    hal::lockdep::acquire(if idx == 0 {
-        hal::lockdep::CLASS_RQ0
-    } else {
-        hal::lockdep::CLASS_RQ1
-    });
+    hal::lockdep::acquire_rq(idx);
     rq_of(idx).lock_acquire();
 }
 
@@ -1063,11 +1114,7 @@ unsafe fn rq_try_acquire(idx: usize) -> bool {
         return false;
     }
     #[cfg(feature = "lockdep")]
-    hal::lockdep::acquire(if idx == 0 {
-        hal::lockdep::CLASS_RQ0
-    } else {
-        hal::lockdep::CLASS_RQ1
-    });
+    hal::lockdep::acquire_rq(idx);
     true
 }
 
@@ -1078,11 +1125,7 @@ unsafe fn rq_try_acquire(idx: usize) -> bool {
 #[inline]
 unsafe fn rq_release(idx: usize) {
     #[cfg(feature = "lockdep")]
-    hal::lockdep::release(if idx == 0 {
-        hal::lockdep::CLASS_RQ0
-    } else {
-        hal::lockdep::CLASS_RQ1
-    });
+    hal::lockdep::release_rq(idx);
     rq_of(idx).lock_release();
 }
 
@@ -1164,8 +1207,19 @@ pub fn init() {
             .store(true, Ordering::Release);
         // S-3b：capacity 填表（HAL 源——QEMU virt 同核 1024；真差异 = EAS v2+）。
         let t = &mut *addr_of_mut!(TOPO);
-        for c in 0..t.nr_cpus.min(berry_balface::PERCPU_SLOTS as u32) as usize {
-            t.capacity[c] = hal::smp::cpu_capacity(c as u32);
+        // 这里保留raw mask：该统计/底层探针需要观察物理在场核，
+        // 不参与任务放置或新执行目标选择。
+        let online = hal::smp::online_cpu_mask();
+        let span = if online == 0 { 1 } else { (32 - online.leading_zeros() as usize).min(berry_balface::PERCPU_SLOTS) };
+        for c in 0..span {
+            t.capacity[c] = if (online & (1u32 << c)) != 0 {
+                hal::smp::cpu_capacity(c as u32)
+            } else {
+                0
+            };
+        }
+        for c in span..berry_balface::PERCPU_SLOTS {
+            t.capacity[c] = 0;
         }
         // CP-19 llc_mask（Wave 2CS）：EM 域位图作 LLC 代理源。
         fill_llc_mask(t);
@@ -1210,10 +1264,24 @@ pub fn topo_smp_online() {
     // SAFETY: boot 单线程（DAIF 屏蔽窗）、一次性写；此后只读（topo() 契约）。
     unsafe {
         let t = &mut *addr_of_mut!(TOPO);
-        let nr = hal::smp::nr_cpus().min(berry_balface::PERCPU_SLOTS);
-        t.nr_cpus = nr as u32;
+        // 这里保留raw mask：该统计/底层探针需要观察物理在场核，
+    // 不参与任务放置或新执行目标选择。
+    let online = hal::smp::online_cpu_mask();
+        let nr = if online == 0 {
+            1
+        } else {
+            (32 - online.leading_zeros() as usize).min(berry_balface::PERCPU_SLOTS)
+        };
+        t.nr_cpus = hal::smp::nr_cpus().min(berry_balface::PERCPU_SLOTS) as u32;
         for c in 0..nr {
-            t.capacity[c] = hal::smp::cpu_capacity(c as u32);
+            t.capacity[c] = if (online & (1u32 << c)) != 0 {
+                hal::smp::cpu_capacity(c as u32)
+            } else {
+                0
+            };
+        }
+        for c in nr..berry_balface::PERCPU_SLOTS {
+            t.capacity[c] = 0;
         }
         // CP-19 llc_mask（Wave 2CS）：EM 域位图作 LLC 代理源。
         fill_llc_mask(t);
@@ -1261,8 +1329,48 @@ pub fn topo_reset_kt() {
 /// 性迁核（资格同偷取滤网：可铺核 ∧ 有地址空间——律①④在唤醒路上同样
 /// 成立），防 sleeper 被唤醒方弹核由双门承接（F4 前恒 home 不改道）；b-2
 /// 偷取迁移时随迁改写 home。
+/// ktest 读面：对给定 Task 跑一次 `place()`（只读他核长度，不入环）。
+pub fn place_kt(task: &Task) -> usize {
+    place(task)
+}
+
 fn place(task: &Task) -> usize {
-    if task.ttbr0 == 0 || task.pinned == 0 || !task.spread || !hal::smp::par_enabled() {
+    let cpu = place_inner(task);
+    // 亲和终检：`place_inner` 的候选集已收窄，但 `.unwrap_or(me)` 等 fallback 可能让本核穿透——
+    // 本核不在 affinity 内时回退到亲和集内环最短者（平局取小号；全下线则保持 cpu——不饿死）。
+    // **只对可跨核任务**（`cross_cpu_eligible`：spread ∧ ttbr0≠0）：内核任务 / spread=false 任务恒
+    // CPU0 是结构律（KERN_LOCK 单核串行的根基），亲和位对它们不生效——否则 affinity=0b10 的
+    // 内核任务会被终检推到 cpu1，撞上并发写者。
+    if berry_balface::cross_cpu_eligible(task.spread, task.ttbr0)
+        && !berry_balface::affinity_allows(task.affinity, cpu)
+    {
+        let cand = task.affinity & schedulable_cpu_mask();
+        if cand != 0 {
+            let (lens, _, _) = snapshot_peer_loads(cand);
+            let mut best = cand.trailing_zeros() as usize;
+            let mut best_len = lens[best];
+            let mut m = cand & (cand - 1);
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                if lens[c] < best_len {
+                    best = c;
+                    best_len = lens[c];
+                }
+                m &= m - 1;
+            }
+            return best;
+        }
+    }
+    cpu
+}
+
+fn place_inner(task: &Task) -> usize {
+    // 律②的架构开关：默认（aarch64、x86 未就绪）`pinned==0` 仍钉 CPU0；只有 HAL
+    // 明确声明用户态 AP 能力就位的架构，才让显式 `spread` 的 boot 直构用户任务
+    // 进律⑤的路由面。ttbr0==0 / !spread / 单核 三条恒在前面短路。
+    if task.ttbr0 == 0 || !task.spread || !hal::smp::par_enabled()
+        || (task.pinned == 0 && !hal::smp::user_ap_capable())
+    {
         return 0;
     }
     // 判序单源 berry_balface（host 钉板）：舰队放置目标 → EAS 首接（管道②：
@@ -1270,9 +1378,20 @@ fn place(task: &Task) -> usize {
     // `place_route_multi`——双核形与旧 `place_path` 逐位等价）。舰队目标被
     // 采纳时按「发起放置的核、被采纳的核」记一次采纳（见 FLEET_HITS 头注）。
     let me = hal::smp::cpu_id();
+    let online_all = schedulable_cpu_mask();
+    // CPU 亲和（硬约束）：affinity ≠ 0 时把候选集收窄为 online ∩ affinity——后续 EAS / LLC /
+    // 深度失衡 / 带宽路由全在收窄集上算，一处改三路全覆盖。交集空（亲和核全下线）回退全集
+    // ——亲和失效不饿死（syscall 入口已拒"当下全空"，运行期热插拔才会到这里）。
+    let online = if task.affinity != 0 {
+        let a = online_all & task.affinity;
+        if a != 0 { a } else { online_all }
+    } else {
+        online_all
+    };
+    let reserved = topo_reserved_mask();
     let fleet = berry_balface::fleet_target_of(FLEET_CPU.load(Ordering::Relaxed));
     // 舰队目标在席就不问 EAS、不读各环长度（律⑥先于律⑤）。
-    if let Some(cpu) = fleet {
+    if let Some(cpu) = fleet.filter(|cpu| online & !reserved & (1 << cpu) != 0) {
         FLEET_HITS[me][cpu].v.fetch_add(1, Ordering::Relaxed);
         return cpu;
     }
@@ -1286,7 +1405,7 @@ fn place(task: &Task) -> usize {
     {
         None
     } else {
-        eas_place(task.effective_policy_key())
+        eas_place_online(task.effective_policy_key(), online)
     };
     if let Some(cpu) = eas {
         return cpu;
@@ -1300,36 +1419,50 @@ fn place(task: &Task) -> usize {
     // 或 EM 域顶容量真实相异）时深度失衡判据改走容量归一化负载
     //（任务等价量：环长 × 1024 / 有效算力）——同一环长在小核上
     // 折算更高负载，放置真看见「小核更空 / 大核更挤」；对称拓扑
-    //（现役 QEMU 形态）`asym == false` 与旧环长语义逐位等价（零漂移）。
-    let nr = nr_online_cpus().min(berry_balface::PERCPU_SLOTS);
-    let mut lens = [0usize; berry_balface::PERCPU_SLOTS];
-    let mut caps = [0u32; berry_balface::PERCPU_SLOTS];
-    // SAFETY: rq_of 触 static mut 访问（spawn 单线程语境）；len 为
-    // AtomicUsize（c-2b slice 3），Relaxed 免锁读无撕裂、不触环结构
-    //（环面操作仍须 RQ 锁窗）。
-    unsafe {
-        for c in 0..nr {
-            lens[c] = rq_of(c).len();
-        }
-    }
-    for c in 0..nr {
-        caps[c] = hal::smp::cpu_effective_capacity(c as u32);
-    }
+    let nr = cpu_mask_span(online);
+    let (lens, caps, _) = snapshot_peer_loads(online);
+    // K4 刀 1：MemoryBound（decode 的 KV-cache 扫描）反 LLC 亲和——多 LLC 机器上偏好**不在**
+    // me_llc 的核，让并发 decode 分散到不同 LLC；单 LLC（`!me_llc & online == 0`）不动。
     let me_llc = topo_llc_mask(me);
-    let me_reserved = topo_reserved_mask();
-    let asym = active_topology_asymmetric();
-    match berry_balface::place_route_multi_llc_cap(
+    let me_llc = if task.phase == PHASE_MEMORY_BOUND {
+        let other = !me_llc & online & !reserved;
+        if other != 0 {
+            other
+        } else {
+            me_llc
+        }
+    } else {
+        me_llc
+    };
+    let asym = asymmetric_at(online, |i| caps[i]);
+    let routed = berry_balface::place_route_multi_llc_cap_online(
         me,
         &lens[..nr],
         &caps[..nr],
         me_llc,
-        me_reserved,
+        reserved,
         asym,
-    ) {
-        Some(cpu) => cpu,
-        None => me,
+        online,
+    )
+    .unwrap_or(me);
+    // K4 刀 2：带宽感知后选——纯函数在 `balface::bandwidth_pick`（host 钉板四律）；这里只接
+    // 线：MemoryBound 任务的 per-CPU 访存停顿（`CPU_DEMAND[cpu]` 高 16 位——AMU `mem_stall_cycles`
+    // 差值的 EMA，QEMU 无 AMU 恒 0）驱动，`in_llc` = 反亲和选定的 LLC 域。
+    if task.phase != PHASE_MEMORY_BOUND {
+        return routed;
     }
+    berry_balface::bandwidth_pick(
+        routed,
+        me_llc & online & !reserved,
+        BW_RELAXED_Q10,
+        |c| crate::dvfs::cpu_stall_q10(c),
+        |c| lens[c],
+    )
 }
+
+/// K4 刀 2：带宽"松"阈值（q10）——与 DVFS 的 `DSU_MEM_STALL_THRESH_Q10`（384）同值：
+/// 低于它算计算密集（带宽有余），高于它算访存密集。`place()` 对 MemoryBound 任务用。
+pub const BW_RELAXED_Q10: u32 = 384;
 
 // ---- 门控舰队的放置目标（fw_cfg 门控压测专用；生产恒不在席）----
 //
@@ -1372,6 +1505,33 @@ const _: () = assert!(berry_balface::PERCPU_SLOTS == 32, "per-CPU 环的槽数�
 /// 这是一个全局单槽，没有属主：同一靴至多一个 master 置位。窗口已经开着时
 /// 再置位即 panic（常开断言）——两个 master 的窗口要是交错，后进的那个红在
 /// 置位这一行上，不会悄悄盖掉先来的目标、再被先来的收尾清掉。
+/// ktest 面：`place()` 是私有选择函数——这里暴露给 ktest 验"某 phase 下不炸"。
+/// 生产代码不得调用。
+pub fn place_for_ktest(task: &Task) -> usize {
+    place(task)
+}
+
+/// K4 刀 1：阶段类常量（与 `berry_polface::SA_PHASE_*` 同值——sched 不依赖 polface，双钉）。
+pub const PHASE_NONE: u8 = 0;
+pub const PHASE_COMPUTE: u8 = 1;
+pub const PHASE_MEMORY_BOUND: u8 = 2;
+pub const PHASE_IO_BOUND: u8 = 3;
+pub const PHASE_DISPLAY: u8 = 4;
+
+/// 设当前任务的 phase（syscall 面 `sched_setattr` 的 `apply_sched_attr_to_task` 直写 Task 字段；
+/// 这个是 sched 侧无 Task 指针的入口——供 ktest/内核其他面）。
+pub fn set_current_phase(phase: u8) -> bool {
+    if phase > PHASE_DISPLAY {
+        return false;
+    }
+    let cur = current_task_ptr();
+    if cur.is_null() {
+        return false;
+    }
+    unsafe { (*cur).phase = phase };
+    true
+}
+
 pub fn set_fleet_cpu(cpu: Option<usize>) {
     match cpu {
         Some(c) => {
@@ -1435,7 +1595,34 @@ pub fn eas_pick_place(
     hint: u8,
     task_util: u32,
 ) -> Option<usize> {
+    eas_pick_place_bounded(domains, utils, hint, task_util, None, &[])
+}
+
+fn eas_pick_place_bounded(domains: &[crate::em::EmDomain], utils: &[u32], hint: u8,
+                          task_util: u32, limits: Option<&[u32]>, ceilings: &[u32]) -> Option<usize> {
     use berry_emface::{em_max_capacity_of, hint_prev_cpu, overutil_judgment};
+    // SMT 感知：忙同胞 = 物理执行资源被占。把每个 cpu 的 util 换成 max(自身, 兄弟) 只用于
+    // **能耗计价与余量排序**（余量门控律不变：域顶门控、余量排序——pick_cpu_laws 钉板），并把
+    // 原始 util 作为域内平局依据（同胞空闲时绝不往忙线程上叠）。
+    let raw_utils = utils;
+    let mut eff = [0u32; 32];
+    let utils: &[u32] = if HAS_SMT.load(Ordering::Acquire) {
+        let n = utils.len().min(32);
+        eff[..n].copy_from_slice(&utils[..n]);
+        for c in 0..n {
+            let mut sib = SMT_PEERS[c].load(Ordering::Relaxed);
+            while sib != 0 {
+                let o = sib.trailing_zeros() as usize;
+                sib &= sib - 1;
+                if o < n {
+                    eff[c] = eff[c].max(utils[o]);
+                }
+            }
+        }
+        &eff[..n]
+    } else {
+        utils
+    };
     // ① 词汇执法 + 域档 prev 映射（单源 berry-emface——little/big 语义按
     // 域容量序取档，不再钉死 CPU0/CPU1；无域/单域对称回退旧值零漂移）。
     let prev = hint_prev_cpu(domains, utils.len(), hint)?;
@@ -1443,7 +1630,9 @@ pub fn eas_pick_place(
     for d in domains.iter().filter(|d| d.npoints > 0) {
         let cap = em_max_capacity_of(d);
         for (cpu, &u) in utils.iter().enumerate() {
-            if cpu < 32 && d.cpu_mask & (1u32 << cpu) != 0 && overutil_judgment(u, cap) {
+            if cpu >= 32 || d.cpu_mask & (1u32 << cpu) == 0 { continue; }
+            let effective = match limits { Some(caps) => cap.min(*caps.get(cpu)?), None => cap };
+            if overutil_judgment(u, effective) {
                 return None; // 饱和回退：放置比较失真，让位负载均衡（Linux 同律）
             }
         }
@@ -1455,7 +1644,11 @@ pub fn eas_pick_place(
     //（`topo_reserved_mask()` 的 bit i = CPU i 保留给 housekeeping / advisor）。
     let llc_mask = topo_llc_mask(prev);
     let reserved_mask = topo_reserved_mask();
-    berry_em::eas_pick_cpu_llc(domains, utils, task_util, prev, llc_mask, reserved_mask)
+    let own: &[u32] = if HAS_SMT.load(Ordering::Acquire) { raw_utils } else { &[] };
+    berry_em::eas_pick_cpu_llc_limited(
+        domains, utils, task_util, prev, llc_mask, reserved_mask, limits, ceilings,
+        if own.is_empty() { None } else { Some(own) },
+    )
 }
 
 /// EAS 放置（**现役面收集** + 决策——[`place`] 的 SMP 消费面，ktest 直调
@@ -1477,30 +1670,50 @@ pub fn eas_pick_place(
 /// 4/6/8/16 核拓扑不再只看 CPU0/1；切片长 = `nr_online_cpus()`（真在线
 /// 核数单源——`hint_prev_cpu` / `eas_pick_cpu` 按切片长裁候选域与兄弟核）。
 pub fn eas_place(task_key: u64) -> Option<usize> {
-    let mut hint = crate::policy::placement_hint(task_key);
+    eas_place_online(task_key, schedulable_cpu_mask())
+}
+
+fn eas_place_online(task_key: u64, online: u32) -> Option<usize> {
+    // 统一在 eas_pick_place 中对同一份工作量判过载，避免每次先做一遍全核查询。
+    let mut hint = crate::policy::placement_hint_ungated(task_key);
     // Wave 2CL：policy hint 无意见（0）时，运行期设备情况可给「偏 little」
     // 的省电偏置（热严重 / 熄屏 AOD / 电量储备——`tier::runtime_placement_bias`
     // 单源）；显式 hint（1/2）不被覆写——策略面优先于设备情况偏置。
     if hint == 0 {
         hint = crate::tier::runtime_placement_bias();
     }
+    if !matches!(hint, 1 | 2) { return None; }
     let mut domains = [crate::em::EmDomain::EMPTY; crate::em::EM_DOMAINS_MAX];
+    let loads = crate::em::CpuLoads::sample(online);
+    let mut ceilings = [u32::MAX; crate::em::EM_DOMAINS_MAX];
+    let mut modeled = 0;
     let mut n = 0;
     for i in 0..crate::em::EM_DOMAINS_MAX {
         if let Some(d) = crate::em::em_domain(i) {
-            domains[n] = d;
+            let mut live = d;
+            live.cpu_mask &= online;
+            if live.cpu_mask == 0 {
+                continue;
+            }
+            ceilings[n] = loads.khz[i];
+            modeled |= live.cpu_mask;
+            domains[n] = live;
             n += 1;
         }
     }
     // Wave 2BW/2CC：utils 快照从硬编码 2 核升全域槽（`UTIL_NR_CPU` = 32）——
     // 4/6/8/16 核拓扑不再只看 CPU0/1；切片长 = `nr_online_cpus()`（真在线
     // 核数单源——`hint_prev_cpu`/`eas_pick_cpu` 按切片长裁候选域与兄弟核）。
-    let nr = nr_online_cpus().min(crate::util::UTIL_NR_CPU);
-    let mut utils = [0u32; crate::util::UTIL_NR_CPU];
-    for c in 0..nr {
-        utils[c] = crate::policy::invariant_util(c);
+    let nr = cpu_mask_span(online);
+    let mut bits = online & !modeled;
+    while bits != 0 {
+        let c = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        // 无 EM 的核只要有负载，就没有比较能耗的依据（沿用 overutil 保守回退）。
+        if loads.work[c] != 0 { return None; }
     }
-    let picked = eas_pick_place(&domains[..n], &utils[..nr], hint, SPAWN_UTIL_EST);
+    let picked = eas_pick_place_bounded(&domains[..n], &loads.work[..nr], hint, SPAWN_UTIL_EST,
+                                        Some(&loads.caps[..nr]), &ceilings[..n]);
     // 探针族退役刀（2026-11-19）：EAS 决策日志面退役（EAS_LOG_CNT/
     // EAS_LOG_EVERY + 首调/每 256 次的「EAS place」打印块——宿主零消费者，
     // run-smp 实测零 Some 行在案）；决策管道（eas_place/eas_pick_place/
@@ -1517,28 +1730,49 @@ pub fn eas_place(task_key: u64) -> Option<usize> {
 /// （S-3a 睡穿边界收口）。
 ///
 /// # Safety
-/// KERN_LOCK/IRQ 屏蔽窗内（spawn/wake/expire 调用面契约）；`cpu` ∈ {0,1}。
-unsafe fn enqueue_with_kick(task: &mut Task, cpu: usize) {
-    // 结构断言：不可跨核的任务只进 CPU0 的环（`berry_balface::ring_insert_ok`）。
-    // 入环是单一口——放置、唤醒、超时回家三条路都从这里过（偷取另有滤网）；
-    // 按目标环判而不读 home，迁核路径先改写 home 也绕不过。它守律①：无表
-    // 内核任务里的关中断包络只排除本核中断，换核即与中断侧生产者并发。
-    debug_assert!(
-        berry_balface::ring_insert_ok(task.spread, task.ttbr0, cpu),
-        "不可跨核的任务进了对核的环（内核串行纪元不变量、放置律④）"
-    );
-    task.home_cpu = cpu as u8;
-    // RQ 窗（c-2b）：目标核环接线入窗（本核或远核——SQ 窗内调用面（wake/
-    // expire）= SQ>队列 正序嵌套；spawn 面 = 纯 RQ 窗）。SGI 戳留窗外
-    //（MMIO 非阻塞、不触环——窗最小化）。
-    let phys = rq_lock_of(cpu);
-    // M4 集成面收口（06 号 §5 水通管道·任务①）：class 赋值面——按
-    // `intent_effective` 分派带实例（现役集四带 0x01–0x04 → FairBand，
-    // 其余 unit Fair；`class_of_task` 单源）。spawn 与唤醒（wake_one_inner）
-    // 共用本点，动态派生零缓存（FairBand 全委托 Fair——行为零漂移）。
-    let cls = class_of_task(task);
-    cls.enqueue(task, rq_of(cpu));
-    rq_unlock_of(cpu, phys);
+/// KERN_LOCK/IRQ 屏蔽窗内（spawn/wake/expire 调用面契约）。目的地可随生命周期改变。
+unsafe fn enqueue_with_kick(task: &mut Task, requested_cpu: usize) -> usize {
+    enqueue_with_kick_mode(task, requested_cpu, false)
+}
+
+/// 入队的内部变体：`launch_boost=true` 时，必须在最终路由 CPU 已经锁定、任务已入环、
+/// 但跨核 SGI 尚未发送的窗口登记 boost。这样不会把 boost 写到 race 中下线后被重新路由的旧 CPU，
+/// 也不会让远端核先收到 SGI、先运行首帧再看到需求地板。
+unsafe fn enqueue_with_kick_mode(task: &mut Task, requested_cpu: usize, launch_boost: bool) -> usize {
+    let reserved = topo_reserved_mask();
+    // SVC 进入后若有新 CPU 上线，不能在已持 KL/REAPQ 的情况下补取它的 RQ。
+    let held = rq_held_get();
+    let mut allowed = if held == 0 { u32::MAX } else { held };
+    let cpu = loop {
+        let online = schedulable_cpu_mask() & allowed;
+        // 亲和（硬约束）——所有入环的汇聚点：`expire_timeouts` 的 `timeout_target` 不知道亲和，
+        // 超时唤醒会把亲和任务放到 mask 外；候选集收窄到 online ∩ affinity 在纯函数内做
+        // （`enqueue_target_cpu_aff`，host 钉板）。
+        // 平台契约：boot 核不可下线；单次最多排除 31 个漂移目标。
+        let cpu = berry_balface::enqueue_target_cpu_aff(
+            requested_cpu, online, reserved, task.spread, task.ttbr0, task.affinity,
+        );
+        assert!(online & (1 << cpu) != 0, "enqueue: no reachable online CPU for task");
+        debug_assert!(berry_balface::ring_insert_ok(task.spread, task.ttbr0, cpu));
+        let epoch = hal::smp::cpu_phase_epoch(cpu);
+        let phys = rq_lock_of(cpu);
+        if !cpu_phase_epoch_is(cpu, hal::smp::CpuPhase::Online, epoch) {
+            rq_unlock_of(cpu, phys);
+            allowed &= !(1 << cpu);
+            continue;
+        }
+        // 只在目标 RQ 及 epoch 双重确认后记迁移；不把候选、重试或首次 spawn 记成迁移。
+        if task.state == TaskState::Blocked && task.home_cpu as usize != cpu {
+            task.last_mig_ns = hal::timer::ticks_to_ns(task.wake_ts_vct.load(Ordering::Relaxed));
+        }
+        task.home_cpu = cpu as u8;
+        class_of_task(task).enqueue_on(task, rq_of(cpu));
+        rq_unlock_of(cpu, phys);
+        break cpu;
+    };
+    if launch_boost && crate::intent::wants_wake_boost(task.intent_effective) {
+        crate::dvfs::dvfs_wake_boost(cpu, crate::dvfs::now_ns());
+    }
     if cpu != hal::smp::cpu_id() && hal::smp::par_enabled() {
         // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 路由目标核。
         unsafe {
@@ -1548,6 +1782,7 @@ unsafe fn enqueue_with_kick(task: &mut Task, cpu: usize) {
             )
         };
     }
+    cpu
 }
 
 /// 生成一个内核线程：分配 32 KiB 栈 + 接线 + 入 runqueue（无地址空间）。
@@ -1557,6 +1792,42 @@ unsafe fn enqueue_with_kick(task: &mut Task, cpu: usize) {
 /// v1 不回收栈（leak；Step 7+ 加 reap）。
 pub fn spawn(entry: extern "C" fn(usize) -> !, arg: usize, name: &'static [u8]) {
     spawn_as(entry, arg, name, 0, 0);
+}
+
+/// Architecture bring-up hook: place a **kernel-only** task on an explicitly
+/// selected online RQ. It bypasses normal placement because `ttbr0==0` tasks
+/// are intentionally CPU0-pinned in production. The hook is used only while
+/// an architecture is proving its shared park/timer path; user tasks still
+/// require a per-CPU TSS/GS and must not call it.
+pub fn spawn_kernel_on_cpu(entry: extern "C" fn(usize) -> !, arg: usize,
+                           name: &'static [u8], cpu: usize) -> bool {
+    let saved = hal::irq_save();
+    let task = alloc::boxed::Box::leak(Task::new_kernel_with_as(entry, arg, name, 0, 0));
+    crate::intent::apply_uclamp(task, task.intent_effective);
+    let ok = if cpu >= berry_balface::PERCPU_SLOTS
+        || schedulable_cpu_mask() & (1u32 << cpu) == 0
+    {
+        false
+    } else {
+        let epoch = hal::smp::cpu_phase_epoch(cpu);
+        let phys = unsafe { rq_lock_of(cpu) };
+        let ok = cpu_phase_epoch_is(cpu, hal::smp::CpuPhase::Online, epoch);
+        if ok {
+            task.home_cpu = cpu as u8;
+            class_of_task(task).enqueue_on(task, unsafe { rq_of(cpu) });
+        }
+        unsafe { rq_unlock_of(cpu, phys) };
+        if ok && cpu != hal::smp::cpu_id() && hal::smp::par_enabled() {
+            // SAFETY: the target was checked online and the gate is open.
+            unsafe {
+                hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE,
+                                   hal::gic::SgiTarget::List(1u32 << cpu));
+            }
+        }
+        ok
+    };
+    hal::irq_restore(saved);
+    ok
 }
 
 /// 同 [`spawn`]，但挂地址空间（2b-2）：`ttbr0` 页表 PA + `asid`（0/0 = 无 AS）。
@@ -1570,7 +1841,8 @@ pub fn spawn_as_spread(entry: extern "C" fn(usize) -> !, arg: usize,
     // 保持 spread=false 恒家核；跨核偷取只消费显式可迁移面。
     task.spread = true;
     unsafe {
-        enqueue_with_kick(task, place(task));
+        let cpu = place(task);
+        unsafe { enqueue_new_with_launch_boost(task, cpu) };
     }
 }
 
@@ -1581,7 +1853,8 @@ pub fn spawn_as(entry: extern "C" fn(usize) -> !, arg: usize, name: &'static [u8
         alloc::boxed::Box::leak(Task::new_kernel_with_as(entry, arg, name, ttbr0, asid));
     crate::intent::apply_uclamp(task, task.intent_effective);
     unsafe {
-        enqueue_with_kick(task, place(task));
+        let cpu = place(task);
+        unsafe { enqueue_new_with_launch_boost(task, cpu) };
     }
 }
 
@@ -1597,7 +1870,8 @@ pub fn spawn_with(entry: extern "C" fn(usize) -> !, arg: usize, name: &'static [
     task.prio_base = prio;
     task.prio_effective = prio;
     unsafe {
-        enqueue_with_kick(task, place(task));
+        let cpu = place(task);
+        unsafe { enqueue_new_with_launch_boost(task, cpu) };
     }
 }
 
@@ -1618,7 +1892,8 @@ pub fn spawn_with_tag(entry: extern "C" fn(usize) -> !, arg: usize, name: &'stat
     task.prio_effective = prio;
     task.proc_tag = tag;
     unsafe {
-        enqueue_with_kick(task, place(task));
+        let cpu = place(task);
+        unsafe { enqueue_new_with_launch_boost(task, cpu) };
     }
 }
 
@@ -1688,7 +1963,57 @@ pub unsafe fn enqueue_prepared_user(task_ptr: usize) {
     // SAFETY: 上述调用契约；place 只读本/对核长度。
     let cpu = place(unsafe { &*task });
     // SAFETY: 同 try_spawn_user 旧路径。
-    unsafe { enqueue_with_kick(&mut *task, cpu) };
+    unsafe { enqueue_new_with_launch_boost(&mut *task, cpu) };
+}
+/// 首次入队 = 启动（应用冷启动的首帧链、新线程的第一跑）——交互意图此刻最需要爆发，却只有
+/// 之后的唤醒才抬频。与两条唤醒路径同一挂点语义：目标核 60ms 需求地板（切片 14 续）。
+unsafe fn enqueue_new_with_launch_boost(task: &mut Task, cpu: usize) -> usize {
+    enqueue_with_kick_mode(task, cpu, true)
+}
+
+/// Architecture bring-up hook: enqueue a [`try_prepare_user`]-produced user task
+/// on an explicitly chosen online RQ, bypassing `place()` (whose rules ②③ pin
+/// boot-table user tasks to CPU0). Only for an architecture proving its
+/// user-mode AP path (per-CPU TSS/syscall/CR3 all in place); production routing
+/// must keep using [`enqueue_prepared_user`].
+///
+/// # Safety
+/// IRQ-masked window; `task_ptr` from [`try_prepare_user`], not yet enqueued;
+/// the caller has finished every piece of bookkeeping a remote pick could observe.
+pub unsafe fn enqueue_user_on_cpu(task_ptr: usize, cpu: usize) -> bool {
+    let task = task_ptr as *mut Task;
+    if cpu >= berry_balface::PERCPU_SLOTS || schedulable_cpu_mask() & (1u32 << cpu) == 0 {
+        return false;
+    }
+    let epoch = hal::smp::cpu_phase_epoch(cpu);
+    let phys = unsafe { rq_lock_of(cpu) };
+    let ok = cpu_phase_epoch_is(cpu, hal::smp::CpuPhase::Online, epoch);
+    if ok {
+        (*task).home_cpu = cpu as u8;
+        class_of_task(&*task).enqueue_on(&mut *task, unsafe { rq_of(cpu) });
+    }
+    unsafe { rq_unlock_of(cpu, phys) };
+    if ok && cpu != hal::smp::cpu_id() && hal::smp::par_enabled() {
+        // SAFETY: target checked online; the gate is open.
+        unsafe {
+            hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE, hal::gic::SgiTarget::List(1u32 << cpu));
+        }
+    }
+    ok
+}
+
+/// Place a [`try_prepare_user`]-produced user task through the production
+/// `place()` routing (rules ①–⑥, including the `user_ap_capable` gate) and
+/// enqueue it. The bring-up counterpart of [`enqueue_user_on_cpu`]: same
+/// preconditions, but the target CPU is chosen by the scheduler, not the caller.
+///
+/// # Safety
+/// IRQ-masked window; `task_ptr` from [`try_prepare_user`], not yet enqueued;
+/// all bookkeeping a remote pick could observe is already complete.
+pub unsafe fn enqueue_user_routed(task_ptr: usize) -> usize {
+    let task = task_ptr as *mut Task;
+    let cpu = place(unsafe { &*task });
+    unsafe { enqueue_new_with_launch_boost(&mut *task, cpu) }
 }
 
 pub fn try_spawn_user(entry_va: usize, arg: usize, arg1: usize, tls: [usize; 4], sp0_va: usize,
@@ -1884,8 +2209,9 @@ pub fn freeze_precheck_by_pinned(pinned: usize) -> bool {
                 return false;
             }
         }
-        // 双 RQ
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let head = rq_of(cpu).head();
             let mut cur = head;
             while let Some(c) = cur {
@@ -1896,7 +2222,6 @@ pub fn freeze_precheck_by_pinned(pinned: usize) -> bool {
                 }
                 cur = (*t).rq_next.get();
                 if cur == head { break; } // 环终止
-
             }
         }
     }
@@ -1927,8 +2252,9 @@ pub fn freeze_by_pinned(pinned: usize) -> usize {
                 count += 1;
             }
         }
-        // 双 RQ 扫描
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let head = rq_of(cpu).head();
             let mut cur = head;
             while let Some(c) = cur {
@@ -2027,7 +2353,9 @@ pub fn thaw_by_pinned(pinned: usize) {
                 (*t).held_locks = berry_frzface::freeze_bit_clear((*t).held_locks);
             }
         }
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let rq_ref = rq_of(cpu);
             let head = rq_ref.head();
             let mut cur = head;
@@ -2045,6 +2373,7 @@ pub fn thaw_by_pinned(pinned: usize) {
             }
         }
     }
+    let kick_mask = kick_mask & schedulable_cpu_mask();
     if kick_mask != 0 {
         // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 需要唤醒重调度的远核集合。
         unsafe {
@@ -2071,6 +2400,8 @@ pub fn spawn_intent(entry: extern "C" fn(usize) -> !, arg: usize, name: &'static
     // SAFETY: 同 spawn_as（CURRENT 已设、allocator 就绪）。
     let task: &'static mut Task =
         alloc::boxed::Box::leak(Task::new_kernel_with_as(entry, arg, name, 0, 0));
+    // 内核任务（ttbr0==0）恒 CPU0：`cross_cpu_eligible = spread && ttbr0 != 0`——spread 对
+    // 内核任务是死语义，不开放 spread 变体（偷取路径的 boost 证据用 EL0 victim 钉）。
     task.intent_declared = intent;
     task.intent_effective = intent;
     crate::intent::apply_uclamp(task, intent);
@@ -2091,7 +2422,8 @@ pub fn spawn_intent(entry: extern "C" fn(usize) -> !, arg: usize, name: &'static
         hal::uart_puts(b"\n");
     }
     unsafe {
-        enqueue_with_kick(task, place(task));
+        let cpu = place(task);
+        unsafe { enqueue_new_with_launch_boost(task, cpu) };
     }
 }
 
@@ -2159,41 +2491,18 @@ pub fn intent_settle_current(m: crate::intent::MsgIntent, opt_out: bool,
     intent_settle_current_ext(m, opt_out, now_ns).map(|(out, _, _)| out)
 }
 
-/// P0-3（ASID 代数消费）：per-CPU **激活代数表**——`LAST_ACT_GEN[cpu][asid]`
-/// 记本核上次激活该 ASID 号时的全局回卷代数快照（源 = `tlbshoot::roll_gen`，
-/// 回卷时 bump、单调只升）。回切同号时代数未变 ⇒ 该号在本核 TLB 的项全为
-/// 有效项 ⇒ `activate_if_changed` 免 `tlbi_aside1is`+`dsb ish`；代数变（回卷
-/// 过——同号将复用给新 AS）⇒ 走原档按号失效。IPC ping-pong 每往返 ≥2 次
-/// 异 AS 切换的「双方 TLB 永冷」问题由此收口（旧路径无条件失效）。
-///
-/// **编码**：槽存 `roll_gen() + 1`（u32），**0 = 未激活哨兵**——恰与 BSS 零
-/// 初始化同值，512KiB 表留在 `.bss (NOLOAD)`（零文件膨胀、boot 统一清零）；
-/// 首次激活恒 mismatch → 仍做 tlbi（单核行为不变）。`roll_gen` 自身绕回
-/// u32::MAX 时 `wrapping_add(1)` 归 0 = 哨兵 → 恒走 tlbi 档（保守退化，
-/// 永不误跳）。
-///
-/// **宽度**：u32（与 `ROLL_GEN` 同宽——u16 编码在 65536 次回卷后静默撞号 =
-/// 回卷后漏失效的隐性洞）。尺寸 65536 = 16 位 ASID 上界（8 位 HW 只用低
-/// 256 项）；核维度 = `berry_balface::PERCPU_SLOTS`（Wave 2CC 起升 32，
-/// 现役双核直索引零漂移；`tlbshoot::MAX_CORES` 亦为 16，两界现已同宽）。
-/// 4MiB 抬 `__kernel_end`（帧分配器下界），128MiB RAM 下可忽略。
-///
-/// **并发面**：行按核独占——本核只在切换临界区（IRQ 屏蔽窗）读写自己的行，
-/// 无跨核访问 ⇒ Relaxed 足够（程序序即真实序；A12 原子化纪律同款）。
-static LAST_ACT_GEN: [[AtomicU32; 65536]; berry_balface::PERCPU_SLOTS] =
-    [const { [const { AtomicU32::new(0) }; 65536] }; berry_balface::PERCPU_SLOTS];
-
 /// 2b-2：任务地址空间激活——`ttbr0`/`asid` **变化才**写 TTBR0+CONTEXTIDR+`tlbi`
 /// （`内存管理设计.md` §5.1：switch 必带按号失效；同 AS 连续切换零额外开销）。
 /// 调用点：三个切换位（yield/exit/IRQ 抢占）在 `CURRENT = next` 之后、
 /// `context_switch` 之前——先换表再切栈，全程高半执行，无低半依赖。
 ///
 /// P0-3（ASID 代数消费）：`tlbi_aside1is` 不再无条件——同号**回切**且回卷
-/// 代数未变时免失效（见 [`LAST_ACT_GEN`]），异号首切/回卷后仍走原档。
+/// 代数未变时免失效（见 [`hal::activation_generation`]）。本核在 IRQ 屏蔽窗内独占槽，
+/// 零值表示未激活，回卷加一溢出到零也保守地执行失效。
 #[inline]
 unsafe fn activate_if_changed(prev: *mut Task, next: *mut Task) {
     if (*prev).ttbr0 != (*next).ttbr0 || (*prev).asid != (*next).asid {
-        // P0-3：激活代数对账。cur = 当前回卷代数 +1（编码见 LAST_ACT_GEN 注）；
+        // P0-3：激活代数对账。cur = 当前回卷代数 +1；
         // rec == cur ⇔ 本核上次激活该号以来无回卷 ⇒ 该号在本核 TLB 的项全为
         // 有效项（改叶路径 unmap/protect/supply 自带按号失效+广播；同号不经
         // 回卷被重发时，上一代持有者的根 Vmar `Drop` 已做整树清零加 IS 域
@@ -2202,8 +2511,11 @@ unsafe fn activate_if_changed(prev: *mut Task, next: *mut Task) {
         // rec != cur（首切哨兵 / 回卷过）⇒ 走原档（含 tlbi，防同号旧映射残留
         // ——§5.1 坑「TLB」）+ 记新代。
         let asid = (*next).asid;
+        let Some(slot) = hal::activation_generation(asid) else {
+            hal::activate_aspace((*next).ttbr0, asid);
+            return;
+        };
         let cur = hal::tlbshoot::roll_gen().wrapping_add(1);
-        let slot = &LAST_ACT_GEN[hal::smp::cpu_id()][asid as usize];
         let rec = slot.load(Ordering::Relaxed);
         if rec != 0 && rec == cur {
             hal::activate_aspace_keep_tlb((*next).ttbr0, asid);
@@ -2273,6 +2585,8 @@ fn yield_now_impl(enable_irq_at_end: bool) {
     // SAFETY: IRQ 已屏蔽；CURRENT/本核 runqueue 顺序访问。
     unsafe {
         let prev = current_task();
+        // 入口已 disable_irq：本核不迁移，park 臂守卫（两处）与切换统计共用一次读。
+        let me = hal::smp::cpu_id();
         // RQ 窗（c-2b）：出选 + 状态定形同窗——next 置 Running = 防对核偷取
         // 屏障（放锁前落定）；prev Ready 化同窗。切换舞蹈在窗外（窗内禁切换）。
         let phys = rq_lock();
@@ -2312,7 +2626,7 @@ fn yield_now_impl(enable_irq_at_end: bool) {
                 (*next_ptr).state = TaskState::Running;
             }
         }
-        if picked.is_none() && hal::smp::cpu_id() != 0 {
+        if picked.is_none() && me != 0 {
             // S-2b park 臂（让出者离核）同窗定形：见 [`yield_park_finalize`]。
             // SAFETY: 本核 RQ 窗内；`prev` 是本核环上的当前任务。
             yield_park_finalize(prev);
@@ -2327,7 +2641,7 @@ fn yield_now_impl(enable_irq_at_end: bool) {
                 bump_switches();
                 hal::smp::note_switch_cpu(); // S-5a per-CPU 统计（本核独占写）
                 activate_if_changed(prev, next_ptr);
-                let sw_cpu = hal::smp::cpu_id();
+                let sw_cpu = me;
                 hal::wake::wake_src_task_ctx();
                 note_switch_prev(prev, sw_cpu, hal::timer::cntvct());
                 emit_switch_hook(prev, next_ptr, SwitchKind::Yield);
@@ -2339,9 +2653,9 @@ fn yield_now_impl(enable_irq_at_end: bool) {
                 claim_next_on_cpu(next_ptr);
                 (*next_ptr).slice_left = class_of_task(&*next_ptr).grant_cycles_of(&*next_ptr);
                 // 授片臂写过 CVAL 才复收紧醒源（补审 2026-11-24）：此刻零锁持有且
-                // CURRENT 已翻转为 next，必须走无位形 `retighten_wake_src_raw`。
+                // CURRENT 已翻转为 next，必须走无位形 `retighten_wake_src`。
                 if arm_after_grant(next_ptr) {
-                    retighten_wake_src_raw();
+                    retighten_wake_src();
                 }
                 note_switch_next(next_ptr, sw_cpu, hal::timer::cntvct());
                 hal::task::context_switch_release(
@@ -2356,7 +2670,7 @@ fn yield_now_impl(enable_irq_at_end: bool) {
                 klock_acquire_switch(prev);
                 // <- 被切回 prev 时续行于此（CURRENT==prev）。
             }
-        } else if hal::smp::cpu_id() != 0 {
+        } else if me != 0 {
             // 进 park 之前让出者必已回 Ready：收尾在上方 RQ 窗内做过（[`yield_park_finalize`]）。
             // 这个调用点没有确定性样本（单核 ktest 到不了副核臂；双核探针靴里副核恒有
             // 别的可出选者，出选不落空）——收尾的调用一旦被删，带标者有收割认陈旧 Running
@@ -2426,6 +2740,31 @@ pub fn exit_current_with(code: i32) -> ! {
     unsafe { switch_away_forever_with(code) }
 }
 
+/// 当前任务状态（debug 读面——架构层异常入口用来识别"已退出任务再次故障"）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStateDebug {
+    Ready,
+    Running,
+    Exited,
+    Other,
+}
+
+/// 读当前任务状态；park 态（current==null）返 None。
+pub fn current_task_state_debug() -> Option<TaskStateDebug> {
+    // SAFETY: 只读；调用方在 IRQ 屏蔽窗内。
+    let cur = unsafe { current_task() };
+    if cur.is_null() {
+        return None;
+    }
+    // SAFETY: cur 由调度器持有，生命周期内有效。
+    Some(match unsafe { (*cur).state } {
+        TaskState::Ready => TaskStateDebug::Ready,
+        TaskState::Running => TaskStateDebug::Running,
+        TaskState::Exited => TaskStateDebug::Exited,
+        _ => TaskStateDebug::Other,
+    })
+}
+
 /// 用户任务致死计数（G1.5 验收：watchdog 断言 == 期望杀数）。
 /// S-2 E0 前置件 A12：原子化（写点在锁内 kill 链，读侧 watchdog 锁外）。
 static USER_KILLS: AtomicU64 = AtomicU64::new(0);
@@ -2451,9 +2790,15 @@ pub unsafe extern "C" fn user_fault_exit() -> ! {
     USER_KILLS.fetch_add(1, Ordering::Relaxed);
     LAST_KILLED_PTR.store((&(*cur).name).as_ptr() as *mut u8, Ordering::Relaxed);
     LAST_KILLED_LEN.store((&(*cur).name).len(), Ordering::Release);
-    hal::uart_puts(b"\nG1.5: kill user task '");
-    hal::uart_puts((*cur).name);
-    hal::uart_puts(b"'\n");
+    // The kill line must not interleave with another core's serial output. On
+    // aarch64 the caller already holds KERN_LOCK (svc_enter) and PRINT_LOCK is
+    // reentrant; on x86 the fault path holds nothing, so an AP's kill line used
+    // to splice into the BSP's evidence line mid-print.
+    hal::kern_lock::with_print_lock(|| {
+        hal::uart_puts(b"\nG1.5: kill user task '");
+        hal::uart_puts((*cur).name);
+        hal::uart_puts(b"'\n");
+    });
     // Plan B：fault 杀也走退出钩子（Process 置 Exited，末线程落进程退出码）。
     // K1：码 = `crate::FAULT_EXIT_CODE`（-14 负故障码，与正常 exit(0) 严格区分）。
     switch_away_forever_with(crate::FAULT_EXIT_CODE)
@@ -2539,7 +2884,7 @@ unsafe fn switch_away_forever_with(code: i32) -> ! {
     crate::class::account_switch_out(&mut *cur, rq());
     // M4：退出摘环同经 class 赋值面（per-task 分派）。
     let cls = class_of_task(&*cur);
-    cls.dequeue(&mut *cur, rq());
+    cls.dequeue_on(&mut *cur, rq());
     // 延杀标记的防御性复查（今日生产里走不到）。带键的任务只有进程线程，它们的
     // 自退全在带类位锁的路径上：首消费之后本任务全程持全谱类锁（或检查点补齐的
     // 全谱包络），对核的群杀要 SQ 加双 RQ 加 KL，插不进来。留这一手是防日后出现
@@ -2595,7 +2940,7 @@ unsafe fn switch_away_forever_with(code: i32) -> ! {
     claim_next_on_cpu(next_ptr);
     (*next_ptr).slice_left = class_of_task(&*next_ptr).grant_cycles_of(&*next_ptr);
     if next_ptr != addr_of_mut!(IDLE_TASK) && arm_after_grant(next_ptr) {
-        retighten_wake_src_raw();
+        retighten_wake_src();
     }
     note_switch_next(next_ptr, sw_cpu, hal::timer::cntvct());
     hal::task::context_switch_release(
@@ -2825,6 +3170,8 @@ static mut REAPQ: [[*mut Task; REAPQ_CAP]; REAPQ_CPUS] =
 /// 用 [`Counter`] 缓存行独占壳（SWITCHES 同款——两槽同缓存行 = 跨核 RMW
 /// 伪共享，04 号审计机会三判例）。
 static REAPQ_LEN: [Counter; REAPQ_CPUS] = [const { Counter::new() }; REAPQ_CPUS];
+static REAPQ_EPOCH: [AtomicU64; REAPQ_CPUS] =
+    [const { AtomicU64::new(0) }; REAPQ_CPUS];
 /// REAPQ 溢出的 loud 计数：前 4 次溢出各打一行串口。写点全在 REAPQ 锁窗内
 /// （[`reapq_put`]），读改写经 `berry_reapface::bounded_push`。[`init`] 把它
 /// 清零——ktest 的溢出样本在 init 之前跑、自己就把四次额度用光，分账之后
@@ -2849,6 +3196,8 @@ static REAPQ_LOCK: SpinLock = SpinLock::new();
 /// （ktest 溢出样本与 REAPLB churn 探针）。原子 static（非 static mut），
 /// A12 纪律同 [`REAPQ_LEN`]。
 static REAPQ_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
+static REAPQ_KICK_EPOCH_MISMATCH: AtomicUsize = AtomicUsize::new(0);
+
 /// REAPQ 跨核踢的发送计数，按目的核分槽（回收排水刀评审 S-1、T-1、G-1）：
 /// 写点 = [`reapq_kick`]，`send_sgi` 返回之后加一（计数所示的发数必已写完
 /// SGIR）。计数下标与 SGIR 的目标位图同取自槽号：分槽只把发送数按槽核分开
@@ -2866,6 +3215,28 @@ fn reapq_slot(cpu: usize) -> usize {
         cpu
     } else {
         REAPQ_CPUS - 1
+    }
+}
+
+/// 从在线掩码选本核优先的 REAPQ 槽：当前核在线时保持本核语义；当前核离线
+/// （热插拔测试或在线掩码竞态）时退到最低在线槽；HAL 在线位图始终保留
+/// CPU0，因此无在线目标时仍使用 slot 0 作为 boot 保底。
+#[inline]
+fn reapq_online_local_slot(online: u32) -> usize {
+    let width = REAPQ_CPUS.min(32);
+    let slots_mask = if width == 32 {
+        u32::MAX
+    } else {
+        (1u32 << width) - 1
+    };
+    let online_slots = online & slots_mask;
+    let me = reapq_slot(hal::smp::cpu_id());
+    if (online_slots & (1u32 << me)) != 0 {
+        me
+    } else if online_slots != 0 {
+        online_slots.trailing_zeros() as usize
+    } else {
+        0
     }
 }
 
@@ -2927,8 +3298,9 @@ unsafe fn reapq_push(t: *mut Task) {
 }
 
 /// 压队的槽路由共同体（生产口 [`reapq_push`] 与 ktest 口 [`reapq_push_kt`] 共
-/// 用；`quiet` 见 [`reapq_push_routed`]）：条目是 current 压本核槽，其余按条目
-/// 的家核（域外核号钳位到尾槽，与排水同一路由——核 k 排槽 k）。
+/// 用；`quiet` 见 [`reapq_push_routed`]）：条目是 current 压当前在线本核槽，其余按条目的
+/// `home_cpu` 压进它家核的槽，家核离线时回退到当前在线本核槽（当前核离线则取最低在线槽，
+/// 无在线槽保留 slot 0 兜底；域外核号钳位到尾槽，与排水同一路由——核 k 排槽 k）。
 ///
 /// # Safety
 /// IRQ 屏蔽窗内调用；`t` 是独占的 Task 指针；回执为溢出且 `leak` 为假时 `t`
@@ -2936,11 +3308,20 @@ unsafe fn reapq_push(t: *mut Task) {
 unsafe fn reapq_push_inner(t: *mut Task, quiet: bool) -> ReapPut {
     // SAFETY: IRQ 屏蔽窗内读 CURRENT；手搭的 current 此刻仍是 current。
     let is_cur = t == current_task();
-    // 槽路由：current 条目恒本核；其余按家核。home_cpu 在任何可能的释放之前读。
+    // 槽路由：current 条目恒取当前在线本核（本核若理论离线则取最低在线槽）；
+    // 其余条目优先按 home_cpu，home_cpu 已离线时回退到上述在线本核槽。
+    // home_cpu 在任何可能的释放之前读，在线掩码与路由使用同一份快照。
+    let online = reap_target_cpu_mask();
+    let local = reapq_online_local_slot(online);
     let slot = if is_cur {
-        reapq_slot(hal::smp::cpu_id())
+        local
     } else {
-        reapq_slot((*t).home_cpu as usize)
+        let requested = reapq_slot((*t).home_cpu as usize);
+        if (online & (1u32 << requested)) != 0 {
+            requested
+        } else {
+            local
+        }
     };
     // SAFETY: 调用方契约（IRQ 屏蔽；非 current 的条目压队后不再触）。
     reapq_push_routed(slot, t, is_cur, quiet)
@@ -2962,14 +3343,45 @@ unsafe fn reapq_push_routed(slot: usize, t: *mut Task, is_cur: bool, quiet: bool
         reapq_acquire();
         held_mark(HELD_REAPQ, true);
     }
-    // SAFETY: REAPQ 锁窗内（物理持锁或位在集）。
-    let out = reapq_put(slot, t, is_cur, me);
+    let requested = reapq_slot(slot);
+    // 先验证再写，不能先覆盖旧 token 再拿新值同自己比较。偏好家核，
+    // 生命周期已变时改选当前可排水核；仅成功压入才由 reapq_put 发布代际。
+    let mut target = None;
+    for _ in 0..3 {
+        let live = reap_target_cpu_mask();
+        if live == 0 { break; }
+        let candidate = if live & (1u32 << requested) != 0 {
+            requested
+        } else {
+            reapq_online_local_slot(live)
+        };
+        let epoch = hal::smp::cpu_phase_epoch(candidate);
+        if reapq_epoch_compatible(candidate, epoch)
+            && reap_target_cpu_mask() & (1u32 << candidate) != 0
+            && hal::smp::cpu_phase_epoch(candidate) == epoch
+        {
+            target = Some((candidate, epoch));
+            break;
+        }
+    }
+    // 没有稳定接收槽时也必须走同一个解锁出口。远核栈可能仍在使用，按跨核满槽处置。
+    let out = if let Some((slot, epoch)) = target {
+        reapq_put(slot, t, is_cur, me, epoch)
+    } else {
+        REAPQ_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+        let (verdict, warned) = berry_reapface::bounded_push(REAPQ_CAP, REAPQ_CAP, REAPQ_WARNED);
+        REAPQ_WARNED = warned;
+        let loud = matches!(verdict, PushVerdict::Overflow { loud: true, .. });
+        ReapPut::Overflow { loud, leak: is_cur || requested != me }
+    };
     if phys {
         held_mark(HELD_REAPQ, false);
         reapq_release();
     }
     match out {
-        ReapPut::Push { kick: true } => reapq_kick(slot),
+        ReapPut::Push { kick: true } => {
+            if let Some((slot, _)) = target { reapq_kick(slot); }
+        }
         ReapPut::Push { kick: false } => {}
         ReapPut::Overflow { loud, leak: true } => {
             if loud && !quiet {
@@ -3001,7 +3413,7 @@ unsafe fn reapq_push_local(t: *mut Task) {
     let me = reapq_slot(hal::smp::cpu_id());
     reapq_acquire();
     // SAFETY: 物理持 REAPQ 锁。
-    let out = reapq_put(me, t, false, me);
+    let out = reapq_put(me, t, false, me, hal::smp::cpu_phase_epoch(me));
     reapq_release();
     match out {
         ReapPut::Push { .. } => {}
@@ -3024,12 +3436,15 @@ unsafe fn reapq_push_local(t: *mut Task) {
 ///
 /// # Safety
 /// REAPQ 锁窗内调用（物理持锁或 `HELD_REAPQ` 位在集）。
-unsafe fn reapq_put(slot: usize, t: *mut Task, is_cur: bool, me: usize) -> ReapPut {
+unsafe fn reapq_put(slot: usize, t: *mut Task, is_cur: bool, me: usize, epoch: u64) -> ReapPut {
     let n = reapq_len_of(REAPQ_LEN[slot].v.load(Ordering::Relaxed));
     let (verdict, warned) = berry_reapface::bounded_push(n, REAPQ_CAP, REAPQ_WARNED);
     REAPQ_WARNED = warned;
     match verdict {
         PushVerdict::Push => {
+            if n == 0 {
+                REAPQ_EPOCH[slot].store(epoch_token_expected(epoch), Ordering::Release);
+            }
             REAPQ[slot][n] = t;
             REAPQ_LEN[slot].v.fetch_add(1, Ordering::Relaxed);
             ReapPut::Push { kick: slot != me }
@@ -3048,7 +3463,9 @@ unsafe fn reapq_put(slot: usize, t: *mut Task, is_cur: bool, me: usize) -> ReapP
 /// 事件，发端计数涨是 Relaxed，只改门读的 Ordering 或只在收端补栅都造不出
 /// happens-before（回收排水刀评审 T-4）。
 ///
-/// 调用语境：[`reapq_push_routed`] 的取放段之外（MMIO 非阻塞、不触槽结构）。
+/// 调用语境：[`reapq_push_routed`] 的取放段之外（MMIO 非阻塞、不触槽结构）。发送前
+/// 重读在线掩码：若原目标在压队到踢核之间离线，改踢当前在线本核（本核离线则最低在线槽），
+/// 避免把 SGI 发往已离线核；回退到本核时无需自踢。
 /// ALL 类调用面里能走到这一臂的只有两条杀链调用面：process_exit（0x33）的
 /// 物理 REAPQ 锁要到 `switch_away_forever_with` 的舞蹈放锁才开；
 /// process_terminate（0x3B）正常返回，要到派发尾才开（其间隔着 handler 尾巴
@@ -3059,15 +3476,35 @@ fn reapq_kick(slot: usize) {
     if !hal::smp::par_enabled() {
         return;
     }
+    let online = reap_target_cpu_mask();
+    let requested = reapq_slot(slot);
+    let target = if (online & (1u32 << requested)) != 0 {
+        requested
+    } else if online != 0 {
+        reapq_online_local_slot(online)
+    } else {
+        return;
+    };
+    let target_epoch = hal::smp::cpu_phase_epoch(target);
+    if hal::smp::cpu_phase(target) == hal::smp::CpuPhase::Offline
+        || !reapq_epoch_compatible(target, target_epoch)
+    {
+        REAPQ_KICK_EPOCH_MISMATCH.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // 原调用只在远槽入队时进入；目标热插拔回退到本核后无需自踢。
+    if target == reapq_slot(hal::smp::cpu_id()) {
+        return;
+    }
     core::sync::atomic::fence(Ordering::Release);
-    // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 槽核。
+    // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 在线目标核。
     unsafe {
         hal::gic::send_sgi(
             hal::gic::SGI_RESCHEDULE,
-            hal::gic::SgiTarget::List(1u32 << slot),
+            hal::gic::SgiTarget::List(1u32 << target),
         )
     };
-    REAPQ_KICKS[slot].v.fetch_add(1, Ordering::Relaxed);
+    REAPQ_KICKS[target].v.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 溢出支的同步释放（非 current 且槽是本核的条目——从未入队、独占持有）：
@@ -3125,12 +3562,13 @@ static DEPARTED: [AtomicPtr<Task>; berry_balface::PERCPU_SLOTS] =
 /// 面：`t` 不在任何队列上，存后调用方不再触它）。槽里若有旧占位者，它必
 /// 已离栈（生产面由本核经一次切换保证；直调面由调用方按同一语义保证）。
 pub unsafe fn departed_store(t: *mut Task) {
-    let slot = &DEPARTED[hal::smp::cpu_id()];
+    let cpu = hal::smp::cpu_id();
+    let slot = &DEPARTED[cpu];
     let old = slot.swap(t, Ordering::Relaxed);
     if !old.is_null() {
         // SAFETY: `old` 已离栈（见函数头注）；独占，压队后不再触。位感知压本核
         // 槽（见头注）；回执的处置（同步释放或泄漏）与 loud 行都已在里面做完。
-        let _ = reapq_push_routed(reapq_slot(hal::smp::cpu_id()), old, false, false);
+        let _ = reapq_push_routed(reapq_slot(cpu), old, false, false);
     }
 }
 
@@ -3155,6 +3593,27 @@ pub unsafe fn departed_flush() {
         // SAFETY: 槽里的任务已完成寄存器保存与换栈（见函数头注）；独占，压队后不再触。
         reapq_push_local(t);
     }
+}
+
+/// ktest 口：向环 `cpu` 的离场槽存一枚盒（[`departed_store`] 的按核形，不
+/// 压旧占位者——测试保证槽空）。给热插拔 ACK 样本造对核 `DepartedPending`。
+///
+/// # Safety
+/// IRQ 屏蔽；`t` 是独占的 Task 指针，不在任何环/队列上，存后到取回之间无
+/// 执行流触它；`cpu` 的归属核此刻不在跑（ktest 对核未起）。
+pub unsafe fn departed_store_kt(cpu: usize, t: *mut Task) {
+    if cpu < berry_balface::PERCPU_SLOTS {
+        DEPARTED[cpu].store(t, Ordering::Relaxed);
+    }
+}
+
+/// ktest 口：取回环 `cpu` 的离场槽（[`departed_flush`] 的不压队形——盒由
+/// 测试自己收回，所有权随之移交返回值；槽空返回 null）。
+pub fn departed_take_kt(cpu: usize) -> *mut Task {
+    if cpu >= berry_balface::PERCPU_SLOTS {
+        return core::ptr::null_mut();
+    }
+    DEPARTED[cpu].swap(core::ptr::null_mut(), Ordering::Relaxed)
 }
 
 /// [`departed_flush`] 的 C-ABI 包装——arch 两个首切蹦床经 `FIRST_RUN_HOOK` 槽
@@ -3195,8 +3654,18 @@ fn reapq_len_slot(slot: usize) -> usize {
     reapq_len_of(REAPQ_LEN[slot].v.load(Ordering::Relaxed))
 }
 
+#[inline]
+fn reapq_epoch_compatible(slot: usize, phase_epoch: u64) -> bool {
+    let queued = reapq_len_slot(slot);
+    if queued == 0 {
+        return true;
+    }
+    let token = REAPQ_EPOCH[slot].load(Ordering::Acquire);
+    epoch_token_compatible(token, phase_epoch)
+}
+
+
 /// 本核 REAPQ 槽的「（占用数，累计排水数）」读口——两段出自同一次原子
-/// 读。消费面是 ktest（`REAP-K` / `REAPOV-K` 的累计排水断言：一次排水
 /// 给累计数加上恰好的枚数）。Relaxed 快照。
 pub fn reapq_len_reaped() -> (usize, usize) {
     reapq_len_reaped_cpu(hal::smp::cpu_id())
@@ -3212,11 +3681,21 @@ pub fn reapq_len_reaped_cpu(cpu: usize) -> (usize, usize) {
     (reapq_len_of(word), reapq_reaped_of(word))
 }
 
+#[inline]
+pub fn reapq_epoch_cpu(cpu: usize) -> u64 {
+    REAPQ_EPOCH[reapq_slot(cpu)].load(Ordering::Acquire)
+}
+
 /// REAPQ 溢出累计读口（调度审计 S06 的计数面；ktest 与 REAPLB churn 探针
 /// 以「探针前后差值为零」判没有新的溢出——loud 次数 [`REAPQ_WARNED`] 无读
 /// 口，计数才是判据）。
 pub fn reapq_overflow_total() -> usize {
     REAPQ_OVERFLOW.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn reapq_kick_epoch_mismatch_total() -> usize {
+    REAPQ_KICK_EPOCH_MISMATCH.load(Ordering::Relaxed)
 }
 
 /// REAPQ 发往核 `cpu` 的跨核踢累计数读口（域外核号钳位到尾槽）。Relaxed
@@ -3262,7 +3741,10 @@ fn reap_yield_due_now(cur: *const Task) -> bool {
     // SAFETY: 钩子槽 boot 单线程注册、此后只读（REAP_POST_HOOK 同款契约）。
     let hook = unsafe { REAP_PENDING_HOOK };
     let ht_pending = hook.map(|f| f()).unwrap_or(false);
-    berry_balface::reap_yield_due(reapq_len_cpu(hal::smp::cpu_id()), ht_pending, is_idle(cur))
+    let cpu = hal::smp::cpu_id();
+    let draining_cpu = hal::smp::cpu_phase(cpu) == hal::smp::CpuPhase::Draining;
+    berry_balface::reap_yield_due(reapq_len_cpu(cpu), ht_pending, is_idle(cur))
+        || draining_cpu
 }
 
 /// 派发返回处回环重查的「本核仍有回收待办」判据（回收排水刀评审 S-2）：本核
@@ -3272,10 +3754,19 @@ fn reap_yield_due_now(cur: *const Task) -> bool {
 /// 可能已有条目、待办位可能已置。任务语境、IRQ 屏蔽窗内调用，全程只做原子读。
 #[inline]
 fn reap_pending_here() -> bool {
+    let cpu = hal::smp::cpu_id() as usize;
+    // Draining owner 只在源 RQ 仍有任务时要求回到环顶；RQ 已空时让
+    // park_prepare_idle 正常选择低功耗状态，CURRENT/DEPARTED/REAPQ
+    // 仍由下面的既有待办门负责。
+    let draining_ready = hal::smp::cpu_phase(cpu) == hal::smp::CpuPhase::Draining
+        && peer_load(cpu).0 != 0;
+    if draining_ready {
+        return true;
+    }
     // SAFETY: 钩子槽 boot 单线程注册、此后只读（REAP_POST_HOOK 同款契约）。
     let hook = unsafe { REAP_PENDING_HOOK };
     let ht_pending = hook.map(|f| f()).unwrap_or(false);
-    reapq_len_cpu(hal::smp::cpu_id()) != 0 || ht_pending
+    reapq_len_cpu(cpu) != 0 || ht_pending
 }
 
 /// 单批弹出的 Task 指针数帽（栈上定长数组，512 字节）：弹出一批只开一次
@@ -3459,6 +3950,38 @@ pub fn reap_drain_bounded(max: usize) -> usize {
     popped
 }
 
+/// ktest 清场口：排水**指定核**的 REAPQ 槽至多 `max` 条（弹出 + 归还——
+/// [`reap_drain_bounded`] 的按槽形）。热插拔 ACK 样本把条目压进对核槽后，
+/// 对核在 ktest 期不起、无人排它，不收场会让条目跨样本滞留。
+///
+/// # Safety
+/// IRQ 屏蔽；无 REAPQ/KL 在手；`cpu` 的归属核此刻不在排水（ktest 对核未起）。
+pub unsafe fn reapq_drain_slot_kt(cpu: usize, max: usize) -> usize {
+    let slot = reapq_slot(cpu);
+    if max == 0 || reapq_len_slot(slot) == 0 {
+        return 0;
+    }
+    // SAFETY: 只读两个持有镜像（整拍让位判据，同 reap_drain_bounded）。
+    if unsafe { reap_defer_all() } {
+        return 0;
+    }
+    let mut popped = 0;
+    // SAFETY: 同 reap_drain_bounded（弹出的独占 Task Box 指针；KL 逻辑位如实）。
+    unsafe {
+        let mut batch: [*mut Task; REAP_DROP_BATCH] = [core::ptr::null_mut(); REAP_DROP_BATCH];
+        while popped < max {
+            let want = core::cmp::min(max - popped, batch.len());
+            let k = reapq_pop_slot_capped(slot, &mut batch, want);
+            if k == 0 {
+                break;
+            }
+            reap_drop_batch(&mut batch, k);
+            popped += k;
+        }
+    }
+    popped
+}
+
 /// REAPQ 锁窗内自**本核槽**队尾弹出至多 `cap` 条到 `batch`（`cap` 不超过
 /// 批容量；槽置空、计数字的占用数减 k 累计排水数加 k 同一次读改写），返回
 /// 弹出条数（0 = 队列空）。免锁空门 + 锁窗内
@@ -3476,9 +3999,19 @@ pub fn reap_drain_bounded(max: usize) -> usize {
 /// # Safety
 /// IRQ 屏蔽；REAPQ 写点全在 IRQ 屏蔽退出路径；弹出侧持 REAPQ 锁串行。
 unsafe fn reapq_pop_tail_capped(batch: &mut [*mut Task; REAP_DROP_BATCH], cap: usize) -> usize {
-    let cap = core::cmp::min(cap, batch.len());
     // 每核一份：弹的恒是本核槽（核 k 排槽 k）。
-    let slot = reapq_slot(hal::smp::cpu_id());
+    unsafe { reapq_pop_slot_capped(reapq_slot(hal::smp::cpu_id()), batch, cap) }
+}
+
+/// [`reapq_pop_tail_capped`] 的按槽形：弹出段对任意槽结构同构（REAPQ 全局
+/// 锁串行，「核 k 排槽 k」是归属约定而非结构约束）。生产排水面只走本核槽
+/// 形；本形只给 ktest 清场口 [`reapq_drain_slot_kt`] 用。
+///
+/// # Safety
+/// 同 [`reapq_pop_tail_capped`]（IRQ 屏蔽；弹出侧持 REAPQ 锁串行）；调用方
+/// 另须保证 `slot` 的归属核此刻不在排水（ktest 的对核未起，结构上成立）。
+unsafe fn reapq_pop_slot_capped(slot: usize, batch: &mut [*mut Task; REAP_DROP_BATCH], cap: usize) -> usize {
+    let cap = core::cmp::min(cap, batch.len());
     let gate = reapq_len_of(REAPQ_LEN[slot].v.load(Ordering::Relaxed));
     if gate == 0 {
         return 0; // 空门短路——免 REAPQ 锁对（真空无竞争面）。
@@ -3496,6 +4029,14 @@ unsafe fn reapq_pop_tail_capped(batch: &mut [*mut Task; REAP_DROP_BATCH], cap: u
     // （push/排水两写者全持锁）定真值。裁决只定「队里真有几条」，本次弹出
     // 条数再受 `cap` 夹（自队尾弹，留下的前段计数回写）。
     let auth = reapq_len_of(REAPQ_LEN[slot].v.load(Ordering::Acquire));
+    let current_epoch = hal::smp::cpu_phase_epoch(slot);
+    if auth != 0 && !reapq_epoch_compatible(slot, current_epoch) {
+        if phys {
+            held_mark(HELD_REAPQ, false);
+            reapq_release();
+        }
+        return 0;
+    }
     let mut n = auth;
     let mut k = 0;
     if let berry_reapface::ReapGate::Drain(avail) = berry_reapface::reap_gate(gate, auth) {
@@ -3508,13 +4049,13 @@ unsafe fn reapq_pop_tail_capped(batch: &mut [*mut Task; REAP_DROP_BATCH], cap: u
         }
     }
     if k != 0 {
-        // 占用数减 k 与累计排水加 k 是同一次读改写：加 reapq_drain_bump(k)
-        // ——占用数那一段从 k 加到 1 << REAPQ_LEN_BITS 即归零并进位，进位连同
-        // (k - 1) 落在累计排水那一段上恰是加 k（算术单源在 berry_balface，
-        // 宿主机测试钉住）。弹出段持锁、窗内无并发写，不越段。
+        // 占用数减 k 与累计排水加 k 是同一次读改写：加 reapq_drain_bump(k as u64)
         REAPQ_LEN[slot]
             .v
             .fetch_add(berry_balface::reapq_drain_bump(k as u64), Ordering::Relaxed);
+        if reapq_len_of(REAPQ_LEN[slot].v.load(Ordering::Acquire)) == 0 {
+            REAPQ_EPOCH[slot].store(0, Ordering::Release);
+        }
     }
     if phys {
         held_mark(HELD_REAPQ, false);
@@ -3614,17 +4155,81 @@ static KILL_TICK_AT_EXPIRY: Counter = Counter::new();
 /// 带标闲者至多几拍收尽，群杀方在内核里等进程退的上限因此有界）。
 const KILL_TICK_BATCH: usize = 4;
 
-/// 跨核偷取的无归属窗发布槽（每核一枚）：[`try_steal_one`] 把摘出对核环、
-/// 还没插进本环的那一枚存进去。写点全在该函数体里——**存**在放远端锁之前
-/// （远端锁的 Release 放锁把它带给随后取到远端锁的群杀者）、**清**在本核
-/// 窗内、放本核锁之前（本核锁的 Release 放锁把「已入环」带给随后取到本核
-/// 锁的群杀者）。群杀者双 RQ 锁在手时读到的非零槽，对应的任务必然还在窗
-/// 里：偷取者要插本环得先拿到群杀者手里那把锁。原子 static（非 static
-/// mut），A12 纪律同 [`REAPQ_LEN`]。
+/// 跨核偷取的无归属窗发布槽（每核一枚）。
 static STEAL_TRANSIT: [AtomicPtr<Task>; berry_balface::PERCPU_SLOTS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; berry_balface::PERCPU_SLOTS];
+static STEAL_TRANSIT_EPOCH: [AtomicU64; berry_balface::PERCPU_SLOTS] =
+    [const { AtomicU64::new(0) }; berry_balface::PERCPU_SLOTS];
 
-/// 延杀检查点的三个消费点（[`KILL_CKPTS`] 的下标）。观测面——探针与 ktest
+/// CPU 生命周期代际 token 的统一律——迁核在途（[`STEAL_TRANSIT_EPOCH`]）、
+/// REAPQ 槽（[`REAPQ_EPOCH`]）、owner ACK 的 transit 门三处同源。定义单源在
+/// `berry_balface`（纯函数，host 钉板 `cpu_epoch_token_law_pinned`）：期望
+/// token = phase epoch + 1（u64::MAX 取哨兵 u64::MAX）；token 0 = 无 reservation；
+/// 非零且 ≠ 期望 = 来自旧生命周期，须拒绝。
+use berry_balface::cpu_epoch_token_expected as epoch_token_expected;
+use berry_balface::cpu_epoch_token_compatible as epoch_token_compatible;
+
+/// 目标核处于 `phase` 且代际未漂移——放置 / 在途落地前的稳定门（RQ 锁窗内
+/// 二次确认用；与 [`epoch_token_compatible`] 合用即「同一生命周期」全判）。
+#[inline]
+fn cpu_phase_epoch_is(cpu: usize, phase: hal::smp::CpuPhase, phase_epoch: u64) -> bool {
+    hal::smp::cpu_phase(cpu) == phase && hal::smp::cpu_phase_epoch(cpu) == phase_epoch
+}
+
+/// 一个源核可同时被多个目标拉取，不能用单个布尔位表示。最后一枚完成后才可静止。
+static TRANSIT_OUT: [Counter; berry_balface::PERCPU_SLOTS] =
+    [const { Counter::new() }; berry_balface::PERCPU_SLOTS];
+
+/// 在源 RQ 锁内、摘环之前预留；失败时不得改动被选任务或源环账本。
+#[inline]
+unsafe fn steal_transit_reserve(src: usize, dst: usize, task: *mut Task, phase_epoch: u64) -> bool {
+    let token = epoch_token_expected(phase_epoch);
+    if STEAL_TRANSIT_EPOCH[dst]
+        .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    if STEAL_TRANSIT[dst]
+        .compare_exchange(core::ptr::null_mut(), task, Ordering::Release, Ordering::Acquire)
+        .is_err()
+    {
+        let _ = STEAL_TRANSIT_EPOCH[dst].compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+        return false;
+    }
+    TRANSIT_OUT[src].v.fetch_add(1, Ordering::Release);
+    true
+}
+
+#[inline]
+fn transit_accepts(dst: usize, task: *mut Task, epoch: u64) -> bool {
+    cpu_phase_epoch_is(dst, hal::smp::CpuPhase::Online, epoch)
+        && STEAL_TRANSIT_EPOCH[dst].load(Ordering::Acquire) == epoch_token_expected(epoch)
+        && STEAL_TRANSIT[dst].load(Ordering::Acquire) == task
+}
+
+#[inline]
+fn steal_transit_clear(src: usize, dst: usize, task: *mut Task) {
+    let token = STEAL_TRANSIT_EPOCH[dst].load(Ordering::Acquire);
+    if STEAL_TRANSIT[dst]
+        .compare_exchange(task, core::ptr::null_mut(), Ordering::Release, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = STEAL_TRANSIT_EPOCH[dst].compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+        let old = TRANSIT_OUT[src].v.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(old > 0, "transit: source count underflow");
+    }
+}
+
+/// 目标锁已释放、任务仍归迁移槽。先回插源环才撤掉可供延杀扫描的指针。
+/// home_cpu 只在目的核接收成功后改动，回滚无须重写。
+unsafe fn rollback_transit(src: usize, dst: usize, victim: NonNull<Task>) {
+    let phys = rq_lock_of(src);
+    rq_of(src).link_back(victim);
+    steal_transit_clear(src, dst, victim.as_ptr());
+    rq_unlock_of(src, phys);
+}
+
 /// 据此断言带标者走的是哪条路。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillPoint {
@@ -3670,7 +4275,10 @@ unsafe fn consume_kill_request(t: *mut Task) -> Option<i32> {
 /// 不会自己醒来收割，靠这一发回 park 环顶。栅：标记的读改写先于 SGIR 的
 /// MMIO 写对外可见（硬件屏障论证，同 [`reapq_kick`] 头注）。
 fn kill_kick(cpu: usize) {
-    if !hal::smp::par_enabled() {
+    if !hal::smp::par_enabled()
+        || cpu >= berry_balface::PERCPU_SLOTS
+        || (reap_target_cpu_mask() & (1u32 << cpu)) == 0
+    {
         return;
     }
     core::sync::atomic::fence(Ordering::Release);
@@ -3706,13 +4314,17 @@ unsafe fn kill_mark_other_rings(me: usize, pinned: usize, code: i32) -> Option<(
     unsafe {
         let mut first: Option<&'static [u8]> = None;
         let mut n = 0usize;
-        for cpu in 0..berry_balface::PERCPU_SLOTS {
-            if cpu == me {
-                continue;
-            }
+        // 终止不是放置：Draining 不再接新任务，但旧环和迁移槽仍由它持有。
+        // 遍历与 kill_kick 相同的排水目标集，稀疏拓扑只访问实际在场的核。
+        let mut targets = reap_target_cpu_mask() & rq_scan_mask();
+        while targets != 0 {
+            let cpu = targets.trailing_zeros() as usize;
+            targets &= targets - 1;
             let phys = rq_lock_of(cpu);
             let mut kick = false;
-            if let Some(h) = rq_of(cpu).head() {
+            // 本核环归同步退出臂，但其他核可向本核推送排空任务；本核入站槽也须标记。
+            let head = if cpu == me { None } else { rq_of(cpu).head() };
+            if let Some(h) = head {
                 let mut cur = h;
                 loop {
                     let t = cur.as_ptr();
@@ -3737,11 +4349,7 @@ unsafe fn kill_mark_other_rings(me: usize, pinned: usize, code: i32) -> Option<(
                     }
                 }
             }
-            rq_unlock_of(cpu, phys);
-            // 对核的偷取无归属窗：槽非零 = 对核摘走了一枚、正等着插本环（它要的
-            // 本核锁在本任务手里）。那枚此刻不在任何环上，只有这里够得着。
-            // SAFETY: 读原子槽；槽里的任务地址稳定、此刻被对核的执行流独占冻结
-            // （对核卡在取本核 RQ 锁上），只触它的原子字与只读字段。
+            // 入站槽与目的环同锁走查；release 必须在读完任务名和原子标记后。
             let transit = STEAL_TRANSIT[cpu].load(Ordering::Acquire);
             if !transit.is_null()
                 && (*transit).pinned == pinned
@@ -3753,7 +4361,8 @@ unsafe fn kill_mark_other_rings(me: usize, pinned: usize, code: i32) -> Option<(
                 n += 1;
                 kick = true;
             }
-            if kick {
+            rq_unlock_of(cpu, phys);
+            if kick && cpu != me {
                 kill_kick(cpu);
             }
         }
@@ -3793,18 +4402,16 @@ unsafe fn kill_envelope_fill_all(cur: *mut Task) {
             sq_acquire();
             held |= HELD_SQ;
         }
-        // 在线环升序补齐（至少 0、1 两条）：掩码位是事实源，0 / 1 号的
-        // `held_locks` 位跟着补。多核原先只补这两条——垂死任务随后的退出舞蹈
-        // 与钩子扫不到 2 号起的环的锁。
+        // 已持有的锁保留，缺失环按升序补齐；0/1 的历史位仍随物理锁记账。
         let mut rqs = (*cur).rq_held;
-        for cpu in 0..envelope_rings() {
-            if rqs & (1u32 << cpu) == 0 {
-                // SAFETY: IRQ 屏蔽；核号在域内。
-                rq_acquire(cpu);
-                rqs |= 1u32 << cpu;
-                if let Some(bit) = held_rq_bit(cpu) {
-                    held |= bit;
-                }
+        let mut pending = envelope_mask() & !rqs;
+        while pending != 0 {
+            let cpu = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            rq_acquire(cpu);
+            rqs |= 1u32 << cpu;
+            if let Some(bit) = held_rq_bit(cpu) {
+                held |= bit;
             }
         }
         (*cur).rq_held = rqs;
@@ -3884,8 +4491,8 @@ fn kill_ckpt_hit() -> bool {
     kill_flagged_current() && at_zero_lock_point()
 }
 
-/// 零锁语境的退出钩子包络（闲者收割用）：SQ → 在线环升序（至少 0、1 两条，
-/// [`envelope_rings`]）→ KL，RQ 持有记在 [`Task::rq_held`]（0 / 1 号另记
+/// 零锁语境的退出钩子包络（闲者收割用）：SQ → 持有任务的环升序（含 Draining，
+/// [`envelope_mask`]）→ KL，RQ 持有记在 [`Task::rq_held`]（0 / 1 号另记
 /// `held_locks` 位）；CURRENT 为空（副核 park 环顶、ktest）记 [`NULL_HELD`]。
 /// 包络内钩子的内层窗（`wake_matching` 取 SQ、唤醒入环取 RQ、Drop 链要
 /// KL 在身）全部按位退化——与全谱类系统调用里的钩子同一个执行形态。
@@ -3906,7 +4513,10 @@ unsafe fn kill_env_enter() {
     unsafe {
         sq_acquire();
         held_mark(HELD_SQ, true);
-        for cpu in 0..envelope_rings() {
+        let mut pending = envelope_mask();
+        while pending != 0 {
+            let cpu = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
             rq_acquire(cpu);
             rq_held_mark(cpu, true);
             if let Some(bit) = held_rq_bit(cpu) {
@@ -4014,7 +4624,7 @@ unsafe fn kill_one_flagged_on(cpu: usize) -> bool {
         // M4：摘环同经 class 赋值面（群杀本环臂同形：unlink + 置 Exited）；环
         // `cpu` 的锁物理持有在包络里，摘环的内层窗按持有位退化。
         let cls = class_of_task(&*t);
-        cls.dequeue(&mut *t, rq_of(cpu));
+        cls.dequeue_on(&mut *t, rq_of(cpu));
         // 与群杀两臂同一套收口：代放睡眠钉 → 退出钩子 → 关包络 → 压本核 REAPQ
         // 槽。钩子的内层窗按位退化；压队最后、压队之后不再触 `t`。
         let code = consume_kill_request(t).unwrap_or(0);
@@ -4131,9 +4741,91 @@ pub fn eligible_kt(my_cur: *mut Task, t: *const Task) -> bool {
 /// ktest 与探针口：全域槽的偷取无归属窗槽是否都空。生产里槽只在
 /// [`try_steal_one`] 的两段锁窗之间非零——探针收尾查一次，钉「窗关必清」。
 pub fn steal_transit_empty_kt() -> bool {
-    STEAL_TRANSIT
-        .iter()
-        .all(|s| s.load(Ordering::Acquire).is_null())
+    (0..berry_balface::PERCPU_SLOTS).all(|cpu| !steal_transit_pending_kt(cpu))
+}
+
+#[inline]
+pub fn steal_transit_pending_kt(cpu: usize) -> bool {
+    cpu < berry_balface::PERCPU_SLOTS
+        && (STEAL_TRANSIT_EPOCH[cpu].load(Ordering::Acquire) != 0
+            || !STEAL_TRANSIT[cpu].load(Ordering::Acquire).is_null()
+            || TRANSIT_OUT[cpu].v.load(Ordering::Acquire) != 0)
+}
+
+/// 注入真实锁窗之间的瞬时状态，随后执行与 park 路径相同的排空实现。
+/// # Safety
+/// 单核 boot 屏蔽窗、无结构锁，1 的队列只含给定可迁移盒，31 已在排空；
+/// 串行独占所有队列，调用方最终按 home_cpu 摘回测试盒。
+pub unsafe fn migration_windows_kt(task: NonNull<Task>) {
+    assert!(!hal::smp::par_enabled() && hal::smp::cpu_id() == 0);
+    assert_eq!(rq_held_get(), 0);
+    assert!(steal_transit_empty_kt());
+    assert_eq!(hal::smp::cpu_phase(31), hal::smp::CpuPhase::Draining);
+    let epoch = hal::smp::cpu_phase_epoch(31);
+    // 模拟已预留但指针尚未公布；即使 token 与代际相容，也不代表空槽。
+    STEAL_TRANSIT_EPOCH[31].store(epoch_token_expected(epoch), Ordering::Release);
+    assert_eq!(cpu_owner_ack(31).block_code, CpuDrainBlock::TransitPending.code());
+    assert!(!mark_cpu_quiesced(31));
+    STEAL_TRANSIT_EPOCH[31].store(0, Ordering::Release);
+
+    // 真正进入偷取扫描后才发现目的核被占用。原始 RQ 锁、位置和失配账均须保留正确。
+    STEAL_TRANSIT_EPOCH[0].store(epoch_token_expected(hal::smp::cpu_phase_epoch(0)), Ordering::Release);
+    assert!(try_steal_one_from(1, false).is_none());
+    assert_eq!(rq_held_get(), 0);
+    assert_eq!(peer_load(1), (1, true));
+    STEAL_TRANSIT_EPOCH[0].store(0, Ordering::Release);
+    assert!(begin_cpu_offline(1));
+    let phys = rq_lock_of(1);
+    assert!(phys && rq_of(1).head() == Some(task));
+    assert!(steal_transit_reserve(1, 0, task.as_ptr(), hal::smp::cpu_phase_epoch(0)));
+    rq_of(1).unlink(task);
+    rq_unlock_of(1, phys);
+    assert_eq!(cpu_owner_ack(1).block_code, CpuDrainBlock::TransitPending.code());
+    assert!(!mark_cpu_quiesced(1));
+    let p = task.as_ptr();
+    let key = p as usize;
+    let pinned = core::mem::replace(&mut (*p).pinned, key);
+    kill_env_enter();
+    let mut occurrences = 0;
+    for_each_inflight_task(|t| { if t.pinned == key { occurrences += 1; } });
+    assert_eq!(occurrences, 1);
+    assert_eq!(kill_mark_other_rings(0, key, 19).map(|(_, n)| n), Some(1));
+    kill_env_exit();
+    assert_eq!(consume_kill_request(p), Some(19));
+    (*p).pinned = pinned;
+    rollback_transit(1, 0, task);
+    assert_eq!(peer_load(1), (1, true));
+    assert_eq!(task.as_ref().home_cpu, 1);
+    assert!(steal_transit_empty_kt());
+}
+
+/// ktest/探针口：从 `src_cpu` 偷一个任务**到本核并立即派发**（`for_run=true`，与 AP 空闲环
+/// `park_recheck → try_steal_one` 同路径）——钉"偷取 = 最终落位核 boost 登记"（切片 14 续）。
+/// 返回偷到的任务指针（0 = 没偷到：源空/本核非 Online/par 关/保留核）。生产不调。
+///
+/// # Safety
+/// 本核 Online 且 par 开；调用方在 IRQ 屏蔽窗；偷到的任务随本次 pick 派发。
+pub unsafe fn try_steal_for_run_kt(src_cpu: usize) -> usize {
+    match unsafe { try_steal_one_from(src_cpu, true) } {
+        Some(p) => p as usize,
+        None => 0,
+    }
+}
+
+/// # Safety
+/// 单核 boot 屏蔽窗，测试独占处于排空阶段的源队列，不得在生产使用。
+pub unsafe fn drain_ready_tasks_kt(cpu: usize, budget: usize) -> CpuDrainMoveResult {
+    assert!(!hal::smp::par_enabled() && hal::smp::cpu_id() == 0);
+    assert_eq!(hal::smp::cpu_phase(cpu), hal::smp::CpuPhase::Draining);
+    drain_ready_owned(cpu, budget)
+}
+
+#[inline]
+pub fn steal_transit_token_kt(cpu: usize) -> u64 {
+    if cpu >= berry_balface::PERCPU_SLOTS {
+        return 0;
+    }
+    STEAL_TRANSIT_EPOCH[cpu].load(Ordering::Acquire)
 }
 
 /// ktest 口：直接写对核的偷取无归属窗槽（[`STEAL_TRANSIT`]；空指针 = 清）。
@@ -4145,7 +4837,15 @@ pub fn steal_transit_empty_kt() -> bool {
 /// 不动它；只许写本核以外的槽号（本核槽的写点在 [`try_steal_one`]）。
 pub unsafe fn steal_transit_set_kt(cpu: usize, t: *mut Task) {
     debug_assert_ne!(cpu, hal::smp::cpu_id(), "ktest 只手搭对核的无归属窗槽");
-    STEAL_TRANSIT[cpu.min(berry_balface::PERCPU_SLOTS - 1)].store(t, Ordering::Release);
+    if cpu >= berry_balface::PERCPU_SLOTS { return; }
+    if t.is_null() {
+        STEAL_TRANSIT[cpu].store(core::ptr::null_mut(), Ordering::Release);
+        STEAL_TRANSIT_EPOCH[cpu].store(0, Ordering::Release);
+    } else {
+        let epoch = hal::smp::cpu_phase_epoch(cpu);
+        STEAL_TRANSIT_EPOCH[cpu].store(epoch_token_expected(epoch), Ordering::Release);
+        STEAL_TRANSIT[cpu].store(t, Ordering::Release);
+    }
 }
 
 /// ktest 口：直接给一枚手搭盒打延杀标记（生产写点是群杀第三臂）。
@@ -4207,7 +4907,7 @@ pub unsafe fn rq_link_kt(cpu: usize, t: *mut Task) {
     unsafe {
         (*t).home_cpu = cpu as u8;
         let phys = rq_lock_of(cpu);
-        class_of_task(&*t).enqueue(&mut *t, rq_of(cpu));
+        class_of_task(&*t).enqueue_on(&mut *t, rq_of(cpu));
         rq_unlock_of(cpu, phys);
     }
 }
@@ -4367,7 +5067,7 @@ pub unsafe fn kill_all_tasks_by_pinned(
                 let tk = (*t).thread_key;
                 // M4：按 pinned 杀出队同经 class 赋值面（per-task 分派）。
                 let cls = class_of_task(&*t);
-                cls.dequeue(&mut *t, rq()); // unlink（幂等）+ 置 Exited
+                cls.dequeue_on(&mut *t, rq()); // unlink（幂等）+ 置 Exited
                 rq_unlock(phys);
                 assert_exit_hook_windows_closed();
                 // 已唤醒未续行的目标可能仍带着睡眠钉（醒来重验未命中、将再睡）
@@ -5102,6 +5802,72 @@ pub fn pi_derived_recount(n: u32) {
 /// `_locked` 内层分层）。
 static SLEEPQ_LOCK: SpinLock = SpinLock::new();
 
+/// 只有产生有限时限的核需要保留本地倒计时。SQ 内插入/摘除各一次，唤醒改写
+/// home_cpu 在摘除之后；本核是唯一会增加自己计数的生产者（block_current）。
+/// 其他核可以摘除，读到旧非零至多多设一拍。CPU0 仍保留全局最近截止作为兜底。
+#[repr(C, align(64))]
+struct SleepAlarm {
+    count: AtomicU64,
+    // 只保存时刻，绝不在锁外追踪 Task 地址。可提前但不可晚于本核最早截止。
+    due: AtomicU64,
+}
+
+static TIMED_SLEEPERS: [SleepAlarm; berry_balface::PERCPU_SLOTS] =
+    [const { SleepAlarm { count: AtomicU64::new(0), due: AtomicU64::new(u64::MAX) } };
+        berry_balface::PERCPU_SLOTS];
+
+// CPU0 以外的控制核只发重检请求，不写别核的本地定时器。SGI 可以合并，
+// 接收者总是重读当前全局队头，而非使用发送时可能已经过期的 Task 或时间戳。
+static SLEEP_HANDOFF_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 即使已置位也需发布本次 SQ 更新；只有首次 false→true 的发送者负责敲门。
+/// CPU0 先清位再读队头：跨过清位的新一批会得到新的 SGI。
+fn request_sleep_handoff(kick: impl FnOnce()) {
+    if !SLEEP_HANDOFF_PENDING.swap(true, Ordering::Release) { kick(); }
+}
+
+/// # Safety
+/// CPU0，IRQ 屏蔽。仅提前硬件闹钟，不取 SQ、不递归执行 tick，也不推迟已有预算。
+unsafe fn tighten_primary_sleep_alarm() {
+    if let Some(due) = sleep_alarm(0) {
+        if let Some(d) = crate::oneshot::tighten_deadline(Some(due), hal::timer::cval()) {
+            hal::timer::arm_at(d);
+        }
+    }
+}
+
+/// # Safety
+/// CPU0，IRQ 屏蔽。普通 SGI 只读标志，不对每次唤醒做 RMW 或读定时器。
+unsafe fn service_sleep_handoff() {
+    if SLEEP_HANDOFF_PENDING.load(Ordering::Acquire)
+        && SLEEP_HANDOFF_PENDING.swap(false, Ordering::AcqRel)
+    {
+        tighten_primary_sleep_alarm();
+    }
+}
+
+/// 启动测试：只替换远端门铃，不更改并行参与门。收方走真实 CNTV 写入路径。
+/// # Safety
+/// boot CPU0 独占、IRQ 屏蔽，调用者负责保存和恢复定时器。
+pub unsafe fn sleep_handoff_kt() {
+    assert_eq!(hal::smp::cpu_id(), 0);
+    assert!(!hal::smp::par_enabled());
+    let mut kicks = 0;
+    request_sleep_handoff(|| kicks += 1);
+    request_sleep_handoff(|| kicks += 1);
+    assert_eq!(kicks, 1);
+    service_sleep_handoff();
+    assert!(!SLEEP_HANDOFF_PENDING.load(Ordering::Acquire));
+}
+
+/// 槽 0 镜像全队最早有限截止，供 CPU0 兜底和各核 tick 快判；其它槽仅覆盖本核。
+/// 不代替公开的 nearest_deadline（后者保留 Some(MAX) 与空队的区别）。
+#[inline]
+pub fn sleep_alarm(cpu: usize) -> Option<u64> {
+    let due = TIMED_SLEEPERS.get(cpu)?.due.load(Ordering::Acquire);
+    (due != u64::MAX).then_some(due)
+}
+
 /// 取 SLEEPQ 锁（含持有位记账）。pub 供 kernel 侧 fastpath 义务④跨窗
 ///（find→push→fast_wake 同窗，`syscall.rs` 调用方持窗——窗内禁切换故
 /// 直切判定在窗外）。
@@ -5166,6 +5932,13 @@ impl SleepQueue {
         // P1 等待计数：入队 +1——**先于接线**（见 wait_count_add 注释；与
         // unlink 尾部 -1 对称成窗：窗口期桶只多不少 → 门控只假阳性不漏醒）。
         wait_count_add((*t).wait_obj);
+        if (*t).wait_deadline != u64::MAX && (*t).home_cpu != 0 {
+            let alarm = &TIMED_SLEEPERS[(*t).home_cpu as usize];
+            if (*t).wait_deadline < alarm.due.load(Ordering::Relaxed) {
+                alarm.due.store((*t).wait_deadline, Ordering::Release);
+            }
+            alarm.count.store(alarm.count.load(Ordering::Relaxed) + 1, Ordering::Release);
+        }
         // P2 PI 门控计数：入队 +1（wait_signals 此刻已是入睡值——block_
         // current 四写先于本函数；与 unlink 尾部 -1 对称）。
         pi_count_add(
@@ -5212,6 +5985,9 @@ impl SleepQueue {
             self.tail.set(Some(task));
         }
         self.len.set(self.len.get() + 1);
+        if self.head.get() == Some(task) {
+            TIMED_SLEEPERS[0].due.store((*t).wait_deadline, Ordering::Release);
+        }
         // P2-1 同键链接线：真键等待者挂键桶链（哨兵/纯睡不入——见 KEY_HEADS
         // 块注）。比较器与上方 SLEEPQ 接线逐字相同（deadline 升序、相等插尾
         // → 同 deadline FIFO）——键链序 = SLEEPQ 序的同键投影，唤醒顺序与
@@ -5254,7 +6030,11 @@ impl SleepQueue {
         let next = (*t).sleep_next.get();
         match prev {
             Some(p) => (*p.as_ptr()).sleep_next.set(next),
-            None => self.head.set(next),
+            None => {
+                self.head.set(next);
+                let due = next.map_or(u64::MAX, |p| (*p.as_ptr()).wait_deadline);
+                TIMED_SLEEPERS[0].due.store(due, Ordering::Release);
+            }
         }
         match next {
             Some(n) => (*n.as_ptr()).sleep_prev.set(prev),
@@ -5284,6 +6064,14 @@ impl SleepQueue {
         // P1 等待计数：离队 -1——**后于摘线**（wait_obj 此刻仍是入睡时键——
         // 链接字段清空不影响它；与 insert_sorted 入口 +1 对称）。
         wait_count_sub((*t).wait_obj);
+        if (*t).wait_deadline != u64::MAX && (*t).home_cpu != 0 {
+            let alarm = &TIMED_SLEEPERS[(*t).home_cpu as usize];
+            let before = alarm.count.load(Ordering::Relaxed);
+            assert_ne!(before, 0, "timed sleeper count underflow");
+            // 非最后一个等待者被取消时沿用早闹钟：unlink 仍为 O(1)，不逐项重扫。
+            if before == 1 { alarm.due.store(u64::MAX, Ordering::Release); }
+            alarm.count.store(before - 1, Ordering::Release);
+        }
         // P2 PI 门控计数：离队 -1（wait_obj/wait_signals/pi_inherited 均离
         // 队时值——前两者同 P1 稳定论证，pi = 冻结随行值，配对经重推尾回写）。
         pi_count_sub(
@@ -5408,7 +6196,10 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
         // Scheduler v2.0 Wave 3+4：阻塞前结清最后运行段并采样 UtilEst，保留周期突发需求。
         let sleep_now = hal::timer::cntvct();
         let sleep_now_ns = hal::timer::ticks_to_ns(sleep_now);
-        let sleep_scale = cpu_run_scale(hal::smp::cpu_id());
+        // 调用方契约 = IRQ 屏蔽窗（见函数头）：本核不迁移，下方 park 臂守卫、
+        // park 切出统计与非 park 切入统计共用这一次 cpu_id 读。
+        let me = hal::smp::cpu_id();
+        let sleep_scale = cpu_run_scale(me);
         // UtilEst「想跑而没跑全」判据：自上次唤醒以来的就绪等待对实跑。本段实跑此刻
         // 尚未入账（`note_switch_prev` 在放 SQ 锁之前才结）——现算并入实跑侧；没盖过
         // 切入戳的段不计（与 `cpu_ticks` 同一口径，诚实少计）。
@@ -5441,7 +6232,7 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
         rq_unlock(rq_phys);
         let next_ptr: *mut Task = match picked {
             Some(p) => p,
-            None if hal::smp::cpu_id() != 0 => {
+            None if me != 0 => {
                 // S-2b park 切点（block 形态，真实可达面：CPU1 用户任务入睡后环上
                 // 无本核可见货）——PI 重推已在出选前发过（睡眠者集合定型先于
                 // 切走），这里只存档 park。被唤醒方摘队入
@@ -5453,7 +6244,7 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
                 // （2026-12-08 smp-sched 道）：sq_unlock(true) 立即把 cur 暴露给对核唤醒
                 // （写 cur.util.on_wake 与派发写 run_since/amu_last），放锁后再写构成跨核撞写。
                 hal::wake::wake_src_task_ctx();
-                note_switch_prev(cur, hal::smp::cpu_id(), hal::timer::cntvct());
+                note_switch_prev(cur, me, hal::timer::cntvct());
                 sq_unlock(sq_phys); // SQ 窗闭（park 切点前 + CURRENT 翻转前）
                 set_current(core::ptr::null_mut());
                 if (*cur).ttbr0 != 0 {
@@ -5482,7 +6273,7 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
         // 切换钩子须在 sq_unlock(sq_phys) 之前完成（防止 sq_phys==true 时对核立即
         // 唤醒 cur 撞写 cur.util / amu_last / run_since），next_ptr 的授片与切入侧
         // 记账移至 klock_release_switch + claim_next_on_cpu(next_ptr) 之后（2026-12-08）。
-        let sw_cpu = hal::smp::cpu_id();
+        let sw_cpu = me;
         hal::wake::wake_src_task_ctx();
         note_switch_prev(cur, sw_cpu, hal::timer::cntvct());
         emit_switch_hook(cur, next_ptr, SwitchKind::Block);
@@ -5502,8 +6293,8 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
             (*next_ptr).slice_left = class_of_task(&*next_ptr).grant_cycles_of(&*next_ptr);
             arm_after_grant(next_ptr);
             // 忙核 arm-to-nearest-deadline 件三：新睡眠者刚入 SLEEPQ，无条件收紧至最近
-            // 醒源（零锁持有且 CURRENT 已是 next_ptr，须用无位形 retighten_wake_src_raw）。
-            retighten_wake_src_raw();
+            // 醒源（零锁持有且 CURRENT 已是 next_ptr，须用无位形 retighten_wake_src）。
+            retighten_wake_src();
         }
         note_switch_next(next_ptr, sw_cpu, hal::timer::cntvct());
         hal::task::context_switch_release(
@@ -5523,38 +6314,42 @@ pub fn block_current(obj: usize, signals: u64, deadline_vct: u64) -> WakeReason 
     }
 }
 
+/// 在一个调度决策点读取一致的 CPU 性能画像 `(capacity, thermal_pressure, freq_scale)`。
+/// x86 PerfHook 三字段来自同一次 hook 调用；AArch64 取单个性能原子字。
+#[inline]
+pub(crate) fn cpu_perf_snapshot(cpu: usize) -> (u32, u32, u32) {
+    hal::cpu_perf_snapshot(cpu as u32)
+}
+
+/// 放置、迁移与失配救援共用本次决策的频域上限；热压只扣一次。
+#[inline]
+fn placement_capacity(cpu: usize, limits: &crate::dvfs::PlacementLimits) -> u32 {
+    let (orig, heat, _) = cpu_perf_snapshot(cpu);
+    limits.bound(cpu, orig, berry_balface::effective_capacity(orig, heat))
+}
+
 /// 计算指定核当前的频率/容量综合运行尺度（Q10，0..=1024；QEMU 对称满频缺省恒 1024）。
 #[inline]
 fn cpu_run_scale(cpu: usize) -> u32 {
-    let cap_orig = hal::smp::cpu_capacity(cpu as u32);
-    let freq_scale = hal::smp::cpu_freq_scale(cpu as u32);
+    let (cap_orig, _thermal_pressure, freq_scale) = cpu_perf_snapshot(cpu);
     // Wave 2AF：热压力由 DVFS 热频率帽派生，同一份降频已体现在
     // freq_scale；运行尺度只折一次，不再乘 cap_factor。
     berry_peltface::run_scale_thermal_once(cap_orig, freq_scale)
 }
 
-/// 判定当前**在线核集合**（`0..nr_online_cpus()`）是否存在真实异构容量差异
-/// （或单核热降频导致的有效算力不对称）：
-/// - 全局 EM 对称（[`crate::em::em_is_symmetric`]）时直接返回 `false`；
-/// - 否则校验在线核的域顶容量或有效算力容量是否真正相异，规避
-///   `ktest::test_em` / `test_overutil` 留下的死掩码域（`0b100` / `1 << 31`）
-///   在 QEMU virt 对称双核上误触发异构 EAS v2 路径，保证对称拓扑 100% 零漂移。
-/// 判定律单源 [`berry_balface::active_topology_asymmetric`]（host 钉板）；
-/// 本壳只做在线核集合的容量快照收集。
-#[inline]
-fn active_topology_asymmetric() -> bool {
-    let n = nr_online_cpus();
-    let mut eff_caps = [0u32; hal::smp::MAX_CPUS_V2];
-    let mut em_caps = [0u32; hal::smp::MAX_CPUS_V2];
-    for c in 0..n {
-        eff_caps[c] = hal::smp::cpu_effective_capacity(c as u32);
-        em_caps[c] = crate::em::em_max_capacity_of_cpu(c);
+/// 复用当前决策的有效容量表。只在静态容量相同的情况下再看已注册 EM 域，
+/// 没有出现在该掩码中的域无权改变本轮策略。PI 路径无需构建一份数组。
+fn asymmetric_at(mut mask: u32, mut cap: impl FnMut(usize) -> u32) -> bool {
+    if mask.count_ones() < 2 { return false; }
+    let all = mask;
+    let first = cap(mask.trailing_zeros() as usize);
+    mask &= mask - 1;
+    while mask != 0 {
+        let cpu = mask.trailing_zeros() as usize;
+        if cap(cpu) != first { return true; }
+        mask &= mask - 1;
     }
-    berry_balface::active_topology_asymmetric(
-        &eff_caps[..n],
-        &em_caps[..n],
-        crate::em::em_is_symmetric(),
-    )
+    !crate::em::em_is_symmetric_mask(all)
 }
 
 /// 单等待者唤醒内部序列（4-4 抽取）：摘队→置因→入环→唤醒遥测——`wake_matching`
@@ -5590,21 +6385,44 @@ pub fn eas_wake_task_util(t: &Task) -> u32 {
     t.util.raw_demand()
 }
 
+/// ktest/探针口：对一个未入环的 Task 跑 `eas_wake_pick`（只读字段与他核负载，不入环、不改归属）。
+/// 验亲和在唤醒选核三条返回路径（EAS v2 / F4 迁移 / home）上的一致性。
+pub fn eas_wake_pick_kt(t: &Task) -> usize {
+    // SAFETY: 只读；eas_wake_pick 不写 *p（归属与时间戳留给拿到 RQ 后的提交点）。
+    unsafe { eas_wake_pick(t as *const Task as *mut Task) }
+}
+
 unsafe fn eas_wake_pick(p: *mut Task) -> usize {
-    let home = (*p).home_cpu as usize;
-    if !hal::smp::par_enabled() {
-        return home; // 单核零改——恒回 home
+    let remembered = (*p).home_cpu as usize;
+    if !hal::smp::par_enabled() || !berry_balface::cross_cpu_eligible((*p).spread, (*p).ttbr0) {
+        return remembered; // 单核和固定归属任务不做 O(N) 扫描；最终入队仍复核生命周期。
     }
+    let online = schedulable_cpu_mask();
+    // 管家核仍计入 EM 域真实负载，但不可拿它的忙闲状态作迁移触发门。
+    let reserved = topo_reserved_mask();
+    // CPU 亲和（硬约束）：唤醒选核的候选集同样收窄（`normalize_home_cpu` 会把 remembered 投进
+    // 亲和集；交集空回退全集——与 place() 同律）。
+    let targets = online & !reserved & if (*p).affinity != 0 { (*p).affinity } else { !0 };
+    let targets = if targets == 0 { online & !reserved } else { targets };
+    let Some(home) = berry_balface::normalize_home_cpu(remembered, targets) else { return 0 };
+    if targets.is_power_of_two() { return home; }
+    // EAS 的采样集 = 亲和候选 ∪ 管家核：管家核要进能耗底景（`eas_pick_cpu_v2_limited` 内部剔
+    // 它不出选），亲和集外的核**不进采样**——EAS 的域裁剪/能耗计价只在 mask 内比较，从源头
+    // 不会选 mask 外（而不是选了再拒）。asym 是机器属性，按全集判。
+    let loads = crate::em::CpuLoads::sample(targets | reserved);
+    // asym 按**采样集**判（亲和集内的对称性决定走 EAS 还是 F4）：全集判会让 mask 外的 cap=0
+    // 把对称机器误判成 asym。
+    let asym = asymmetric_at(targets | reserved, |i| loads.caps[i]);
     // Scheduler v2.0 Wave 3+4：真实非对称异构核拓扑（Prime/Big/Mid/Little）走 EAS v2
     // 能量+微架构+UClamp+迟滞感知选核；对称拓扑（含 QEMU virt 双核）走下方既有 F4 双门
     // 路径，100% 零漂移。
-    if active_topology_asymmetric()
-        && berry_balface::cross_cpu_eligible((*p).spread, (*p).ttbr0)
-    {
+    if asym {
         let mut cpu_idle_mask = 0u32;
-        for c in 0..berry_balface::PERCPU_SLOTS {
-            // SAFETY: rq_of(c).len() 为 AtomicUsize 免锁读（同 place()），不触环结构。
-            if rq_of(c).len() == 0 {
+        let mut bits = targets | reserved; // 与采样集一致（管家核由 EAS 内部剔）
+        while bits != 0 {
+            let c = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if peer_load(c).0 == 0 {
                 cpu_idle_mask |= 1u32 << c;
             }
         }
@@ -5615,7 +6433,8 @@ unsafe fn eas_wake_pick(p: *mut Task) -> usize {
         //（软偏置，不改 uclamp / microarch / 过载回退判序）；Efficiency 缺省
         // false，既有行为零漂移。
         let epp_perf = (*p).epp == crate::task::EppHint::Perf;
-        if let Some(target) = crate::em::eas_pick_v2_kernel(
+        if let Some(target) = crate::em::eas_pick_sampled(
+            &loads,
             eas_wake_task_util(&*p),
             (*p).effective_uclamp_min(),
             (*p).uclamp_max,
@@ -5625,12 +6444,10 @@ unsafe fn eas_wake_pick(p: *mut Task) -> usize {
             home,
             cpu_idle_mask,
         ) {
-            if target < berry_balface::PERCPU_SLOTS {
-                if target != home {
-                    (*p).last_mig_ns = hal::timer::ticks_to_ns(hal::timer::cntvct());
-                }
-                (*p).home_cpu = target as u8;
-                return target;
+            // 亲和（硬约束）：`eas_pick_sampled` 读全集 loads 建域，返回值可能落在 mask 外——
+            // 不可直接 return；落在 mask 内才采纳，否则落到下方 F4 路径（其 `targets` 已收窄）。
+            if target < berry_balface::PERCPU_SLOTS && berry_balface::affinity_allows((*p).affinity, target) {
+                return target; // 归属与时间戳一律留给拿到 RQ 后的提交点。
             }
         }
     }
@@ -5646,40 +6463,24 @@ unsafe fn eas_wake_pick(p: *mut Task) -> usize {
     // `wake_migrate_eligible` 逐位等价（balface host 全表对拍钉板）。
     // Wave 2CT（CP-19 llc_mask 消费面首刀）：同 util 平局时**同 LLC 者胜**
     //（`topo_llc_mask(home)` 的 bit i = CPU i 与 home 共享 LLC——EM 域
-    // 位图 ∩ 在线掩码）；严格更闲者仍胜（locality 只做 tie-breaker）。
-    let nr = nr_online_cpus().min(berry_balface::PERCPU_SLOTS);
-    let mut utils = [0u32; berry_balface::PERCPU_SLOTS];
-    let mut caps = [0u32; berry_balface::PERCPU_SLOTS];
-    for c in 0..nr {
-        utils[c] = crate::util::cpu_util(c);
-    }
-    for c in 0..nr {
-        caps[c] = hal::smp::cpu_effective_capacity(c as u32);
-    }
+    let nr = cpu_mask_span(online);
+    // 相同的占空比在小核和大核上代表不同工作量。异构回退须用和 EAS
+    // 相同的频/容不变工作量去除以有效容量，不能对原始占空比再除一次小核算力。
     let home_llc = topo_llc_mask(home);
-    let reserved = topo_reserved_mask();
-    // Wave 2DE（CP-19 容量感知唤醒迁核首刀）：EAS v2 拒绝后的 F4 回退
-    // 路径，异构拓扑（在线核有效算力或 EM 域顶容量真实相异）时双门与
-    // 目标核选择改走容量归一化压力（util × 1024 / 有效算力）——小核
-    // 的同一 util 折算更高压力，F4 真看见「小核已忙 / 大核仍有余量」；
-    // 对称拓扑（现役 QEMU 形态）`asym == false` 与旧 util 语义逐位
-    // 等价（零漂移）。
-    let asym = active_topology_asymmetric();
-    match berry_balface::wake_migrate_multi_llc_cap(
+    match berry_balface::wake_migrate_multi_llc_cap_online(
         (*p).spread,
         (*p).ttbr0,
         home,
-        &utils[..nr],
-        &caps[..nr],
+        if asym { &loads.work[..nr] } else { &loads.duty[..nr] },
+        &loads.caps[..nr],
         home_llc,
         reserved,
         asym,
+        targets, // 候选集 = 亲和收窄版（纯函数内部只在集内选；外层门作纵深）
     ) {
-        Some(other) if other < berry_balface::PERCPU_SLOTS => {
-            // 双门都过 → 迁移 + 随迁改写 home（下次 wake 从新 home 出发）
-            (*p).home_cpu = other as u8;
-            other
-        }
+        // 亲和：迁移目标也须在 mask 内；否则不迁（home 已被 normalize_home_cpu 投进亲和集）。
+        Some(other) if other < berry_balface::PERCPU_SLOTS
+            && berry_balface::affinity_allows((*p).affinity, other) => other,
         _ => home, // 无资格或双门任一不过——不迁（防乒乓/无处可去）
     }
 }
@@ -5699,6 +6500,11 @@ unsafe fn wake_one_inner(t: NonNull<Task>) {
         (*p).util.on_wake(now_ns);
         // F4：wake 重放——条件性重评目标核（原：恒 home_cpu）。
         let cpu = eas_wake_pick(p);
+        // 交互带唤醒 → 目标核 DVFS 需求地板短窗上拉（"该爆发时爆发"；窗口内下一次
+        // 记账评估即上拉，过期自然回落）。非交互带零开销。
+        if crate::intent::wants_wake_boost((*p).intent_effective) {
+            crate::dvfs::dvfs_wake_boost(cpu, crate::dvfs::now_ns());
+        }
         enqueue_with_kick(&mut *p, cpu); // 置 Ready + 入目标核队入环
         note_wake(p, WakeReason::Signaled);
     }
@@ -6006,6 +6812,8 @@ pub fn try_preempt() -> bool {
         if cur.is_null() {
             return false;
         }
+        // IRQ 屏蔽下本核不迁移：锁进出与切换统计共用一次 cpu_id 读。
+        let me = hal::smp::cpu_id();
         // S-3b：探峰集 == 出选集（同 eligible 门）；PickFilter 退役改形。
         // 幻影出选防线：环上无严格更高 eff → 必不直切 → 不消耗 head 槽位。
         // RQ 窗（c-2b）：探峰走查 + 出选 + 状态定形同窗（探峰也是环读——
@@ -6018,7 +6826,7 @@ pub fn try_preempt() -> bool {
         // best_eff > v，host 钉板 3000 例对拍）；门假不消耗 head 槽位
         //（幻影出选防线保持）。差异面 = 解冻时序前移（探峰假也解冻，
         // 见 pick_next_if_above 注——解冻面扩大，正确性方向）。
-        let phys = rq_lock();
+        let phys = rq_lock_of(me);
         let mut go: Option<*mut Task> = None;
         if let Some(next) = RR.pick_next_if_above(rq(), topo(), cur, (*cur).prio_effective) {
             let next_ptr: *mut Task = next;
@@ -6031,9 +6839,9 @@ pub fn try_preempt() -> bool {
         if let Some(next_ptr) = go {
             // S18 切出结算：直切也是切出点（2026-12-08 补齐），真要切才结算。
             // SAFETY: RQ 锁窗内、IRQ 屏蔽；cur / next 有效（见 settle_direct_switch）。
-            unsafe { settle_direct_switch(cur, next_ptr, &mut go) };
+            settle_direct_switch(cur, next_ptr, &mut go);
         }
-        rq_unlock(phys);
+        rq_unlock_of(me, phys);
         if let Some(next_ptr) = go {
             set_current(next_ptr);
             // S-6 ① 补数：try_preempt 直切臂（fastpath/send 授片切换）旧不计
@@ -6041,9 +6849,8 @@ pub fn try_preempt() -> bool {
             bump_switches();
             hal::smp::note_switch_cpu(); // S-5a per-CPU 统计（本核独占写）
             activate_if_changed(cur, next_ptr);
-            let sw_cpu = hal::smp::cpu_id();
             hal::wake::wake_src_task_ctx();
-            note_switch_prev(cur, sw_cpu, hal::timer::cntvct());
+            note_switch_prev(cur, me, hal::timer::cntvct());
             emit_switch_hook(cur, next_ptr, SwitchKind::Preempt);
             // S-2 E0 舞蹈（草案 §2.3）：fastpath/send 授片切换——切前放锁
             //（SVC 语境位=1；bench ping/pong 等内核任务直调位=0 跳过）。
@@ -6052,9 +6859,9 @@ pub fn try_preempt() -> bool {
             claim_next_on_cpu(next_ptr);
             (*next_ptr).slice_left = class_of_task(&*next_ptr).grant_cycles_of(&*next_ptr);
             if arm_after_grant(next_ptr) {
-                retighten_wake_src_raw();
+                retighten_wake_src();
             }
-            note_switch_next(next_ptr, sw_cpu, hal::timer::cntvct());
+            note_switch_next(next_ptr, me, hal::timer::cntvct());
             hal::task::context_switch_release(
                 &raw mut (*cur).ctx,
                 &raw const (*next_ptr).ctx,
@@ -6071,6 +6878,217 @@ pub fn try_preempt() -> bool {
     false
 }
 
+/// # Safety
+/// 持 SQ，或单写者启动自测。调用前已将截止不晚于 now 的项全部摘出。
+unsafe fn refresh_alarm_locked(me: usize, now: u64) {
+    // 别核已摘掉本核的最小项时也会走到这里。到旧截止只修一次，
+    // 在 SQ 内沿全局升序找到第一个同属本核的有限项，避免用过期值反复设臂。
+    if me != 0 && TIMED_SLEEPERS[me].due.load(Ordering::Relaxed) <= now {
+        let mut cur = sleepq().head.get();
+        let mut next = u64::MAX;
+        while let Some(p) = cur {
+            let t = p.as_ptr();
+            if (*t).wait_deadline == u64::MAX { break; }
+            if (*t).home_cpu as usize == me { next = (*t).wait_deadline; break; }
+            cur = (*t).sleep_next.get();
+        }
+        TIMED_SLEEPERS[me].due.store(next, Ordering::Release);
+    }
+}
+
+/// 诊断/探针读面：此刻超时扫描的空闲候选掩码（`TimeoutBatch::sample().idle`——含 SMT 兄弟
+/// 互斥与余量门）。x86 SMT 争用探针做 A/B：注册兄弟时忙核的同胞应不在候选里。
+pub fn timeout_batch_idle_kt() -> u32 {
+    TimeoutBatch::sample().idle
+}
+/// 仅供启动自测重演远核取消后旧闹钟到期；不摘出等待者、不操作硬件。
+pub fn refresh_alarm_kt(cpu: usize, now: u64) {
+    assert!(cpu < TIMED_SLEEPERS.len());
+    let phys = sq_lock();
+    // SAFETY: SQ 锁内只扫描；即使有更早到期项也保留该最早闹钟。
+    unsafe { refresh_alarm_locked(cpu, now); }
+    sq_unlock(phys);
+}
+
+/// 每次超时扫描至多建立一次候选表。SQ 窗内只读各核发布值，不取远核 RQ。
+/// 同批给每个空闲物理核至多一次额外投递；余者仍以 home 入队，保留生命周期终检。
+struct TimeoutBatch {
+    idle: u32,
+    spare: [u16; berry_balface::PERCPU_SLOTS],
+}
+
+impl TimeoutBatch {
+    fn sample() -> Self {
+        let mut out = Self { idle: 0, spare: [0; berry_balface::PERCPU_SLOTS] };
+        let mut bits = schedulable_cpu_mask() & !topo_reserved_mask();
+        let limits = crate::dvfs::PlacementLimits::sample(bits);
+        let smt = HAS_SMT.load(Ordering::Acquire);
+        let mut occupied = 0u32;
+        if smt {
+            // 保留、排空中的线程也能占据同胞的物理执行资源。
+            let mut owners = reap_target_cpu_mask();
+            while owners != 0 {
+                let cpu = owners.trailing_zeros() as usize;
+                owners &= owners - 1;
+                if peer_load(cpu).0 != 0 { occupied |= 1 << cpu; }
+            }
+        }
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if smt {
+                if occupied & ((1 << cpu) | SMT_PEERS[cpu].load(Ordering::Relaxed)) != 0 { continue; }
+            } else if peer_load(cpu).0 != 0 { continue; }
+            let duty = crate::util::cpu_util(cpu);
+            if duty >= berry_balface::WAKE_SPARE_UTIL { continue; }
+            // duty 是占空比，不是工作量。以热压后的有效容量折算空闲部分。
+            let cap = placement_capacity(cpu, &limits).min(1024);
+            let spare = cap * (1024 - duty) / 1024;
+            if spare == 0 { continue; }
+            out.spare[cpu] = spare as u16;
+            out.idle |= 1 << cpu;
+        }
+        out
+    }
+
+    fn pick(&self, home: usize, need: u32, fast: bool, shared: u32) -> usize {
+        let mut bits = self.idle & !(1u32 << home);
+        let mut best = None;
+        while bits != 0 {
+            let cpu = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let spare = u32::from(self.spare[cpu]);
+            if spare < need { continue; }
+            // 交互或明确性能请求优先最大余量；常规任务选够用的最小余量。
+            let key = (if fast { spare } else { 1024 - spare }, shared & (1 << cpu) != 0);
+            if best.is_none_or(|(k, _)| key > k) { best = Some((key, cpu)); }
+        }
+        best.map_or(home, |(_, cpu)| cpu)
+    }
+
+    fn committed(&mut self, cpu: usize) {
+        self.idle &= !((1u32 << cpu) | SMT_PEERS[cpu].load(Ordering::Relaxed));
+    }
+}
+
+fn timeout_target(t: &Task, batch: &mut Option<TimeoutBatch>, now_ns: u64) -> usize {
+    let remembered = t.home_cpu as usize;
+    if !hal::smp::par_enabled() || !berry_balface::cross_cpu_eligible(t.spread, t.ttbr0) {
+        return remembered;
+    }
+    // Draining/Quiesced 已经不接新任务，最终 Offline 交接前也可能超时。
+    let targets = schedulable_cpu_mask() & !topo_reserved_mask();
+    let Some(home) = berry_balface::normalize_home_cpu(remembered, targets) else { return 0 };
+    if targets.is_power_of_two() { return home; }
+    timeout_choice(t, home, batch, now_ns, || crate::util::cpu_util(home), || peer_load(home).0 != 0, || {
+        let (orig, heat, _) = cpu_perf_snapshot(home);
+        crate::dvfs::PlacementLimits::running(home, orig, berry_balface::effective_capacity(orig, heat))
+    })
+}
+
+fn timeout_choice(t: &Task, home: usize, batch: &mut Option<TimeoutBatch>, now_ns: u64,
+                  duty: impl FnOnce() -> u32, occupied: impl FnOnce() -> bool,
+                  home_limit: impl FnOnce() -> u32) -> usize {
+    if home >= berry_balface::PERCPU_SLOTS || !berry_balface::cross_cpu_eligible(t.spread, t.ttbr0)
+        || t.on_cpu.load(Ordering::Acquire) || t.prio_effective >= crate::class::PRIO_DEADLINE
+        || crate::tier::runtime_placement_bias() != 0 || crate::tier::timer_coalesce_enabled()
+        || matches!(crate::em::sched_mode(), berry_em::SchedProfileMode::UltraSaver)
+        || (t.last_mig_ns != 0 && now_ns.saturating_sub(t.last_mig_ns) < 2_000_000)
+    { return home; }
+    let fast = matches!(t.intent_effective, crate::intent::INTENT_INTERACTIVE | crate::intent::INTENT_LATENCY_CRITICAL)
+        || t.epp == crate::task::EppHint::Perf;
+    // 低占空比不等于算力够用：带明确性能意图且下限超过本核可达能力的任务，
+    // 直接借用本批空闲物理核，避免先落小核再等 tick 救援。空闲低频不是硬上限。
+    if duty() <= berry_balface::WAKE_MIGRATE_UTIL || !occupied() {
+        if !fast { return home; }
+        let floor = t.effective_uclamp_min();
+        if floor == 0 || floor <= home_limit() { return home; }
+    }
+    let plan = batch.get_or_insert_with(TimeoutBatch::sample);
+    if plan.idle == 0 { return home; }
+    plan.pick(home, t.effective_demand(), fast, topo_llc_mask(home))
+}
+
+/// 启动时验证真实超时批次的可分配余量，不向远端投递。
+pub fn timeout_spare_kt(cpu: usize) -> u16 {
+    assert!(!hal::smp::par_enabled());
+    let online = schedulable_cpu_mask();
+    let (_, peer_caps, _) = snapshot_peer_loads(online);
+    let wake_caps = crate::em::CpuLoads::sample(online).caps;
+    assert_eq!(peer_caps, wake_caps, "placement capacity disagrees with EAS");
+    let (orig, heat, _) = cpu_perf_snapshot(cpu);
+    let running = crate::dvfs::PlacementLimits::running(cpu, orig,
+        berry_balface::effective_capacity(orig, heat));
+    assert_eq!(running, wake_caps[cpu], "tick capacity disagrees with wake");
+    TimeoutBatch::sample().spare[cpu]
+}
+
+/// 启动自测：读取真实 RQ/SMT/热压投影，不派发任务，不修改硬件状态。
+pub fn timeout_idle_kt(committed: Option<usize>) -> u32 {
+    assert!(!hal::smp::par_enabled());
+    let mut sample = TimeoutBatch::sample();
+    if let Some(cpu) = committed { sample.committed(cpu); }
+    sample.idle
+}
+
+/// boot 自测：验证生产分支的单核早退、容量筛选和同批次去重；不临时打开并行闸。
+pub fn wake_replay_kt(t: &mut Task) {
+    assert!(!hal::smp::par_enabled());
+    let mut batch = None;
+    let home = t.home_cpu as usize;
+    // SAFETY: 启动期独占测试任务，par 门关闭，无队列写入。
+    assert_eq!(unsafe { eas_wake_pick(t) }, home);
+    assert_eq!(timeout_target(t, &mut batch, 10_000_000), home);
+    assert!(batch.is_none());
+    let mut fixture = TimeoutBatch { idle: (1 << 31) | (1 << 7) | (1 << 3) | 2, spare: [0; 32] };
+    fixture.spare[1] = 256;
+    fixture.spare[3] = 640;
+    fixture.spare[7] = 640;
+    fixture.spare[31] = 1024;
+    assert_eq!(fixture.pick(0, 256, false, 0), 1);
+    assert_eq!(fixture.pick(0, 257, false, 1 << 7), 7);
+    assert_eq!(fixture.pick(0, 257, true, 0), 31);
+    let mut sample = Some(TimeoutBatch { idle: fixture.idle, spare: fixture.spare });
+    let saved_min = t.uclamp_min;
+    t.home_cpu = 0;
+    t.uclamp_min = 700;
+    let choose = |t: &Task, batch: &mut Option<TimeoutBatch>, duty, busy| {
+        timeout_choice(t, t.home_cpu as usize, batch, 10_000_000, || duty, || busy,
+            || panic!("ordinary wake should not sample a second capacity"))
+    };
+    assert_eq!(choose(t, &mut sample, 819, true), 0);
+    assert_eq!(choose(t, &mut sample, 820, false), 0);
+    assert_eq!(choose(t, &mut sample, 820, true), 31);
+    t.spread = false;
+    assert_eq!(choose(t, &mut sample, 1024, true), 0);
+    t.spread = true;
+    t.last_mig_ns = 9_000_000;
+    assert_eq!(choose(t, &mut sample, 1024, true), 0);
+    t.last_mig_ns = 8_000_000;
+    assert_eq!(choose(t, &mut sample, 1024, true), 31);
+    let saved_epp = t.epp;
+    t.epp = crate::task::EppHint::Perf;
+    let fast = |t: &Task, batch: &mut Option<TimeoutBatch>, limit| {
+        timeout_choice(t, 0, batch, 10_000_000, || 10, || unreachable!(), || limit)
+    };
+    assert_eq!(fast(t, &mut batch, 700), 0, "exact fit keeps locality");
+    assert!(batch.is_none());
+    assert_eq!(fast(t, &mut sample, 699), 31, "performance floor beats idle Little");
+    sample.as_mut().unwrap().committed(31);
+    assert_eq!(fast(t, &mut sample, 256), 0, "no second placement on the committed core");
+    t.uclamp_min = 512;
+    assert_eq!(fast(t, &mut sample, 400), 3, "Mid fits after Prime was consumed");
+    t.last_mig_ns = 9_000_000;
+    assert_eq!(fast(t, &mut sample, 256), 0, "cooldown covers capacity rescue too");
+    t.epp = saved_epp;
+    t.last_mig_ns = 0;
+    t.home_cpu = home as u8;
+    t.uclamp_min = saved_min;
+    fixture.committed(31);
+    assert_eq!(fixture.pick(0, 700, true, 0), 0);
+    assert_eq!(fixture.pick(0, 500, true, 0), 3);
+}
+
 /// SLEEPQ 超时扫描（`on_irq_tick` 开头调；tick 粗粒度扫描——忙核 arm-to-
 /// nearest-deadline 起唤醒时刻已 oneshot 精确（oneshot 收紧律），本扫描只
 /// 负责摘队）。升序队列头未到期即早停（空队近零开销）。**返回是否摘出过
@@ -6082,7 +7100,16 @@ pub fn try_preempt() -> bool {
 /// IRQ 屏蔽窗内（on_irq_tick 调用）。
 unsafe fn expire_timeouts() -> bool {
     let now = hal::timer::cntvct();
+    let me = hal::smp::cpu_id();
+    // 本核新增有限等待者必经 block_current 重新设臂。远核新入队由其本地时钟
+    // 保证；各核已因其它原因醒来仍可协助摘取全局过期项。
+    if TIMED_SLEEPERS[0].due.load(Ordering::Acquire) > now
+        && (me == 0 || TIMED_SLEEPERS[me].due.load(Ordering::Acquire) > now)
+    {
+        return false;
+    }
     let phys = sq_lock(); // SQ 窗开
+    let mut batch = None;
     let mut popped = false;
     loop {
         let Some(h) = sleepq().head.get() else { break };
@@ -6095,13 +7122,25 @@ unsafe fn expire_timeouts() -> bool {
         (*t).wakeup.set(WakeReason::Timeout);
         (*t).wake_ts_vct.store(now, Ordering::Relaxed);
         reset_starved_ledger(&mut *t);
-        (*t).util.on_wake(hal::timer::ticks_to_ns(now));
-        enqueue_with_kick(&mut *t, (*t).home_cpu as usize);
+        let now_ns = hal::timer::ticks_to_ns(now);
+        (*t).util.on_wake(now_ns);
+        let target = timeout_target(&*t, &mut batch, now_ns);
+        // 唤醒 boost（切片 14）此前只挂在信号唤醒（wake_one_inner）：超时唤醒——vsync/帧截止/
+        // 动画节拍，正是合成器的醒来方式——从不抬频，首帧照旧在低 OPP 上跑。同一挂点补齐：
+        // 交互意图 → 目标核 60ms 需求地板（x86 WAKE-BOOST 探针以超时唤醒钉住此路径）。
+        if crate::intent::wants_wake_boost((*t).intent_effective) {
+            crate::dvfs::dvfs_wake_boost(target, now_ns);
+        }
+        let committed = enqueue_with_kick(&mut *t, target);
+        // 只消费最终目标。远端发布后不回读任务的 home_cpu。
+        if let Some(plan) = &mut batch { plan.committed(committed); }
         note_wake(t, WakeReason::Timeout);
         popped = true;
     }
-    // 4-3b：超时摘队也改变睡眠者集合（纯 sleep 者超时离队 → 冻结其 boost）。
-    unsafe { note_sleepq_changed() };
+    refresh_alarm_locked(me, now);
+    // 只有本核真的摘出等待者时，捐赠图才发生变化。多核同拍不让空扫描者
+    // 再次持 SQ → RQ → KL 重推同一图，也不触碰其他核刚留下的优先级快照。
+    if popped { note_sleepq_changed(); }
     sq_unlock(phys); // SQ 窗闭
     popped
 }
@@ -6192,15 +7231,13 @@ pub fn for_each_runnable(mut f: impl FnMut(&mut Task)) {
     }
 }
 
-/// 遍历**全体在役任务**（进程账读口 op4 刀）：SLEEPQ 头→尾 ＋ for cpu
-/// in 0..PERCPU_SLOTS 逐 RQ 环走查（件二十二起全槽；未在线核的槽恒空环，
-/// 零成本。遍历序确定性 SLEEPQ→RQ0→RQ1→…——截尾前缀语义的自述基础）。
+/// 遍历在役任务：SLEEPQ 头→尾，再按持锁核号升序遍历 RQ 和未落队的迁移槽。
 /// 面 = Blocked+Ready+Running 全体在役（cur-in-ring 不变式：Running 常驻
 /// 环、IDLE 恒不在环）；Exited（REAPQ 瞬态）与 idle/park 语境（无 TCB）
 /// 结构性不在面。
 ///
 /// **调用契约**：全谱包络内——在线环全持的 RQ 类 SVC 窗（[`svc_window`]
-/// 入口按 [`envelope_rings`] 升序全取在线环，至少 0、1 两条；如 0x84 op=4
+/// 入口按 [`envelope_mask`] 升序全取 Online 和 Draining 环；如 0x84 op=4
 /// SVC 入口 SQ_RQ_TABLE 预取形或等价）＋ IRQ 屏蔽；回调只读（禁改链接字段
 /// `sleep_prev`/`sleep_next`/`rq_prev`/`rq_next`、禁出/入队/入环、禁
 /// block/wake——[`for_each_sleeper`] 契约面）。
@@ -6215,8 +7252,10 @@ pub fn for_each_inflight_task(mut f: impl FnMut(&Task)) {
             cur = (*t).sleep_next.get();
             f(&*t);
         }
-        // 全部 RQ 环走查（先访当前节点，再推进并判回 head）。
-        for cpu in 0..berry_balface::PERCPU_SLOTS {
+        let mut scan = rq_scan_mask();
+        while scan != 0 {
+            let cpu = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
             let head = rq_of(cpu).head();
             let mut cur = head;
             while let Some(c) = cur {
@@ -6227,6 +7266,9 @@ pub fn for_each_inflight_task(mut f: impl FnMut(&Task)) {
                     break; // 环终止
                 }
             }
+            // 全谱包络阻止源摘环、目的入环与回滚；迁移槽中的任务只出现一次。
+            let transit = STEAL_TRANSIT[cpu].load(Ordering::Acquire);
+            if !transit.is_null() { f(&*transit); }
         }
     }
 }
@@ -6292,46 +7334,39 @@ pub fn misfit_count_kt(cpu: usize) -> usize {
 /// `update_v2_signals` 完全同构；boost 回落（`pi_uclamp_min` 撤销/重推清零）
 /// 不再留下永久置位的 flag 与漏账。
 pub fn kick_if_misfit_or_pi_boost(t: *mut Task) {
-    if t.is_null() || !active_topology_asymmetric() {
+    if t.is_null() {
         return;
     }
     // SAFETY: 调用方保证非空 `t` 指向调度器拥有的稳定 Task（Box::leak）。
-    let (eligible, uclamp_min, home_cpu) = unsafe {
+    let (eligible, uclamp_min, home_cpu, on_ring) = unsafe {
         let task = &*t;
         (
             berry_balface::cross_cpu_eligible(task.spread, task.ttbr0),
             task.effective_uclamp_min(),
             task.home_cpu as usize,
+            task.rq_prev.get().is_some(),
         )
     };
-    if !eligible {
-        return;
-    }
-    let cap_eff = hal::smp::cpu_effective_capacity(home_cpu as u32);
-    if uclamp_min > cap_eff {
-        // Wave 2AI：swap 后才入账——重复 kick 不重复计数（与
-        // `update_v2_signals` 的置位支完全同构）。
-        // SAFETY: 同上；仅原子 Release 置位 misfit_up。
-        let was_set = unsafe { (*t).misfit_up.swap(true, Ordering::Release) };
-        if !was_set {
-            misfit_count_add(home_cpu, 1);
+    if home_cpu >= berry_balface::PERCPU_SLOTS { return; }
+    // off-ring 只更新标记，link_back 将在真正入队时计入相应 RQ。
+    // 固定归属任务不参与跨核救援。
+    if !eligible { return; }
+    let online = schedulable_cpu_mask();
+    let fits_badly = uclamp_min != 0 && online & (1 << home_cpu) != 0 && online.count_ones() > 1 && {
+        let limits = crate::dvfs::PlacementLimits::sample(online);
+        let cap_eff = placement_capacity(home_cpu, &limits);
+        uclamp_min > cap_eff && asymmetric_at(online, |c| {
+            if c == home_cpu { cap_eff } else { placement_capacity(c, &limits) }
+        })
+    };
+    let changed = unsafe { (*t).misfit_up.swap(fits_badly, Ordering::AcqRel) } != fits_badly;
+    if !changed || !on_ring { return; }
+    misfit_count_add(home_cpu, if fits_badly { 1 } else { -1 });
+    if fits_badly && home_cpu != hal::smp::cpu_id() && hal::smp::par_enabled() {
+        // SAFETY: 当前归属核刚进入失配态；不要为同一条件反复触发重调度。
+        unsafe {
+            hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE, hal::gic::SgiTarget::List(1u32 << home_cpu));
         }
-        if home_cpu < berry_balface::PERCPU_SLOTS
-            && home_cpu != hal::smp::cpu_id()
-            && hal::smp::par_enabled()
-        {
-            // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 归属远核（同 enqueue_with_kick）。
-            unsafe {
-                hal::gic::send_sgi(
-                    hal::gic::SGI_RESCHEDULE,
-                    hal::gic::SgiTarget::List(1u32 << home_cpu),
-                );
-            }
-        }
-    } else if unsafe { (*t).misfit_up.swap(false, Ordering::Relaxed) } {
-        // Wave 2AI：boost 回落清位支——只有此前真置位过才减账，
-        // 与 `update_v2_signals` 的清位支完全同构。
-        misfit_count_add(home_cpu, -1);
     }
 }
 
@@ -6494,12 +7529,93 @@ fn integrity_check() {
 /// 每访一个节点即执法 [`crate::runqueue::RING_WALK_CAP`]（成环/断链死循环在帽处
 /// 响亮失败），SLEEPQ 锁窗内对账「步数 == len」。返回步数（== 队长）。调用契约
 /// 同 [`integrity_check`]：屏蔽窗内（IRQ 上下文或 ktest 单线程窗）、窗内禁切换。
+/// 常驻不变量读面：每个可调度 cpu 的运行队列 `len` 计数必须等于走环数点（帽 4096 步）。
+/// 返回 (不一致的 cpu 数, 走过的任务总数)。刀 15 实测过一次 len=2/环空的"不同步"——后来证实
+/// 是帧分配器把 .bss 尾页发出去了（静态被清零），不是环逻辑；留作启动末尾的自检，任何架构
+/// 上这个等式破了都值得停下来看。
+pub fn rq_len_consistency() -> (usize, usize) {
+    let mut bad = 0usize;
+    let mut total = 0usize;
+    let mask = hal::smp::schedulable_cpu_mask();
+    for cpu in 0..berry_balface::PERCPU_SLOTS {
+        if mask & (1u32 << cpu) == 0 {
+            continue;
+        }
+        let mut walked = 0usize;
+        unsafe {
+            let phys = rq_lock_of(cpu);
+            let start = rq_of(cpu).head();
+            let mut cur = start;
+            while let Some(n) = cur {
+                walked += 1;
+                if walked > 4096 {
+                    break;
+                }
+                let p = n.as_ptr();
+                cur = (*p).rq_next.get();
+                if cur.map(|c| c.as_ptr() as usize) == start.map(|c| c.as_ptr() as usize) {
+                    break;
+                }
+            }
+            let len = rq_of(cpu).len();
+            rq_unlock_of(cpu, phys);
+            if len != walked {
+                bad += 1;
+            }
+        }
+        total += walked;
+    }
+    (bad, total)
+}
+/// 诊断读面：cpu 运行队列前 4 个任务的 (state, held_locks, kill_pending, prio_effective, home_cpu)。
+/// 只读（rq 锁窗内），供 x86 tickless 遥测打印"就绪任务为什么不被选"。
+pub fn rq_desc_diag(cpu: usize) -> [(u8, u8, bool, i32, u8); 4] {
+    let mut out = [(0, 0, false, 0, 0); 4];
+    if cpu >= berry_balface::PERCPU_SLOTS {
+        return out;
+    }
+    unsafe {
+        let phys = rq_lock_of(cpu);
+        let mut cur = rq_of(cpu).head();
+        let mut i = 0;
+        while let Some(n) = cur {
+            if i == 4 {
+                break;
+            }
+            let t = n.as_ptr();
+            out[i] = ((*t).state as u8, (*t).held_locks, (*t).kill.is_pending(), (*t).prio_effective, (*t).home_cpu);
+            i += 1;
+            cur = (*t).rq_next.get();
+        }
+        rq_unlock_of(cpu, phys);
+    }
+    out
+}
+/// 诊断读面：睡眠队列头的 (截止 vct, home_cpu, 已入队时长 tick) 与 TIMED_SLEEPERS[cpu].due。
+/// 只读（SQ 锁窗内取头），供 x86 tickless 遥测任务打印"阻塞任务为什么没被摘除"。
+pub fn sleepq_head_diag() -> (Option<(u64, u8, u64)>, [u64; 8]) {
+    let mut dues = [u64::MAX; 8];
+    for (i, d) in dues.iter_mut().enumerate() {
+        *d = TIMED_SLEEPERS.get(i).map_or(u64::MAX, |t| t.due.load(Ordering::Acquire));
+    }
+    unsafe {
+        sq_acquire();
+        let head = sleepq().head.get().map(|h| {
+            let t = h.as_ptr();
+            ((*t).wait_deadline, (*t).home_cpu, hal::timer::cntvct().saturating_sub((*t).wait_since))
+        });
+        sq_release();
+        (head, dues)
+    }
+}
 pub fn sleepq_check() -> usize {
     // SAFETY: 调用方契约（屏蔽窗、窗内禁切换）；只读走查 + Cell 记账读；步数与
     // len 两读同在 SLEEPQ 锁窗内（对账一致）。
     unsafe {
         sq_acquire();
         let mut n = 0;
+        let mut timed = [0u64; berry_balface::PERCPU_SLOTS];
+        let mut first = [u64::MAX; berry_balface::PERCPU_SLOTS];
         let mut cur = sleepq().head.get();
         while let Some(c) = cur {
             n += 1;
@@ -6507,7 +7623,23 @@ pub fn sleepq_check() -> usize {
                 n <= crate::runqueue::RING_WALK_CAP,
                 "integrity: sleepq walk exceeds cap (broken links?)"
             );
-            cur = (*c.as_ptr()).sleep_next.get();
+            let t = c.as_ptr();
+            if (*t).home_cpu != 0 && (*t).wait_deadline != u64::MAX {
+                let cpu = (*t).home_cpu as usize;
+                timed[cpu] += 1;
+                first[cpu] = first[cpu].min((*t).wait_deadline);
+            }
+            cur = (*t).sleep_next.get();
+        }
+        let global = sleepq().head.get().map_or(u64::MAX, |p| (*p.as_ptr()).wait_deadline);
+        assert_eq!(TIMED_SLEEPERS[0].due.load(Ordering::Relaxed), global, "sleep alarm: global drift");
+        for (cpu, count) in timed.iter().enumerate() {
+            if cpu != 0 {
+                let due = TIMED_SLEEPERS[cpu].due.load(Ordering::Relaxed);
+                assert!(due <= first[cpu] && (*count != 0 || due == u64::MAX), "sleep alarm: cpu {cpu} drift");
+            }
+            assert_eq!(*count, TIMED_SLEEPERS[cpu].count.load(Ordering::Relaxed),
+                "integrity: cpu {cpu} timed sleepers drift");
         }
         let want = sleepq().len.get();
         sq_release();
@@ -6565,9 +7697,51 @@ unsafe fn has_eligible_on_rq(rq: &Runqueue) -> bool {
 /// 为 CPU0 idle ctx（current 恒 IDLE_TASK 不置 null——block/exit 的 pick-None
 /// 臂与 on_irq_tick/on_sgi_resched 的 cur 判据都依赖非 null）。单核/未参与
 /// 形态零漂移（原样）。
+/// K4：进 idle 环顶的内核侧钩子槽——进程语境、锁窗外、IRQ 开；给「不该进 IRQ 的闲时活」
+/// （SCMI DVFS 的 pending 下发等）。每核 idle 都会调，被调方自管多核互斥。boot 期单核设。
+pub type IdleHook = fn();
+pub static mut IDLE_ENTER_HOOK: Option<IdleHook> = None;
+
+pub fn set_idle_enter_hook(h: Option<IdleHook>) {
+    // SAFETY: boot 期单核调用（或 ktest 串行窗）。
+    unsafe { IDLE_ENTER_HOOK = h }
+}
+
+pub fn idle_enter_hook() -> Option<IdleHook> {
+    // SAFETY: 只读；写只在 boot 期。
+    unsafe { IDLE_ENTER_HOOK }
+}
+
 pub fn idle_loop() -> ! {
+    // 刀 15 抓手（rq-check）：前 8 次迭代的分支遥测——定位 x86 BSP 进空闲环后不派发/不醒。
+    #[cfg(feature = "rq-check")]
+    static IDLE_TRACE: AtomicU64 = AtomicU64::new(0);
     loop {
-        hal::disable_irq();
+        #[cfg(feature = "rq-check")]
+        if hal::smp::cpu_id() == 0 {
+            let n = IDLE_TRACE.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                let (len, _) = peer_load(0);
+                let cur_null = unsafe { current_task().is_null() };
+                let alarm = sleep_alarm(0).map_or(u64::MAX, |d| d.saturating_sub(hal::timer::cntvct()));
+                hal::uart_puts(b"IDLE-TRACE n=");
+                hal::uart_put_dec(n);
+                hal::uart_puts(b" par=");
+                hal::uart_put_dec(hal::smp::par_enabled() as u64);
+                hal::uart_puts(b" len0=");
+                hal::uart_put_dec(len as u64);
+                hal::uart_puts(b" cur_idle=");
+                hal::uart_put_dec((!cur_null) as u64);
+                hal::uart_puts(b" alarm0_in=");
+                hal::uart_put_dec(alarm);
+                hal::uart_puts(b" now=");
+                hal::uart_put_dec(hal::timer::cntvct());
+                hal::uart_puts(b"\n");
+            }
+        }
+        if let Some(h) = idle_enter_hook() {
+            h();
+        }        hal::disable_irq();
         if hal::smp::par_enabled() {
             // S-3b b-2（子案 §9.6 件② A7 合流 + 雷① 收口）：CPU0 idle 与副核
             // park 环同形——锁窗内 reap_drain（义务⑥ 维持）→ 本核出选（F5
@@ -6625,9 +7799,11 @@ pub fn idle_loop() -> ! {
                     // 只剩 SGI/外设 IRQ。
                     // SMP-01：park 入口折一窗（本核 idle 冻结面同副核——
                     // overutil 全域门/EAS 快照读者在跨核，契约见
-                    // crate::util::util_idle_fold）。
-                    crate::util::util_idle_fold(hal::smp::cpu_id());
-                    crate::dvfs::dvfs_cpu_idle(hal::smp::cpu_id());
+                    // crate::util::prepare_wait）。IRQ 屏蔽下本核不迁移：park 入口
+                    // 三处（prepare_wait / dvfs_cpu_idle / cstate 记录）共用一次读。
+                    let me = hal::smp::cpu_id();
+                    crate::util::prepare_wait(me);
+                    crate::dvfs::dvfs_cpu_idle(me);
                     let deadline = nearest_deadline_park();
                     let before_vct = hal::timer::cntvct();
                     let next_timer_ns = match deadline {
@@ -6646,19 +7822,15 @@ pub fn idle_loop() -> ! {
                     };
                     // Scheduler v2.1：TEO/Menu 空闲 C-State 预测（记录到独立原子观测槽供观测与未来 PSCI 挂接）。
                     let cstate = unsafe {
-                        rq().select_idle_cstate(
-                            idle_next_timer_ns(next_timer_ns),
-                            crate::tier::idle_lat_constraint_ns(),
-                        )
+                        select_local_idle(rq(), next_timer_ns)
                     };
-                    record_cpu_last_cstate(hal::smp::cpu_id(), cstate);
+                    record_cpu_last_cstate(me, cstate);
                     // masked-wfi 三步闭环（丢唤醒窗收口，secondary_main 同款）：
                     // wfi 全程 PSTATE.I=1——醒于 GIC pending 线而不服务；醒后
                     // enable 即取该中断（handler 内 SGI 快速重调度/入队皆可），
                     // 再 disable 回环顶重检。
                     hal::smp::note_park_cpu(); // S-5a per-CPU park 统计（本核独占写）
-                    hal::wfi();
-                    let after_vct = hal::timer::cntvct();
+                    let after_vct = unsafe { crate::util::idle_wait(cstate) };
                     let measured_ns = hal::timer::ticks_to_ns(after_vct.saturating_sub(before_vct));
                     let non_timer_irq = match deadline {
                         Some(d) => after_vct < d,
@@ -6687,6 +7859,9 @@ pub fn idle_loop() -> ! {
             // （环上仅剩冻结/限流任务时同样进入停泊，杜绝 CPU0 100% 空转），
             // 并改用与 SMP 分支一致的 masked-WFI 三步闭环消除丢中断窗口。
             if unsafe { !has_eligible_on_rq(rq()) } {
+                let me = hal::smp::cpu_id();
+                crate::util::prepare_wait(me);
+                crate::dvfs::dvfs_cpu_idle(me);
                 let deadline = nearest_deadline_park();
                 let before_vct = hal::timer::cntvct();
                 let next_timer_ns = match deadline {
@@ -6707,15 +7882,11 @@ pub fn idle_loop() -> ! {
                 };
                 // Scheduler v2.1：TEO/Menu 空闲 C-State 预测（记录到独立原子观测槽供观测与未来 PSCI 挂接）。
                 let cstate = unsafe {
-                    rq().select_idle_cstate(
-                        idle_next_timer_ns(next_timer_ns),
-                        crate::tier::idle_lat_constraint_ns(),
-                    )
+                    select_local_idle(rq(), next_timer_ns)
                 };
-                record_cpu_last_cstate(hal::smp::cpu_id(), cstate);
+                record_cpu_last_cstate(me, cstate);
                 hal::smp::note_park_cpu(); // S-5a per-CPU park 统计（本核独占写）
-                hal::wfi();
-                let after_vct = hal::timer::cntvct();
+                let after_vct = unsafe { crate::util::idle_wait(cstate) };
                 let measured_ns = hal::timer::ticks_to_ns(after_vct.saturating_sub(before_vct));
                 let non_timer_irq = match deadline {
                     Some(d) => after_vct < d,
@@ -6783,6 +7954,13 @@ pub fn current_deadline_state() -> (u64, u64) {
 /// 不可达，须由本口手搭「当前任务」。调用契约：屏蔽窗内（ktest 单线程窗）、窗内
 /// 禁切换；`t` 须在恢复前保持有效且地址稳定（`Box::leak`）；调用方须把返回值
 /// 原样传回以恢复。
+/// 当前任务盒指针的只读口（x86 内核 bin 给 IDLE 的 `ctx.kstack_top` 补 boot 共享
+/// 核栈顶用——切换臂据此写 TSS.rsp0）。单核屏蔽窗内调用；null = init 前。
+pub fn current_task_ptr() -> *mut Task {
+    // SAFETY: 只读；屏蔽窗内单核顺序访问。
+    unsafe { current_task() }
+}
+
 pub fn current_set_kt(t: *mut Task) -> *mut Task {
     // SAFETY: 调用方契约（屏蔽窗、单线程、禁切换）；current_task/set_current 是
     // CURRENT 的正统读写（per-CPU 槽优先，ktest 期 TPIDR 未装回落 static——见两
@@ -6816,7 +7994,9 @@ pub fn freeze_precheck_by_thread(thread_key: usize) -> bool {
             }
         };
         use berry_frzface::{thread_freeze_ok_for, Where};
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let head = rq_of(cpu).head();
             let mut cur = head;
             while let Some(c) = cur {
@@ -6850,7 +8030,9 @@ pub fn freeze_precheck_by_thread(thread_key: usize) -> bool {
 pub fn freeze_by_thread(thread_key: usize) -> usize {
     // SAFETY: SVC 路径 KL 已持。
     unsafe {
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let head = rq_of(cpu).head();
             let mut cur = head;
             while let Some(c) = cur {
@@ -6886,7 +8068,9 @@ pub fn thaw_by_thread(thread_key: usize) {
     let mut kick_mask: u32 = 0;
     // SAFETY: handle close 路径。
     unsafe {
+        let scan_mask = rq_scan_mask();
         for cpu in 0..berry_balface::PERCPU_SLOTS {
+            if scan_mask & (1u32 << cpu) == 0 { continue; }
             let rq_ref = rq_of(cpu);
             let head = rq_ref.head();
             let mut cur = head;
@@ -6912,6 +8096,7 @@ pub fn thaw_by_thread(thread_key: usize) {
             }
         }
     }
+    let kick_mask = kick_mask & schedulable_cpu_mask();
     if kick_mask != 0 {
         // SAFETY: 写 GICD_SGIR（EL1）；List 位图 = 需要唤醒重调度的远核集合。
         unsafe {
@@ -6945,7 +8130,23 @@ pub fn throttle_yield_due(cur: *const Task) -> bool {
             != 0
 }
 
+/// 架构帧形 tick 入口（aarch64：`hal::trap::TrapFrame`）——kernel
+/// `irq_tick_acct` 的消费面。帧参数今日未用（下划线形参），入口只为让
+/// 架构侧的帧类型有一个稳定的 ABI 落点；与帧无关入口
+/// [`scheduler_tick_entry_bare`] 同体。
+///
+/// # Safety
+/// IRQ 上下文（PSTATE.I=1）；C-ABI fn 指针槽。
 pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
+    // SAFETY: 同本函数合同（IRQ 屏蔽）；帧不进本体。
+    unsafe { on_irq_tick_inner() }
+}
+
+/// tick 本体（入口双签名的共同落点；不含任何架构帧类型）。
+///
+/// # Safety
+/// IRQ 上下文（PSTATE.I=1 / x86 IF=0）；与 [`on_irq_tick`] 同合同。
+unsafe fn on_irq_tick_inner() {
     // S-2b 排障期诊断面：tick 入口计数（pre 涨/ticks 冻 = 卡锁；
     // 同冻 = CNTV/IRQ 链死）——含下方 gate 早退轮，两核都计。
     hal::smp::note_tick_entry();
@@ -6984,7 +8185,10 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // 时被断流在身 PRINT_LOCK，本流取 REAPQ 或 KL 都是逆序，而对核可能正持 KL
     // 等打印锁——reap_drain 体内整拍让位。本 handler 其后的 expire_timeouts
     // 在同一形态下仍物理取 SQ，不在本刀范围，见补全计划。
-    if berry_reapface::tick_drain_due(hal::smp::cpu_id()) {
+    // IRQ 屏蔽（PSTATE.I=1）下本核不会迁移，tpidr_el1 在整个 handler 期间
+    // 不变：入口读一次，下方 reap 门 / 参与门 / Draining 判定三处复用。
+    let me = hal::smp::cpu_id();
+    if berry_reapface::tick_drain_due(me) {
         reap_drain();
     }
     // S-2 E0（草案 3.1-3）→ 3-1b KL 剥除：expire（自持 SQ 窗）/RR.tick
@@ -6994,7 +8198,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // 单核装饰窗）。
     // S-2b 未参与副核早退（gate 检查与参与态两态合一——secondary_main 探测
     // 环被 tick 打醒但 gate 未开：只记账零共享触达，防夺走 CPU0 的锁窗）。
-    if !hal::smp::par_enabled() && hal::smp::cpu_id() != 0 {
+    if !hal::smp::par_enabled() && me != 0 {
         return;
     }
     // 04 号审计机会三（2026-11-17）：全局 IRQ_TICKS 退役（write-only 零读者——每 tick 一发跨核共享 RMW 白付）。
@@ -7006,7 +8210,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // 卡住看得见（stuck 面）：轮询点在 tick 入口、切片判定之前——不挂 slice 燃尽支：全员在睡或 idle 热旋时没有任务在烧切片，燃尽支永不到达，本面对「全静」就成了瞎的。门同燃尽支的 stats 轮询：preempt_count==0（被 PRINT_LOCK 持窗任务打断的 tick 不进本区）；此处零锁持有（expire 的 SQ 窗与 RQ 窗都还没开）；先于下方 try_preempt（切换后本帧不再续行）。十秒一探高龄等待者与全系统静默，判定律单源 berry-balface；帽与开关见 stuck.rs。
     // S29（Scheduler v2.0 Wave 0）：禁切窗（preempt_count > 0，含被中断线程持
     // PRINT_LOCK 跑 with_print_lock 的窗口）内同样顺延 expire_timeouts 与
-    // retighten_wake_src 至下一拍 preempt_count == 0 时再跑——两者皆物理取
+    // retighten_wake_src 至下一拍 preempt_count == 0 时再跑——到期摘队会取
     // SLEEPQ_LOCK，而对核可能持 SQ/KL 等待 PRINT_LOCK，打断处若再取 SQ 即构成
     // IRQ→SLEEPQ→PRINT_LOCK ABBA 死锁（与 reap_drain 打印锁让位同律）。
     let expired = if preempt_count() == 0 {
@@ -7069,6 +8273,13 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
         try_preempt();
     }
     let cur = current_task();
+    // Draining 核不再继续执行新的时间片：当前任务在无锁点让回 park，
+    // park_recheck 再调用 drain_ready_tasks 搬走 Ready 任务。若此刻持有
+    // 禁切/结构锁，下面既有 preempt_count 门会顺延到安全检查点。
+    let draining_cpu = hal::smp::cpu_phase(me) == hal::smp::CpuPhase::Draining;
+    if !cur.is_null() && draining_cpu {
+        (*cur).slice_left = 0;
+    }
     // S-2b PAR 金丝雀采样（草案 §5.2 D1）：EL0 tick 纪事钉板 / 非 EL0 清钉。
     // is_el0 判据 = ttbr0 != 0（有地址空间的任务 = EL0 用户进程；内核任务/
     // IDLE 恒 0；park 态 cur=null 走清钉——witness 不误置）。
@@ -7083,7 +8294,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // SAFETY: 读点仅 boot 期写（lb gate 块）；纯计数原子。
     if let Some(f) = unsafe { LB_MATCH } {
         if !cur.is_null() && f((*cur).thread_key) {
-            LB_TICKS[hal::smp::cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
+            LB_TICKS[me].fetch_add(1, Ordering::Relaxed);
         }
     }
     if cur.is_null() {
@@ -7106,7 +8317,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // M4：tick 记账同经 class 赋值面（per-task 分派；FairBand 委托 Fair
     // ——行为与旧 RR.tick 逐位一致）。
     let cls = class_of_task(&*cur);
-    cls.tick(&mut *cur, rq()); // 策略部分：减 slice_left + vruntime/账本（RMW）入账
+    cls.tick_on(&mut *cur, rq()); // 策略部分：减 slice_left + vruntime/账本（RMW）入账
     // 预算片续跑补臂（arm_slice 收紧刀补审 2026-11-23）：带预算 deadline
     // 任务记账后仍有剩余预算（本拍未燃尽）即把 CVAL 再收紧到剩余预算终点。
     // 缺此臂的形态：预算片派发后，预算窗内插入了别的 tick（醒源截止、更早
@@ -7121,7 +8332,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
     // [`arm_after_grant`]（b<SLICE——budget>=SLICE 的满片形不触）；非
     // deadline 任务 [`dl_grant`] 不命中即返，零漂移。
     // SAFETY: PSTATE.I=1（IRQ 屏蔽）；写 CNTV 系统寄存器；EL1；不持结构位。
-    // S29：arm_budget_reslice 内部经 retighten_wake_src 取 SLEEPQ_LOCK，
+    // S29：复收紧已改用原子闹钟；这里保留原禁切窗顺延纪律，
     // 禁切窗（preempt_count > 0）内顺延以杜绝 IRQ→SLEEPQ→PRINT_LOCK 死锁。
     if preempt_count() == 0 {
         unsafe { arm_budget_reslice(cur) };
@@ -7240,7 +8451,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
         // 判据在 IRQ 语境算：全程原子读，零锁零分配。
         let reap_yield = reap_yield_due_now(cur);
         // 回收让点为真即跳过本次出选（见上注）；为假时本段与旧路逐位相同。
-        let skip_pick = reap_yield;
+        let skip_pick = reap_yield || draining_cpu;
         // RQ 窗（c-2b）：出选 + 状态定形同窗——Running 置位 = 防对核偷取
         // 屏障（放锁前落定）；RR.tick 免锁在前（账本 RMW 化——见其调用点
         // 注）不入本窗，canary 打印/切换舞蹈在窗外（窗内禁切换）。
@@ -7283,7 +8494,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
         // `go` 恒 None，判据由 `reap_yield` 兑现（限流让点的判据不因这一支
         // 改动）。
         let mut forced_yield = false;
-        if go.is_none() && (throttle_yield_due(cur) || reap_yield) {
+        if go.is_none() && (throttle_yield_due(cur) || reap_yield || draining_cpu) {
             assert_preempt_balanced("on_irq_tick（强制让点支：F5 限流 / 回收待办）");
             (*cur).state = TaskState::Ready;
             forced_yield = true;
@@ -7371,7 +8582,7 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
         // sweep 翻期解限、park 环顶出选面 lazy_unthrottle 解冻后原任务
         // 回场；无此护栏深 park（mask CNTV 无 tick）= 让点变饿死。
         if forced_yield {
-            if hal::smp::cpu_id() != 0 {
+            if me != 0 {
                 // 副核：block/exit 的 pick-None park 臂同形——set_current(null)
                 // 空哨兵 + 切 sec_park_ctx；park_recheck 承接醒后再派发
                 //（ stealing 兜底同在其环顶）。与那三个 park 切点的差别：回收
@@ -7459,6 +8670,23 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
 /// 本槽闭门早退——「同 eff 也切」事件面语义窗内暂停，同 eff 诉求落下个
 /// tick、严格更高者出窗检查点直切（分档详 print_window_enter 注）。
 ///
+#[inline]
+pub unsafe extern "C" fn scheduler_tick_entry(tf: &mut hal::trap::TrapFrame) {
+    on_irq_tick(tf)
+}
+
+/// 帧无关 tick 入口（跨架构 tick ABI 的第二签名）：供没有
+/// `hal::trap::TrapFrame` 类型的架构 HAL 调用——x86 独立工作区的
+/// `sched_hal::on_tick_boundary` 接线目标。与 [`scheduler_tick_entry`] 同体
+///（都落 [`on_irq_tick_inner`]），两条入口只在是否携带架构帧类型上分叉。
+///
+/// # Safety
+/// IRQ 上下文（x86 IF=0，PIT ISR 内），与 `scheduler_tick_entry` 同合同。
+pub unsafe extern "C" fn scheduler_tick_entry_bare() {
+    // SAFETY: 同 scheduler_tick_entry 合同（IRQ 屏蔽）。
+    unsafe { on_irq_tick_inner() }
+}
+
 /// 与 [`on_irq_tick`] 分立（为何不共用 tick 槽）：无 `timer::handle`（无
 /// rearm——授片显式 `arm_slice`，同 [`try_preempt`]/yield/park_recheck 形）、
 /// 无 `RR.tick` 片记账（SGI 不减片）、无 `expire_timeouts`/`par_sample`/
@@ -7470,11 +8698,10 @@ pub unsafe extern "C" fn on_irq_tick(_tf: &mut hal::trap::TrapFrame) {
 /// # Safety
 /// IRQ 上下文（`exception_irq` 经 SGI 槽调，`PSTATE.I=1`）；C-ABI fn 指针槽。
 pub unsafe extern "C" fn on_sgi_resched(_tf: &mut hal::trap::TrapFrame) {
-    // 副核/park 形态 gate（探判在锁窗外）：park 承接架构不改——副核 SGI 醒
-    // 仍经 park 环派发；ktest SGI probe（pre-gate）同被挡下，只留 trap 侧计数。
-    if !hal::smp::par_enabled() || hal::smp::cpu_id() != 0 {
-        return;
-    }
+    if hal::smp::cpu_id() != 0 { return; } // 副核仍经 park 环派发。
+    // 最后一颗 AP 退场后并行门可能已关；禁抢占、空环和未切换任务也须接手时钟。
+    service_sleep_handoff();
+    if !hal::smp::par_enabled() { return; }
     let cur = current_task();
     // 装饰窗护栏（同 on_irq_tick null 支；正常期 CPU0 current 恒非 null）。
     if cur.is_null() {
@@ -7593,6 +8820,12 @@ pub unsafe fn park_recheck() {
     if !hal::smp::par_enabled() {
         return;
     }
+    let me = hal::smp::cpu_id();
+    if me >= berry_balface::PERCPU_SLOTS
+        || (schedulable_cpu_mask() & (1u32 << me)) == 0
+    {
+        return;
+    }
     // Scheduler v2.1：从 secondary_main 的 wfi() 醒来入场，结算上一轮停泊的实测睡眠时长。
     if let Some((measured_ticks, expected_ns, non_timer_irq)) =
         rq().park_idle_end(hal::timer::cntvct())
@@ -7607,8 +8840,8 @@ pub unsafe fn park_recheck() {
         assert_preempt_balanced("park_recheck");
         // SMP-01：park 入口折一窗（util 冻结喂 EAS/overutil 跨核读者的收口
         //——深 park 无 tick = 折叠永不发生；本调用点 = park 环每 pass 的
-        // 固定位，只触本核槽，契约见 crate::util::util_idle_fold）。
-        crate::util::util_idle_fold(hal::smp::cpu_id());
+        // 固定位，只触本核槽，契约见 crate::util::prepare_wait）。
+        crate::util::prepare_wait(me);
         // 回收排水刀：环顶排本核 REAPQ 槽（与 CPU0 idle 环顶同形）——每次
         // park 环 pass 与每次回环重查的头一步。深 park 的核没有 tick，环顶是
         // 它自己的排水点：对核杀链按家核压进来的条目由随行的那发 SGI 把本核
@@ -7637,6 +8870,23 @@ pub unsafe fn park_recheck() {
             while unsafe { kill_one_flagged_local() } {}
         }
         reap_drain();
+        if hal::smp::cpu_phase(me) == hal::smp::CpuPhase::Draining {
+            // Draining owner 只负责排空自己的 Ready RQ；绝不能在排水后
+            // 继续本地pick或偷取别核任务，否则下线核会重新获得Running。
+            let moved = drain_ready_tasks(me, 4);
+            reap_drain();
+            if moved.remaining != 0 {
+                if moved.blocked && moved.moved == 0 {
+                    // 没有可前进的迁移，进入低功耗等待控制面/目标核改变
+                    // 拓扑；不在此处忙旋，也不执行任何新任务。
+                    park_prepare_idle();
+                    return;
+                }
+                continue;
+            }
+            park_prepare_idle();
+            return;
+        }
         // S-3b（F8）：peek 只读版退役——本核队列游标私有，无回卷饥饿面；
         // 出选即消费版（advance_past 推进本核 FIFO）。my_cur=null：park 态
         // 环上无 Running 残留（任务离环只在 block/exit，切回 park 前已离）
@@ -7705,14 +8955,87 @@ unsafe fn park_prepare_idle() {
         None => u64::MAX,
     };
     let q = rq();
-    let cstate = q.select_idle_cstate(
-        idle_next_timer_ns(next_timer_ns),
-        crate::tier::idle_lat_constraint_ns(),
-    );
-    record_cpu_last_cstate(hal::smp::cpu_id(), cstate);
-    crate::dvfs::dvfs_cpu_idle(hal::smp::cpu_id());
+    let cstate = select_local_idle(q, next_timer_ns);
+    let cpu = hal::smp::cpu_id();
+    record_cpu_last_cstate(cpu, cstate);
+    crate::dvfs::dvfs_cpu_idle(cpu);
     q.park_idle_begin(now, deadline, next_timer_ns);
+    // 切片 11：副核空闲退避。副核此前每片（SLICE_HZ=10 → 100 ms）照醒一次，哪怕无事可做
+    //——`mask()`/`arm_at(d)` 只在 CPU0 的 `idle_loop`，副核 park 只记 deadline 不编程。
+    // 现在按本核**连续空闲 tick 数**指数退避：下次唤醒 = min(截止, slice·2^n)，n 封顶
+    // IDLE_BACKOFF_MAX_POW（100→200→400→800 ms）。任何派发（arm_after_grant）清零 n。
+    // 入队唤醒走 reschedule IPI，与定时器无关；退避上限同时是对 IPI 漏发的安全网——
+    // 最坏延迟有界（≤8 片），不是永久停摆。截止更早时按截止精确武装。
+    arm_idle_backoff(cpu, deadline, now);
 }
+
+/// 副核空闲退避的武装本体（切片 11）：按本核连续空闲 tick 数 n 武装
+/// `min(截止, slice·2^n)`，n 封顶 [`IDLE_BACKOFF_MAX_POW`]；CPU0 与未 init 定时器不动。
+/// [`park_prepare_idle`] 与 [`park_arm_probe_timer`] 共用。
+unsafe fn arm_idle_backoff(cpu: usize, deadline: Option<u64>, now: u64) -> bool {
+    if cpu == 0 {
+        return false;
+    }
+    let slice = hal::timer::slice_cycles();
+    if slice == 0 {
+        return false;
+    }
+    let n = IDLE_STREAK[cpu].fetch_add(1, Ordering::Relaxed).min(IDLE_BACKOFF_MAX_POW);
+    let backoff = slice.saturating_mul(1u64 << n);
+    let want = now.wrapping_add(backoff);
+    let arm = deadline.map_or(want, |d| d.min(want));
+    // arm_at 合同：IRQ 屏蔽窗。park_recheck 可能以 IF=1 进入（x86 AP 环在
+    // iretq 之后、aarch64 在 eret 之后回环顶），这里自行屏蔽。
+    let saved = hal::irq_save();
+    hal::timer::arm_at(arm);
+    hal::irq_restore(saved);
+    true
+}
+
+/// 副核 park 环的空闲态选择（切片 13）：与 BSP `idle_loop` 同一套 TEO 选择——预测空闲 =
+/// 本次武装的时长（par 开：到最近截止；par 未开：退避 slice·2^n），受 `idle_lat` 约束与
+/// [`idle_depth_limit`]（在线 + SMT 兄弟空闲）钳制；选中深度记进 `CPU_LAST_CSTATE`。
+/// 此前副核写死 `idle_wait(0)`，800 ms 的退避窗也只进最浅的 wfi。
+pub fn park_idle_depth(expected_ns: u64) -> usize {
+    let cpu = hal::smp::cpu_id();
+    if idle_depth_limit(cpu) == 0 {
+        return 0;
+    }
+    let limit = crate::tier::idle_lat_constraint_ns().min(expected_ns);
+    let depth = unsafe { rq_of(cpu).select_idle_cstate(idle_next_timer_ns(expected_ns), limit) };
+    record_cpu_last_cstate(cpu, depth);
+    depth
+}
+
+/// 副核 park 环的唤醒记账（喂 TEO）：`measured_ns` = 实际睡的时长，`expected_ns` = 选择时的
+/// 预测，`non_timer_irq` = 是否被非定时器事件（IPI/外设）提前唤醒。
+pub fn park_idle_wake(measured_ns: u64, expected_ns: u64, non_timer_irq: bool) {
+    let cpu = hal::smp::cpu_id();
+    unsafe { rq_of(cpu).record_idle_wake(measured_ns, expected_ns, non_timer_irq) };
+}
+
+/// 副核刚武装的退避时长（ns）：`park_arm_probe_timer` 之后调用，`n = min(streak−1, 封顶)`。
+pub fn park_idle_streak_ns() -> u64 {
+    let cpu = hal::smp::cpu_id();
+    let n = IDLE_STREAK[cpu].load(Ordering::Relaxed).saturating_sub(1).min(IDLE_BACKOFF_MAX_POW as u64) as u32;
+    hal::timer::ticks_to_ns(hal::timer::slice_cycles().saturating_mul(1u64 << n))
+}
+
+/// par 未开阶段（bringup 后、PAR gate 前）副核 park 环的定时器武装。`park_recheck`
+/// 在 par 未开时直接早退、不经 `park_prepare_idle`，arch 的副核循环此前只好自己
+/// `arm_slice()`——每 100 ms 一跳，退避在 aarch64 上一行都没生效过（实测 settle 1 s
+/// 内每 AP 5 跳）。现在走同一套退避；有截止按截止。返 false = 定时器未 init 或本核
+/// 是 CPU0，调用方自行兜底。DAIF/IF 屏蔽窗内调用（arch 副核环 wfi 前）。
+pub fn park_arm_probe_timer() -> bool {
+    let deadline = unsafe { nearest_deadline_park() };
+    let now = hal::timer::cntvct();
+    unsafe { arm_idle_backoff(hal::smp::cpu_id(), deadline, now) }
+}
+
+/// 副核连续空闲 tick 数（切片 11）：`park_prepare_idle` 递增，`arm_after_grant` 清零。
+const IDLE_BACKOFF_MAX_POW: u64 = 3;
+static IDLE_STREAK: [AtomicU64; berry_balface::PERCPU_SLOTS] =
+    [const { AtomicU64::new(0) }; berry_balface::PERCPU_SLOTS];
 
 /// Scheduler v2.1：每核最近一次 TEO/Menu 空闲预测选中的 C-State 索引（`0..=3`）。
 /// 独立纯原子数组（零 `static mut`、零 `UnsafeCell`），消除跨核构造含 `Cell` 字段的
@@ -7725,6 +9048,34 @@ fn record_cpu_last_cstate(cpu: usize, state: usize) {
     if cpu < berry_emface::MAX_CPUS_V2 {
         CPU_LAST_CSTATE[cpu].store(state as u8, Ordering::Relaxed);
     }
+}
+
+/// 物理执行核的状态建议不是单个 SMT 线程的私事。无 SMT 描述时不扫其它核；
+/// 保留核、仍在排空的同胞都可能有工作。只读已发布的原子环长，不取对核锁。
+fn idle_depth_limit(cpu: usize) -> usize {
+    if hal::smp::cpu_phase(cpu) != hal::smp::CpuPhase::Online { return 0; }
+    if HAS_SMT.load(Ordering::Acquire) {
+        let mut peers = SMT_PEERS[cpu].load(Ordering::Relaxed) & reap_target_cpu_mask();
+        while peers != 0 {
+            let peer = peers.trailing_zeros() as usize;
+            peers &= peers - 1;
+            if peer_load(peer).0 != 0 { return 0; }
+        }
+    }
+    berry_tickface::DEFAULT_ARM_CSTATES.len() - 1
+}
+
+fn select_local_idle(q: &Runqueue, next_timer_ns: u64) -> usize {
+    if idle_depth_limit(hal::smp::cpu_id()) == 0 { return 0; }
+    // 平台深睡偏置只放宽回本时间，不能放宽真实退出时间或尾延迟预算。
+    let limit = crate::tier::idle_lat_constraint_ns().min(next_timer_ns);
+    q.select_idle_cstate(idle_next_timer_ns(next_timer_ns), limit)
+}
+
+/// 启动自测观测物理同胞与生命周期门，不修改预测历史。
+pub fn idle_depth_limit_kt(cpu: usize) -> usize {
+    assert!(!hal::smp::par_enabled() && cpu < SMT_PEERS.len());
+    idle_depth_limit(cpu)
 }
 
 /// Wave 2CB：`select_idle_cstate` 的预测驻留输入偏置——激进深睡档
@@ -7742,22 +9093,568 @@ fn idle_next_timer_ns(next_timer_ns: u64) -> u64 {
 /// 评估 CPU0 时漏看高号 Big/Prime 簇而误判对称。
 #[inline]
 pub fn nr_online_cpus() -> usize {
-    // SAFETY: `TOPO.nr_cpus` 仅在 boot/SMP bring-up 阶段写一次，运行期只读稳定。
-    let n = unsafe { topo().nr_cpus as usize };
-    n.clamp(1, berry_emface::MAX_CPUS_V2)
+    hal::smp::online_cpu_mask().count_ones().max(1) as usize
 }
 
 /// Scheduler v2.1：在线 CPU 位图（`bit i = 1` 表示 CPU i 在线）。
-/// 与 [`nr_online_cpus`] 同源；EAS/DVFS 消费面统一用它裁剪候选域与兄弟核扫描。
-///
-/// 全掩码计算 u64 移位后截断（升宽检查单②）：旧形 `min(31)` 之后再判
-/// `n >= 32` 是死支——32 核全在线时 bit 31 被丢（Wave 2CC 升宽漏口，
-/// 2026-12-10 补）；`n <= 32` 下与旧形在 `n < 32` 时逐位一致。
+/// 直接消费 HAL SMP 真源，因此可表达稀疏在线拓扑；`set_nr_cpus(n)` 的旧测试
+/// 兼容面仍由 HAL 生成连续低位掩码。
 #[inline]
 pub fn online_cpu_mask() -> u32 {
-    let n = nr_online_cpus().min(berry_balface::PERCPU_SLOTS);
-    ((1u64 << n) - 1) as u32
+    hal::smp::online_cpu_mask()
 }
+
+#[inline]
+pub fn cpu_phase_epoch(cpu: usize) -> u64 {
+    hal::smp::cpu_phase_epoch(cpu)
+}
+
+/// CPU下线前的瞬时排空快照。它只报告状态，不执行迁移或锁操作；调用者
+/// 必须在 owner 的 IRQ/调度排空窗口内反复确认，避免把一次快照误当成 ACK。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuDrainSnapshot {
+    pub valid: bool,
+    pub phase: hal::smp::CpuPhase,
+    pub phase_epoch: u64,
+    pub raw_online: bool,
+    pub rq_len: usize,
+    pub current_raw: u64,
+    pub departed: bool,
+    pub reapq_len: usize,
+    pub transit_pending: bool,
+    pub transit_token: u64,
+}
+
+/// 读取指定核的排空相关状态；越界返回全空快照。
+/// 该结构由多个独立原子快照组成，调用者必须在 owner/锁窗口内重复读取，
+/// 不得把一次读取当作跨核迁移 ACK。
+#[inline]
+pub fn cpu_drain_snapshot(cpu: usize) -> CpuDrainSnapshot {
+    if cpu >= berry_balface::PERCPU_SLOTS {
+        return CpuDrainSnapshot {
+            valid: false,
+            phase: hal::smp::CpuPhase::Offline,
+            phase_epoch: 0,
+            raw_online: false,
+            rq_len: 0,
+            current_raw: 0,
+            departed: false,
+            reapq_len: 0,
+            transit_pending: false,
+            transit_token: 0,
+        };
+    }
+    // SAFETY: len 是原子免锁读；current/departed 仅做原始快照；不触环结构。
+    let phase = hal::smp::cpu_phase(cpu);
+    let phase_epoch = hal::smp::cpu_phase_epoch(cpu);
+    let raw_online = (hal::smp::online_cpu_mask() & (1u32 << cpu)) != 0;
+    let rq_len = peer_load(cpu).0;
+    let current_raw = hal::smp::cpu_current_raw(cpu);
+    let departed = DEPARTED[reapq_slot(cpu)].load(Ordering::Acquire) != core::ptr::null_mut();
+    let reapq_len = reapq_len_cpu(cpu);
+    let transit_token = STEAL_TRANSIT_EPOCH[cpu].load(Ordering::Acquire);
+    let transit_pending = transit_token != 0
+        || !STEAL_TRANSIT[cpu].load(Ordering::Acquire).is_null()
+        || TRANSIT_OUT[cpu].v.load(Ordering::Acquire) != 0;
+    CpuDrainSnapshot { valid: true, phase, phase_epoch, raw_online, rq_len, current_raw, departed, reapq_len, transit_pending, transit_token }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuOwnerAck {
+    pub cpu: usize,
+    pub phase: hal::smp::CpuPhase,
+    pub phase_epoch: u64,
+    pub transit_token: u64,
+    pub reapq_epoch: u64,
+    pub quiescent: bool,
+    pub block_code: u8,
+}
+
+#[inline]
+pub fn cpu_owner_ack(cpu: usize) -> CpuOwnerAck {
+    let first = cpu_drain_snapshot(cpu);
+    let reap_before = if first.valid { reapq_epoch_cpu(cpu) } else { 0 };
+    let snap = cpu_drain_snapshot(cpu);
+    let reapq_epoch = if snap.valid { reapq_epoch_cpu(cpu) } else { 0 };
+    let block_code = if first != snap || reap_before != reapq_epoch {
+        9 // 结构变化：当前一对样本不构成稳定 owner ACK
+    } else {
+        drain_block(snap, hal::smp::CpuPhase::Draining).map_or(0, CpuDrainBlock::code)
+    };
+    CpuOwnerAck {
+        cpu,
+        phase: snap.phase,
+        phase_epoch: snap.phase_epoch,
+        transit_token: snap.transit_token,
+        reapq_epoch,
+        quiescent: block_code == 0,
+        block_code,
+    }
+}
+
+
+#[inline]
+pub const fn cpu_owner_ack_summary(ack: CpuOwnerAck) -> u32 {
+    (ack.block_code as u32)
+        | ((ack.phase as u32) << 8)
+        | ((ack.quiescent as u32) << 16)
+        | (((ack.phase_epoch != 0) as u32) << 17)
+        | (((ack.transit_token != 0) as u32) << 18)
+        | (((ack.reapq_epoch != 0) as u32) << 19)
+}
+
+
+#[inline]
+pub fn cpu_drain_quiescent(cpu: usize) -> bool {
+    cpu_owner_ack(cpu).quiescent
+}
+/// 读取排空门的结构化结果，供控制面记录失败原因并区分无效核、阶段不符和残留对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuDrainBlock {
+    InvalidCpu,
+    PhaseMismatch(hal::smp::CpuPhase),
+    RawOffline,
+    RqNotEmpty,
+    CurrentActive,
+    DepartedPending,
+    ReapqNotEmpty,
+    TransitPending,
+}
+
+impl CpuDrainBlock {
+    /// Stable telemetry/control-plane code; never expose enum discriminants.
+    #[inline]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::InvalidCpu => 1,
+            Self::PhaseMismatch(_) => 2,
+            Self::RawOffline => 3,
+            Self::RqNotEmpty => 4,
+            Self::CurrentActive => 5,
+            Self::DepartedPending => 6,
+            Self::ReapqNotEmpty => 7,
+            Self::TransitPending => 8,
+        }
+    }
+
+    /// Returns the observed phase for PhaseMismatch, otherwise None.
+    #[inline]
+    pub const fn observed_phase(self) -> Option<hal::smp::CpuPhase> {
+        match self {
+            Self::PhaseMismatch(phase) => Some(phase),
+            _ => None,
+        }
+    }
+}
+#[inline]
+pub fn cpu_drain_block_reason(cpu: usize) -> Option<CpuDrainBlock> {
+    drain_block(cpu_drain_snapshot(cpu), hal::smp::CpuPhase::Draining)
+}
+
+fn drain_block(s: CpuDrainSnapshot, phase: hal::smp::CpuPhase) -> Option<CpuDrainBlock> {
+    if !s.valid { return Some(CpuDrainBlock::InvalidCpu); }
+    if s.phase != phase { return Some(CpuDrainBlock::PhaseMismatch(s.phase)); }
+    if !s.raw_online { return Some(CpuDrainBlock::RawOffline); }
+    if s.rq_len != 0 { return Some(CpuDrainBlock::RqNotEmpty); }
+    if s.current_raw != 0 { return Some(CpuDrainBlock::CurrentActive); }
+    if s.departed { return Some(CpuDrainBlock::DepartedPending); }
+    if s.reapq_len != 0 { return Some(CpuDrainBlock::ReapqNotEmpty); }
+    if s.transit_pending { return Some(CpuDrainBlock::TransitPending); }
+    if !epoch_token_compatible(s.transit_token, s.phase_epoch) {
+        return Some(CpuDrainBlock::TransitPending);
+    }
+    None
+}
+/// owner 驱动的 Ready 批量迁核结果。`moved` 是本轮成功迁移的任务数，
+/// `blocked` 表示目标核不可调度或源核仍有不可迁移任务。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuDrainMoveResult {
+    pub moved: usize,
+    pub remaining: usize,
+    pub blocked: bool,
+}
+
+/// 将 Draining CPU 上可跨核的 Ready 任务迁移到当前在线的 schedulable CPU。
+///
+/// 这是 owner 状态机的第一步：只操作 Ready/RQ，不触碰 current、DEPARTED
+/// 或 REAPQ；不可迁移任务保留在源队列并通过 `blocked` 暴露给控制面。
+/// 每轮只持一个 RQ 锁，迁移采用「源摘除 → 放锁 → 目标入队」顺序，
+/// 与 steal 的无双持锁序一致。
+#[inline]
+pub fn drain_ready_tasks(cpu: usize, budget: usize) -> CpuDrainMoveResult {
+    let owner = hal::smp::cpu_id() as usize;
+    if cpu >= berry_balface::PERCPU_SLOTS {
+        return CpuDrainMoveResult { moved: 0, remaining: 0, blocked: false };
+    }
+    if budget == 0 {
+        let remaining = peer_load(cpu).0;
+        return CpuDrainMoveResult { moved: 0, remaining, blocked: remaining != 0 };
+    }
+    if owner != cpu || hal::smp::cpu_phase(cpu) != hal::smp::CpuPhase::Draining {
+        return CpuDrainMoveResult { moved: 0, remaining: peer_load(cpu).0, blocked: true };
+    }
+    let flags = hal::irq_save();
+    hal::disable_irq();
+    // SAFETY: owner 只在零结构锁窗做两段式迁移，IRQ 全程屏蔽。
+    let result = unsafe {
+        if rq_held_get() != 0 || held_test(HELD_REAPQ) || hal::kern_lock::kl_held() {
+            CpuDrainMoveResult { moved: 0, remaining: peer_load(cpu).0, blocked: true }
+        } else {
+            drain_ready_owned(cpu, budget)
+        }
+    };
+    hal::irq_restore(flags);
+    result
+}
+
+/// # Safety
+/// IRQ 屏蔽、无结构锁，源核正排空；仅本核 owner 或并行门关闭期间的独占测试。
+unsafe fn drain_ready_owned(cpu: usize, budget: usize) -> CpuDrainMoveResult {
+    let online = schedulable_cpu_mask() & !(1u32 << cpu);
+    let (mut lens, caps, _) = snapshot_peer_loads(online);
+    let reserved = topo_reserved_mask();
+    let llc = topo_llc_mask(cpu);
+    let mut kick_mask = 0u32;
+    let mut moved = 0usize;
+    let mut blocked = false;
+    let mut candidates = online;
+    while moved < budget {
+        candidates &= schedulable_cpu_mask();
+        let mut mask = candidates;
+        while mask != 0 {
+            let dst = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if STEAL_TRANSIT_EPOCH[dst].load(Ordering::Acquire) != 0 {
+                candidates &= !(1 << dst);
+            }
+        }
+        if candidates == 0 { break; }
+        let (victim, target, reservation_epoch) = unsafe {
+            let phys = rq_lock_of(cpu);
+            let rq = rq_of(cpu);
+            let Some(head) = rq.head() else {
+                rq_unlock_of(cpu, phys);
+                break;
+            };
+            let mut cur = head;
+            let mut chosen = None;
+            loop {
+                let p = cur.as_ptr();
+                if (*p).state == TaskState::Ready && !(*p).on_cpu.load(Ordering::Acquire) {
+                    let task = &*p;
+                    let allowed = if berry_balface::cross_cpu_eligible(task.spread, task.ttbr0) {
+                        // 亲和（硬约束）：排空目标也须在 mask 内；交集空（亲和核全下线）回退全集
+                        // ——不饿死（与 place() 同律）。
+                        let base = candidates & !reserved;
+                        let pinned = base & task.affinity;
+                        if pinned != 0 { pinned } else { base }
+                    } else {
+                        candidates & 1 // 无用户地址空间等只可回到主核
+                    };
+                    let latency = task.prio_effective > 0 || matches!(task.intent_effective,
+                        crate::intent::INTENT_LATENCY_CRITICAL | crate::intent::INTENT_INTERACTIVE);
+                    if let Some(dst) = berry_balface::drain_target_cpu(
+                        allowed, &lens, &caps, berry_peltface::min_capacity_for(task.effective_demand()),
+                        latency, llc,
+                    ) {
+                        chosen = Some((cur, dst));
+                        break;
+                    }
+                }
+                let next = (*p).rq_next.get().expect("drain_ready_tasks: broken RQ link");
+                if next == head { break; }
+                cur = next;
+            }
+            let Some((v, target)) = chosen else {
+                blocked = rq.len() != 0;
+                rq_unlock_of(cpu, phys);
+                break;
+            };
+            let epoch = hal::smp::cpu_phase_epoch(target);
+            if !steal_transit_reserve(cpu, target, v.as_ptr(), epoch) {
+                rq_unlock_of(cpu, phys);
+                candidates &= !(1 << target);
+                continue;
+            }
+            rq.unlink(v);
+            rq_unlock_of(cpu, phys);
+            (v, target, epoch)
+        };
+        unsafe {
+            let p = victim.as_ptr();
+            let phys = rq_lock_of(target);
+            if !transit_accepts(target, p, reservation_epoch) {
+                rq_unlock_of(target, phys);
+                rollback_transit(cpu, target, victim);
+                candidates &= !(1 << target);
+                continue;
+            }
+            (*p).home_cpu = target as u8;
+            class_of_task(&*p).enqueue_on(&mut *p, rq_of(target));
+            steal_transit_clear(cpu, target, p);
+            rq_unlock_of(target, phys);
+        }
+        lens[target] = lens[target].saturating_add(1);
+        kick_mask |= 1 << target;
+        moved += 1;
+    }
+    let remaining = peer_load(cpu).0;
+    let kick_mask = kick_mask & reap_target_cpu_mask();
+    if kick_mask != 0 && hal::smp::par_enabled() {
+        // 每个成功接收的目标至多一踢；目的核若已开始排空仍需唤醒它处理存量。
+        core::sync::atomic::fence(Ordering::Release);
+        unsafe {
+            hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE, hal::gic::SgiTarget::List(kick_mask));
+        }
+    }
+    CpuDrainMoveResult { moved, remaining, blocked: blocked || remaining != 0 }
+}
+/// 读取架构层 CPU 生命周期阶段。
+#[inline]
+pub fn cpu_phase(cpu: usize) -> hal::smp::CpuPhase {
+    hal::smp::cpu_phase(cpu)
+}
+
+/// 控制面在取任何结构锁之前检查锁序。退出时恢复进入前的 IRQ 状态。
+fn phase_window(cpu: usize, op: impl FnOnce() -> bool) -> bool {
+    if cpu == 0 || cpu >= berry_balface::PERCPU_SLOTS { return false; }
+    let saved = hal::irq_save();
+    hal::disable_irq();
+    // SAFETY: 本核 IRQ 屏蔽，仅读本核的持锁位。
+    let changed = rq_held_get() == 0 && !unsafe { held_test(HELD_REAPQ | HELD_TABLE) }
+        && !hal::kern_lock::kl_held() && op();
+    hal::irq_restore(saved);
+    changed
+}
+
+/// # Safety
+/// 只在 phase_window 内调用。按 RQ → REAPQ 顺序提交，锁内不发 IPI、不分配。
+unsafe fn commit_phase(cpu: usize, commit: impl FnOnce() -> bool) -> bool {
+    rq_acquire(cpu);
+    reapq_acquire();
+    let changed = commit();
+    reapq_release();
+    rq_release(cpu);
+    changed
+}
+
+fn phase_transaction(cpu: usize, commit: impl FnOnce() -> bool) -> bool {
+    // SAFETY: phase_window 已屏蔽 IRQ 并验证核号和锁序。
+    phase_window(cpu, || unsafe { commit_phase(cpu, commit) })
+}
+
+/// 仅在当前 RQ、DEPARTED、REAPQ、迁移和 current 都为空时推进到 Quiesced。
+#[inline]
+pub fn quiesce_cpu_if_drained(cpu: usize) -> bool {
+    phase_transaction(cpu, || cpu_drain_quiescent(cpu) && hal::smp::mark_cpu_quiesced(cpu))
+}
+/// CPU bring-up 完成后的显式在线发布。
+#[inline]
+pub fn publish_cpu_online(cpu: usize) {
+    if hal::smp::par_enabled() {
+        let _ = republish_cpu_online(cpu);
+    } else {
+        hal::smp::publish_cpu_online(cpu);
+    }
+}
+
+/// 关闭新放置。Online→Draining 不改变旧任务的回收归属，须将尚未排空的
+/// REAPQ 一起交给新阶段，否则它们会被代际校验永远挡在排水入口。
+pub fn begin_cpu_offline(cpu: usize) -> bool {
+    let changed = phase_transaction(cpu, || {
+        let epoch = hal::smp::cpu_phase_epoch(cpu);
+        if !reapq_epoch_compatible(cpu, epoch) || !hal::smp::begin_cpu_offline(cpu) {
+            return false;
+        }
+        if reapq_len_slot(cpu) != 0 {
+            let token = epoch_token_expected(hal::smp::cpu_phase_epoch(cpu));
+            REAPQ_EPOCH[cpu].store(token, Ordering::Release);
+        }
+        true
+    });
+    if changed { crate::tier::topology_changed(); }
+    if changed && hal::smp::par_enabled() && cpu != hal::smp::cpu_id() {
+        core::sync::atomic::fence(Ordering::Release);
+        // SAFETY: 已从 Online 进入 Draining，物理核仍在场。
+        unsafe { hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE, hal::gic::SgiTarget::List(1 << cpu)); }
+    }
+    changed
+}
+
+/// owner 完成排空后推进到 Quiesced；内部强制验证 RQ、current、DEPARTED、REAPQ
+/// 均为空，失败时保持 Draining。
+#[inline]
+pub fn mark_cpu_quiesced(cpu: usize) -> bool {
+    quiesce_cpu_if_drained(cpu)
+}
+
+/// # Safety
+/// cpu 为刚下线的合法副核；从提交前到此处一直持有 SQ，链与闹钟账本同代。
+unsafe fn rehome_timed_sleepers_locked(cpu: usize) -> bool {
+    let alarm = &TIMED_SLEEPERS[cpu];
+    let mut left = alarm.count.load(Ordering::Relaxed);
+    if left == 0 { return false; }
+    // 按 deadline 升序。移完本核有限项即停，不扫纯事件等待的长尾。
+    let head = sleepq().head.get();
+    let mut cur = head;
+    while let Some(node) = cur {
+        let task = node.as_ptr();
+        if (*task).wait_deadline == u64::MAX { break; }
+        if (*task).home_cpu as usize == cpu {
+            (*task).home_cpu = 0;
+            left -= 1;
+            if left == 0 { break; }
+        }
+        cur = (*task).sleep_next.get();
+    }
+    assert_eq!(left, 0, "offline: missing timed sleepers");
+    alarm.due.store(u64::MAX, Ordering::Release);
+    alarm.count.store(0, Ordering::Release);
+    let due = head.map_or(u64::MAX, |p| (*p.as_ptr()).wait_deadline);
+    TIMED_SLEEPERS[0].due.store(due, Ordering::Release);
+    true
+}
+
+/// 仅在 Quiesced 且再次确认排空快照仍为空时清除 raw online bit。
+/// 这道二次门覆盖「标记 Quiesced 后、PSCI 清位前」的残留窗口。
+#[inline]
+pub fn finish_cpu_offline(cpu: usize) -> bool {
+    let changed = phase_window(cpu, || {
+        // SQ → RQ → REAPQ。先挡住摘队与新一代入睡，内层两锁只覆盖阶段提交。
+        if sq_is_held() { return false; }
+        let phys = sq_lock();
+        // SAFETY: phase_window 已检查核号、IRQ 与锁序，当前仅持有外层 SQ。
+        let ok = unsafe { commit_phase(cpu, || {
+            let first = cpu_drain_snapshot(cpu);
+            let ok = drain_block(first, hal::smp::CpuPhase::Quiesced).is_none()
+                && cpu_drain_snapshot(cpu) == first
+                && hal::smp::finish_cpu_offline(cpu);
+            if ok { crate::dvfs::clear_cpu_demand(cpu); }
+            ok
+        }) };
+        // SAFETY: 下线成功且仍在同一个 SQ 窗。交接前取判据，清账后 count 必为 0。
+        let moved = ok && unsafe { rehome_timed_sleepers_locked(cpu) };
+        sq_unlock(phys);
+        if moved {
+            if hal::smp::cpu_id() == 0 {
+                // SAFETY: CPU0 本地操作，仍在 IRQ 屏蔽窗，无需自发 SGI。
+                unsafe { tighten_primary_sleep_alarm() };
+            } else {
+                request_sleep_handoff(|| {
+                    // SAFETY: CPU0 不可下线；即使最后一个 AP 已退出可调度集合也要通知。
+                    unsafe { hal::gic::send_sgi(hal::gic::SGI_RESCHEDULE, hal::gic::SgiTarget::List(1)) };
+                });
+            }
+        }
+        ok
+    });
+    if changed { crate::dvfs::refresh_after_offline(cpu); }
+    changed
+}
+
+/// 硬件重新上线后显式恢复 Offline CPU。
+#[inline]
+pub fn republish_cpu_online(cpu: usize) -> bool {
+    let changed = phase_transaction(cpu, || hal::smp::republish_cpu_online(cpu));
+    if changed { crate::tier::cpu_online(cpu); }
+    changed
+}
+/// 只包含 Online 阶段的可调度 CPU；Draining 核保留物理在场但不接新放置。
+#[inline]
+pub fn schedulable_cpu_mask() -> u32 {
+    hal::smp::schedulable_cpu_mask()
+}
+
+/// 独立批处理（图像、张量行等）的瞬时派发建议。未接入执行器的核心不被
+/// 本入口激活。调用者必须在投递时仍遵守 RQ / phase epoch 的终检。
+/// `siblings` 传空时用平台发布的硬件同胞表，显式输入可增补同胞，不把共享 LLC 当 SMT。
+///
+/// 生产状态：截至本注释，调用方只有 `kernel::ktest`（含 `balface::parallel`
+/// 的参考模型对照与契约性质测试）。x86 `pvh-smp` 直接用更底层的
+/// `parallel::plan()`。本入口的优化与验证是为第一个生产调用方准备的，
+/// 当前不在任何运行时热路径上；接入时须自行保证 `allowed` 是已就绪的执行器，
+/// 并在投递时核对目标 RQ 与生命周期代际——计划不是所有权。
+pub fn plan_parallel(
+    affinity: u32, siblings: &[u32], work: u32, grain: u32,
+    max_workers: usize, requested: crate::parallel::Mode,
+) -> crate::parallel::Plan {
+    use crate::parallel::{plan, Mode};
+    let allowed = schedulable_cpu_mask() & affinity & !topo_reserved_mask();
+    if allowed == 0 || work == 0 || max_workers == 0 {
+        return plan(&crate::parallel::CpuMask::new(0), &[], &[], &[], work, grain, max_workers, requested);
+    }
+    let mode = if crate::tier::runtime_placement_bias() != 0
+        || matches!(crate::em::sched_mode(), berry_em::SchedProfileMode::UltraSaver)
+    {
+        Mode::Saver
+    } else if requested == Mode::Burst && crate::tier::timer_coalesce_enabled() {
+        Mode::Balanced
+    } else {
+        requested
+    };
+    // Saver 不假设新任务能触发升频。空闲时间和不变工作量各给一个上限，
+    // 取较小的余量，不把同一份热降频或忙碌时间重复扣除。SMT 争用另算。
+    let sample = |mask| {
+        let limits = crate::dvfs::PlacementLimits::sample(allowed);
+        let mut loads = crate::em::CpuLoads::sample_with_limits(mask, &limits);
+        if mode == Mode::Saver {
+            let mut bits = allowed;
+            while bits != 0 {
+                let cpu = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let occupied = berry_peltface::invariant_cpu_util(loads.duty[cpu], loads.caps[cpu]);
+                loads.work[cpu] = loads.work[cpu].max(occupied);
+            }
+        }
+        loads
+    };
+    let platform_smt = HAS_SMT.load(Ordering::Acquire);
+    if !platform_smt && siblings.is_empty() {
+        let loads = sample(allowed);
+        return plan(&crate::parallel::CpuMask::from_u32(allowed), &loads.caps, &loads.work, &[], work, grain, max_workers, mode);
+    }
+    // 投递集合不能扩张。SMT 干扰则按仍能执行的 Online + Draining 观察，
+    // 即使同胞已被保留、排空中或在本批 affinity 外。忽略离线核历史账。
+    let owners = reap_target_cpu_mask();
+    let mut physical = [0; berry_balface::PERCPU_SLOTS];
+    for (c, &row) in siblings.iter().take(physical.len()).enumerate() {
+        if owners & (1 << c) == 0 { continue; }
+        // 稀疏、单向的平台补充描述也按双向共享处理；只扫描有关边。
+        let mut bits = row & owners & !(1 << c);
+        if allowed & (1 << c) != 0 { physical[c] |= bits; }
+        bits &= allowed;
+        while bits != 0 {
+            let other = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            physical[other] |= 1 << c;
+        }
+    }
+    let mut observe = allowed;
+    let mut bits = allowed;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if platform_smt { physical[cpu] |= SMT_PEERS[cpu].load(Ordering::Relaxed) & owners; }
+        observe |= physical[cpu];
+    }
+    let mut loads = sample(observe);
+    bits = allowed;
+    while bits != 0 {
+        let cpu = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        loads.work[cpu] = crate::parallel::with_peer_pressure(
+            cpu, loads.caps[cpu], loads.work[cpu], physical[cpu], &loads.duty,
+        );
+    }
+    plan(&crate::parallel::CpuMask::from_u32(allowed), &loads.caps, &loads.work, &physical, work, grain, max_workers, mode)
+}
+
+/// REAPQ/延杀目标掩码；Draining 仍可排水，Quiesced/Offline 已排除。
+#[inline]
+pub fn reap_target_cpu_mask() -> u32 {
+    hal::smp::reap_target_cpu_mask()
+}
+
 
 /// Scheduler v2.1：读取指定核最近一次 TEO 空闲预测选中的 C-State（`0..=3`；越界返 `0`）。
 pub fn cpu_last_cstate(cpu: usize) -> u8 {
@@ -7841,10 +9738,19 @@ fn band_of_task(t: &Task) -> u8 {
     }
 }
 
-/// 采集在线 `0..nr` 各核的环长、有效算力与 misfit 存在快照（免锁 Relaxed 读，
-/// 供忙核定时拉取 [`select_pull_peer`] 与空闲核偷取 [`try_steal_one`] 共用）。
+#[inline]
+fn cpu_mask_span(online: u32) -> usize {
+    if online == 0 {
+        return 0;
+    }
+    (32 - online.leading_zeros() as usize)
+        .min(hal::smp::MAX_CPUS_V2)
+        .min(berry_balface::PERCPU_SLOTS)
+}
+
+/// 采集在线 CPU 位图覆盖范围内的负载快照；离线槽保持零值。
 fn snapshot_peer_loads(
-    nr: usize,
+    online: u32,
 ) -> (
     [usize; berry_balface::PERCPU_SLOTS],
     [u32; berry_balface::PERCPU_SLOTS],
@@ -7853,17 +9759,13 @@ fn snapshot_peer_loads(
     let mut lens = [0usize; berry_balface::PERCPU_SLOTS];
     let mut caps = [0u32; berry_balface::PERCPU_SLOTS];
     let mut misfits = [false; berry_balface::PERCPU_SLOTS];
-    // SAFETY: rq_of 触 static mut 访问（IRQ 屏蔽窗内调用）；len 与
-    // misfit_count 均为 AtomicUsize（c-2b）Relaxed 免锁读，不触环结构。
-    unsafe {
-        for c in 0..nr {
-            let r = rq_of(c);
-            lens[c] = r.len();
-            misfits[c] = r.misfit_count() > 0;
-        }
-    }
-    for c in 0..nr {
-        caps[c] = hal::smp::cpu_effective_capacity(c as u32);
+    let mut mask = online & ring_mask(berry_balface::PERCPU_SLOTS);
+    let limits = crate::dvfs::PlacementLimits::sample(mask);
+    while mask != 0 {
+        let c = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        (lens[c], misfits[c]) = peer_load(c);
+        caps[c] = placement_capacity(c, &limits);
     }
     (lens, caps, misfits)
 }
@@ -7901,8 +9803,9 @@ fn select_pull_peer() -> Option<usize> {
     if berry_balface::reserved_bit(reserved, me) {
         return None;
     }
-    let nr = nr_online_cpus().min(berry_balface::PERCPU_SLOTS);
-    let (lens, caps, misfits) = snapshot_peer_loads(nr);
+    let online = schedulable_cpu_mask();
+    let nr = cpu_mask_span(online);
+    let (lens, caps, misfits) = snapshot_peer_loads(online);
     let tick = LB_TICKS[me].load(Ordering::Relaxed);
     let me_llc = topo_llc_mask(me);
     // Wave 2DD（CP-19 容量感知 LB 首刀）：异构拓扑（在线核有效算力或
@@ -7910,8 +9813,8 @@ fn select_pull_peer() -> Option<usize> {
     // 小核上折算更高负载，LB 真看见「小核过载 / 大核仍有余量」；
     // 对称拓扑（现役 QEMU 形态）`asym == false` 与旧环长语义逐位
     // 等价（零漂移）。
-    let asym = active_topology_asymmetric();
-    berry_balface::pull_peer_multi_llc_cap(
+    let asym = asymmetric_at(online, |i| caps[i]);
+    berry_balface::pull_peer_multi_llc_cap_online(
         me,
         &lens[..nr],
         &caps[..nr],
@@ -7920,6 +9823,7 @@ fn select_pull_peer() -> Option<usize> {
         me_llc,
         reserved,
         asym,
+        online,
     )
 }
 
@@ -7975,25 +9879,30 @@ fn select_pull_peer() -> Option<usize> {
 /// （F-L1「双持一律核号升序」特则本路径构造性不触发——无归属窗单点入队
 /// 即「双队列同时出现」不变量的构造保证）。
 unsafe fn try_steal_one(for_run: bool) -> Option<*mut Task> {
+    let me = hal::smp::cpu_id();
+    if hal::smp::cpu_phase(me as usize) != hal::smp::CpuPhase::Online {
+        return None;
+    }
     if !hal::smp::par_enabled() {
         return None;
     }
-    let me = hal::smp::cpu_id();
     let reserved = topo_reserved_mask();
     // CP-19 目的地侧：保留核不做偷取方（见头注）。
     if berry_balface::reserved_bit(reserved, me) {
         return None;
     }
-    let nr = nr_online_cpus().min(berry_balface::PERCPU_SLOTS);
-    let (lens, caps, misfits) = snapshot_peer_loads(nr);
+    let online = schedulable_cpu_mask();
+    let nr = cpu_mask_span(online);
+    let (lens, caps, misfits) = snapshot_peer_loads(online);
     let mut peers = [0usize; berry_balface::PERCPU_SLOTS];
-    let n = berry_balface::idle_steal_order(
+    let n = berry_balface::idle_steal_order_online(
         me,
         &lens[..nr],
         &caps[..nr],
         &misfits[..nr],
         reserved,
         &mut peers,
+        online,
     );
     for &src_cpu in &peers[..n] {
         // SAFETY: src_cpu ∈ 0..nr、非本核、非保留核（idle_steal_order 保证）。
@@ -8012,7 +9921,9 @@ unsafe fn try_steal_one(for_run: bool) -> Option<*mut Task> {
 /// 同 [`try_steal_one`]；`src_cpu` 须为在线核且非本核。
 unsafe fn try_steal_one_from(src_cpu: usize, for_run: bool) -> Option<*mut Task> {
     let me = hal::smp::cpu_id();
-    let src = rq_of(src_cpu);
+    if hal::smp::cpu_phase(me as usize) != hal::smp::CpuPhase::Online {
+        return None;
+    }
     // —— band 感知前置：目标核（本核 = 偷取目的地）带分布快照 ——
     // 机会五③密度账本化（2026-11-19）：本核 RQ per-queue int/util 两在环
     // 计数（runqueue.rs——link_back/unlink 结构原语层 + settle 带变
@@ -8039,13 +9950,18 @@ unsafe fn try_steal_one_from(src_cpu: usize, for_run: bool) -> Option<*mut Task>
     // 扫描与摘环同窗——victim 定型到 unlink 原子，防扫描后摘环前被源核
     // pick/出队抢走。断链形态由 link/unlink 入口断言执法（环不变式），
     // 走查「环上必有 next」与 ring_check 同口径。
-    let phys = rq_lock_of(src_cpu);
+    // 机会性负载均衡不能占用源核的排队名额。锁忙时保留完整源任务，
+    // 让 idle 搜索下一个候选；真正的入队、唤醒和排空仍保证提交。
+    let phys = try_rq_lock_of(src_cpu)?;
+    let src = rq_of(src_cpu);
     let Some(h) = src.head() else {
         rq_unlock_of(src_cpu, phys); // 源核空环——窗闭
         return None;
     };
-    let my_cap = hal::smp::cpu_effective_capacity(me as u32);
-    let src_cap = hal::smp::cpu_effective_capacity(src_cpu as u32);
+    // 预选与摘环之间限频可能变化，重新核对两边，不能沿用过期的救援方向。
+    let limits = crate::dvfs::PlacementLimits::sample((1 << me) | (1 << src_cpu));
+    let my_cap = placement_capacity(me, &limits);
+    let src_cap = placement_capacity(src_cpu, &limits);
     let can_rescue_misfit = my_cap > src_cap;
     let mut cur = h;
     let mut victim = None;
@@ -8056,6 +9972,8 @@ unsafe fn try_steal_one_from(src_cpu: usize, for_run: bool) -> Option<*mut Task>
         // S19 切换护栏：远核尚未执行 context_switch_release 的 stlrb 清零 on_cpu
         // 之前（仍在保存 prev 寄存器帧/离栈），拒绝偷取该候选任务。
         if !(*p).on_cpu.load(Ordering::Acquire)
+            // 亲和：affinity ≠ 0 时本核须在集内（否则跳过——不白偷到拒点）。
+            && berry_balface::affinity_allows((*p).affinity, me)
             && berry_balface::steal_filter(
                 (*p).spread,
                 (*p).ttbr0,
@@ -8089,27 +10007,19 @@ unsafe fn try_steal_one_from(src_cpu: usize, for_run: bool) -> Option<*mut Task>
         return None;
     };
     let p = v.as_ptr();
-    if can_rescue_misfit {
-        // Wave 2AE：清位先出账再清 flag——摘线侧读 false 不再减，杜绝
-        // 清位与 unlink 双计（source 环此刻仍持有该任务）。
-        if (*p).misfit_up.swap(false, Ordering::Relaxed) {
-            misfit_count_add(src_cpu, -1);
-        }
-        (*p).last_mig_ns = hal::timer::ticks_to_ns(hal::timer::cntvct());
+    let reservation_epoch = hal::smp::cpu_phase_epoch(me);
+    if !steal_transit_reserve(src_cpu, me, p, reservation_epoch) {
+        // 仍在源锁里。这里若按位退化重取再放，phys=false，就会漏掉真正的源锁。
+        rq_unlock_of(src_cpu, phys);
+        return None;
     }
-    // SAFETY: 远端锁窗内；unlink 幂等语义不涉（v 构造性在 src 环上）；
-    // head==v 时游标自前移（源核 pick 不失位）。不走 RR.dequeue
-    // ——那会置 Exited（block_current 同款规避，偷取者保持 Ready）。
+    // 失配计数由 unlink 结算。直到确认目的核，保留标志、家核与迁移冷却时间。
     src.unlink(v);
-    // 延杀刀：无归属窗发布（放远端锁**之前**存——远端锁的 Release 放锁把它
-    // 带给随后取到远端锁的群杀者）。清在对侧的本核窗内、放本核锁之前。
-    STEAL_TRANSIT[me].store(p, Ordering::Release);
-    // 远端窗闭——victim 自此刻无队列归属（§3 特则四步：放远端 → 无归属
+    // 延杀刀：无归属窗发布——victim 自此刻无队列归属（§3 特则四步：放远端 → 无归属
     // 窗 → 入本核再取本地；home 随迁在无归属窗内独占写——源核任何路径
     // 此刻都触不到它。延杀刀起群杀者会经 STEAL_TRANSIT 读它的键与名、打
     // 它的标记：都是只读字段与原子字，不与 home 的写相交）。
     rq_unlock_of(src_cpu, phys);
-    (*p).home_cpu = me as u8; // 随迁改写 home（迁移粘性）
     // 摘环后必须回插本核环（F-E2 补：偷取与出选的形态对齐——出选臂经
     // pick_next_filtered 者「留环只推游标」，偷来者不可裸跑）。缺此步则
     // victim 一旦走 preempt 让出（忙循环任务必经——无 block/wake 重入环
@@ -8119,16 +10029,39 @@ unsafe fn try_steal_one_from(src_cpu: usize, for_run: bool) -> Option<*mut Task>
     // 调用侧 dispatch 随即置 Running——与出选派发同序。
     // —— 本核窗（再取本地）：与前远端窗不重叠（只持远端——绝不双持）。
     let phys = rq_lock_of(me);
+    if !transit_accepts(me, p, reservation_epoch) {
+        rq_unlock_of(me, phys);
+        rollback_transit(src_cpu, me, v);
+        return None;
+    }
+    // 亲和（硬约束）：被偷任务不可落在 affinity 外的核上——在 transit_accepts 之前拒。
+    if !berry_balface::affinity_allows((*p).affinity, me) {
+        rq_unlock_of(me, phys);
+        rollback_transit(src_cpu, me, v);
+        return None;
+    }
+    (*p).home_cpu = me as u8;
+    if can_rescue_misfit {
+        (*p).misfit_up.store(false, Ordering::Relaxed);
+        (*p).last_mig_ns = hal::timer::ticks_to_ns(hal::timer::cntvct());
+    }
+    // 启动/唤醒 boost 的"最终落位核"律（切片 14 续）：任务被偷到本核 = 又一次首跑落位——
+    // 源核入队时登记的 boost 对本核无效（per-CPU 窗口），交互任务在偷取核上会按低 OPP
+    // 跑首帧。与 `enqueue_with_kick_mode` / `wake_one_inner` / `expire_timeouts` 同挂点语义：
+    // 只抬需求地板、无定时器、非交互带零开销。
+    if crate::intent::wants_wake_boost((*p).intent_effective) {
+        crate::dvfs::dvfs_wake_boost(me, crate::dvfs::now_ns());
+    }
     // M4：偷取重入环同经 class 赋值面（与 spawn/唤醒同款分派）。
     let cls = class_of_task(&*p);
-    cls.enqueue(&mut *p, rq_of(me));
+    cls.enqueue_on(&mut *p, rq_of(me));
     if for_run {
         // 偷来即派发：放锁前落定 Running（见函数头注）。
         (*p).state = TaskState::Running;
     }
     // 延杀刀：窗内清槽、放锁之前——随后取到本核锁的群杀者要么见到槽已空
     // 而任务已在环上（扫得到），要么还在窗外没见到槽（任务还在源核环上）。
-    STEAL_TRANSIT[me].store(core::ptr::null_mut(), Ordering::Relaxed);
+    steal_transit_clear(src_cpu, me, p);
     rq_unlock_of(me, phys);
     // 偷取事件全局计数（st1 诊断面——`LB ok` 行诊断字段，不做断言）。
     LB_STEALS.fetch_add(1, Ordering::Relaxed);
@@ -8267,6 +10200,10 @@ unsafe fn dispatch_from_idle(next_ptr: *mut Task) {
 /// want 时为 true；夹取保留既有更早臂时为 false）。只有写过才可能盖掉更
 /// 早的醒源截止，调用侧据此决定是否复收紧——见 [`arm_after_grant_rt`]。
 unsafe fn arm_after_grant(next: *mut Task) -> bool {
+    let me = hal::smp::cpu_id();
+    if me < IDLE_STREAK.len() {
+        IDLE_STREAK[me].store(0, Ordering::Relaxed);
+    }
     let t = &*next;
     match dl_grant(t.prio_effective, t.preempt_threshold) {
         // SAFETY: 调用窗契约由各调用点保证（同旧 arm_slice 位）。
@@ -8277,16 +10214,11 @@ unsafe fn arm_after_grant(next: *mut Task) -> bool {
 
 /// 授片加条件复收紧（arm_slice 收紧刀补审 2026-11-24 提取，单源）：授片臂
 /// [`arm_after_grant`] 写过 CVAL 才调 [`retighten_wake_src`]。未写时 CVAL
-/// 没动，复收紧必为空操作，省一对 SLEEPQ 锁取放——常态（夹取保 cur 支）
+/// 没动，复收紧必为空操作，省一次闹钟读取——常态（夹取保 cur 支）
 /// 零成本；写过时的三种情形——现臂已过期（醒源截止在本拍处理体内流逝，
 /// 即授片臂会盖掉它的那种）、预算片、停泊唤醒派发——正是需要复收紧的。
 ///
-/// 调用契约同 [`retighten_wake_src`]：IRQ 屏蔽、不持与 SQ 逆序的结构位
-/// （放好 RQ 锁之后，或已持 SQ 类位走退化支）。例外一条：`yield_now` 的
-/// 退出系统调用面——授片臂处仍持 RQ 与 KL 而无 SQ 位（取 SQ 成逆序），
-/// CURRENT 翻转后持位字段又已属于被派发者——复收紧放到切换前的放锁舞蹈
-/// 之后并用无位形 [`retighten_wake_src_raw`]；该点不用本包装。
-///
+/// 只读本核闹钟和限流带，不读 CURRENT 持锁位，IRQ 屏蔽时可在任务切换窗中使用。
 /// # Safety
 /// 同 [`retighten_wake_src`]；`next` 为刚授片的被派发者。
 unsafe fn arm_after_grant_rt(next: *mut Task) {
@@ -8296,43 +10228,27 @@ unsafe fn arm_after_grant_rt(next: *mut Task) {
 }
 
 /// 醒源复收紧（arm_slice 收紧刀补审 2026-11-23 提取，臂体单源）：把 CVAL
-/// 再收紧到忙核醒源最近截止（[`nearest_deadline`]——SLEEPQ 队头与带截止
+/// 再收紧到忙核醒源最近截止（[`sleep_alarm`]——CPU0 全局、其它核本地，与带截止
 /// 两源）。只向早（[`crate::oneshot::tighten_deadline`] 永不推迟、同值
 /// 幂等）；已过期的截止照写——eret 后立即重入服务（入口件一同款语义）。
 ///
 /// 调用面（补审 2026-11-24 由一处补齐）：tick 入口件一（本体，无条件）；
 /// 其后每个授片臂写过 CVAL 之后——[`arm_after_grant_rt`] 包装的六处派发
 /// 点（tick 片燃尽 go 臂、直切臂、SGI 直切臂、停泊派发、空闲派发、退出
-/// 臂）、`yield_now` 放锁舞蹈之后（无位形 [`retighten_wake_src_raw`]）、
+/// 臂）、`yield_now` 放锁舞蹈之后（无位形 [`retighten_wake_src`]）、
 /// [`arm_budget_reslice`] 内。原理：入口
 /// 件一收紧到的醒源截止可能在同一拍的处理体内流逝，授片臂在现臂不晚于
 /// now 时会改写成更晚的时刻，臂后复收紧即恢复；停泊与空闲派发没有 tick
 /// 入口件一，授片臂同样可能盖掉停泊武装里更早的醒源。
 ///
-/// 契约：IRQ 屏蔽、不持与 SQ 逆序的结构位（`nearest_deadline` 自持 SQ 窗
-/// ——已持 SQ 类位时走退化支不物理取）。
+/// 契约：IRQ 屏蔽。读闹钟不取 SQ，也不解引用队列中任务。
 ///
 /// # Safety
 /// IRQ 上下文（PSTATE.I=1）；读 CNTVCT/CVAL + 写 CNTV 系统寄存器；EL1。
 unsafe fn retighten_wake_src() {
     let armed = hal::timer::cval();
-    if let Some(d) = crate::oneshot::tighten_deadline(nearest_deadline(), armed) {
-        hal::timer::arm_at(d);
-    }
-}
-
-/// [`retighten_wake_src`] 的无位形（补审 2026-11-24）：同律，队头改经
-/// [`nearest_deadline_raw`] 读——用于 CURRENT 已翻转为被派发者而持位字段
-/// 仍属别人的窗口（`yield_now` 放锁舞蹈之后：此刻经 held 位的
-/// [`nearest_deadline`] 会按被派发者的持位退化，位也记到它头上）。
-///
-/// 契约：IRQ 屏蔽、零锁持有。
-///
-/// # Safety
-/// 同 [`retighten_wake_src`]。
-unsafe fn retighten_wake_src_raw() {
-    let armed = hal::timer::cval();
-    if let Some(d) = crate::oneshot::tighten_deadline(nearest_deadline_raw(), armed) {
+    let next = merge_band_wake(sleep_alarm(hal::smp::cpu_id()));
+    if let Some(d) = crate::oneshot::tighten_deadline(next, armed) {
         hal::timer::arm_at(d);
     }
 }
@@ -8478,22 +10394,6 @@ pub fn nearest_deadline() -> Option<u64> {
     merge_band_wake(d)
 }
 
-/// [`nearest_deadline`] 的无位形（arm_slice 收紧刀补审 2026-11-24）：
-/// 物理取放 SLEEPQ 锁读队头，不读不写任何任务的持位字段。用于 CURRENT
-/// 已翻转为被派发者、而持位字段仍属于别人的窗口——那里经 held 位的
-/// [`sq_lock`] 会按被派发者的持位退化成无保护读，或把位记到它头上
-/// （`yield_now` 放锁舞蹈之后的授片臂复收紧）。调用契约：IRQ 屏蔽、
-/// 零锁持有。
-fn nearest_deadline_raw() -> Option<u64> {
-    sq_acquire();
-    // SAFETY: 同 [`nearest_deadline`]（物理持 SLEEPQ_LOCK）。
-    let d = unsafe {
-        sleepq().head.get().map(|h| (*h.as_ptr()).wait_deadline)
-    };
-    sq_release();
-    merge_band_wake(d)
-}
-
 /// 带限流翻期并入醒源（min 合并）：限流带截止 = 停泊武装须含「带翻期解限」
 /// 时刻（`band::nearest_throttle_wake`），否则深 park mask CNTV 无 tick ⇒
 /// band_period_sweep 永不再跑 ⇒ 限流永不翻期（让点变饿死——F5，SMP-01
@@ -8566,9 +10466,20 @@ fn nearest_band_residual_wake() -> Option<u64> {
 /// 无 tick 面，过期/当拍 `arm_at` 立即醒 = 停泊核当场回 pick 面经 `lazy_unthrottle` /
 /// `lazy_enforce` 清位回场。
 pub fn nearest_deadline_park() -> Option<u64> {
+    let me = hal::smp::cpu_id();
+    let alarm = sleep_alarm(me);
+    let has_timer = me == 0 || alarm.is_some();
+    let has_work = peer_load(me).0 != 0;
+    // 对核新工作经入队 SGI 唤醒；没有运行任务的副核不需要全局带翻期闹钟。
+    if !has_timer && !has_work { return None; }
     let dl_wake = nearest_dl_throttle_wake();
     let band_res = nearest_band_residual_wake();
-    let mut best = nearest_deadline();
+    let mut best = merge_band_wake(alarm);
+    if has_work && hal::smp::cpu_phase(me) == hal::smp::CpuPhase::Draining {
+        // 全部可达目的核的在途槽正忙时，保留一次有界重试，不能永久睡死在源队列上。
+        let retry = hal::timer::cntvct().saturating_add(hal::timer::slice_cycles());
+        best = Some(best.map_or(retry, |d| d.min(retry)));
+    }
     if let Some(c) = dl_wake {
         best = Some(best.map_or(c, |a: u64| a.min(c)));
     }

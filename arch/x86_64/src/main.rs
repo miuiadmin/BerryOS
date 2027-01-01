@@ -3,6 +3,60 @@
 // P7-x2（第三刀）：异常向量 0..31 dump 面 + #UD 自证恢复——五原语之 3/5 异常向量。
 // P7-x3（第四刀）：内核任务上下文切换 + A/B 乒乓自证——五原语之 4/5。
 // P7-x4（第五刀 · 收官）：SYSCALL/SYSRET 入口 + TSS + CPL3 用户程序自证——五原语之 5/5。
+// P7-x5（调度 HAL 第一刀）：sched_hal 模块——单核生命周期面（掩码/phase/epoch/四转换口，
+// 与 aarch64 HAL 同形同名）+ PIT tick 边界单一入口；冒烟加 `SCHEDHAL ok` 标记。
+// P7-x6（帧尾递入）：timer_isr 桩以 `lea 8(%rbp), %rdi` 把 CPU 中断帧尾递入调度边界，
+// 自检钉 cs/rip/rflags 配对——将来 x86 TrapFrame 的最小核。
+// P7-x7..x11（HAL 成 crate + 接缝）：sched_hal 面迁出成 berry-hal-x86_64（本 bin 经
+// `use berry_hal_x86_64 as sched_hal` 消费）；控制台/时间/IRQ/idle 四族钩子在 boot 登记；
+// TaskContext 形状入 crate（本 bin 的切换 asm 偏移与 crate const 钉板对齐，CTX 乒乓
+// 128 轮自证仍绿）；berry-sched 已经 halface 分派壳为 x86_64 编译通过（尚未链接运行）。
+// P7-x12（接线）：bump 全局分配器 + berry-sched 链接进本 bin——klock_ops 四臂登记、init、
+// spawn 探针任务入 RQ；SCHEDHAL 自检加 `sched=1 rq=1 ack=2 heap=32KiB`。
+// P7-x13（tick 接线）：`scheduler_tick_entry_bare()` 接到 `on_tick_boundary` 之后；EOI 前移到
+// 调度边界之前（切走 ISR 不得滞留 i8259 ISR 位）；探针醒 3 次后 exit_current——自检
+// `rq=0 probe=3 sw=2`。tick 本体无 wfi（idle 臂的 wfi 在 idle 环不在 tick 内）。
+// P7-x14：owner-ACK ktest 子集（现为 `SCHEDKT ok seq=1,2,5,0,8,0,7,0,6,0,4,2`）——HAL
+// fixture `set_phase_kt` / `cpu_current_set_raw_kt` 强设 Draining / 空 CURRENT / transit 槽。
+// P7-x15：7/6 两类补齐（独占盒压 REAPQ 排水 / 存离场槽取回）——序列 12 样本八类全覆盖。
+// P7-x16（用户任务出生）：TaskContext 携 kstack_top，切换臂写 TSS.rsp0、syscall 桩按 TSS.rsp0 换
+// 核栈（每任务内核栈）；sysret_init(true) 提前到 spawn_user 前（SCE/LSTAR/用户叶 U/S）；20 字节 CPL3
+// 程序（syscall(60,5)=22 → syscall(2,22) 退出）经 spawn_user/trampoline/iretq 进用户态；dispatch 的
+// nr=2 在役分流 exit_current_with。自检 `user=22 sw=3`。
+// P7-x17（用户态抢占）：A/B 以 tick deadline + 小段 pause 窗运行，不按主机速度钉固定忙环；每名用户由
+// SwitchKind::Preempt + 后续切入钉住真实抢占/回切，callee-saved canary 仍分别为 rbx/r12。
+// GDT：0x28 加用户代码（sysret 落点 CS=0x2B 原指 TSS 描述符——TCG 不校验，iretq 回用户即 #GP(0x28)），
+// TSS 描述符移 0x30/0x38（ltr 0x30），limit 63。
+// P7-x18（双用户并存）：用户 B（syscall(60,7)=28，r12d 携带，tick deadline，栈顶 0x30_0000）；在役计数 +
+// 按码记账（22→A、28→B）；两用户在 RQ 里轮转出选——自检 `userA=1 userB=1` 且各自 pre/back=1。
+// P7-x19（用户睡眠/唤醒）：C/D 先入 A/B 完成 keyed gate，不再轮询在役数；C keyed Signaled 后读取真实 t1−t0，
+// 再独立纯 sleep 验证一次真实 Timeout，任何 reason 失配都立即置失败。
+// P7-x20：D 以 UTILITY 档出生，nr=65 在 block_current 前注入 AOD pressure，验证 coalesce 门；D 以独立 keyed
+// Signaled 返回真实时长，退出时恢复 nominal pressure 与 UNSPECIFIED 默认配置。
+// P7-x22：C keyed sleep（nr 67，obj=USER_WAKE_OBJ/signals=USER_WAKE_SIG，超时20拍仅作故障保护）；yielder 在 C 真入
+// SLEEPQ 后调用 `wake_matching`，dispatch 验证 WakeReason::Signaled，`sig=1 match=1 repeat0=1`；C 的时长不加常量。
+// IF 查询钩子：`kern_lock::irq_enabled` 改以 pushfq 为准——影子跨 iretq/sysret 失实曾致 irq_ok 假红。
+// P7-x21：D 先 `set_intent_default(UTILITY)` 出生，nr=65 在 block_current 前注入 AOD pressure，记录
+// `timer_coalesce_enabled()==true` 后退出恢复 nominal；自检 `coal=1 utility=1 restore=1`，时长按真实 t1−t0。
+// P7-x22/P7-x24/P7-x30：C/D keyed sleep 均由 yielder `wake_matching` 真实 Signaled，且第二次同键调用返回0；
+// C 另有一次独立 obj=0 纯 sleep，必须由 expire_timeouts 返回 Timeout。两路匹配完成后 yielder 才退出。
+// P7-x23：直接递入 `on_sgi_resched` 做单核 gate 活证：TrapFrame 形状可过、`par_enabled()==false` 早退、IPI 计数恰不变，
+// `SCHEDSGI ok gate=0 sent=0` 成为第10冒烟标记；PVH 私有探针之后由 shared_smp_enable 发布拓扑、接 APIC IPI/timer 并进入 shared park_recheck。
+// P7-x24：第一次keyed wake命中后立即第二次同键/同信号 `wake_matching`，自检 `repeat0=1`（返回0、无重复入环/钩子）；
+// 上述用户程序在 QEMU 的 x86 PVH 单核路径验证，未在物理机测量。
+// P7-x25：x86 gic面增加注册式 `IpiHook`——无hook保持单核回退计数，APIC/SMP bring-up 后登记真实臂即可转发，
+// berry-sched 的 `send_sgi` ABI不变；host钉板覆盖List/ Others透传、hook路径不增回退计数、注销后回退恢复。
+// P7-x26：x86 `SgiTarget` 对齐AArch64加入 `Self_`；`target_mask` 纯面支持稀疏在线位图、Others排本核、
+// List裁离线位；SGI id统一低四位规范化。host钉板覆盖稀疏mask与离线Self/ Others，给未来APIC/大小核拓扑一个无硬件依赖的路由单源。
+// P7-x27：x86 HAL加入 `CpuTopology`/`TopologyHook`——默认仍是单核CPU0；APIC/ACPI bring-up后可注册稀疏在线mask与本核ID，
+// `nr_cpus/schedulable/reap_target/par_enabled/cpu_phase` 自动读取；scheduler ABI不变，host用0b1011三核稀疏拓扑活证。
+// P7-x28：per-CPU phase/epoch、有效在线覆盖位、CURRENT/LAST_VCT/preempt/park数组落地；CPU3可完整Draining→Quiesced→Offline→Online。
+// P7-x29：IpiRoute 经 ApicMap 将低四位逻辑 SGI 与物理目标显式转换为 xAPIC/x2APIC ICR；
+// 编码测试不代表 APIC 已在实靴启用。
+// P7-x30：最后用户D 使用独立 `USER_D_WAKE_OBJ/SIG` keyed sleep；yielder 等 C/D 两路真实匹配、重复匹配均为0 后再退出，
+// D 保存 WakeReason，AOD/coalesce 门在 block_current 入队点真实消费；退出恢复 nominal 配置；一次性 boot watchdog 早报回切失败。
+// P7-x31：x86 HAL容量/热压/频率面改为32槽per-CPU数组，并增加 `CpuPerf`/`PerfHook`；设备层可为Big/Mid/Little/Prime
+// 提供独立capacity、thermal_pressure、freq_scale，调度器已有cpu_capacity/effective_capacity/freq_scale消费口无需改ABI。
 //
 // 引导协议（G-eco fw_cfg 同款方法论：四层实证收敛，QEMU 11.0.3 源码核实）：
 //  - multiboot 路对 ELF64 明确拒收（hw/core/loader.c：EM_X86_64 直接报
@@ -27,14 +81,17 @@
 // 机器断言）+ `X86 ok`。
 //
 // 范围盒子（ADR #41）：五原语（串口 + 定时器 + 异常向量 + 上下文切换 +
-// SVC 入口）全落地——IDT 装 0..31 异常门（#DF/#SS 挂 IST1）+ 0x20 定时器
-// 门；意外向量（32..255 无门）→ #GP(13) → dump + `EXC panic` halt（smoke
-// 快败 grep；三重故障路退役为有门可观测）。收官 gate = smoke-x86 挂 CI。
-// SMP/ACPI/PCIe/APIC 永不进 v1 盒。
+// SVC 入口）全落地；PVH shared SMP 已走通 per-CPU TSS/GDT/TR、TLB shootdown
+// 真回执、用户 CR3 下 LAPIC 映射、显式注入的用户态 AP 闭环（`X86 AP-USER ok`），
+// 并经 `user_ap_capable` 架构门让生产 `place()` 对 spread 用户任务生效（`X86 AP-ROUTE ok`）。
+// 剩余：AP 用户态抢占/跨核偷取/用户 CR3 下击落的多任务并发压测、x86 EM/EAS 数据源。
 
 #![no_std]
 #![no_main]
 
+mod fwcfg;
+#[cfg(feature = "pvh-smp")]
+mod pvh_smp;
 mod efi_keyboard;
 #[cfg(feature = "bsh-start")]
 mod bsh_start;
@@ -60,6 +117,14 @@ mod mini_disk;
 mod efi_user_stack;
 mod efi_user_tls;
 mod efi_window;
+// P7-x7：调度 HAL 面迁出成独立 crate（host 可测）；别名保住既有路径名。
+use berry_hal_x86_64 as sched_hal;
+mod alloc_bump;
+// P7-x12：全局分配器（bump）——berry-sched 的 `Box<Task>` 链接前提。
+#[global_allocator]
+static ALLOC: alloc_bump::BumpHeap = alloc_bump::BumpHeap;
+// P7-x15：ktest 独占任务盒（`Box::leak`）需要 alloc crate 面。
+extern crate alloc;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
@@ -75,17 +140,18 @@ global_asm!(
     "    .long 4",              // descsz
     "    .long 18",             // XEN_ELFNOTE_PHYS32_ENTRY
     "    .asciz \"Xen\"",
-    "    .long _start",         // 32 位物理入口（链接基址 0x100000 < 4GiB）
+    "    .long _start",         // 32 位物理入口（链接基址 32 MiB < 4 GiB）
     // rustc 1.97 默认 Intel 语法（本仓 aarch64 全线 AT&T——显式钉死防漂）
     options(att_syntax)
 );
 
 // ---------- GDT + boot 页表（.rodata 文件面预零：PT_LOAD 装载即零，弹床免清）----------
-// P7-x4：GDT 扩 7 quads——0x18 用户代码 / 0x20 用户数据（DPL3）/ 0x28+0x30 TSS
-// 描述符（16B 系统描述符，运行期 gdt_tss_init 填）。恒等映射把 .rodata 页映
-// RW（硬件写权限看 PTE 位不看 PT_LOAD 旗标，P7-x0 留档）——运行期写 0x28/0x30
+// P7-x4：GDT 扩 7 quads——0x18 用户代码 / 0x20 用户数据（DPL3）/ TSS 描述符；
+// P7-x17 扩 8 quads：0x28 加用户代码（sysret 落点），TSS 描述符移 0x30+0x38
+//（16B 系统描述符，运行期 gdt_tss_init 填）。恒等映射把 .rodata 页映
+// RW（硬件写权限看 PTE 位不看 PT_LOAD 旗标，P7-x0 留档）——运行期写 0x30/0x38
 // 不 fault。boot 32 位侧 lgdt 仍 limit=23（弹床只需前 3 段）；gdt_tss_init 以
-// limit=55 重载。.balign 4096 的 pml4 吸收 32B 扩展，无搬迁。
+// limit=63 重载。.balign 4096 的 pml4 吸收扩展，无搬迁。
 global_asm!(
     ".section .rodata",
     ".balign 16",
@@ -94,14 +160,25 @@ global_asm!(
     "    .quad 0",                    // 0x00：空描述符
     "    .quad 0x00AF9A000000FFFF",  // 0x08：64 位代码（L=1, D=0, P=1, exec）
     "    .quad 0x00CF92000000FFFF",  // 0x10：数据（RW, P=1）
-    "    .quad 0x00AFFA000000FFFF",  // 0x18：用户代码（L=1, DPL3）
-    "    .quad 0x00CFF2000000FFFF",  // 0x20：用户数据（RW, DPL3）
-    "    .quad 0",                    // 0x28：TSS 描述符 low（运行期填）
-    "    .quad 0",                    // 0x30：TSS 描述符 high（<4GiB 恒 0）
+    "    .quad 0x00AFFA000000FFFF",  // 0x18：用户代码（L=1, DPL3）—— iretq 进 CPL3 的 cs=0x1B
+    "    .quad 0x00CFF2000000FFFF",  // 0x20：用户数据（RW, DPL3）—— ss=0x23 / sysret 的 SS=STAR[47:32]+8
+    // P7-x17：sysret 载 CS = STAR[47:32]+0x10 = 0x18+0x10 = 0x2B（index 5）——此处必须
+    // 是一枚 64 位用户代码描述符。首版 TSS 描述符占着 0x28，sysret 后的 CS=0x2B 指向
+    // 系统段：TCG 的 sysret 不校验、syscall/sysret 往返照常，但 timer ISR 从 CPL3
+    // iretq 回用户即 #GP(0x28)（QEMU 实证：err=0x28=选择子 0x2B 去 RPL）。
+    "    .quad 0x00AFFA000000FFFF",  // 0x28：用户代码（sysret 落点，L=1, DPL3）
+    "    .quad 0",                    // 0x30：TSS 描述符 low（运行期填）
+    "    .quad 0",                    // 0x38：TSS 描述符 high（<4GiB 恒 0）
+    "    .zero 496",                  // 0x40..：31 个 AP TSS 描述符对（每核 16B）
     ".balign 8",
     "gdtr64:",
-    "    .word 23",                   // limit = 3 段 × 8 - 1（boot 32 位侧够用；gdt_tss_init 重载 55）
+    "    .word 23",                   // limit = 3 段 × 8 - 1（boot 32 位侧够用；gdt_tss_init 重载 559）
     "    .long gdt64",                // 32 位 lgdt 只取 6 字节（word limit + dword base）
+    ".balign 8",
+    ".globl GDTR64",
+    "GDTR64:",                        // 64 位侧完整 10 字节 GDTR（limit + 8B base）
+    "    .word 559",                  // = GDT_LIMIT（6 段 + 32 对 TSS 描述符）
+    "    .quad gdt64",
     ".balign 4096",
     ".globl pml4",
     "pml4:",
@@ -123,8 +200,10 @@ global_asm!(
     "pvh_start_info:",
     "    .long 0",
     ".balign 16",
+    ".globl boot_stack",
     "boot_stack:",
     "    .space 16384",
+    ".globl boot_stack_top",
     "boot_stack_top:",
     options(att_syntax)
 );
@@ -254,6 +333,10 @@ global_asm!(
 
 static mut EFI_PROBE_DATA: u64 = 0x4245_5252_5945_4649;
 static mut EFI_PROBE_BSS: u64 = 0;
+// K1 刀 1：页帧分配器——位图 4 GiB 上限 128 KiB。boot 期填（CMOS 真源），运行期只在
+// IRQ 屏蔽内调（`new_user_aspace` 建任务 L4 时经 `TableSource` 分配）。单写者。
+static mut FRAME_BITS: berry_x86::frame::Bitmask = [0u64; berry_x86::frame::WORDS];
+static mut FRAME_ALLOC: berry_x86::frame::FrameAlloc = berry_x86::frame::FrameAlloc::new();
 
 #[no_mangle]
 extern "C" fn berry_x86_efi_probe(user_base: usize, user_len: usize, rootfs: usize, rootfs_len: usize, fb: u64, geometry: u64) -> ! {
@@ -367,8 +450,8 @@ unsafe fn efi_own_cpu_tables(window: Option<efi_window::Window>) -> bool {
     asm!("mov %cr3, {cr3}", "mov %cs, {cs:x}", "str {tr:x}", "sgdt ({g})", "sidt ({i})",
         cr3 = out(reg) cr3, cs = out(reg) cs, tr = out(reg) tr,
         g = in(reg) &mut gdtr, i = in(reg) &mut idtr, options(att_syntax, nostack));
-    cr3 == l4 as u64 && cs == 8 && tr == 0x28
-        && gdtr.base == core::ptr::addr_of!(gdt64) as u64 && gdtr.limit == 55
+    cr3 == l4 as u64 && cs == 8 && tr == TSS_SELECTOR
+        && gdtr.base == core::ptr::addr_of!(gdt64) as u64 && gdtr.limit == GDT_LIMIT
         && idtr.base == core::ptr::addr_of!(IDT) as u64 && idtr.limit == 4095
 }
 
@@ -394,6 +477,9 @@ global_asm!(
     "    mov %rsp, %rbp",
     "    and $-16, %rsp",
     "    sub $8, %rsp",              // 9 push 奇数——call 前 RSP 补 8 凑 16 对齐（SysV）
+    // P7-x6：call 前以 `lea 8(%rbp), %rdi` 把 CPU 中断帧尾（[rip][cs][rflags]
+    // ——同 CPL 来源不压 rsp/ss、CPL3 来源追加，前三项同位）作首参递入 Rust
+    // 处理函数；rbp 是上方 `mov %rsp, %rbp` 定下的桩帧指针，8(%rbp) 恰是 rip 槽。
     "    push %rax",
     "    push %rdi",
     "    push %rsi",
@@ -403,6 +489,7 @@ global_asm!(
     "    push %r9",
     "    push %r10",
     "    push %r11",
+    "    lea 8(%rbp), %rdi",         // P7-x6：CPU 中断帧尾（rip 槽）作首参递入；rbp = 桩帧指针
     "    call x86_timer_irq",
     "    pop %r11",
     "    pop %r10",
@@ -543,7 +630,7 @@ global_asm!(
 
 extern "C" {
     static pvh_start_info: u32;
-    static gdt64: u64;   // P7-x4：GDT 基（u64 桩取地址，运行期写 0x28/0x30 描述符）
+    static gdt64: u64;   // P7-x4：GDT 基（u64 桩取地址，运行期写 0x30/0x38 TSS 描述符）
     static mut pml4: [u64; 512];    // boot 页表三级（用户页 U/S 授权的 RMW 对象）
     static mut pdpt: [u64; 512];
     static mut pd: [u64; 512];
@@ -588,14 +675,18 @@ const HVM_START_MAGIC: u32 = 0x336e_c578;
 // ---------- COM1 串口（16550，-nographic 重定向到 stdio）----------
 const COM1: u16 = 0x3F8;
 
-unsafe fn outb(port: u16, val: u8) {
+pub(crate) unsafe fn outb(port: u16, val: u8) {
     asm!("out %al, %dx", in("al") val, in("dx") port, options(att_syntax, nomem, nostack, preserves_flags));
 }
 
-unsafe fn inb(port: u16) -> u8 {
+pub(crate) unsafe fn inb(port: u16) -> u8 {
     let ret: u8;
     asm!("in %dx, %al", lateout("al") ret, in("dx") port, options(att_syntax, nomem, nostack, preserves_flags));
     ret
+}
+/// 16 位端口写（fw_cfg 合并口的 selector——必须一次 2 字节写）。
+pub(crate) unsafe fn outw(port: u16, val: u16) {
+    asm!("out %ax, %dx", in("ax") val, in("dx") port, options(att_syntax, nomem, nostack, preserves_flags));
 }
 
 fn serial_init() {
@@ -624,6 +715,9 @@ fn serial_putc(c: u8) -> bool {
 }
 
 fn serial_puts(s: &[u8]) {
+    // Deepest leaf of every print chain (sched diag lines, with_print_lock
+    // closures, exc_dump): sample the boot-stack watermark here.
+    note_rsp();
     for &b in s {
         serial_putc(b);
     }
@@ -642,7 +736,12 @@ fn put_hex32(v: u32) {
 }
 
 fn put_dec(v: u32) {
-    let mut buf = [0u8; 10];
+    put_dec64(v as u64);
+}
+
+/// u64 十进制（TSC Hz 等 64 位量；u32 版委托至此）。
+pub(crate) fn put_dec64(v: u64) {
+    let mut buf = [0u8; 20];
     let mut i = 0;
     let mut n = v;
     loop {
@@ -682,6 +781,45 @@ fn park() -> ! {
 // 只放行 IRQ0（PIT ch0）。异常向量 0..31 dump 面已随 P7-x2 落地（见下节）。
 
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
+/// BSP 的 IRQ0 计数读面（IDLE-BACKOFF 的 `bsp_wakes` 遥测：tickless 证据）。
+pub(crate) fn timer_ticks() -> u64 {
+    TIMER_TICKS.load(Ordering::Relaxed) as u64
+}
+/// boot主循环进度：1=等待用户任务清零，2=已越过TIMER标记。仅watchdog诊断消费。
+static MAIN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+static TIMER_WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn x86_sched_tick_boundary(frame: *const sched_hal::IrqFrameTail) {
+    // P7-x5：调度边界收口到 sched_hal——PIT IRQ0 进入调度面的唯一入口在那边
+    // （现只计数 + 记帧尾形状；接共享 berry-sched 时替换 sched_hal::on_tick_boundary
+    // 的函数体为统一 trampoline，PIC handler 零改动）。P7-x6 起帧尾随 ISR 递入。
+    // P7-x17：帧来源分诊——用户代码段选择子即打断的是 CPL3（用户任务）：用户态 tick 计数。
+    // SAFETY: frame 由 timer_isr 桩指向当前 ISR 栈上的 CPU 中断帧尾（桩保证）；只读 cs 槽。
+    // cs=0x1B（iretq 进 CPL3：trampoline / enter_user）或 0x2B（sysret 落点，P7-x17）。
+    let cs = unsafe { (*frame).cs };
+    // Any CPL3 code selector is a real user-mode interrupt; keep the exact selectors
+    // in the comment as documentation while avoiding a false zero if STAR/GDT adds a
+    // compatible user code selector.
+    if cs & 3 == 3 {
+        USER_TICKS.fetch_add(1, Ordering::Relaxed);
+        let cur = berry_sched::current_task_ptr();
+        if !cur.is_null() {
+            let name = unsafe { (*cur).name };
+            if name == b"x86user" {
+                USER_TICKS_A.fetch_add(1, Ordering::Relaxed);
+            } else if name == b"x86user2" {
+                USER_TICKS_B.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // SAFETY: 同上。
+    unsafe { sched_hal::on_tick_boundary(frame) };
+    // P7-x13：接共享调度器——帧无关 tick 入口（`on_irq_tick` 的帧参数本就未用）。
+    // SAFETY: PIT ISR 语境、IF=0（中断门）；与 aarch64 `scheduler_tick_entry` 同合同。
+    // 本调用可能切走本 ISR（切到 RQ 里的任务），切回时从此处续行到 ISR 尾 iretq。
+    unsafe { berry_sched::scheduler_tick_entry_bare() };
+}
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -691,6 +829,10 @@ const PIT_CH0: u16 = 0x40;
 const PIT_CMD: u16 = 0x43;
 const PIT_HZ: u32 = 100;
 const TIMER_TICKS_GOAL: usize = 100;
+/// 用户任务样本的硬上限（PIT 拍）：正常 keyed/timeout 路径远早于此值完成；
+/// 到期仍有在役任务时由 IRQ watchdog 立即报 FAIL。
+const TIMER_TICKS_WAIT_MAX: usize = 160;
+const USER_WATCHDOG_TICKS: usize = 80;
 
 /// ICW 间真实硬件需要 settle 时间（QEMU 不需要）——读 0x80 调试口当 io_wait，
 /// Linux 同款惯例。
@@ -738,11 +880,135 @@ fn pit_init() {
     }
 }
 
-/// IRQ0 上下文（timer_isr 桩调入）。IF 已被中断门清零，无重入。
+/// PIT IRQ 的架构边界：当前 x86 最小运行域只记账并发送 EOI；共享
+/// berry-sched 接入时必须在此处替换为统一的 `on_irq_tick` trampoline，
+/// 不能在PIC handler内直接调用AArch64 HAL。保持该钩子单一，便于后续
+/// x86 单核→APIC 多核逐步接线。
 #[no_mangle]
-extern "C" fn x86_timer_irq() {
-    TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+extern "C" fn x86_timer_irq(frame: *const sched_hal::IrqFrameTail) {
+    note_rsp();
+    #[cfg(all(feature = "pvh-smp", feature = "x86-hpet"))]
+    pvh_smp::hpet_ack();
+    let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ticks >= USER_WATCHDOG_TICKS
+        && MAIN_PROGRESS.load(Ordering::Acquire) != 2
+        && SCHED_USER_ACTIVE.load(Ordering::Acquire) != 0
+        && !TIMER_WATCHDOG_FIRED.swap(true, Ordering::AcqRel)
+    {
+        serial_puts(b"X86 FAIL: early user watchdog ticks=");
+        put_dec(ticks as u32);
+        serial_puts(b" active=");
+        put_dec(SCHED_USER_ACTIVE.load(Ordering::Relaxed) as u32);
+        serial_puts(b" gate=");
+        put_dec(SCHED_USER_GATE_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+        serial_puts(b" sig=");
+        put_dec(SCHED_USER_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+        serial_puts(b" dsig=");
+        put_dec(SCHED_USER_D_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+        serial_puts(b" tout=");
+        put_dec(SCHED_USER_TIMEOUT_SEEN.load(Ordering::Relaxed) as u32);
+        serial_puts(b" utk=");
+        put_dec(USER_TICKS.load(Ordering::Relaxed) as u32);
+        serial_puts(b" schedtick=");
+        put_dec(x86_sched_tick_count() as u32);
+        serial_puts(b" rq=");
+        put_dec(berry_sched::cpu_drain_snapshot(0).rq_len as u32);
+        serial_puts(b" sw=");
+        put_dec(sched_hal::sw_park_readout().0 as u32);
+        let cur = berry_sched::current_task_ptr();
+        if cur.is_null() {
+            serial_puts(b" current=null\n");
+        } else {
+            serial_puts(b" current=");
+            for &b in unsafe { (*cur).name.iter().take(16) } {
+                serial_putc(b);
+            }
+            serial_puts(b" state=");
+            let state = match unsafe { (*cur).state } {
+                berry_sched::TaskState::Ready => 0,
+                berry_sched::TaskState::Running => 1,
+                berry_sched::TaskState::Blocked => 2,
+                berry_sched::TaskState::Exited => 3,
+            };
+            put_dec(state);
+            serial_puts(b" slice=");
+            put_dec(unsafe { (*cur).slice_left } as u32);
+            serial_puts(b"\n");
+        }
+        // This is the failure path itself: leave the interrupted user frame parked and
+        // make smoke observe X86 FAIL immediately, rather than waiting for its deadline.
+        x86_halt();
+    }
+    // P7-x13：EOI 先于调度边界——边界内可能 `context_switch` 切走本 ISR（aarch64 的
+    // 「每任务内核栈自带 IRQ 帧」模型）：若 EOI 留在切换之后，i8259 的 ISR 位滞留 →
+    // 不再投 IRQ0 → 新任务 sti 后永无 tick → 永不切回（QEMU 实证：-d int 8s 仅 1 次
+    // v=20，探针补发一次 EOI 后恢复 100Hz）。IF 此刻仍为 0（中断门），EOI 后不会在
+    // 本函数内嵌套；下一次 IRQ0 最早在 iretq / 新任务 sti 之后到来。
     pic_eoi_master();
+    x86_sched_tick_boundary(frame);
+}
+
+/// P7-x9：时间 face 的三架构臂（PIT 100Hz 单核形）——时钟读 = PIT 拍计数；
+/// 武装/屏蔽空实现（见 init 调用点注）。
+fn pit_now() -> u64 {
+    TIMER_TICKS.load(Ordering::Relaxed) as u64
+}
+/// `timer::init` 武装臂：BSP 的 PIT 保持 100 Hz 周期不动；AP 由 pvh_smp 换算成
+/// 本核 LAPIC oneshot 初值（切片 10——此前是空函数，sched 的 arm 在 AP 上零效果）。
+fn pit_arm(deadline: u64) {
+    #[cfg(feature = "pvh-smp")]
+    pvh_smp::ap_timer_arm(deadline);
+    #[cfg(not(feature = "pvh-smp"))]
+    let _ = deadline;
+}
+fn pit_mask(masked: bool) {
+    #[cfg(feature = "pvh-smp")]
+    pvh_smp::ap_timer_mask(masked);
+    #[cfg(not(feature = "pvh-smp"))]
+    let _ = masked;
+}
+
+/// TSC 时基（切片 9）：`cntvct` 从 BSP 的 PIT 拍计数切到每核自己的 TSC。
+/// PIT 拍作时基时 AP 的每次 tick 读到的是 BSP 的全局拍数——AP 的 LAPIC 周期
+/// 与 PIT 无关，`tick_on` 每次减的 slice 是 0 或 1 拍（随机），timeout/deadline
+/// 在 AP 上失真。TSC 在 x86_64 上 per-CPU 单调（QEMU 所有 vCPU 共享基准；真机
+/// INVTSC 同步），频率由 PIT 校准（10 拍窗口，±0.1%）。
+///
+/// 刻度化：`cntvct = rdtsc >> TSC_SHIFT`。tickface 快路（单乘）只对 ≤1 GHz 的
+/// 刻度开放，TSC 原始频率 1–5 GHz 会落到慢路（每次换算一次 u64 除法）；>>10 后
+/// 1–5 GHz 变 1–5 MHz 刻度，快路有效，分辨率 0.2–1 µs——比 PIT 的 10 ms 细
+/// 10⁴ 倍。片长 = 刻度频率/SLICE_HZ(10) = 100 ms，与 aarch64 virt（62.5 MHz/10）
+/// 同量级；PIT 时基下的 1 s 片是粗度妥协。
+const TSC_SHIFT: u32 = 10;
+pub(crate) static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn tsc_now() -> u64 {
+    // SAFETY: rdtsc 非特权、无副作用。
+    unsafe { core::arch::x86_64::_rdtsc() >> TSC_SHIFT }
+}
+
+/// 用 PIT 校准 TSC 频率。前置：PIT 已稳定运行（`TIMER_TICKS` 在涨）、IRQ 开。
+/// 窗口 = 10 拍（100 ms）。返回 TSC Hz；PIT 停摆返回 0。
+fn tsc_calibrate() -> u64 {
+    const WINDOW: u64 = 10;
+    let t0 = TIMER_TICKS.load(Ordering::Relaxed) as u64;
+    let c0 = tsc_now();
+    loop {
+        let t1 = TIMER_TICKS.load(Ordering::Relaxed) as u64;
+        if t1.wrapping_sub(t0) >= WINDOW {
+            let c1 = tsc_now();
+            let hz = (c1 - c0).wrapping_mul(PIT_HZ as u64) / WINDOW;
+            TSC_HZ.store(hz, Ordering::Release);
+            return hz;
+        }
+        hlt();
+    }
+}
+
+
+#[inline]
+fn x86_sched_tick_count() -> usize {
+    sched_hal::tick_boundary_count() as usize
 }
 
 #[derive(Clone, Copy)]
@@ -794,10 +1060,10 @@ fn make_gate(isr: usize, ist: u8) -> GateEntry {
     }
 }
 
-fn idt_init() {
-    // 0..31 CPU 异常门 + 0x20 定时器门。仅 bsh-input 另装 IRQ1/4。其他向量无门 →
-    // 触发即 #GP(13) → dump + EXC panic halt（有门可观测，三重故障路退役）。
-    let stubs: [usize; 32] = [
+/// 0..31 CPU 异常桩地址（BSP 与 AP IDT 共用——AP 上任何异常都必须进同一套
+/// `exc_common` → `x86_exception`，用户态来源走 CPL3 击杀臂，不再静默 halt）。
+pub(crate) fn x86_exception_stubs() -> [usize; 32] {
+    [
         core::ptr::addr_of!(exc_stub_0) as usize,
         core::ptr::addr_of!(exc_stub_1) as usize,
         core::ptr::addr_of!(exc_stub_2) as usize,
@@ -830,7 +1096,13 @@ fn idt_init() {
         core::ptr::addr_of!(exc_stub_29) as usize,
         core::ptr::addr_of!(exc_stub_30) as usize,
         core::ptr::addr_of!(exc_stub_31) as usize,
-    ];
+    ]
+}
+
+fn idt_init() {
+    // 0..31 CPU 异常门 + 0x20 定时器门。仅 bsh-input 另装 IRQ1/4。其他向量无门 →
+    // 触发即 #GP(13) → dump + EXC panic halt（有门可观测，三重故障路退役）。
+    let stubs = x86_exception_stubs();
     unsafe {
         let idt: *mut GateEntry = core::ptr::addr_of_mut!(IDT).cast();
         for (v, s) in stubs.iter().enumerate() {
@@ -861,6 +1133,265 @@ fn idt_init() {
 fn sti() {
     // sti 置 IF（改 RFLAGS）——不得标 preserves_flags
     unsafe { asm!("sti", options(att_syntax, nomem, nostack)) };
+}
+
+/// P7-x10：清 IF（改 RFLAGS）——不得标 preserves_flags。IRQ face 的关中断钩子用。
+fn cli() {
+    // SAFETY: 只改 RFLAGS.IF。
+    unsafe { asm!("cli", options(att_syntax, nomem, nostack)) };
+}
+
+/// P7-x10：读 RFLAGS 全宽（IF 位 bit 9 与 HAL 面保存值同位）。IRQ face 的保存钩子用。
+fn rflags() -> u64 {
+    let f: u64;
+    // SAFETY: pushfq/pop 只读标志寄存器。
+    unsafe { asm!("pushfq", "pop {0}", out(reg) f, options(att_syntax, preserves_flags)) };
+    f
+}
+
+/// IRQ face 四钩子（bin 侧物理臂）：保存 = 读 RFLAGS 后 cli；恢复 = 按保存值 IF 位 sti。
+pub(crate) fn x86_irq_save() -> u64 {
+    let f = rflags();
+    cli();
+    f & berry_hal_x86_64::RFLAGS_IF_BIT
+}
+pub(crate) fn x86_irq_restore(f: u64) {
+    if f & berry_hal_x86_64::RFLAGS_IF_BIT != 0 {
+        sti();
+    }
+}
+fn x86_irq_enable() {
+    sti();
+}
+fn x86_irq_disable() {
+    cli();
+}
+fn x86_irq_enabled() -> bool {
+    rflags() & berry_hal_x86_64::RFLAGS_IF_BIT != 0
+}
+
+/// P7-x16/x18：调度用户任务在役**计数**（多用户任务并存）/ 按退出码记账（dispatch 的
+/// nr=2 分流依据；退出码即任务身份：22 = 用户 A、28 = 用户 B）。
+pub(crate) static SCHED_USER_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static SCHED_USER_EXIT_A: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_EXIT_B: AtomicBool = AtomicBool::new(false);
+/// P7-x19：用户 C keyed wait 后的真实 tick 差；不再用常量人为抬高样本。
+static SCHED_USER_EXIT_C: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// P7-x20/P7-x30：用户 D（UTILITY + AOD keyed wake）的真实 keyed-wait 时长。
+static SCHED_USER_EXIT_D: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// P7-x21：D 的 sleep 是否真正打开过运行期 coalesce 门（AOD pressure + UTILITY intent）。
+static SCHED_USER_COALESCE_SEEN: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_UTILITY_SEEN: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_CONFIG_RESTORED: AtomicBool = AtomicBool::new(false);
+/// C/D 的启动闸门：A/B 退出后一次 keyed Signaled 唤醒两名 waiter，去掉 nr=64 轮询。
+static SCHED_USER_AB_EXITED: AtomicUsize = AtomicUsize::new(0);
+static SCHED_USER_GATE_SIGNAL_MATCHES: AtomicUsize = AtomicUsize::new(0);
+static SCHED_USER_GATE_WAKE_MATCHES: AtomicUsize = AtomicUsize::new(0);
+static SCHED_USER_GATE_TIMEOUT: AtomicBool = AtomicBool::new(false);
+const USER_AB_WAKE_OBJ: usize = 0x5A17_2202;
+const USER_AB_WAKE_SIG: u64 = 1 << 35;
+/// P7-x22：用户 C keyed sleep → yielder `wake_matching` 的活证。
+static SCHED_USER_SIGNAL_ARMED: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_SIGNAL_MATCHES: AtomicUsize = AtomicUsize::new(0);
+/// P7-x24：同一 keyed waiter 第二次唤醒的幂等证据（wake_matching 返回 0）。
+static SCHED_USER_SIGNAL_REPEAT_ZERO: AtomicBool = AtomicBool::new(false);
+/// P7-x30：D 的 AOD/coalesce sleep 也用独立 keyed wake，避免最后一个阻塞者只靠超时。
+static SCHED_USER_D_SIGNAL_ARMED: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_D_SIGNAL_SEEN: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_D_SIGNAL_MATCHES: AtomicUsize = AtomicUsize::new(0);
+static SCHED_USER_D_SIGNAL_REPEAT_ZERO: AtomicBool = AtomicBool::new(false);
+const USER_D_WAKE_OBJ: usize = 0x5A17_2201;
+const USER_D_WAKE_SIG: u64 = 1 << 34;
+const USER_WAKE_OBJ: usize = 0x5A17_2200;
+const USER_WAKE_SIG: u64 = 1 << 33;
+/// C 在 keyed Signaled 后另做一次纯 sleep；nr=66 只有真实 expire 才置位。
+static SCHED_USER_TIMEOUT_SEEN: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_FATAL: AtomicBool = AtomicBool::new(false);
+
+/// P7-x17：切换钩子对两名用户分别钉住「时间片抢占」和「随后重新切入」。
+/// `SwitchKind::Preempt` 来自真实 tick 片耗尽，不把 Block/Exit 误算成抢占。
+static SCHED_USER_A_PREEMPTED: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_A_RETURNED: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_B_PREEMPTED: AtomicBool = AtomicBool::new(false);
+static SCHED_USER_B_RETURNED: AtomicBool = AtomicBool::new(false);
+static USER_TICKS_A: AtomicUsize = AtomicUsize::new(0);
+static USER_TICKS_B: AtomicUsize = AtomicUsize::new(0);
+
+fn x86_sched_switch_probe(prev: &berry_sched::Task, next: &berry_sched::Task, kind: berry_sched::SwitchKind) {
+    let prev_a = prev.name == b"x86user";
+    let prev_b = prev.name == b"x86user2";
+    let next_a = next.name == b"x86user";
+    let next_b = next.name == b"x86user2";
+    if kind == berry_sched::SwitchKind::Preempt {
+        if prev_a { SCHED_USER_A_PREEMPTED.store(true, Ordering::Release); }
+        if prev_b { SCHED_USER_B_PREEMPTED.store(true, Ordering::Release); }
+    }
+    if next_a && !prev_a && SCHED_USER_A_PREEMPTED.load(Ordering::Acquire) {
+        SCHED_USER_A_RETURNED.store(true, Ordering::Release);
+    }
+    if next_b && !prev_b && SCHED_USER_B_PREEMPTED.load(Ordering::Acquire) {
+        SCHED_USER_B_RETURNED.store(true, Ordering::Release);
+    }
+}
+
+/// wake_matching 的调用契约是 IRQ 屏蔽窗；yielder 本身保持 IF=1 等待中断，
+/// 所以每次匹配都显式保存/清除/恢复 IF，避免在锁窗中被 tick 重入。
+#[inline]
+fn x86_wake_matching(obj: usize, signals: u64) -> usize {
+    let saved = x86_irq_save();
+    let matched = berry_sched::wake_matching(obj, signals);
+    x86_irq_restore(saved);
+    matched
+}
+
+/// P7-x17：让点任务自证计数（每醒一次 +1）；醒 `YIELDER_GOAL` 次后退出。
+static YIELDER_TICKS: AtomicUsize = AtomicUsize::new(0);
+const YIELDER_GOAL: usize = 2;
+/// P7-x17：落在用户态（帧 cs=0x1B）的 tick 数——用户任务被中断/抢占的直接证据。
+static USER_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn x86_sched_yielder(_arg: usize) -> ! {
+    berry_hal_x86_64::enable_irq();
+    loop {
+        let k = YIELDER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if SCHED_USER_SIGNAL_ARMED.load(Ordering::Acquire) {
+            let matched = x86_wake_matching(USER_WAKE_OBJ, USER_WAKE_SIG);
+            if matched != 0 {
+                SCHED_USER_SIGNAL_MATCHES.fetch_add(matched, Ordering::AcqRel);
+                SCHED_USER_SIGNAL_ARMED.store(false, Ordering::Release);
+                // 同键/同信号再次唤醒：睡者已摘，必须没有重复匹配。
+                if x86_wake_matching(USER_WAKE_OBJ, USER_WAKE_SIG) == 0 {
+                    SCHED_USER_SIGNAL_REPEAT_ZERO.store(true, Ordering::Release);
+                }
+            }
+        }
+        if SCHED_USER_D_SIGNAL_ARMED.load(Ordering::Acquire) {
+            let matched = x86_wake_matching(USER_D_WAKE_OBJ, USER_D_WAKE_SIG);
+            if matched != 0 {
+                SCHED_USER_D_SIGNAL_MATCHES.fetch_add(matched, Ordering::AcqRel);
+                SCHED_USER_D_SIGNAL_ARMED.store(false, Ordering::Release);
+                if x86_wake_matching(USER_D_WAKE_OBJ, USER_D_WAKE_SIG) == 0 {
+                    SCHED_USER_D_SIGNAL_REPEAT_ZERO.store(true, Ordering::Release);
+                }
+            }
+        }
+        // 两个 keyed sleeper 都真正摘下后才退出；避免最后一个 waiter 尚未入 SLEEPQ 时退场。
+        if k >= YIELDER_GOAL
+            && SCHED_USER_SIGNAL_MATCHES.load(Ordering::Acquire) == 1
+            && SCHED_USER_D_SIGNAL_MATCHES.load(Ordering::Acquire) == 1
+        {
+            berry_sched::exit_current();
+        }
+        x86_wfi();
+    }
+}
+
+/// P7-x15：ktest 独占任务盒的入口（永不执行——盒只进 REAPQ/离场槽）。
+extern "C" fn x86_sched_dummy(_arg: usize) -> ! {
+    loop {
+        x86_wfi();
+    }
+}
+
+/// P7-x13：探针任务自证计数（每醒一次 +1）；醒 `PROBE_GOAL` 次后退出。
+static PROBE_TICKS: AtomicUsize = AtomicUsize::new(0);
+const PROBE_GOAL: usize = 3;
+
+/// P7-x12/x13：调度器探针任务——经 berry-sched spawn 入 RQ，首个 tick 直派：切换 asm
+/// 的 ret 弹 trampoline → rdi=arg → 进此函数。此刻 **IF=0**（中断门进入 ISR 后切来，
+/// 新任务的 IF 态由任务自管——aarch64 任务入口同律）：先经 HAL 面开中断（IF 影子同步），
+/// 再「等中断 → 计数」PROBE_GOAL 次后 `exit_current`（切回 IDLE = boot 环；退出任务经
+/// REAPQ 由 tick 排水回收）。不退出就是独占者——RQ 空时片燃尽不出选（设计如此），
+/// boot 环永不恢复（QEMU 实证：989 拍全落在探针栈上）。
+extern "C" fn x86_sched_probe(_arg: usize) -> ! {
+    berry_hal_x86_64::enable_irq();
+    loop {
+        let k = PROBE_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if k >= PROBE_GOAL {
+            berry_sched::exit_current();
+        }
+        x86_wfi();
+    }
+}
+
+/// P7-x10：idle 钩子（bin 侧物理臂）。
+/// x86 的 WFI 语义（刀 15 发现）：aarch64 的 WFI 在中断屏蔽下也被 pending 中断唤醒——共享
+/// `idle_loop` 以 IF=0 进 `idle_wait`、醒后再短暂开中断取走，就建立在这个语义上；x86 的 `hlt`
+/// 在 IF=0 下**不醒**（只有 NMI/SMI/reset），BSP 从没跑过空闲环所以这条缝今天才暴露。
+/// 做法：先查 pending（8259 IRR + LAPIC IRR），有则直接返回（环随后 enable_irq 取走）；
+/// 否则 `pushfq; sti; hlt; popfq`（保留调用方 IF）。醒来后环在再次睡前重查工作量（pick/
+/// has_eligible 先于 idle_wait），
+/// 故无丢失唤醒。**无残余窗口**：x86 的 STI 中断允许效果延迟一条指令生效（STI shadow）——
+/// `sti` 之前已 pending 的中断一定在 `hlt` 执行之后才被识别、hlt 随即唤醒，中断不可能卡在
+/// sti 与 hlt 之间（Linux `native_safe_halt` 用 `sti; hlt` 正是此理）；`irq_pending()` 预检因此
+/// 只是优化（省一次立刻醒的 hlt 进入），不是正确性所需。
+fn x86_wfi() {
+    // `legacy-bsp-park` 回退：裸 hlt（旧 BSP park 环与 AP 环都以 IF=1 进 `idle_wait`）。
+    // WFI 语义版随 `bsp-idle-loop`（pvh-smp 默认）编入。曾以为它导致 "no EL0 ticks after TLB
+    // shootdown"（1/4），后来证实是探针射落门的时序彩票（≥4 拍才射落、任务寿命已过大半）。
+    #[cfg(any(not(feature = "bsp-idle-loop"), feature = "legacy-bsp-park"))]
+    {
+        hlt();
+    }
+    // IF=1：裸 hlt（AP 环）。IF=0（共享 idle_loop）：查 pending（有则返回，环随后 enable_irq
+    // 取走）；否则 sti;hlt;popfq 保留 IF=0（环醒后自己 enable/disable）。醒来后环在再次睡前重查
+    // 工作量（pick/has_eligible 先于 idle_wait），故无丢失唤醒；STI shadow 保证 `sti` 前
+    // pending 的中断在 hlt 后识别（见函数头注释），无残余窗口。
+    #[cfg(all(feature = "bsp-idle-loop", not(feature = "legacy-bsp-park")))]
+    {
+        if rflags_if() {
+            hlt();
+            return;
+        }
+        if irq_pending() {
+            return;
+        }
+        unsafe {
+            // pushfq/popfq 触碰栈（红区不可用）：不给 nostack/nomem。
+            asm!("pushfq", "sti", "hlt", "popfq");
+        }
+    }
+}
+#[cfg(all(feature = "bsp-idle-loop", not(feature = "legacy-bsp-park")))]
+#[inline]
+fn rflags_if() -> bool {
+    let f: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", out(reg) f, options(nostack));
+    }
+    f & 0x200 != 0
+}
+#[cfg(all(feature = "bsp-idle-loop", not(feature = "legacy-bsp-park")))]
+/// 8259 IRR（只有 cpu 0 查：PIC 由 BSP 持有，AP 写 OCW3 会改 BSP 的读选择——首版就撞了
+/// "no EL0 ticks after TLB shootdown"；OCW3=0x0A 选 IRR 读，0x0B 是 ISR；屏蔽从片级联位 2）
+/// + LAPIC IRR（0x200..0x270，所有核）。
+fn irq_pending() -> bool {
+    if berry_hal_x86_64::smp::cpu_id() == 0 {
+        unsafe {
+            outb(0x20, 0x0A);
+            let master = inb(0x20);
+            outb(0xA0, 0x0A);
+            let slave = inb(0xA0);
+            if master & 0xFB != 0 || slave != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(feature = "pvh-smp")]
+    {
+        // AP 与 BSP 都经 LAPIC 收 IPI/定时器；x2APIC 不在支持面。
+        if pvh_smp::lapic_irq_pending() {
+            return true;
+        }
+    }
+    false
+}
+fn x86_halt() -> ! {
+    cli();
+    loop {
+        hlt();
+    }
 }
 
 // ---------- P7-x2：异常 dump 面 + #UD 自证恢复（ADR #41 五原语之 3/5）----------
@@ -906,6 +1437,10 @@ const EXC_NAMES: [&str; 32] = [
 
 static EXC_SELFTEST: AtomicBool = AtomicBool::new(false);
 static EXC_RECOVERED: AtomicBool = AtomicBool::new(false);
+/// 切片 8：最近一次用户态故障（CPL3 来源异常）的取证面——向量、rip、CR2。
+pub(crate) static USER_FAULT_VEC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub(crate) static USER_FAULT_RIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static USER_FAULT_CR2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const EXC_CANARY: u64 = 0x600d_f00d_c0de_0006; // 低 4 位 = #UD 向量号 6
 
 fn read_cr2() -> u64 {
@@ -971,7 +1506,48 @@ fn exc_dump(f: &ExcFrame) {
 /// 「别处 #UD 被误恢复」的可达路径（release 代码零 ud2/unreachable 指令）。
 #[no_mangle]
 extern "C" fn x86_exception(frame: &mut ExcFrame) {
+    note_rsp();
     exc_dump(frame);
+   if frame.vec == 8 {
+       // #DF forensics: which CPU, its TSS.rsp0 and CR3 — the two things a
+       // CPL3→CPL0 syscall-entry fault depends on.
+       let cpu = berry_hal_x86_64::smp::cpu_id();
+       let rsp0 = unsafe { core::ptr::addr_of!(PER_CPU_TSS[cpu]).cast::<u8>().add(4).cast::<u64>().read_unaligned() };
+       let cr3: u64;
+       unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags)) };
+       serial_puts(b"X86 #DF cpu=");
+       put_dec(cpu as u32);
+       serial_puts(b" rsp0=0x");
+       put_hex64(rsp0);
+       serial_puts(b" cr3=0x");
+       put_hex64(cr3);
+       serial_puts(b"\n");
+   }
+    // Slice 8: a fault from CPL3 is a *task* fault, not a kernel fault. The
+    // current task is a user task (ttbr0 != 0 — no kernel path runs at CPL3),
+    // so deliver it the way aarch64 does: count, record, switch away forever.
+    // The fault frame lives on the dying task's own kernel stack (TSS.rsp0).
+    // Before this arm any user wild pointer halted the whole machine.
+    if frame.cs & 3 != 0 {
+        USER_FAULT_VEC.store(frame.vec as u32, Ordering::Relaxed);
+        USER_FAULT_RIP.store(frame.rip, Ordering::Relaxed);
+        USER_FAULT_CR2.store(read_cr2(), Ordering::Relaxed);
+        // Second-fault detector: a user task that already exited and faulted
+        // again means something re-dispatched a dead task (its kstack/L4 may
+        // already be recycled). Surface it loudly instead of #DF'ing later.
+        if let Some(state) = berry_sched::current_task_state_debug() {
+            if state == berry_sched::TaskStateDebug::Exited {
+                serial_puts(b"X86 FAIL: CPL3 fault on an already-exited task vec=");
+                put_dec(frame.vec as u32);
+                serial_puts(b" rip=0x");
+                put_hex64(frame.rip);
+                serial_puts(b"\n");
+                x86_halt();
+            }
+        }
+        // SAFETY: exception context (IF=0, no locks held); CURRENT is a user task.
+        unsafe { berry_sched::user_fault_exit() }
+    }
     if frame.vec == 6 && frame.cs & 3 == 0 && EXC_SELFTEST.swap(false, Ordering::SeqCst) {
         frame.rip += 2; // 恢复点 = ud2 后第一条（asm 块内/编译器代码皆续行）
         EXC_RECOVERED.store(true, Ordering::SeqCst);
@@ -989,26 +1565,9 @@ extern "C" fn x86_exception(frame: &mut ExcFrame) {
 // 中断使能态；timer 中断落在当前栈上、iretq 原样返回，与切换 asm 无交织）。
 // ARM64 task.rs TaskContext 的 x86 对位面。
 
-/// 字段序 = 内存升序，与 context_switch asm 的偏移逐一对齐（0..=6 × 8B）。
-#[repr(C)]
-struct TaskContext {
-    rbx: u64,
-    rbp: u64,
-    r12: u64,
-    r13: u64,
-    r14: u64,
-    r15: u64,
-    rsp: u64, // 保存点 = call 压入的返回地址槽——切回时 ret 弹它在此续行
-}
-
-// wire 形状编译期钉板（GateEntry/Idtr/ExcFrame 同款惯例）：布局错 = 静默
-// 错切换，单侧漂移须在编译期炸响。
-const _: () = assert!(core::mem::size_of::<TaskContext>() == 56);
-
-impl TaskContext {
-    const ZERO: TaskContext =
-        TaskContext { rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0, rsp: 0 };
-}
+// P7-x11：TaskContext 形状迁入 berry-hal-x86_64::task（host 可钉；下方 asm 偏移与
+// crate 内 const 钉板逐一对齐——两侧单漂即编译期炸响）。
+use berry_hal_x86_64::task::TaskContext;
 
 // 保存当前任务的 callee-saved + rsp 进 *cur，载入 *next 的同名并 ret。对
 // 「被切走的任务」这是一次正常的函数调用往返（SysV callee-saved 契约按逻辑
@@ -1056,6 +1615,87 @@ global_asm!(
     options(att_syntax)
 );
 
+// P7-x11：带 on_cpu 释放的切换臂 + 两枚任务入口 trampoline（berry-hal-x86_64::task
+// 的钩子目标）。释放写落在「保存完 cur、载入 next 之前」——与 aarch64
+// `context_switch_release` 的 `stlrb` 同位（x86 TSO 下单字节 store 即 release）。
+global_asm!(
+    ".section .text, \"ax\"",
+    ".globl x86_context_switch_release",
+    ".type x86_context_switch_release, @function",
+    "x86_context_switch_release:",
+    "    movq %rbx, 0(%rdi)",
+    "    movq %rbp, 8(%rdi)",
+    "    movq %r12, 16(%rdi)",
+    "    movq %r13, 24(%rdi)",
+    "    movq %r14, 32(%rdi)",
+    "    movq %r15, 40(%rdi)",
+    "    movq %rsp, 48(%rdi)",
+    "    testq %rdx, %rdx",
+    "    jz 1f",
+    "    movb $0, (%rdx)",
+    "1:",
+    // P7-x16：先换核栈顶再载入 next——CPL3 来源的中断 / syscall 桩按本核 TSS.rsp0
+    // 落到 next 自己的内核栈（aarch64 SP_EL1 随任务走的对位面）。TSS 由本核逻辑
+    // 号索引：AP 永不写 BSP 的 TSS。rax/rcx/rdx 是 caller-saved，本函数合同内可破坏。
+    "    movq 56(%rsi), %rax",
+    "    xorl %ecx, %ecx",
+    "    str %cx",
+    "    andq $0xfff8, %rcx",
+    "    subq $0x30, %rcx",
+    "    shrq $4, %rcx",
+    "    imulq $104, %rcx, %rcx",
+    "    movq %rax, {percpu_tss}+4(%rcx)",
+    "    movq 0(%rsi), %rbx",
+    "    movq 8(%rsi), %rbp",
+    "    movq 16(%rsi), %r12",
+    "    movq 24(%rsi), %r13",
+    "    movq 32(%rsi), %r14",
+    "    movq 40(%rsi), %r15",
+    "    movq 48(%rsi), %rsp",
+    "    ret",
+    ".size x86_context_switch_release, . - x86_context_switch_release",
+    // 内核任务 trampoline：rbx=entry、r12=arg → SysV 首参后跳 entry。
+    ".globl x86_task_trampoline",
+    ".type x86_task_trampoline, @function",
+    "x86_task_trampoline:",
+    "    movq %r12, %rdi",
+    "    sti",
+    "    jmp *%rbx",
+    ".size x86_task_trampoline, . - x86_task_trampoline",
+    // ↑ `sti`（切片 10）：新内核任务起步即解蔽——首次 switch 经 `ret` 进此蹦床
+    // （非 iretq），继承切换时刻的 IF=0（yield/tick/IRQ 路径都先屏蔽）。不解蔽 →
+    // 内核任务永跑在屏蔽态：片不到期、超时不触发、AP 上收不到 tick（实抓：
+    // oneshot 探针内核任务自旋 15 s 零 tick，LAPIC 已倒数到 0 但中断不投递）。
+    // 与 aarch64 `task_entry_trampoline` 的 `msr daifclr,#2` 同构；switch 本身仍在
+    // IF=0 完成，解蔽在 switch 之后的蹦床里。
+    // 用户任务 trampoline：参向量落 SysV 寄存器、callee-saved 清零（K2 入口洁净），iretq 进 CPL3。
+    ".globl x86_user_trampoline",
+    ".type x86_user_trampoline, @function",
+    "x86_user_trampoline:",
+    "    movq %rbx, %rdi",
+    "    movq %r12, %rsi",
+    "    movq %rbp, %rdx",
+    "    movq %r13, %rcx",
+    "    movq %r14, %r8",
+    "    movq %r15, %r9",
+    "    xorl %eax, %eax",
+    "    xorl %ebx, %ebx",
+    "    xorl %ebp, %ebp",
+    "    xorl %r12d, %r12d",
+    "    xorl %r13d, %r13d",
+    "    xorl %r14d, %r14d",
+    "    xorl %r15d, %r15d",
+    "    iretq",
+    ".size x86_user_trampoline, . - x86_user_trampoline",
+    percpu_tss = sym PER_CPU_TSS,
+    options(att_syntax)
+);
+extern "C" {
+    fn x86_context_switch_release(cur: *mut TaskContext, next: *const TaskContext, on_cpu: *const AtomicBool);
+    fn x86_task_trampoline() -> !;
+    fn x86_user_trampoline() -> !;
+}
+
 // ---------- P7-x4：SYSCALL/SYSRET 入口 + TSS 栈槽（ADR #41 五原语之 5/5）----------
 // syscall 主体栈（16 对齐——movabsq 载入后 RSP≡0，4 push 32B 保持，call 边界
 // SysV 对齐成立）+ IST1 专用栈（#DF/#SS 换栈目标，4KiB——dump 定长输出够用）。
@@ -1068,24 +1708,22 @@ global_asm!(
     ".globl sys_kstack_top",
     "sys_kstack_top:",
     ".balign 16",
-    ".globl ist_stack",
-    "ist_stack:",
-    "    .space 4096",
-    ".globl ist_stack_top",
-    "ist_stack_top:",
     ".balign 8",
-    ".globl sys_user_rsp",
-    "sys_user_rsp:",
-    "    .quad 0",
+    // P7-x16：syscall 主体栈（每次入口的 user_rsp 也随本任务桩帧保存）。
+    // sysret_main_rsp 仅供 boot 的 enter_user 一次性返回；阻塞用户任务不读全局槽。
     ".globl sysret_main_rsp",
     "sysret_main_rsp:",
+    "    .quad 0",
+    ".globl sysret_if_mask",
+    "sysret_if_mask:",
     "    .quad 0",
     options(att_syntax)
 );
 
 // syscall 入口（LSTAR 目标）。FMASK 已清 IF ⇒ 首指令前无中断窗；syscall 不换
-// 栈——rsp 仍是用户栈，先保存再切 sys_kstack。桩帧（内存升序，[rsp] 起）：
-// [nr][arg][rcx][r11]——r11/rcx 是 sysret 的返回对（rip/rflags），随帧保全。
+// 栈——rsp 仍是用户栈。`user_rsp` 与一个对齐填充字随 nr/arg/rcx/r11
+// 一起压到当前任务的 TSS.rsp0 栈；任务阻塞并切走时，整枚帧随任务上下文保留。
+// 桩帧（内存升序，[rsp] 起）：[nr][arg][rcx][r11][pad][user_rsp]。
 // dispatch 是普通 SysV 调用：callee-saved 过 call 存活，用户 rbx 计数器往返
 // 不丢；caller-saved 由桩帧 + dispatch 自身 prologue 自管（本桩刻意不碰）。
 // SysV AMD64 returns Dispatch in RAX (value) and RDX (resume kernel).
@@ -1095,12 +1733,25 @@ global_asm!(
     ".globl syscall_entry",
     ".type syscall_entry, @function",
     "syscall_entry:",
-    "    movq %rsp, sys_user_rsp(%rip)",
-    "    movabsq $sys_kstack_top, %rsp",
-    "    pushq %r11",
+    // FMASK 已清 IF；此时不会有另一枚 syscall 覆盖这枚入口寄存器。
+    // r9 暂存 user rsp；真实 r11（SYSRET 恢复用）压入本任务帧槽。换栈的 TSS
+    // 索引只能用 r11 本身（r9/r10 都承载 ABI 数据），r11 的真实值此时已在栈下。
+    "    movq %rsp, %r9",
+    "    movq %r11, %r8",                    // 临时：真实 r11（r8 随后由 stdio 分支入帧，非 stdio 路径 caller-saved）
+    "    xorl %r11d, %r11d",
+    "    str %r11w",
+    "    andq $0xfff8, %r11",
+    "    subq $0x30, %r11",
+    "    shrq $4, %r11",
+    "    imulq $104, %r11, %r11",
+    "    movq {percpu_tss}+4(%r11), %rsp",
+    "    pushq %r9",                         // 6 字帧（内存升序）：[user_rsp][pad][r11][rcx][nr][arg]
+    "    pushq $0",
+    "    pushq %r8",
     "    pushq %rcx",
     "    pushq %rdi",
     "    pushq %rax",
+    "    movq 24(%rsp), %r11",               // 恢复真实 r11
     "    cld",
     // bsh-exec: the user callee-saved registers are still pristine here; the
     // window-swap reply path restores them from these slots because it
@@ -1141,14 +1792,18 @@ global_asm!(
     "    xor %edi, %edi", "    xor %esi, %esi", "    xor %edx, %edx",
     "    xor %r8d, %r8d", "    xor %r9d, %r9d",
     "    .endif",
-    "    addq $16, %rsp",               // 弹 nr/arg
+    "    addq $16, %rsp",             // 弹 nr/arg
     "    popq %rcx",
     "    popq %r11",
+    "    addq $8, %rsp",              // 弹对齐 pad
+    "    popq %r9",                   // 本任务自己的 user_rsp；两条返回路径均保留 rax
     "    testq %r10, %r10",
     "    jne sys_kern_return",
-    "    xor %r10d, %r10d",
-    "    movq sys_user_rsp(%rip), %rsp",
-    "    sysretq",                      // rip←rcx、rflags←r11（PVH IF=1，EFI IF=0）
+    "    movq %r9, %rsp",
+    "    xor %r9d, %r9d",
+    "    movq sysret_if_mask(%rip), %r10",
+    "    orq %r10, %r11",              // PVH=IF1；EFI mask=0，保留其 IF0 自检语义
+    "    sysretq",                    // rip←rcx、rflags←r11
     "sys_kern_return:",
     "    movq sysret_main_rsp(%rip), %rsp",
     "    popq %r15",
@@ -1163,6 +1818,7 @@ global_asm!(
     mini = const cfg!(feature = "mini-shell") as usize,
     stdio = const cfg!(feature = "bsh-stdio") as usize,
     bshexec = const cfg!(feature = "bsh-exec") as usize,
+    percpu_tss = sym PER_CPU_TSS,
     options(att_syntax)
 );
 
@@ -1224,12 +1880,9 @@ unsafe extern "C" {
     fn ctx_bad_ret() -> !;
     // P7-x4：u8 桩只取地址
     static mut efi_user_pt: [u64; 512];
-    #[cfg(feature = "mini-shell")]
-    static mut sys_user_rsp: u64;
-    static sys_kstack_top: u8;   // syscall 主体栈顶（RSP0/IST0 共用基）
-    static ist_stack_top: u8;    // IST1 专用栈顶（#DF/#SS）
+    static sys_kstack_top: u8;   // syscall 主体栈顶（RSP0 共用基）
     static syscall_entry: u8;    // LSTAR 目标
-    static mut sysret_main_rsp: u64; // enter_user 调用者的续行栈
+    static mut sysret_if_mask: u64; // PVH=RFLAGS.IF，EFI=0
     static user_prog_start: u8;  // 用户自证程序 [start, end)
     static user_prog_end: u8;
     /// # Safety
@@ -1349,7 +2002,7 @@ unsafe fn wrmsr(msr: u32, val: u64) {
     }
 }
 
-/// TSS（x86_64 = 104B——**非 96B**：io_bitmap_offset@100 + 2B 尾）。rsp0 =
+/// TSS（x86_64 = 104B，io_bitmap_offset@102）。rsp0 =
 /// CPL3→内核的换栈目标（timer 中断/异常走它，与 syscall 主体栈同基不叠层：
 /// syscall 主体 IF=0 无嵌套，中断只从用户态 IF=1 进）；ist[0] = IST1 专用栈
 /// （#DF/#SS 门）。
@@ -1361,51 +2014,84 @@ struct Tss {
     rsp2: u64,
     reserved1: u64,
     ist: [u64; 7],
-    reserved2: [u16; 4],
-    io_bitmap_offset: u16, // 104 = 指向结构尾 = 空 IOPB（CPL3 零 IO 指令）
-    tail: [u8; 2],
+    reserved2: [u16; 5],
+    io_bitmap_offset: u16, // 104 = 描述符界限之外，无 I/O 权限位图
 }
-const _: () = assert!(core::mem::size_of::<Tss>() == 104); // wire 形状钉板
-
-static mut TSS: Tss = Tss {
-    reserved0: 0,
-    rsp0: 0,
-    rsp1: 0,
-    rsp2: 0,
-    reserved1: 0,
-    ist: [0; 7],
-    reserved2: [0; 4],
-    io_bitmap_offset: 104,
-    tail: [0; 2],
+const TSS_SELECTOR: u16 = 6 * 8;
+/// GDT 界限：6 段 + 32 个逻辑核各一对 TSS 描述符 = 70 项。
+const GDT_LIMIT: u16 = (6 + 2 * sched_hal::smp::MAX_CPUS) as u16 * 8 - 1;
+const fn cpu_tss_selector(cpu: usize) -> u16 {
+    (TSS_SELECTOR as usize + 16 * cpu) as u16
+}
+const _: () = {
+    assert!(core::mem::size_of::<Tss>() == 104);
+    assert!(core::mem::offset_of!(Tss, rsp0) == 4);
+    assert!(core::mem::offset_of!(Tss, ist) == 36);
+    assert!(core::mem::offset_of!(Tss, io_bitmap_offset) == 102);
+    assert!(cpu_tss_selector(0) == 0x30 && cpu_tss_selector(31) == 0x220);
+    assert!((cpu_tss_selector(31) & 0xfff8) + 16 <= GDT_LIMIT + 1);
 };
+const _: () = assert!(GDT_LIMIT == 70 * 8 - 1);
 
-/// GDT 扩段重载（limit 23→55）+ TSS 描述符填装 + ltr。**必须先于 idt_init**：
+/// One TSS and one system-descriptor pair per logical CPU. Every AP loads its
+/// own TR before it can take any interrupt, and switch/syscall code addresses
+/// `rsp0` through this table so it never writes the BSP's TSS from another core.
+pub(crate) static mut PER_CPU_TSS: [Tss; sched_hal::smp::MAX_CPUS] =
+    [const { Tss {
+        reserved0: 0, rsp0: 0, rsp1: 0, rsp2: 0, reserved1: 0,
+        ist: [0; 7], reserved2: [0; 5], io_bitmap_offset: 104,
+    } }; sched_hal::smp::MAX_CPUS];
+static PER_CPU_TSS_GATES: [AtomicBool; sched_hal::smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; sched_hal::smp::MAX_CPUS];
+#[repr(align(4096))]
+struct IstStack(#[allow(dead_code)] [u8; 4096]);
+static mut PER_CPU_IST: [IstStack; sched_hal::smp::MAX_CPUS] =
+    [const { IstStack([0; 4096]) }; sched_hal::smp::MAX_CPUS];
+
+/// Publish the per-CPU TSS descriptor and load TR for `cpu`. The BSP's
+/// descriptor stays at 0x30/0x38 for compatibility; APs get one 16-byte
+/// system-descriptor pair each at 0x40 + cpu*16. Call with IF=0 and before
+/// this CPU takes any interrupt that can switch stacks.
+pub(crate) unsafe fn load_cpu_tss(cpu: usize, bootstrap_top: usize) {
+    let tss = core::ptr::addr_of_mut!(PER_CPU_TSS[cpu]) as usize;
+    let ist = core::ptr::addr_of!(PER_CPU_IST[cpu]) as usize + 4096;
+    core::ptr::addr_of_mut!(PER_CPU_TSS[cpu].ist[0]).write_unaligned(ist as u64);
+    // rsp0 is later published by context_switch_release for the running task.
+    // The caller supplies the bootstrap kernel stack top: the BSP passes the
+    // syscall stack top, an AP passes its own private park stack top, so an
+    // interrupt before the first switch never lands on a foreign frame.
+    core::ptr::addr_of_mut!(PER_CPU_TSS[cpu].rsp0).write_unaligned(bootstrap_top as u64);
+    let index = (cpu_tss_selector(cpu) & 0xfff8) as usize / 8;
+    let g = core::ptr::addr_of!(gdt64) as *mut u64;
+    let base = tss as u64;
+    g.add(index).write_volatile(
+        0x67 | ((base & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((base >> 24) & 0xFF) << 56),
+    );
+    g.add(index + 1).write_volatile(base >> 32);
+    // Reload the full GDT on this CPU so the new descriptor pair is visible
+    // to the local TR load. APs boot on the temporary 4-entry GDT in start.S
+    // and must switch to the kernel GDT before taking any kernel interrupt.
+    let gdtr = Idtr { limit: GDT_LIMIT, base: g as u64 };
+    asm!(
+        "lgdt (%rax)",
+        in("rax") (&gdtr as *const Idtr),
+        options(att_syntax, nostack, preserves_flags)
+    );
+    let selector = cpu_tss_selector(cpu);
+    asm!("ltr %ax", in("ax") selector, options(att_syntax, nostack, preserves_flags));
+    PER_CPU_TSS_GATES[cpu].store(true, Ordering::Release);
+}
+
+/// GDT 扩段重载（limit 23→GDT_LIMIT）+ BSP TSS 描述符填装（0x30/0x38）+ ltr。**必须先于 idt_init**：
 /// ist=1 门在 lidt 起就可能真读 TSS，TR 未载 → #TS → 三重故障静默退场。
 /// 描述符打包在 Rust 侧（勿用 GAS 符号算术）：0x67 = limit 104−1；0x89 =
 /// P|DPL0|S=0|type9（64 位 available TSS）；高 quad = base>>32（恒等映射
 /// < 4GiB ⇒ 恒 0）。
 fn gdt_tss_init() {
     unsafe {
-        let tss = core::ptr::addr_of_mut!(TSS) as usize as u64;
-        core::ptr::addr_of_mut!(TSS.rsp0)
-            .write_volatile(core::ptr::addr_of!(sys_kstack_top) as usize as u64);
-        core::ptr::addr_of_mut!(TSS.ist[0])
-            .write_volatile(core::ptr::addr_of!(ist_stack_top) as usize as u64);
-        let g = core::ptr::addr_of!(gdt64) as *mut u64;
-        g.add(5).write_volatile(
-            0x67 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56),
-        );
-        g.add(6).write_volatile(tss >> 32);
-        let gdtr = Idtr { limit: 55, base: g as u64 };
-        asm!(
-            "lgdt (%rax)",
-            in("rax") (&gdtr as *const Idtr),
-            options(att_syntax, nostack, preserves_flags)
-        );
-        // ltr 不标 nomem：LTR 架构上从 GDTR+0x28 真读 16B TSS 描述符（nomem
-        // 字面失实）；当前 lgdt asm 居中构成双重屏障（volatile 描述符写不可
-        // 下沉过它、ltr 不可上提过它——对抗审查 refuted 留档），去标注零成本。
-        asm!("ltr %ax", in("ax") 0x28u16, options(att_syntax, nostack, preserves_flags));
+        // The BSP uses slot 0 of the same per-CPU table the switch/syscall asm
+        // indexes by TR selector; the legacy single TSS is no longer consumed.
+        load_cpu_tss(0, core::ptr::addr_of!(sys_kstack_top) as usize);
     }
 }
 
@@ -1415,6 +2101,39 @@ const SYS_DONE: u64 = 2;
 const SYS_PROBE_CONSOLE_PRESENT: u64 = 3;
 const SYS_PROBE_CONSOLE_READ: u64 = 4;
 const SYS_PROBE_CONSOLE_WRITE: u64 = 5;
+/// P7-x16：调度用户任务的 roundtrip 号——与 SYS_PING 同算式但不计入 SYS_COUNT（SYS 自证
+/// 要求 PING 计数恰 128，调度用户任务不得污染）。
+const SYS_SCHED_PROBE: u64 = 60;
+const SYS_SCHED_TIMEOUT: u64 = 66;
+const SYS_SCHED_KEYED: u64 = 67;
+const SYS_SCHED_GATE: u64 = 68;
+/// x86 shared SMP 切片 3：AP 用户态探针号。每轮由内核记录**处理该轮的 CPU**
+/// （`cpu_id()`）与累计轮次；BSP 处理任何一轮都是路由失败。回复 3*i+7 与
+/// PING 同算式但不计入 SYS_COUNT（SYS 自证要求 PING 计数恰 128）。
+const SYS_AP_USER_PROBE: u64 = 69;
+pub(crate) static AP_USER_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static AP_USER_BSP_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static AP_USER_EXIT: AtomicUsize = AtomicUsize::new(0);
+/// 切片 4：按任务 tag 记「服务过该任务的 CPU」位图（tag 1..=31 → 下标 0..30）。
+pub(crate) static AP_ROUTE_CPU_SEEN: [core::sync::atomic::AtomicU32; 93] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 93];
+pub(crate) static AP_ROUTE_EXITED: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static AP_ROUTE_BSP_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+/// 切片 6：同一 AP 上并发用户任务的抢占压测——退出计数与按 tag 的 CPU 位图。
+pub(crate) static AP_PREEMPT_EXITED: AtomicUsize = AtomicUsize::new(0);
+/// Launch-boost probe: 0 = 未采样，1 = 首个 syscall 边界处于 boost 窗口，2 = 无 boost（对照臂）。
+pub(crate) static LAUNCH_BOOST_SEEN: AtomicUsize = AtomicUsize::new(0);
+/// 入队后立刻读的同一窗口（0 = 未采样，1 = 窗口内，2 = 无 boost）——与 SEEN 对照区分登记与观测延迟。
+pub(crate) static LAUNCH_BOOST_AT_ENQUEUE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static AP_PREEMPT_CPU_SEEN: [core::sync::atomic::AtomicU32; 4] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 4];
+extern "C" {
+    static ap_user_probe_start: u8;
+    pub(crate) static ap_route_probe_start: u8;
+    pub(crate) static ap_launch_probe_start: u8;
+    pub(crate) static ap_preempt_probe_start: u8;
+    pub(crate) static ap_unmap_probe_start: u8;
+}
 const SYS_PROBE_NO_BYTE: u64 = 256;
 const SYS_CALLS: u64 = 128;
 #[repr(C)]
@@ -1444,6 +2163,148 @@ static EFI_KEYBOARD_PROBE: AtomicBool = AtomicBool::new(false);
 extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shell")] frame: *mut u64,
     #[cfg(feature = "bsh-start")] rip: u64,
     #[cfg(feature = "bsh-stdio")] tail: *const [usize; 4]) -> Dispatch {
+    // S-4 §3.2：TLB 击落回执的包络外等待点放在本函数返回前（dispatch 的全部
+    // 内核锁已放），sysret 路径回用户态前不会带着待等闩。
+    struct ExitChecks;
+    impl Drop for ExitChecks {
+        fn drop(&mut self) {
+            berry_hal_x86_64::tlbshoot::exit_checks();
+        }
+    }
+    let _exit_checks = ExitChecks;
+    // P7-x16：调度用户任务的退出（nr=2 = 本 bin 的 DONE 号）：不走 enter_user 的
+    // 续行路径，而是 exit_current_with 切回 IDLE——用户任务的内核栈（TSS.rsp0 =
+    // 其 kstack_top）上的桩帧随任务退役。此刻在任务自己的核栈上（syscall 桩已按
+    // TSS.rsp0 换栈）。
+    if SCHED_USER_ACTIVE.load(Ordering::Acquire) != 0 {
+        match nr {
+            // C/D first wait on a keyed A/B completion gate; both waiters are spawned
+            // before A/B, so the wake cannot race ahead of their SLEEPQ insertion.
+            SYS_SCHED_GATE => {
+                if SCHED_USER_AB_EXITED.load(Ordering::Acquire) == 2 {
+                    // 发现未先入等待队列的任务就报告夹具失序，绝不合成 Signaled 或匹配数。
+                    SCHED_USER_FATAL.store(true, Ordering::Release);
+                    return Dispatch::reply(berry_sched::WakeReason::Pending as u64);
+                }
+                let deadline = berry_hal_x86_64::timer::cntvct().saturating_add(arg);
+                let reason = berry_sched::block_current(USER_AB_WAKE_OBJ, USER_AB_WAKE_SIG, deadline);
+                match reason {
+                    berry_sched::WakeReason::Signaled => {
+                        SCHED_USER_GATE_SIGNAL_MATCHES.fetch_add(1, Ordering::AcqRel);
+                    }
+                    berry_sched::WakeReason::Timeout => {
+                        SCHED_USER_GATE_TIMEOUT.store(true, Ordering::Release);
+                        SCHED_USER_FATAL.store(true, Ordering::Release);
+                    }
+                    berry_sched::WakeReason::Pending => {
+                        SCHED_USER_FATAL.store(true, Ordering::Release);
+                    }
+                }
+                return Dispatch::reply(reason as u64);
+            }
+            // P7-x22：C keyed sleep → yielder `wake_matching` → Signaled。
+            SYS_SCHED_KEYED => {
+                SCHED_USER_SIGNAL_ARMED.store(true, Ordering::Release);
+                let deadline = berry_hal_x86_64::timer::cntvct().saturating_add(arg);
+                let reason = berry_sched::block_current(USER_WAKE_OBJ, USER_WAKE_SIG, deadline);
+                if reason == berry_sched::WakeReason::Signaled {
+                    SCHED_USER_SIGNAL_SEEN.store(true, Ordering::Release);
+                } else {
+                    SCHED_USER_FATAL.store(true, Ordering::Release);
+                }
+                return Dispatch::reply(reason as u64);
+            }
+            // Independent pure timeout: obj=0 is never matchable by wake_matching;
+            // only expire_timeouts can return Timeout here.
+            SYS_SCHED_TIMEOUT => {
+                let deadline = berry_hal_x86_64::timer::cntvct().saturating_add(arg);
+                let reason = berry_sched::block_current(0, 0, deadline);
+                if reason == berry_sched::WakeReason::Timeout {
+                    SCHED_USER_TIMEOUT_SEEN.store(true, Ordering::Release);
+                } else {
+                    SCHED_USER_FATAL.store(true, Ordering::Release);
+                }
+                return Dispatch::reply(reason as u64);
+            }
+            // P7-x21/P7-x30：D 的 AOD/UTILITY keyed sleep。pressure 在真实入队点
+            // 设置，wake reason 仍由 yielder 的 keyed Signaled 给出，不靠 timeout。
+            65 => {
+                let cur = berry_sched::current_task_ptr();
+                let utility = !cur.is_null()
+                    && unsafe { (*cur).intent_effective == berry_sched::INTENT_UTILITY };
+                SCHED_USER_UTILITY_SEEN.store(utility, Ordering::Release);
+                if !utility {
+                    SCHED_USER_FATAL.store(true, Ordering::Release);
+                }
+                let mut p = berry_sched::runtime_pressure();
+                p.power_mode = 2; // POWER_MODE_AOD（tierface 常量值）
+                berry_sched::set_runtime_pressure(&p);
+                SCHED_USER_COALESCE_SEEN.store(berry_sched::timer_coalesce_enabled(), Ordering::Release);
+                SCHED_USER_D_SIGNAL_ARMED.store(true, Ordering::Release);
+                let deadline = berry_hal_x86_64::timer::cntvct().saturating_add(arg);
+                let reason = berry_sched::block_current(USER_D_WAKE_OBJ, USER_D_WAKE_SIG, deadline);
+                if reason == berry_sched::WakeReason::Signaled {
+                    SCHED_USER_D_SIGNAL_SEEN.store(true, Ordering::Release);
+                } else {
+                    SCHED_USER_FATAL.store(true, Ordering::Release);
+                }
+                return Dispatch::reply(reason as u64);
+            }
+            // Retain the generic pure-sleep ABI for the scheduler surface; the x86
+            // sample itself uses SYS_SCHED_TIMEOUT so its Timeout is independently checked.
+            61 | 63 => {
+                let deadline = berry_hal_x86_64::timer::cntvct().saturating_add(arg);
+                let reason = berry_sched::block_current(0, 0, deadline);
+                return Dispatch::reply(reason as u64);
+            }
+            // 读当前 tick（PIT 拍计数）。
+            62 => return Dispatch::reply(berry_hal_x86_64::timer::cntvct()),
+            2 => {
+                match (berry_sched::current_task_name(), arg as usize) {
+                    (Some(b"x86user"), 22) | (Some(b"x86user2"), 28) => {
+                        let exited = if arg == 22 { &SCHED_USER_EXIT_A } else { &SCHED_USER_EXIT_B };
+                        if exited.swap(true, Ordering::AcqRel) {
+                            SCHED_USER_FATAL.store(true, Ordering::Release);
+                        }
+                        if SCHED_USER_AB_EXITED.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                            let matched = x86_wake_matching(USER_AB_WAKE_OBJ, USER_AB_WAKE_SIG);
+                            SCHED_USER_GATE_WAKE_MATCHES.store(matched, Ordering::Release);
+                            if matched != 2 {
+                                SCHED_USER_FATAL.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    (Some(b"x86user4"), d) => {
+                        SCHED_USER_EXIT_D.store(d, Ordering::Release);
+                        berry_sched::runtime_pressure_reset();
+                        let restored = berry_sched::runtime_pressure() == berry_sched::RuntimePressure::nominal()
+                            && berry_sched::intent_default() == berry_sched::INTENT_UNSPECIFIED;
+                        SCHED_USER_CONFIG_RESTORED.store(restored, Ordering::Release);
+                        if !restored {
+                            SCHED_USER_FATAL.store(true, Ordering::Release);
+                        }
+                    }
+                    (Some(b"x86user3"), c) => SCHED_USER_EXIT_C.store(c, Ordering::Release),
+                    (Some(b"x86user-ap"), rounds) => {
+                        // AP 用户态探针退出：轮次与累计对账，经 exit_current_with
+                        // 切回**本 AP** 的 park 态（current==null），不走 BSP 的
+                        // sys_kern_return 全局返回槽。
+                        AP_USER_EXIT.store(rounds, Ordering::Release);
+                    }
+                    (Some(b"x86user-ap-route"), rounds) if rounds == 16 => {
+                        AP_ROUTE_EXITED.fetch_add(1, Ordering::AcqRel);
+                    }
+                    (Some(b"x86user-ap-preempt"), rounds) if rounds == 8 => {
+                        AP_PREEMPT_EXITED.fetch_add(1, Ordering::AcqRel);
+                    }
+                    _ => SCHED_USER_FATAL.store(true, Ordering::Release),
+                }
+                SCHED_USER_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                berry_sched::exit_current_with(arg as i32);
+            }
+            _ => {}
+        }
+    }
     #[cfg(feature = "bsh-start")]
     if bsh_start::active() {
         // Window-swap spawn: the parent blocks in its stub while one pinned
@@ -1506,10 +2367,42 @@ extern "C" fn x86_syscall_dispatch(nr: u64, arg: u64, #[cfg(feature = "mini-shel
         }
     }
     Dispatch::reply(match nr {
+        SYS_AP_USER_PROBE => {
+            let cpu = berry_hal_x86_64::smp::cpu_id();
+            let tag = berry_sched::current_tag();
+            if tag == 0 {
+                if cpu == 0 {
+                    AP_USER_BSP_ROUNDS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    AP_USER_ROUNDS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if berry_sched::current_task_name() == Some(b"x86user-ap-route") {
+                if cpu == 0 {
+                    AP_ROUTE_BSP_ROUNDS.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(slot) = AP_ROUTE_CPU_SEEN.get(tag.wrapping_sub(1)) {
+                    slot.fetch_or(1 << cpu, Ordering::Relaxed);
+                }
+            }
+            if berry_sched::current_task_name() == Some(b"x86user-ap-preempt") {
+                if let Some(slot) = AP_PREEMPT_CPU_SEEN.get(tag.wrapping_sub(1)) {
+                    slot.fetch_or(1 << cpu, Ordering::Relaxed);
+                }
+            }
+            // Launch-boost probe: the user thread's very first syscall boundary samples
+            // whether the production enqueue path raised this CPU's demand floor before
+            // the thread could run. 1 = inside window, 2 = no boost (control arm).
+            if berry_sched::current_task_name() == Some(b"x86user-launch") {
+                let active = berry_sched::wake_boost_active(cpu, berry_sched::now_ns());
+                LAUNCH_BOOST_SEEN.store(if active { 1 } else { 2 }, Ordering::Release);
+            }
+            arg.wrapping_mul(3).wrapping_add(7)
+        }
         SYS_PING => {
             SYS_COUNT.fetch_add(1, Ordering::Relaxed);
             arg.wrapping_mul(3).wrapping_add(7)
         }
+        SYS_SCHED_PROBE => arg.wrapping_mul(3).wrapping_add(7),
         SYS_DONE => {
             #[cfg(feature = "mini-shell")]
             if EFI_CONSOLE_PROBE.load(Ordering::Relaxed) && arg == 0 {
@@ -1556,10 +2449,9 @@ fn sysret_init(legacy_pvh: bool) {
     unsafe {
         // EFER：boot 只设过 LME——运行期增量置 SCE，不整写覆写。
         wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);
-        // STAR：syscall 载 CS=0x08/SS=0x10（内核）；sysret 载 CS=0x1B/SS=0x23（用户）。
-        wrmsr(MSR_STAR, (0x1Bu64 << 48) | (0x08u64 << 32));
-        wrmsr(MSR_LSTAR, core::ptr::addr_of!(syscall_entry) as usize as u64);
-        wrmsr(MSR_FMASK, SYSRET_FMASK);
+        publish_syscall_msrs();
+        core::ptr::addr_of_mut!(sysret_if_mask)
+            .write_volatile(if legacy_pvh { berry_hal_x86_64::RFLAGS_IF_BIT } else { 0 });
         if !legacy_pvh { return; }
         // 用户页授权：U/S 位三级全开才可见——PML4[0]/PDPT[0]（中间级）+ PD[1]
         // （[2MiB,4MiB) 2MiB 叶：0x200083 → 0x200087）。RMW + volatile。
@@ -1583,10 +2475,148 @@ fn sysret_init(legacy_pvh: bool) {
     }
 }
 
+/// Publish the SYSCALL entry MSRs on the calling CPU. The BSP does this from
+/// `sysret_init` (which also enables EFER.SCE); every AP does it from
+/// `ap_entry` while leaving SCE off, so an accidental SYSCALL on an AP raises
+/// #UD instead of jumping through a firmware or zero LSTAR.
+pub(crate) fn publish_syscall_msrs() {
+    // SAFETY: STAR/LSTAR/FMASK are per-CPU registers; writing the same values
+    // the BSP uses is idempotent on any CPU.
+    unsafe {
+        // STAR：syscall 载 CS=0x08/SS=0x10（内核）；sysret 载 CS=0x1B/SS=0x23（用户）。
+        wrmsr(MSR_STAR, (0x1Bu64 << 48) | (0x08u64 << 32));
+        wrmsr(MSR_LSTAR, core::ptr::addr_of!(syscall_entry) as usize as u64);
+        wrmsr(MSR_FMASK, SYSRET_FMASK);
+    }
+}
+
+/// 在调用核上开 EFER.NXE（AP 入口用——SIPI 复位态 NXE=0，用户 RW PTE 的 NX 位变保留位）。
+pub(crate) fn enable_nx() {
+    // SAFETY: EFER 是 per-CPU MSR；只置 NXE 位。
+    unsafe { wrmsr(MSR_EFER, rdmsr(MSR_EFER) | (1 << 11)) };
+}
+
+/// 在调用核上开 EFER.SCE（用户态 SYSCALL 可用）。BSP 由 `sysret_init` 自己开；
+/// 每个 AP 在进入共享 park 前、所有用户态前置（TSS/rsp0/LAPIC 映射/击落）就位后调。
+pub(crate) fn enable_sce() {
+    // SAFETY: EFER 是 per-CPU MSR；只置 SCE 位，其余位保留。
+    unsafe { wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1) };
+}
+
+/// S-4 收端本地全量失效（`tlbshoot::irq_ack` 经登记钩子调）：本内核没有任何
+/// Global 页（`pagetab` 不产 PTE_G），所以把当前 CR3 原值写回即刷新本核全部
+/// 非 global 项——等价 aarch64 `tlbi vmalle1` 的本地语义。用户 CR3 下 LAPIC 页
+/// 已在各 L4 恒等映射（`pdpt[3]` 在隔离 L4 构造时继承），寄存器写不 fault。
+pub(crate) fn x86_flush_local_all() {
+    let cr3: u64;
+    // SAFETY: 读 CR3 是特权非破坏读。
+    unsafe { asm!("mov %cr3, {}", out(reg) cr3, options(att_syntax, nostack, preserves_flags)) };
+    // SAFETY: 同值写回 = 全 TLB 失效（非 global 页）。
+    unsafe { asm!("mov {}, %cr3", in(reg) cr3, options(att_syntax, nostack, preserves_flags)) };
+}
+
+/// 单页本地失效（unmap 路径的本地臂；远程核经 TLB shootdown）。
+pub(crate) fn x86_invlpg(va: usize) {
+    // SAFETY: invlpg 特权指令；任何 VA 合法。
+    unsafe { asm!("invlpg ({})", in(reg) va, options(att_syntax, nostack, preserves_flags)) };
+}
+
+/// `k1-aspace` 下 selfcheck 期构造的用户 L4（最多 4 张）。`pvh_smp` 的
+/// `map_lapic()` 晚于它们的构造，装好 LAPIC 页后经 [`x86_user_l4_lapic_fill`]
+/// 回填各 L4 的 PDPT[3]，使用户 CR3 下 EOI/ICR 仍可达。
+#[cfg(all(feature = "k1-aspace", feature = "pvh-smp"))]
+static USER_L4S: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+#[cfg(all(feature = "k1-aspace", feature = "pvh-smp"))]
+fn x86_user_l4_register(l4s: &[usize]) {
+    for (slot, l4) in USER_L4S.iter().zip(l4s) {
+        slot.store(*l4, Ordering::Release);
+    }
+}
+
+/// `map_lapic()` 之后调用：把内核 PDPT[3]（LAPIC 页，supervisor-only）回填进每张
+/// 已登记的用户 L4 的 PDPT[3]。新构造的隔离 L4 由 `aspace` 层直接继承。
+#[cfg(all(feature = "k1-aspace", feature = "pvh-smp"))]
+pub(crate) fn x86_user_l4_lapic_fill() {
+    let entry = unsafe {
+        core::ptr::addr_of!(pdpt).cast::<u64>().add(berry_x86::aspace::LAPIC_PDPT_INDEX).read()
+    };
+    for l4 in USER_L4S.iter() {
+        let l4 = l4.load(Ordering::Acquire);
+        if l4 == 0 {
+            continue;
+        }
+        // SAFETY: l4 是本内核构造的 L4 表（恒等映射）；selfcheck 期单写者。
+        unsafe {
+            let pdpt_pa = ((l4 as *const u64).read() & berry_x86::pagetab::PTE_PA_MASK) as usize;
+            (pdpt_pa as *mut u64).add(berry_x86::aspace::LAPIC_PDPT_INDEX).write(entry);
+        }
+    }
+}
+
+/// 构造一张隔离用户 L4：共享代码页（RX）+ 各自栈页（RW），其余大页 supervisor-only。
+/// `extra_code` 是用户程序入口所在的额外页（同一 2 MiB 叶内）——AP 用户态探针的
+/// 代码在 `.usrprog` 段后部，不一定与 `user_prog_start` 同页。boot 单写者、IRQ 屏蔽内调。
+#[cfg(any(feature = "k1-aspace", feature = "pvh-smp"))]
+pub(crate) fn x86_new_isolated_user_l4(
+    code_pages: impl IntoIterator<Item = usize>,
+    sp_va: usize,
+    extra_rw: &[usize],
+) -> usize {
+    use berry_x86::aspace::{new_user_aspace_isolated, UserPage};
+    use berry_x86::pagetab::TableSource;
+    // SAFETY: boot 单线程；FRAME_ALLOC/FRAME_BITS 单写者（见声明处注）。
+    let (fa, bits) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(FRAME_ALLOC),
+            &mut *core::ptr::addr_of_mut!(FRAME_BITS),
+        )
+    };
+    let src: &mut dyn TableSource = &mut (fa, bits);
+    let sp = sp_va & !0xFFF;
+    let mut pages: alloc::vec::Vec<UserPage> = alloc::vec::Vec::new();
+    for code in code_pages {
+        pages.push(UserPage { va: code, pa: code, prot: berry_x86::pagetab::PROT_USER_RX });
+    }
+    pages.push(UserPage { va: sp, pa: sp, prot: berry_x86::pagetab::PROT_USER_RW });
+    for &va in extra_rw {
+        let va = va & !0xFFF;
+        if va != sp {
+            pages.push(UserPage { va, pa: va, prot: berry_x86::pagetab::PROT_USER_RW });
+        }
+    }
+    new_user_aspace_isolated(core::ptr::addr_of!(pml4) as usize, &pages, src)
+        .expect("x86: isolated user L4")
+}
+
+/// 稳态 tickless 遥测任务（见 x86_main 尾）：静默 3 s（三段 1 s 超时阻塞）后数 1 s 的 IRQ0。
+extern "C" fn bsp_tickless_task(_arg: usize) -> ! {
+    #[cfg(feature = "pvh-smp")]
+    {
+        let f = berry_hal_x86_64::timer::cntfrq().max(1);
+        for _ in 0..3 {
+            let _ = berry_sched::block_current(0, 0, berry_hal_x86_64::timer::cntvct().wrapping_add(f));
+        }
+        let t0 = TIMER_TICKS.load(Ordering::Relaxed);
+        let _ = berry_sched::block_current(0, 0, berry_hal_x86_64::timer::cntvct().wrapping_add(f));
+        let n = TIMER_TICKS.load(Ordering::Relaxed).saturating_sub(t0);
+        serial_puts(b"X86 BSP-TICKLESS ticks_per_s=");
+        put_dec(n as u32);
+        serial_puts(b" timebase=");
+        #[cfg(feature = "x86-hpet")]
+        serial_puts(if pvh_smp::hpet_active() { b"hpet" } else { b"pit/tsc" });
+        #[cfg(not(feature = "x86-hpet"))]
+        serial_puts(b"pit/tsc");
+        serial_puts(b"\n");
+    }
+    berry_sched::exit_current()
+}
+
 #[no_mangle]
 pub extern "C" fn x86_main() -> ! {
     serial_init();
     serial_puts(b"\nBerryOS boot (x86_64)\n");
+    stack_watermark_init();
 
     // PVH 握手内容活证：hvm_start_info { magic u32 @0, version u32 @4 }
     let si = unsafe { core::ptr::addr_of!(pvh_start_info).read_volatile() } as usize;
@@ -1608,6 +2638,557 @@ pub extern "C" fn x86_main() -> ! {
         park();
     }
     serial_puts(b"PVH ok\n");
+    // 平台 caps 覆盖的真值源（供 `sched::init` 前 `commit_caps_override`）：CMOS 内存容量
+    // 与（若在位）fw_cfg `opt/berry/form`。aarch64 路径同序（`caps ram_mib=` / `caps form`）。
+    let mut caps_ram_bytes: u64 = 0;
+    // K1 刀 1 接线：页帧分配器。QEMU 直加载 PVH ELF **不给 E820**（实测
+    // `memmap_entries=0`、表全零——`pvh.bin` option ROM 那条路才给），CMOS 是兜底真源：
+    // 0x15/0x16 低 KB、0x17/0x18 扩展 KB、0x34/0x35 64K 块。RAM 当单段 [1 MiB, size)，
+    // 排除 [0, 1 MiB)（BIOS/显存/null 页）与内核映像 [1 MiB, __kernel_end)。
+    // 位图 .bss 静态（4 GiB 上限 128 KiB）。单写者：boot 期填、运行期 IRQ 屏蔽内调。
+    {
+        use berry_x86::frame::FrameAlloc;
+        let cmos = |idx: u8| -> u8 {
+            let v: u8;
+            // SAFETY: boot 单线程；CMOS 索引/数据端口读无内存副作用。
+            unsafe { core::arch::asm!("out 0x70, al", in("al") idx, options(nostack, preserves_flags)) };
+            unsafe { core::arch::asm!("in al, 0x71", out("al") v, options(nostack, preserves_flags)) };
+            v
+        };
+        let base_kb = (cmos(0x16) as u16) << 8 | cmos(0x15) as u16;
+        let ext_kb = (cmos(0x18) as u16) << 8 | cmos(0x17) as u16;
+        let ext64k = (cmos(0x35) as u16) << 8 | cmos(0x34) as u16;
+        let ram = FrameAlloc::ram_bytes_from_cmos(base_kb, ext_kb, ext64k);
+        caps_ram_bytes = ram;
+        extern "C" {
+            static __kernel_end: u8;
+        }
+        let kend = unsafe { core::ptr::addr_of!(__kernel_end) as usize };
+        let n = unsafe {
+            let fa = &mut *core::ptr::addr_of_mut!(FRAME_ALLOC);
+            fa.init(
+                &mut *core::ptr::addr_of_mut!(FRAME_BITS),
+                &[(0x10_0000, (ram as usize).saturating_sub(0x10_0000) as u64)],
+                &[(0x10_0000, (kend - 0x10_0000) as u64)],
+            )
+        };
+        serial_puts(b"FRAME pages=");
+        put_dec(n as u32);
+        serial_puts(b" ram=0x");
+        put_hex64(ram);
+        serial_puts(b" cmos=");
+        put_hex32(base_kb as u32);
+        put_hex32(ext_kb as u32);
+        put_hex32(ext64k as u32);
+        serial_puts(b"\n");
+    }
+    // P7-x8：控制台 face 注册——HAL crate 的 `uart_puts/put_dec/put_hex64`（berry-sched
+    // 诊断行的消费面）经此钩子落到本 bin 的 COM1 写函数；未注册前 HAL 面静默。
+    berry_hal_x86_64::set_uart_hook(Some(serial_puts));
+    // P7-x9：时间 face——PIT 100Hz 拍计数即 vct（粗粒度 10ms 时钟；freq=100 → 片长
+    // 10 拍 = 1s）。武装/屏蔽臂单核 v1 为空实现：周期拍本身就是 tick 源，tickless
+    // 单次武装归 APIC 刀（届时臂体换成真重编程，HAL 面零改动）。
+    // SAFETY: boot 单线程窗；三钩子皆可在 IRQ 语境调用。
+    unsafe { berry_hal_x86_64::timer::init(PIT_HZ as u64, pit_now, pit_arm, pit_mask) };
+    // P7-x10：IRQ face——四钩子落到 pushfq/cli/sti；IF 影子自此与硬件同源。
+    berry_hal_x86_64::set_irq_hooks(x86_irq_save, x86_irq_restore, x86_irq_enable, x86_irq_disable);
+    // P7-x20：硬件 IF 查询钩子——`kern_lock::irq_enabled` 以 pushfq 为准（影子跨 iretq/sysret 失实）。
+    berry_hal_x86_64::set_irq_query_hook(x86_irq_enabled);
+    // P7-x10：idle 两钩子——wfi = hlt（等中断）；halt = cli + hlt 永驻。
+    berry_hal_x86_64::set_idle_hooks(x86_wfi, x86_halt);
+    // P7-x11：切换面——三枚 trampoline 地址 + 带 on_cpu 释放的切换臂登记给 HAL crate
+    //（berry-sched 经 hal::task::context_switch(_release) 消费；本 bin 的 CTX 自证仍直调
+    // 两参 context_switch asm）。
+    berry_hal_x86_64::task::set_entry_trampolines(
+        x86_task_trampoline,
+        x86_user_trampoline,
+        ctx_bad_ret as *const () as usize,
+    );
+    berry_hal_x86_64::task::set_context_switch_hook(x86_context_switch_release);
+    // P7-x12：接线共享调度器——klock_ops 四臂登记（物理臂 = HAL crate 的单核 KL /
+    // 打印锁）；init 落 CURRENT=IDLE；spawn 一个探针任务进 RQ（**不切换**——tick 边界
+    // 未接，on_irq_tick 的 idle 臂审计后下一刀再接）。
+    berry_sched::set_klock_ops(berry_sched::KlockOps {
+        kern_acquire: || berry_hal_x86_64::kern_lock::kern_acquire(),
+        kern_release: || berry_hal_x86_64::kern_lock::kern_release(),
+        print_lock: || berry_hal_x86_64::kern_lock::print_lock(),
+        print_unlock: || berry_hal_x86_64::kern_lock::print_unlock(),
+    });
+    // K1 刀 4：登记内核页表 CR3——`activate_aspace(ttbr0==0)` 切回内核任务时用。
+    // 分页已开（PVH 弹床 / EFI 路径各在自己的入口开），此处是两路径汇合后第一个
+    // 调度点，早于任何 `ttbr0!=0` 的切换。
+    // SAFETY: `pml4` 是 .bss 4K 对齐的 L4 表，boot 单线程期只读其地址。
+    unsafe {
+        berry_hal_x86_64::register_kernel_cr3(core::ptr::addr_of!(pml4) as u64);
+    }
+    let mut form_panel_max_hz: u16 = 0;
+    // fw_cfg 显示参数（aarch64 `display_mode_req` 同源：`WxH[@Hz]`）——x86 的唯一帧率/显示
+    // 真值。读一次，供 caps（有显示 + 面板 hz）与 boost 窗口两处消费。
+    // 第四元 = `@Hz` 是否显式（false = 无 @Hz 回落 60 默认，非真值）。
+    let display_opt: Option<(u32, u32, u16, bool)> = if fwcfg::present() {
+        let mut dbuf = [0u8; 32];
+        fwcfg::read_opt_string("display", &mut dbuf).and_then(|n| {
+            let s = core::str::from_utf8(&dbuf[..n]).ok()?;
+            let (dims, hz_s) = match s.split_once('@') { Some((d, h)) => (d, Some(h)), None => (s, None) };
+            let hz: u16 = match hz_s {
+                None => 60,
+                Some(t) => t.trim().parse::<u16>().ok().filter(|v| (1..=1000).contains(v))?,
+            };
+            let (w, h) = dims.split_once('x')?;
+            let w: u32 = w.trim().parse().ok().filter(|v| *v > 0 && *v <= 8192)?;
+            let h: u32 = h.trim().parse().ok().filter(|v| *v > 0 && *v <= 8192)?;
+            Some((w, h, hz, hz_s.is_some()))
+        })
+    } else {
+        None
+    };
+    if let Some((w, h, hz, _)) = display_opt {
+        serial_puts(b"X86 FWCFG display ");
+        put_dec(w);
+        serial_puts(b"x");
+        put_dec(h);
+        serial_puts(b"@");
+        put_dec(hz as u32);
+        serial_puts(b"
+");
+    }
+    // 平台 caps 覆盖（与 aarch64 `rust_main` 的 caps 块同序）：`ram_mib` 从 CMOS 容量来；
+    // `opt/berry/form`（若在位）给 shell/vp 宽/面板 hz/gpu/power；无 form 但有 `display` 时
+    // 至少声明"有显示"+ 面板 hz + 短边 vp 宽（tier 按 vp 宽分桶推形态）——用户说有 90 Hz
+    // 面板却推无头（screen=0/max_hz=0）是错判。此前 x86 **从不提交覆盖**——tier 按"无显示、
+    // 无内存、市电服务器"投影，形态相关的省电/爆发策略在 x86 上全是默认档。
+    {
+        let mut ov = berry_sched::HardwareCaps::zeroed();
+        ov.ram_mib = (caps_ram_bytes >> 20).min(u32::MAX as u64) as u32;
+        let mut fbuf = [0u8; 48];
+        let form = fwcfg::read_opt_string("form", &mut fbuf)
+            .and_then(|n| core::str::from_utf8(&fbuf[..n]).ok())
+            .and_then(berry_sched::HardwareCaps::parse_form_str);
+        if let Some(form) = form {
+            form_panel_max_hz = form.panel_max_hz;
+            // 合并律：形态的非零字段覆盖（与 tier::merge_caps_override 同律）。
+            if form.gpu_kind != berry_sched::GpuTier::G0None { ov.gpu_kind = form.gpu_kind; }
+            if form.power_kind != berry_sched::PowerTier::P0MainsServer { ov.power_kind = form.power_kind; }
+            ov.has_display = form.has_display;
+            ov.shell_kind = form.shell_kind;
+            ov.primary_width_vp = form.primary_width_vp;
+            ov.panel_max_hz = form.panel_max_hz;
+        } else if let Some((w, h, hz, _)) = display_opt {
+            ov.has_display = true;
+            ov.primary_width_vp = w.min(h);
+            ov.panel_max_hz = hz;
+        }
+        berry_sched::commit_caps_override(ov);
+        serial_puts(b"X86 CAPS ram_mib=");
+        put_dec(ov.ram_mib);
+        serial_puts(b" shell=");
+        put_dec(ov.shell_kind as u32);
+        serial_puts(b" vp_w=");
+        put_dec(ov.primary_width_vp);
+        serial_puts(b" hz=");
+        put_dec(ov.panel_max_hz as u32);
+        serial_puts(b"
+");
+    }
+    // 唤醒/启动 boost 窗口按显示帧周期自适配（与 aarch64 `rust_main` 同形：帧周期 × 4 夹
+    // [16,120] ms；无显示 = 默认 60 ms 零漂）。
+    if let Some((_, _, hz, hz_truth)) = display_opt {
+        // 两源融合（aarch64 同律）：display 无 `@Hz`（回落 60 非真值）而 form 声明更高面板
+        // 能力 → 用 form 的——协商没拿到节拍真值时 boost 窗口不该按默认 60 Hz 算。
+        let form_hz = form_panel_max_hz;
+        let hz_eff = if !hz_truth && form_hz > hz { form_hz } else { hz };
+        let w = berry_sched::set_wake_boost_frame_ns(1_000_000_000 / hz_eff as u64);
+        serial_puts(b"X86 FWCFG display hz=");
+        put_dec(hz_eff as u32);
+        serial_puts(b" boost_window_us=");
+        put_dec((w / 1000) as u32);
+        serial_puts(b"
+");
+    }
+    berry_sched::init();
+    // caps 覆盖的**效果**读面（钉"提交了 ≠ 生效了"）：tier::init 已投影，回执里的
+    // screen/gpu/power 档与刷新帽应随形态变——探针按形态钉值。
+    {
+        let r = berry_sched::tier_receipt();
+        serial_puts(b"X86 TIER screen=");
+        put_dec(r.screen_tier as u32);
+        serial_puts(b" gpu=");
+        put_dec(r.gpu_tier as u32);
+        serial_puts(b" power=");
+        put_dec(r.power_tier as u32);
+        serial_puts(b" cpu=");
+        put_dec(r.cpu_tier as u32);
+        serial_puts(b" mem=");
+        put_dec(r.mem_tier as u32);
+        serial_puts(b" max_hz=");
+        put_dec(r.max_refresh_hz as u32);
+        serial_puts(b"\n");
+    }
+    // P7-x16：IDLE（= boot 环）的内核栈顶 = boot 共享核栈——切回 IDLE 时切换臂把
+    // TSS.rsp0 写回 sys_kstack_top，PVH 的 SYS 自证（enter_user 直跳 CPL3）与 boot 期
+    // 中断落栈路径零漂移。
+    {
+        let idle = berry_sched::current_task_ptr();
+        if idle.is_null() {
+            serial_puts(b"X86 FAIL: init did not install IDLE\n");
+            park();
+        }
+        // SAFETY: init 刚写 CURRENT=IDLE_TASK（sched 静态盒）；屏蔽窗单写者。
+        unsafe {
+            (*idle).ctx.kstack_top = core::ptr::addr_of!(sys_kstack_top) as u64;
+        }
+    }
+    // P7-x22：SGI resched 入口形状自检——单核 `par_enabled()==false` gate 早退，TrapFrame
+    // 形状可递入、IPI 计数不变；真正的APIC/IPI分发随SMP刀接入。
+    {
+        let mut sgi_frame = berry_hal_x86_64::TrapFrame { rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0 };
+        let before = berry_hal_x86_64::gic::sgi_would_send_total();
+        // SAFETY: boot屏蔽窗；单核gate在入口第一段返回，不触CURRENT/RQ。
+        unsafe { berry_sched::on_sgi_resched(&mut sgi_frame) };
+        let after = berry_hal_x86_64::gic::sgi_would_send_total();
+        if berry_hal_x86_64::par_enabled() || after != before {
+            serial_puts(b"X86 FAIL: SGI gate\n");
+            park();
+        }
+        serial_puts(b"SCHEDSGI ok gate=0 sent=0\n");
+    }
+
+    // P7-x14：sched ktest 子集（x86 单核形；boot 屏蔽窗、init 后、sti 前）——ACK 码序列
+    // 1/2/5/0/8/0/7/0/6/0/4/2 覆盖 InvalidCpu / PhaseMismatch / CurrentActive / ok / TransitPending /
+    // ReapqNotEmpty / DepartedPending / RqNotEmpty 全部八类阻塞码（7/6 两类用 `Box::leak`
+    // 独占盒：压本核 REAPQ 槽后排水释放、存离场槽后取回）。ok 样本同时钉 summary（低字节 0、
+    // bit16 quiescent）与「Draining + 空 CURRENT」的 phase 携带；
+    // 代际恰 +4（Draining/Online 两轮）。对位 kernel/src/ktest.rs `test_cpu_phase_hotplug`。
+    static mut KT_SEQ: [u8; 12] = [0; 12];
+    static mut KT_DIAG: [u64; 4] = [0; 4];
+    let kt_ok = (|| -> bool {
+        use berry_hal_x86_64::CpuPhase;
+        let code = |cpu: usize| berry_sched::cpu_owner_ack(cpu).block_code;
+        let mut seq = [0u8; 12];
+        let e0 = sched_hal::cpu_phase_epoch(0);
+        seq[0] = code(32); // InvalidCpu
+        seq[1] = code(0); // Online → PhaseMismatch
+        if sched_hal::set_phase_kt(0, CpuPhase::Draining) != CpuPhase::Online {
+            return false;
+        }
+        seq[2] = code(0); // Draining + CURRENT=IDLE → CurrentActive
+        let idle_raw = sched_hal::cpu_current_set_raw_kt(0, 0);
+        let a0 = berry_sched::cpu_owner_ack(0);
+        seq[3] = a0.block_code; // 空 CURRENT → ok
+        let sum = berry_sched::cpu_owner_ack_summary(a0);
+        // SAFETY: 屏蔽窗单线程；手搭本核 transit 槽（ktest fixture，非对核——单核形）。
+        unsafe {
+            berry_sched::steal_transit_set_kt(
+                0,
+                core::ptr::NonNull::<berry_sched::Task>::dangling().as_ptr(),
+            )
+        };
+        seq[4] = code(0); // TransitPending
+        // SAFETY: 同上；null 清槽。
+        unsafe { berry_sched::steal_transit_set_kt(0, core::ptr::null_mut()) };
+        seq[5] = code(0); // 清槽 → ok
+        // REAPQ 残留（7）：独占盒压本核槽（home_cpu=0）→ ReapqNotEmpty；按槽排水恰收回一枚
+        //（盒所有权归队列，排水即释放）→ 槽空、epoch 归零、恢复 ok。
+        let reap_task: *mut berry_sched::Task = alloc::boxed::Box::leak(
+            berry_sched::Task::new_kernel_with_as(x86_sched_dummy, 0, b"x86-reap", 0, 0),
+        );
+        // SAFETY: 屏蔽窗；独占盒，压队后所有权归队列。
+        let put = unsafe { berry_sched::reapq_push_kt(reap_task) };
+        if !matches!(put, berry_sched::ReapPut::Push { .. }) || berry_sched::reapq_len_cpu(0) != 1 {
+            return false;
+        }
+        seq[6] = code(0); // 7
+        // SAFETY: 排水恰一枚（释放盒）。
+        if unsafe { berry_sched::reapq_drain_slot_kt(0, 4) } != 1
+            || berry_sched::reapq_len_cpu(0) != 0
+            || berry_sched::reapq_epoch_cpu(0) != 0
+        {
+            return false;
+        }
+        seq[7] = code(0); // 0
+        // DEPARTED 残留（6）：离场槽存盒 → DepartedPending；取回恰为存入盒 → ok；收回盒。
+        let dep_task: *mut berry_sched::Task = alloc::boxed::Box::leak(
+            berry_sched::Task::new_kernel_with_as(x86_sched_dummy, 0, b"x86-departed", 0, 0),
+        );
+        // SAFETY: 屏蔽窗；独占盒。
+        unsafe { berry_sched::departed_store_kt(0, dep_task) };
+        seq[8] = code(0); // 6
+        let taken = berry_sched::departed_take_kt(0);
+        if taken != dep_task {
+            return false;
+        }
+        // SAFETY: 盒已离槽、不在任何环/队列上——由本样本收回一次（drop 释放）。
+        drop(unsafe { alloc::boxed::Box::from_raw(taken) });
+        seq[9] = code(0); // 0
+        sched_hal::cpu_current_set_raw_kt(0, idle_raw);
+        if sched_hal::set_phase_kt(0, CpuPhase::Online) != CpuPhase::Draining {
+            return false;
+        }
+        // spawn 只能在 Online 下做：「Draining 核不得接收新放置」是调度器合同（Draining
+        // 下 spawn 落不进本核 RQ——首版真机实踩 seq[6]=0）。
+        berry_sched::spawn(x86_sched_probe, 0, b"x86probe");
+        if sched_hal::set_phase_kt(0, CpuPhase::Draining) != CpuPhase::Online {
+            return false;
+        }
+        seq[10] = code(0); // RqNotEmpty（判定序先于 CurrentActive）
+        if sched_hal::set_phase_kt(0, CpuPhase::Online) != CpuPhase::Draining {
+            return false;
+        }
+        seq[11] = code(0); // Online → PhaseMismatch
+        let e1 = sched_hal::cpu_phase_epoch(0);
+        // SAFETY: boot 屏蔽窗单线程。
+        unsafe {
+            KT_SEQ = seq;
+            KT_DIAG = [e0, e1, a0.phase as u64, sum as u64];
+        }
+        a0.quiescent
+            && a0.phase == CpuPhase::Draining
+            && sum & 0xFF == 0
+            && sum & (1 << 16) != 0
+            && seq == [1, 2, 5, 0, 8, 0, 7, 0, 6, 0, 4, 2]
+            && e1 == e0.wrapping_add(4)
+    })();
+    if !kt_ok {
+        serial_puts(b"X86 FAIL: sched ktest seq=");
+        // SAFETY: 只读诊断。
+        for c in unsafe { KT_SEQ } {
+            put_dec(c as u32);
+            serial_puts(b",");
+        }
+        serial_puts(b"\r\nX86 FAIL: e0=");
+        // SAFETY: 只读诊断。
+        unsafe {
+            for v in KT_DIAG {
+                put_hex32(v as u32);
+                serial_puts(b" ");
+            }
+        }
+        serial_puts(b"\r\n");
+        park();
+    }
+    serial_puts(b"SCHEDKT ok seq=1,2,5,0,8,0,7,0,6,0,4,2\n");
+    // P7-x16：调度用户任务——20 字节 CPL3 程序（syscall(60,5) → rax=22；syscall(2, rax) 退出）拷到用户页
+    // 0x21_0000（[2,4) MiB 用户映射内），用户栈顶 0x3F_F000（映射内、不访栈）；dispatch 的 nr=2
+    // 在「调度用户任务在役」下走 exit_current_with——退出码按码记账（22 → A、28 → B）。
+    // 前置：PVH 用户叶的 U/S 位与 syscall 面（EFER.SCE/LSTAR/STAR/FMASK）都在 `sysret_init(true)`
+    // 里——它原本只在 SYS 自证前调用（boot 末尾）。调度用户任务在首个 tick 就进 CPL3，
+    // 必须提前装好（幂等：EFER/STAR 同值重写、U/S RMW、invlpg 无害；SYS 自证处照旧再调）。
+    // 首版实踩：未提前装 → CPL3 取指 0x210000 即 #PF err=0x5（U/S=0）。
+    #[cfg(not(feature = "mini-shell"))]
+    sysret_init(true);
+    // 程序放 0x20_0800（PVH 2 MiB 用户叶内、EFI 形的 4 KiB 代码页内，user_prog < 2 KiB 之后）。
+    const SCHED_USER_VA: usize = 0x20_0800;
+    const SCHED_USER_SP: usize = 0x3F_F000;
+    // 运行时 #PF 隔离探针**已撤**（2026-12）：在 A 入口插 `mov (0x300000),%eax` +
+    // handler 自恢复臂，单配置稳定 `ISOLATE pf ok`，但 `probe-x86-smp --extended`
+    // 下抖动（两次 11/14、13/14，挂的配置不同）——A 的首指令地址和 #PF 往返改变了
+    // SCHEDHAL 的时序预算。页表层 `ISOLATE ok a-b=0 b-a=0` 已证隔离；运行时 #PF 留给
+    // ktest（不动 A 的代码）。
+    const SCHED_USER_CODE: &[u8] = &[
+        0xb8, 0x3c, 0x00, 0x00, 0x00, // mov $60, %eax
+        0xbf, 0x05, 0x00, 0x00, 0x00, // mov $5, %edi
+        0x0f, 0x05, // syscall → rax = 22
+        0x89, 0xc3, // mov %eax, %ebx（callee-saved，抢占/回切后仍须为22）
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t0
+        0x83, 0xc0, 0x18, // add $24, %eax（tick deadline）
+        0x41, 0x89, 0xc6, // mov %eax, %r14d（syscall 会 clobber ecx）
+        // 1: pause 批次只提供 IRQ 可交付窗口；总时长仍由下方 tick deadline 控制。
+        0x41, 0xbf, 0x00, 0x04, 0x00, 0x00, // mov $1024, %r15d
+        0xf3, 0x90, // 2: pause
+        0x41, 0xff, 0xcf, // dec %r15d
+        0x75, 0xf9, // jnz 2b
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → now
+        0x41, 0x39, 0xc6, // cmp %eax, %r14d（deadline - now）
+        0x77, 0xe7, // ja 1b（deadline > now）
+        0x89, 0xdf, // mov %ebx, %edi
+        0xb8, 0x02, 0x00, 0x00, 0x00, // mov $2, %eax
+        0x0f, 0x05, // syscall → exit(22)
+    ];
+    // SAFETY: 目标页在用户映射内（boot 已把 user_prog 拷到同一区域的 0x20_0000——
+    // 内核写用户页的既有路径）；源是 .rodata 切片。
+    #[cfg(not(feature = "mini-shell"))]
+    unsafe {
+        core::ptr::copy_nonoverlapping(SCHED_USER_CODE.as_ptr(), SCHED_USER_VA as *mut u8, SCHED_USER_CODE.len());
+    }
+    // P7-x18：用户 B——第二枚程序（syscall(60,7)=28，r12d 携带，tick deadline + pause 窗）放 0x20_0900，用户栈顶
+    // 0x30_0000（PVH 2 MiB 用户叶内）；与用户 A 共享地址空间（恒等映射）、各有内核栈（TSS.rsp0
+    // 随任务）与用户栈页。两用户在 RQ 里轮转出选：A 片燃尽 → … → B → A …。
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_B_VA: usize = 0x20_0900;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_B_SP: usize = 0x30_0000;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_B_CODE: &[u8] = &[
+        0xb8, 0x3c, 0x00, 0x00, 0x00, // mov $60, %eax
+        0xbf, 0x07, 0x00, 0x00, 0x00, // mov $7, %edi
+        0x0f, 0x05, // syscall → rax = 28
+        0x41, 0x89, 0xc4, // mov %eax, %r12d（callee-saved，抢占/回切后仍须为28）
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t0
+        0x83, 0xc0, 0x18, // add $24, %eax（tick deadline）
+        0x41, 0x89, 0xc6, // mov %eax, %r14d（syscall 会 clobber ecx）
+        // 1: pause 批次只提供 IRQ 可交付窗口；总时长仍由下方 tick deadline 控制。
+        0x41, 0xbf, 0x00, 0x04, 0x00, 0x00, // mov $1024, %r15d
+        0xf3, 0x90, // 2: pause
+        0x41, 0xff, 0xcf, // dec %r15d
+        0x75, 0xf9, // jnz 2b
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → now
+        0x41, 0x39, 0xc6, // cmp %eax, %r14d（deadline - now）
+        0x77, 0xe7, // ja 1b（deadline > now）
+        0x44, 0x89, 0xe7, // mov %r12d, %edi
+        0xb8, 0x02, 0x00, 0x00, 0x00, // mov $2, %eax
+        0x0f, 0x05, // syscall → exit(28)
+    ];
+    #[cfg(not(feature = "mini-shell"))]
+    unsafe {
+        core::ptr::copy_nonoverlapping(SCHED_USER_B_CODE.as_ptr(), SCHED_USER_B_VA as *mut u8, SCHED_USER_B_CODE.len());
+    }
+    // P7-x19：用户 C——A/B keyed gate → 读 t0 → keyed Signaled → 读 t1 → 独立 Timeout → exit(t1−t0)
+    //（callee-saved rbx 携带 t0，r14 携带真实 keyed 时长）。放 0x20_0A00，栈顶 0x31_0000。
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_C_VA: usize = 0x20_0A00;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_C_SP: usize = 0x31_0000;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_C_CODE: &[u8] = &[
+        0xb8, 0x44, 0x00, 0x00, 0x00, // mov $68, %eax（A/B keyed completion gate）
+        0xbf, 0x50, 0x00, 0x00, 0x00, // mov $80, %edi（gate timeout，仅故障保护）
+        0x0f, 0x05, // syscall → gate WakeReason::Signaled
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t0
+        0x89, 0xc3, // mov %eax, %ebx（跨 keyed block 保存 t0）
+        0xb8, 0x43, 0x00, 0x00, 0x00, // mov $67, %eax（C keyed sleep）
+        0xbf, 0x14, 0x00, 0x00, 0x00, // mov $20, %edi（keyed 超时兜底）
+        0x0f, 0x05, // syscall → WakeReason::Signaled
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t1
+        0x29, 0xd8, // sub %ebx, %eax（真实 keyed-wait 时长）
+        0x41, 0x89, 0xc6, // mov %eax, %r14d（跨独立 timeout block 保存样本）
+        0xb8, 0x42, 0x00, 0x00, 0x00, // mov $66, %eax（独立纯 timeout）
+        0xbf, 0x03, 0x00, 0x00, 0x00, // mov $3, %edi
+        0x0f, 0x05, // syscall → 必须由 expire_timeouts 返回 Timeout
+        0x44, 0x89, 0xf7, // mov %r14d, %edi
+        0xb8, 0x02, 0x00, 0x00, 0x00, // mov $2, %eax
+        0x0f, 0x05, // syscall → exit(真实 keyed 时长)
+    ];
+    #[cfg(not(feature = "mini-shell"))]
+    unsafe {
+        core::ptr::copy_nonoverlapping(SCHED_USER_C_CODE.as_ptr(), SCHED_USER_C_VA as *mut u8, SCHED_USER_C_CODE.len());
+    }
+    // P7-x20/P7-x30：用户 D 以 **UTILITY** 档出生；nr=65 注入 AOD pressure，并使用独立
+    // USER_D_WAKE_OBJ/SIG keyed wait。yielder 真唤醒后退出码为原始 tick 差。
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_D_VA: usize = 0x20_0B00;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_D_SP: usize = 0x32_0000;
+    #[cfg(not(feature = "mini-shell"))]
+    const SCHED_USER_D_CODE: &[u8] = &[
+        0xb8, 0x44, 0x00, 0x00, 0x00, // mov $68, %eax（A/B keyed completion gate）
+        0xbf, 0x50, 0x00, 0x00, 0x00, // mov $80, %edi（gate timeout，仅故障保护）
+        0x0f, 0x05, // syscall → gate WakeReason::Signaled
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t0
+        0x89, 0xc3, // mov %eax, %ebx（跨 D keyed block 保存 t0）
+        0xb8, 0x41, 0x00, 0x00, 0x00, // mov $65, %eax（D AOD/UTILITY keyed sleep）
+        0xbf, 0x05, 0x00, 0x00, 0x00, // mov $5, %edi（coalesce 前的 deadline）
+        0x0f, 0x05, // syscall → WakeReason::Signaled
+        0xb8, 0x3e, 0x00, 0x00, 0x00, // mov $62, %eax
+        0x0f, 0x05, // syscall → t1
+        0x29, 0xd8, // sub %ebx, %eax（真实 keyed-wait 时长）
+        0x89, 0xc7, // mov %eax, %edi，身份由内核当前任务判断
+        0xb8, 0x02, 0x00, 0x00, 0x00, // mov $2, %eax
+        0x0f, 0x05, // syscall → exit(t1−t0)
+    ];
+    #[cfg(not(feature = "mini-shell"))]
+    unsafe {
+        core::ptr::copy_nonoverlapping(SCHED_USER_D_CODE.as_ptr(), SCHED_USER_D_VA as *mut u8, SCHED_USER_D_CODE.len());
+    }
+    #[cfg(not(feature = "mini-shell"))]
+    {
+        SCHED_USER_ACTIVE.store(4, Ordering::Release);
+        berry_sched::set_switch_hook(Some(x86_sched_switch_probe));
+        // C/D enter the keyed A/B gate first; A/B are spawned afterwards, so their
+        // completion wake sees both waiters already on SLEEPQ.
+        //
+        // K1 刀 3（feature `k1-aspace`）：每任务独立 L4——拷内核高位、映共享代码页
+        // （RX）+ 各自栈页（RW）。四任务互不可见对方栈页。默认关（ttbr0=0 共享内核
+        // 页表，行为与 P7-x16 同）；开 = 首次让 `ttbr0!=0`，`activate_aspace` 写 CR3。
+        //
+        // v2 隔离：每任务 L4 深拷两级（PDPT+PD），`pd[1]` 从 2 MiB 大页改成自己的 4K
+        // 页表，只映共享代码页（RX）+ 自己栈页（RW）。其余大页 supervisor-only。
+        // v1（整张拷 L4、四任务互见 `pd[1]` 大页）是首次跑通 CR3 切换的形态；v2 才隔离。
+        // 隔离探针（页表层）：四个 L4 互查对方栈页，`ISOLATE ok` 后才 spawn。
+        #[cfg(feature = "k1-aspace")]
+        fn user_l4(sp_va: usize) -> usize {
+            use berry_x86::aspace::{new_user_aspace_isolated, UserPage};
+            use berry_x86::pagetab::TableSource;
+            // SAFETY: boot 单线程；FRAME_ALLOC/FRAME_BITS 单写者（见声明处注）。
+            let (fa, bits) = unsafe {
+                (
+                    &mut *core::ptr::addr_of_mut!(FRAME_ALLOC),
+                    &mut *core::ptr::addr_of_mut!(FRAME_BITS),
+                )
+            };
+            let src: &mut dyn TableSource = &mut (fa, bits);
+            let (code, sp) = (0x20_0000usize, sp_va & !0xFFF);
+            new_user_aspace_isolated(
+                unsafe { core::ptr::addr_of!(pml4) } as usize,
+                &[
+                    UserPage { va: code, pa: code, prot: berry_x86::pagetab::PROT_USER_RX },
+                    UserPage { va: sp, pa: sp, prot: berry_x86::pagetab::PROT_USER_RW },
+                ],
+                src,
+            )
+            .expect("k1-aspace: 隔离 L4")
+        }
+        #[cfg(feature = "k1-aspace")]
+        let (c4, d4, a4, b4) = (
+            user_l4(SCHED_USER_C_SP),
+            user_l4(SCHED_USER_D_SP),
+            user_l4(SCHED_USER_SP),
+            user_l4(SCHED_USER_B_SP),
+        );
+        #[cfg(all(feature = "k1-aspace", feature = "pvh-smp"))]
+        x86_user_l4_register(&[c4, d4, a4, b4]);
+        // 隔离探针：a 的 L4 里 b 的栈 VA 必须是 supervisor 恒等（U=0、PA=VA，不是 b
+        // 的栈帧），反之亦然；自己的栈页必须是用户页。pt' 自切片 9 起把 2–4 MiB 未映射
+        // 项填成 supervisor 恒等（内核 kstack/页表帧在该区间时用户 CR3 下须可达），所以
+        // 隔离性由 U 位而非"存在性"判。页表层的证明——运行时 #PF 留给 ktest。
+        #[cfg(feature = "k1-aspace")]
+        {
+            use berry_x86::pagetab::{lookup, PTE_U};
+            let (pa, pb) = (SCHED_USER_SP & !0xFFF, SCHED_USER_B_SP & !0xFFF);
+            let supervisor_identity = |l4: usize, va: usize| {
+                matches!(lookup(l4, va), Some((p, f)) if p == va && f & PTE_U == 0)
+            };
+            let user_page = |l4: usize, va: usize| {
+                matches!(lookup(l4, va), Some((_, f)) if f & PTE_U != 0)
+            };
+            let ok = supervisor_identity(a4, pb)
+                && supervisor_identity(b4, pa)
+                && user_page(a4, pa)
+                && user_page(b4, pb);
+            serial_puts(if ok { b"ISOLATE ok a-b=0 b-a=0
+" } else { b"ISOLATE FAIL
+" });
+            if !ok {
+                x86_halt();
+            }
+        }
+        #[cfg(not(feature = "k1-aspace"))]
+        let (c4, d4, a4, b4): (usize, usize, usize, usize) = (0, 0, 0, 0);
+        berry_sched::spawn_user(SCHED_USER_C_VA, 0, SCHED_USER_C_SP, b"x86user3", c4, 0, 0);
+        berry_sched::set_intent_default(berry_sched::INTENT_UTILITY);
+        berry_sched::spawn_user(SCHED_USER_D_VA, 0, SCHED_USER_D_SP, b"x86user4", d4, 0, 0);
+        berry_sched::set_intent_default(berry_sched::INTENT_UNSPECIFIED);
+        // 让点任务保持驻留，直到 C/D 两路 keyed wake 都实际命中。
+        berry_sched::spawn(x86_sched_yielder, 0, b"x86yield");
+        berry_sched::spawn_user(SCHED_USER_VA, 0, SCHED_USER_SP, b"x86user", a4, 0, 0);
+        berry_sched::spawn_user(SCHED_USER_B_VA, 0, SCHED_USER_B_SP, b"x86user2", b4, 0, 0);
+    }
 
     // P7-x1：PIT 100Hz → 8259 IRQ0 → IDT 0x20 → sti 全链。收满 100 拍打标记
     // （状态谓词非竞速：拍数只能来自 handler 递增，PIT/PIC/IDT/sti 任一环断
@@ -1619,16 +3200,391 @@ pub extern "C" fn x86_main() -> ! {
     // TSS，TR 未载 → #TS → 三重故障静默退场（P7-x4 头注「顺序约束」）。
     gdt_tss_init();
     idt_init();
-    sti();
+    // P7-x10：boot 的首次开中断经 HAL 面（IF 影子随之置位）；此后 irq_save/restore
+    // 的保存值恢复路径与此同源。
+    berry_hal_x86_64::enable_irq();
+    if rflags() & berry_hal_x86_64::RFLAGS_IF_BIT == 0 {
+        serial_puts(b"X86 FAIL: enable_irq hook did not set IF\n");
+        park();
+    }
     loop {
+        MAIN_PROGRESS.store(1, Ordering::Release);
         let n = TIMER_TICKS.load(Ordering::Relaxed);
-        if n >= TIMER_TICKS_GOAL {
+        if SCHED_USER_FATAL.load(Ordering::Acquire) {
+            serial_puts(b"X86 FAIL: user selftest reason mismatch active=");
+            put_dec(SCHED_USER_ACTIVE.load(Ordering::Relaxed) as u32);
+            serial_puts(b" gate=");
+            put_dec(SCHED_USER_GATE_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" gatewake=");
+            put_dec(SCHED_USER_GATE_WAKE_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" sig=");
+            put_dec(SCHED_USER_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" dsig=");
+            put_dec(SCHED_USER_D_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" tout=");
+            put_dec(SCHED_USER_TIMEOUT_SEEN.load(Ordering::Relaxed) as u32);
+            serial_puts(b"\n");
+            x86_halt();
+        }
+        if n >= TIMER_TICKS_WAIT_MAX {
+            serial_puts(b"X86 FAIL: user tasks did not drain by tick cap active=");
+            put_dec(SCHED_USER_ACTIVE.load(Ordering::Relaxed) as u32);
+            serial_puts(b" armed=");
+            put_dec(SCHED_USER_SIGNAL_ARMED.load(Ordering::Relaxed) as u32);
+            serial_puts(b" sig=");
+            put_dec(SCHED_USER_SIGNAL_SEEN.load(Ordering::Relaxed) as u32);
+            serial_puts(b" match=");
+            put_dec(SCHED_USER_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" a=");
+            put_dec(SCHED_USER_EXIT_A.load(Ordering::Relaxed) as u32);
+            serial_puts(b" b=");
+            put_dec(SCHED_USER_EXIT_B.load(Ordering::Relaxed) as u32);
+            serial_puts(b" c=");
+            put_dec(SCHED_USER_EXIT_C.load(Ordering::Relaxed) as u32);
+            serial_puts(b" d=");
+            put_dec(SCHED_USER_EXIT_D.load(Ordering::Relaxed) as u32);
+            serial_puts(b" yl=");
+            put_dec(YIELDER_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b"\n");
+            park();
+        }
+        if n >= TIMER_TICKS_GOAL && SCHED_USER_ACTIVE.load(Ordering::Acquire) == 0 {
             serial_puts(b"TIMER ok n=");
             put_dec(n as u32);
+            serial_puts(b" tick=");
+            put_dec(x86_sched_tick_count() as u32);
             serial_puts(b"\n");
             break;
         }
         hlt();
+    }
+    MAIN_PROGRESS.store(2, Ordering::Release);
+    // 切片 9：PIT 已稳定跑满 GOAL 拍——用它校准 TSC，然后把 sched 的时基切到 TSC。
+    // 切换后 `cntvct/cntfrq/slice_cycles/ticks_to_ns` 全部以 TSC 周期为单位，AP
+    // 每次 LAPIC tick 读到的是本核真实流逝周期（此前读的是 BSP 的 PIT 拍数）。
+    // `pit_arm/pit_mask` 保持空臂（APIC oneshot 归后续刀）；BSP PIT 继续作 100 Hz
+    // 调度 tick 源，只是不再是时间刻度。
+    // Time base (slice 9): sched assumes one system-wide monotonic clock
+    // (aarch64 CNTVCT). x86 has none for free: PIT lives on the BSP, each AP's
+    // LAPIC counter runs at its own bus rate, and TSC is only trustworthy when
+    // the CPU advertises INVTSC. Survey on QEMU TCG: INVTSC=0 and the TSC rate
+    // wanders 8–38% between 100 ms windows (host-scheduling wall clock), so the
+    // TSC path is gated on INVTSC and the PIT stays the time base under TCG.
+    // The AP-side defect this slice targeted (AP ticks reading the BSP's PIT
+    // count) therefore remains open under QEMU; on INVTSC hardware it closes.
+    let tsc_hz = tsc_calibrate();
+    if tsc_hz == 0 {
+        serial_puts(b"X86 FAIL: TSC calibration returned 0\n");
+        park();
+    }
+    let invtsc = (core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0007
+        && core::arch::x86_64::__cpuid(0x8000_0007).edx & (1 << 8) != 0) as u32;
+    // Stability survey: five more windows. INVTSC holds within calibration
+    // tolerance; TCG's wall-clock TSC wanders with host load.
+    serial_puts(b"X86 TSC hz=");
+    put_dec64(tsc_hz);
+    serial_puts(b" invtsc=");
+    put_dec(invtsc);
+    serial_puts(b" windows=");
+    let mut max_dev = 0u64;
+    for _ in 0..5 {
+        const WINDOW: u64 = 10;
+        let t0 = TIMER_TICKS.load(Ordering::Relaxed) as u64;
+        let c0 = tsc_now();
+        loop {
+            if TIMER_TICKS.load(Ordering::Relaxed) as u64 - t0 >= WINDOW { break; }
+            hlt();
+        }
+        let hz = (tsc_now() - c0).wrapping_mul(PIT_HZ as u64) / WINDOW;
+        let dev = hz.abs_diff(tsc_hz) * 1_000_000 / tsc_hz.max(1);
+        max_dev = max_dev.max(dev);
+        put_dec((hz / 1000) as u32);
+        serial_puts(b"k/");
+        put_dec(dev as u32);
+        serial_puts(b"ppm ");
+    }
+    // Gate: only an invariant TSC (and a survey that agrees within 1%) may
+    // carry the scheduler's time base. Otherwise keep the PIT.
+    let use_tsc = invtsc != 0 && max_dev <= 10_000;
+    if use_tsc {
+        unsafe { berry_hal_x86_64::timer::init(tsc_hz, tsc_now, pit_arm, pit_mask) };
+    }
+    serial_puts(b"\nX86 TIMEBASE src=");
+    serial_puts(if use_tsc { b"invtsc" } else { b"pit" });
+    serial_puts(b" hz=");
+    put_dec64(if use_tsc { tsc_hz } else { PIT_HZ as u64 });
+    serial_puts(b" max_dev_ppm=");
+    put_dec(max_dev as u32);
+    serial_puts(b"\n");
+
+    // P7-x5：调度 HAL 自检（单核生命周期面 + tick 边界单一入口的状态谓词）。
+    // ISR 先涨 TIMER_TICKS 再进边界计数，主核可能在两者之间取样——下限按
+    // goal-1 取；其余字段全由 sched_hal 静态面/常量决定（非竞速）。代际律：
+    // 两次 kt 推进恰 +1 递增、他核代际恒 0。
+    {
+        let s = sched_hal::snapshot();
+        let e1 = sched_hal::note_phase_epoch_bump_kt();
+        let e2 = sched_hal::note_phase_epoch_bump_kt();
+        let epoch_ok = e1 == s.epoch0.wrapping_add(1)
+            && e2 == e1.wrapping_add(1)
+            && sched_hal::cpu_phase_epoch(0) == e2
+            && sched_hal::cpu_phase_epoch(1) == 0;
+        let min_ticks = (TIMER_TICKS_GOAL as u64).saturating_sub(1);
+        // P7-x9：时间 face 自检——频率/换算/片长逐值，时钟读与 PIT 拍计数同源。
+        // P7-x12：调度器接线自检——快照如实读到 HAL 的 Online/掩码在位，RQ 里恰有探针
+        // 任务（spawn 经 bump 堆拿了 32 KiB kstack），klock_ops 已登记。ACK 码取 2
+        //（PhaseMismatch）：排空 ACK 的合同前提是核已 Draining，单核 CPU0 不可下线 →
+        // Draining 结构性不可达 → 2 正是「调度器如实读到 Online」的读回（首版写成 4
+        // 是把 RqNotEmpty 的判定序记错了——phase 检查在 rq 之前）。
+        let snap = berry_sched::cpu_drain_snapshot(0);
+        let ack = berry_sched::cpu_owner_ack(0);
+        let heap_used = alloc_bump::BumpHeap::used();
+        // P7-x13：探针任务真被调度到、醒了恰 PROBE_GOAL 次后退出（PROBE_TICKS 只能来自
+        // trampoline 后的任务体；退出后 RQ 回空——boot 环能续跑即隐含「已切回 IDLE」）。
+        let probe_ticks = PROBE_TICKS.load(Ordering::Relaxed);
+        // P7-x16：用户任务经 trampoline 进 CPL3、跑过 roundtrip 系统调用、以 22 退出。
+        // P7-x18：两用户各以自己的码退出（22 / 28），在役计数归零。
+        let user_a = SCHED_USER_EXIT_A.load(Ordering::Acquire);
+        let user_b = SCHED_USER_EXIT_B.load(Ordering::Acquire);
+        let user_c = SCHED_USER_EXIT_C.load(Ordering::Acquire);
+        // C keyed wait 的时长是实际 t1−t0：Signaled 可同拍返回，允许 0，绝不加常量伪造下界。
+        let user_c_ok = user_c <= 20;
+        // D 同样只按真实 keyed t1−t0 验证；coalesce/UTILITY/AOD 与退出恢复另由状态谓词钉住。
+        let user_d = SCHED_USER_EXIT_D.load(Ordering::Acquire);
+        let coalesce_seen = SCHED_USER_COALESCE_SEEN.load(Ordering::Acquire);
+        let signal_seen = SCHED_USER_SIGNAL_SEEN.load(Ordering::Acquire);
+        let signal_matches = SCHED_USER_SIGNAL_MATCHES.load(Ordering::Acquire);
+        let signal_repeat_zero = SCHED_USER_SIGNAL_REPEAT_ZERO.load(Ordering::Acquire);
+        let d_signal_seen = SCHED_USER_D_SIGNAL_SEEN.load(Ordering::Acquire);
+        let d_signal_matches = SCHED_USER_D_SIGNAL_MATCHES.load(Ordering::Acquire);
+        let d_signal_repeat_zero = SCHED_USER_D_SIGNAL_REPEAT_ZERO.load(Ordering::Acquire);
+        let utility_seen = SCHED_USER_UTILITY_SEEN.load(Ordering::Acquire);
+        let config_restored = SCHED_USER_CONFIG_RESTORED.load(Ordering::Acquire);
+        let gate_matches = SCHED_USER_GATE_SIGNAL_MATCHES.load(Ordering::Acquire);
+        let gate_wake_matches = SCHED_USER_GATE_WAKE_MATCHES.load(Ordering::Acquire);
+        let timeout_seen = SCHED_USER_TIMEOUT_SEEN.load(Ordering::Acquire);
+        let signal_ok = signal_seen
+            && signal_matches == 1
+            && signal_repeat_zero
+            && !SCHED_USER_SIGNAL_ARMED.load(Ordering::Acquire)
+            && d_signal_seen
+            && d_signal_matches == 1
+            && d_signal_repeat_zero
+            && !SCHED_USER_D_SIGNAL_ARMED.load(Ordering::Acquire)
+            && gate_matches == 2
+            && gate_wake_matches == 2
+            && !SCHED_USER_GATE_TIMEOUT.load(Ordering::Acquire)
+            && timeout_seen;
+        let user_d_ok = user_d <= 20 && coalesce_seen && utility_seen && config_restored;
+        let user_a_preempted = SCHED_USER_A_PREEMPTED.load(Ordering::Acquire);
+        let user_a_returned = SCHED_USER_A_RETURNED.load(Ordering::Acquire);
+        let user_b_preempted = SCHED_USER_B_PREEMPTED.load(Ordering::Acquire);
+        let user_b_returned = SCHED_USER_B_RETURNED.load(Ordering::Acquire);
+        // P7-x17：两名用户都必须有真实 Preempt 切出，且随后重新切入；仅有总 switch 数不够。
+        let user_ticks = USER_TICKS.load(Ordering::Relaxed);
+        let yielder_ticks = YIELDER_TICKS.load(Ordering::Relaxed);
+        let switches = sched_hal::sw_park_readout().0;
+        let user_ok = SCHED_USER_ACTIVE.load(Ordering::Acquire) == 0
+            && !SCHED_USER_FATAL.load(Ordering::Acquire)
+            && user_a
+            && user_b
+            && user_c_ok
+            && user_d_ok
+            && signal_ok
+            && user_a_preempted
+            && user_a_returned
+            && user_b_preempted
+            && user_b_returned
+            && USER_TICKS_A.load(Ordering::Acquire) != 0
+            && USER_TICKS_B.load(Ordering::Acquire) != 0
+            && user_ticks >= 20
+            // keyed wake fixture keeps yielder resident until C is actually armed; it may wake many times while waiting.
+            && yielder_ticks >= YIELDER_GOAL
+            // 两用户轮转出选的切换数随 TCG 节奏（每片燃尽次数）浮动——钉下界 7（三连跑实测恒 8）：
+            // idle→probe / probe→userA / A→yielder / yielder→B / B→A / A→B / B→idle 是两用户各至少
+            // 出选一次的最小序（P7-x17 单用户时恰 5）。
+            && switches >= 7;
+        let sched_ok = user_ok
+            && snap.valid
+            && snap.phase == berry_hal_x86_64::CpuPhase::Online
+            && snap.raw_online
+            && probe_ticks == PROBE_GOAL
+            && snap.rq_len == 0
+            && sched_hal::sw_park_readout().0 >= 2
+            && ack.cpu == 0
+            && ack.phase == berry_hal_x86_64::CpuPhase::Online
+            && ack.block_code == 2
+            && heap_used >= 32 * 1024
+            && heap_used <= alloc_bump::BumpHeap::capacity()
+            && berry_sched::klock_ops().is_some();
+        // P7-x10：IRQ face 自检——硬件 IF 与 HAL 影子同源（boot 经 enable_irq 开中断）。
+        let irq_ok = rflags() & berry_hal_x86_64::RFLAGS_IF_BIT != 0
+            && berry_hal_x86_64::kern_lock::irq_enabled();
+        // P7-x9：时间 face 自检——按实际时基断言。PIT 路径：频率 100、100 拍 = 1 s、
+        // 片长 10 拍、cntvct 超过 min_ticks。INVTSC 路径：频率 = 校准刻度、1 s 换算
+        // 在倒数乘累积误差（≤ tsc_hz/2 ns）内、片长 = 刻度/SLICE_HZ、cntvct ≥ 1 s 刻度。
+        let tsc_hz = TSC_HZ.load(Ordering::Acquire);
+        let use_tsc = berry_hal_x86_64::timer::cntfrq() == tsc_hz && tsc_hz != 0;
+        let clk_ok = if use_tsc {
+            let one_sec_ns = berry_hal_x86_64::timer::ticks_to_ns(tsc_hz);
+            one_sec_ns.abs_diff(1_000_000_000) <= tsc_hz / 2 + 2
+                && berry_hal_x86_64::timer::slice_cycles()
+                    == berry_hal_x86_64::timer::slice_cycles_for_hz(10)
+                && berry_hal_x86_64::timer::cntvct() >= tsc_hz
+        } else {
+            berry_hal_x86_64::timer::cntfrq() == PIT_HZ as u64
+                && berry_hal_x86_64::timer::ticks_to_ns(100) == 1_000_000_000
+                && berry_hal_x86_64::timer::slice_cycles() == 10
+                && berry_hal_x86_64::timer::cntvct() >= min_ticks
+        };
+        if epoch_ok && irq_ok && clk_ok && sched_ok && sched_hal::selfcheck_ok(&s, min_ticks) {
+            serial_puts(b"SCHEDHAL ok mask=");
+            put_dec(s.online);
+            serial_puts(b" phase=Online epoch=");
+            put_dec(e2 as u32);
+            serial_puts(b" ticks=");
+            put_dec(s.ticks as u32);
+            // P7-x6：IRQ 帧尾形状自检——全拍可信、末帧 cs/rip/rflags 实值。
+            serial_puts(b" frame=ok cs=");
+            put_dec(s.last_cs as u32);
+            serial_puts(b" rip=");
+            put_hex32(s.last_rip as u32);
+            serial_puts(b" rflags=");
+            put_hex32(s.last_rflags as u32);
+            serial_puts(b" clk=");
+            put_dec(berry_hal_x86_64::timer::cntfrq() as u32);
+            serial_puts(b" now=");
+            put_dec(berry_hal_x86_64::timer::cntvct() as u32);
+            serial_puts(b" irq=1");
+            serial_puts(b" sched=1 rq=");
+            put_dec(snap.rq_len as u32);
+            serial_puts(b" probe=");
+            put_dec(probe_ticks as u32);
+            serial_puts(b" sw=");
+            put_dec(sched_hal::sw_park_readout().0 as u32);
+            serial_puts(b" userA=");
+            put_dec(user_a as u32);
+            serial_puts(b" userB=");
+            put_dec(user_b as u32);
+            serial_puts(b" preA=");
+            put_dec(user_a_preempted as u32);
+            serial_puts(b" backA=");
+            put_dec(user_a_returned as u32);
+            serial_puts(b" preB=");
+            put_dec(user_b_preempted as u32);
+            serial_puts(b" backB=");
+            put_dec(user_b_returned as u32);
+            serial_puts(b" userC=");
+            put_dec(user_c as u32);
+            serial_puts(b" userD=");
+            put_dec(user_d as u32);
+            serial_puts(b" coal=");
+            put_dec(coalesce_seen as u32);
+            serial_puts(b" sig=");
+            put_dec(signal_seen as u32);
+            serial_puts(b" match=");
+            put_dec(signal_matches as u32);
+            serial_puts(b" repeat0=");
+            put_dec(signal_repeat_zero as u32);
+            serial_puts(b" dsig=");
+            put_dec(d_signal_seen as u32);
+            serial_puts(b" dmatch=");
+            put_dec(d_signal_matches as u32);
+            serial_puts(b" drepeat0=");
+            put_dec(d_signal_repeat_zero as u32);
+            serial_puts(b" gate=");
+            put_dec(gate_matches as u32);
+            serial_puts(b" gatewake=");
+            put_dec(gate_wake_matches as u32);
+            serial_puts(b" tout=");
+            put_dec(timeout_seen as u32);
+            serial_puts(b" utility=");
+            put_dec(utility_seen as u32);
+            serial_puts(b" restore=");
+            put_dec(config_restored as u32);
+            serial_puts(b" utk=");
+            put_dec(USER_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b" utkA=");
+            put_dec(USER_TICKS_A.load(Ordering::Relaxed) as u32);
+            serial_puts(b" utkB=");
+            put_dec(USER_TICKS_B.load(Ordering::Relaxed) as u32);
+            serial_puts(b" yl=");
+            put_dec(YIELDER_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b" ack=");
+            put_dec(ack.block_code as u32);
+            serial_puts(b" heap=");
+            put_dec((heap_used / 1024) as u32);
+            serial_puts(b"KiB");
+            serial_puts(b"\n");
+        } else {
+            serial_puts(b"X86 FAIL: sched_hal selfcheck\r\n");
+            serial_puts(b"X86 FAIL: epoch_ok=");
+            put_dec(epoch_ok as u32);
+            serial_puts(b" irq_ok=");
+            put_dec(irq_ok as u32);
+            serial_puts(b" clk_ok=");
+            put_dec(clk_ok as u32);
+            serial_puts(b" sched_ok=");
+            put_dec(sched_ok as u32);
+            serial_puts(b" user_ok=");
+            put_dec(user_ok as u32);
+            serial_puts(b" a=");
+            put_dec(SCHED_USER_EXIT_A.load(Ordering::Relaxed) as u32);
+            serial_puts(b" b=");
+            put_dec(SCHED_USER_EXIT_B.load(Ordering::Relaxed) as u32);
+            serial_puts(b" c=");
+            put_dec(SCHED_USER_EXIT_C.load(Ordering::Relaxed) as u32);
+            serial_puts(b" d=");
+            put_dec(SCHED_USER_EXIT_D.load(Ordering::Relaxed) as u32);
+            serial_puts(b" coal=");
+            put_dec(SCHED_USER_COALESCE_SEEN.load(Ordering::Relaxed) as u32);
+            serial_puts(b" sig=");
+            put_dec(SCHED_USER_SIGNAL_SEEN.load(Ordering::Relaxed) as u32);
+            serial_puts(b" match=");
+            put_dec(SCHED_USER_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" repeat0=");
+            put_dec(SCHED_USER_SIGNAL_REPEAT_ZERO.load(Ordering::Relaxed) as u32);
+            serial_puts(b" dsig=");
+            put_dec(SCHED_USER_D_SIGNAL_SEEN.load(Ordering::Relaxed) as u32);
+            serial_puts(b" dmatch=");
+            put_dec(SCHED_USER_D_SIGNAL_MATCHES.load(Ordering::Relaxed) as u32);
+            serial_puts(b" act=");
+            put_dec(SCHED_USER_ACTIVE.load(Ordering::Relaxed) as u32);
+            serial_puts(b" sw=");
+            put_dec(sched_hal::sw_park_readout().0 as u32);
+            serial_puts(b" probe=");
+            put_dec(PROBE_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b" utk=");
+            put_dec(USER_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b" utkA=");
+            put_dec(USER_TICKS_A.load(Ordering::Relaxed) as u32);
+            serial_puts(b" utkB=");
+            put_dec(USER_TICKS_B.load(Ordering::Relaxed) as u32);
+            serial_puts(b" yl=");
+            put_dec(YIELDER_TICKS.load(Ordering::Relaxed) as u32);
+            serial_puts(b" valid=");
+            put_dec(snap.valid as u32);
+            serial_puts(b" rq=");
+            put_dec(snap.rq_len as u32);
+            serial_puts(b" online=");
+            put_dec(snap.raw_online as u32);
+            serial_puts(b" ack=");
+            put_dec(ack.block_code as u32);
+            serial_puts(b" heap_kib=");
+            put_dec((heap_used / 1024) as u32);
+            serial_puts(b"\r\n");
+            let (all_ok, rip, cs, rflags) = sched_hal::last_irq_frame();
+            serial_puts(b"X86 FAIL: frame all_ok=");
+            serial_puts(if all_ok { b"1" } else { b"0" });
+            serial_puts(b" cs=0x");
+            put_hex32(cs as u32);
+            serial_puts(b" rip=0x");
+            put_hex32(rip as u32);
+            serial_puts(b" rflags=0x");
+            put_hex32(rflags as u32);
+            serial_puts(b"\n");
+            park();
+        }
     }
 
     // P7-x2：异常面自证——ud2 触发 #UD(6)，dump 落串口后 rip+2 恢复续行。
@@ -1681,8 +3637,135 @@ pub extern "C" fn x86_main() -> ! {
         serial_puts(b"X86 FAIL: sys selftest (count/flag mismatch)\n");
         park();
     }
+    // 独立于 EFI 入口。共享调度器仍只看见 BSP，AP 只接收专用测试 IPI。
+    #[cfg(feature = "pvh-smp")]
+    if let Err(reason) = pvh_smp::probe(si) {
+        serial_puts(b"X86 FAIL: PVH SMP ");
+        serial_puts(reason.as_bytes());
+        serial_puts(b"\n");
+        x86_halt();
+    }
+    // K3 刀 15：HPET 时基接管（**可选特性 `x86-hpet`，默认关**；"BSP tickless" 未达成，见下）——
+    // 放在 SCHEDKT 单核窗之后、共享 SMP 门之前：
+    // 单核 ktest 仍按周期拍跑；此后 BSP 的 `now` = HPET 自由计数、`mask/arm` 是真的一次性
+    // 定时器，PIT 静默。无 HPET / 无 legacy 能力 → 时基不变。
+    #[cfg(all(feature = "pvh-smp", feature = "x86-hpet"))]
+    if let Some(hz) = pvh_smp::hpet_timebase_init(si) {
+        unsafe {
+            berry_hal_x86_64::timer::init(hz, pvh_smp::hpet_now, pvh_smp::hpet_arm, pvh_smp::hpet_mask)
+        };
+        serial_puts(b"X86 TIMEBASE2 src=hpet hz=");
+        put_dec64(hz);
+        serial_puts(b" tickless-bsp=");
+        put_dec(pvh_smp::hpet_bsp_tickless() as u32);
+        serial_puts(b" caps=0x");
+        put_hex32(pvh_smp::hpet_caps());
+        serial_puts(b"\n");
+    }
+    #[cfg(feature = "pvh-smp")]
+    if let Err(reason) = pvh_smp::shared_smp_enable() {
+        serial_puts(b"X86 FAIL: shared SMP ");
+        serial_puts(reason.as_bytes());
+        x86_halt();
+    }
+    // AP 上线（`shared_smp_enable → tier_init` 重投影）后再读一次 tier 回执：`nr_cpus` 是
+    // runtime 量，若 AP 上线没触发重投影，cpu_tier 会卡在 sched::init 时刻（AP 未起 = C0 单核）。
+    #[cfg(feature = "pvh-smp")]
+    {
+        let r = berry_sched::tier_receipt();
+        serial_puts(b"X86 TIER-AFTER-AP online=");
+        put_dec(berry_sched::online_cpu_mask().count_ones());
+        serial_puts(b" cpu=");
+        put_dec(r.cpu_tier as u32);
+        serial_puts(b" nr_cpus=");
+        put_dec(berry_sched::tier::caps_nr_cpus_for_ktest() as u32);
+        serial_puts(b"\n");
+    }
+    note_rsp();
+    let (used, smashed) = stack_watermark_report();
+    let limit = core::ptr::addr_of!(boot_stack_top) as usize - core::ptr::addr_of!(boot_stack) as usize;
+    serial_puts(b"X86 STACK ok used=");
+    put_dec(used as u32);
+    serial_puts(b" limit=");
+    put_dec(limit as u32);
+    serial_puts(b" canary=");
+    serial_puts(if smashed { b"smashed" } else { b"intact" });
+    serial_puts(b" base=0x");
+    put_hex64(core::ptr::addr_of!(boot_stack) as u64);
+    serial_puts(b" min=0x");
+    put_hex64(MIN_RSP.load(Ordering::Relaxed) as u64);
+    serial_puts(b"\n");
+    // K3 刀 15 续：稳态 tickless 遥测——静默 3 s 后数 1 s 内 BSP 的 IRQ0 次数（HPET 接管下空闲
+    // BSP 应接近 0：只剩采样任务自己的一次到点；PIT 周期时基下 ≈100）。任务排在 park 之前的
+    // cpu 0 环上，进调度器后才跑。
+    #[cfg(feature = "pvh-smp")]
+    if !berry_sched::spawn_kernel_on_cpu(bsp_tickless_task, 0, b"x86-bsp-tickless", 0) {
+        serial_puts(b"X86 FAIL: bsp tickless telemetry enqueue\n");
+    }
+    // 刀 15 常驻自检：每个可调度 cpu 的运行队列 len 计数 == 走环数点（帧分配器尾页 bug 曾把
+    // .bss 尾页清零、表现为 len=2/环空；等式再破就值得停下来看）。
+    #[cfg(feature = "pvh-smp")]
+    {
+        let (bad, total) = berry_sched::rq_len_consistency();
+        serial_puts(b"X86 RQ-CONSISTENT bad=");
+        put_dec(bad as u32);
+        serial_puts(b" total=");
+        put_dec(total as u32);
+        serial_puts(b"\n");
+        if bad != 0 {
+            serial_puts(b"X86 FAIL: runqueue len/ring inconsistent at boot end\n");
+        }
+    }
     serial_puts(b"X86 ok\n");
+    // K3 刀 15 续（**未达成，如实回退**）：BSP 仍是 `park()` = hlt 环——x86 BSP 的调度模型是
+    // "周期拍边界 + AP 侧 sleep handoff"派发，没有调度器空闲环。试过让 BSP 进共享 `idle_loop`：
+    // 任务能派发，但 `block_current` 的超时任务在 `expire_timeouts` 摘链后不落任何环（睡眠队列
+    // 空、cpu0 环空、peer_load=2），饿死；且停掉周期拍后 cpu 0 全靠它——BSP tickless 需要先
+    // 重做 BSP 调度模型（idle_loop 与 sleep-handoff 的兼容），本轮不做。HPET 只作时基，PIT
+    // 周期照跑。稳态遥测任务保留：`X86 BSP-TICKLESS ticks_per_s≈100` 即为"BSP 仍周期拍"的证据。
+    // 复现配置（`bsp-idle-loop` 特性）：BSP 进共享 `idle_loop` + sched `rq-check`，抓 len/环
+    // 不同步的第一现场——见 docs/调度彻底计划-v1.2.md 切片 15。
+    #[cfg(all(feature = "bsp-idle-loop", not(feature = "legacy-bsp-park")))]
+    berry_sched::idle_loop();
+    #[cfg(any(not(feature = "bsp-idle-loop"), feature = "legacy-bsp-park"))]
     park();
+}
+
+extern "C" {
+    static boot_stack: u8;
+    static boot_stack_top: u8;
+}
+const STACK_CANARY: u64 = 0x5441_434b_4e41_5254; // "STACKCAN"-ish
+static MIN_RSP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// boot 栈水位追踪：栈底放 canary，`note_rsp` 记录最小 rsp。BSP 从 `x86_main` 到
+/// `X86 ok` 全在 16 KiB boot 栈上（selfcheck + 用户任务 syscall + tick 嵌套 + 打印锁），
+/// 溢出会踩进紧邻的 `FRAME_BITS`——表现为 #DF 在 ISR 入口 push、寄存器全是位图模式。
+fn stack_watermark_init() {
+    // SAFETY: boot 单线程；栈底 8 字节此刻无人用。
+    unsafe { (core::ptr::addr_of!(boot_stack) as *mut u64).write_volatile(STACK_CANARY) }
+}
+
+#[inline]
+fn note_rsp() {
+    let sp: usize;
+    // SAFETY: 读 rsp 非破坏。
+    unsafe { asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    // Only the BSP's boot stack is tracked: APs run on their own STACKS/tasks.
+    let base = core::ptr::addr_of!(boot_stack) as usize;
+    let top = core::ptr::addr_of!(boot_stack_top) as usize;
+    if (base..=top).contains(&sp) {
+        MIN_RSP.fetch_min(sp, Ordering::Relaxed);
+    }
+}
+
+fn stack_watermark_report() -> (usize, bool) {
+    // SAFETY: 只读 canary。
+    let c = unsafe { (core::ptr::addr_of!(boot_stack) as *const u64).read_volatile() };
+    let top = core::ptr::addr_of!(boot_stack_top) as usize;
+    let min = MIN_RSP.load(Ordering::Relaxed);
+    // Stack grows down: usage = top - lowest rsp seen.
+    (top.saturating_sub(min), c != STACK_CANARY)
 }
 
 /// PVH executes a copy of these bytes; EFI requires the complete RX payload
@@ -1813,6 +3896,23 @@ fn sys_roundtrip_payload(entry: usize, payload: &[u8], boot: UserBoot) -> bool {
         }
     } else {
         sysret_init(true);
+        // K1 不变量：直跳前 CR3 必须是内核页表——`sys_roundtrip` 假设单一内核页表
+        // （`pd[1]` 整段 RWX 可见）；k1-aspace 下用户任务 L4 的 PT 只有两页，若此时
+        // CR3 是某用户 L4，用户程序第一条 `%fs:`（TLS 页）就 #PF。`activate_if_changed`
+        // 切回 IDLE（ttbr0=0）时已 `activate_aspace(0)`——此断言钉住它。
+        {
+            let cr3: u64;
+            unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags)) };
+            let want = core::ptr::addr_of!(pml4) as u64;
+            if cr3 != want {
+                serial_puts(b"X86 FAIL: CR3 before enter_user=0x");
+                put_hex64(cr3);
+                serial_puts(b" want pml4=0x");
+                put_hex64(want);
+                serial_puts(b"\n");
+                park();
+            }
+        }
         unsafe { enter_user(entry, USER_STACK_TOP, 0x202, 0); }
     }
     SYS_USER_OK.load(Ordering::Relaxed) && SYS_COUNT.load(Ordering::Relaxed) == SYS_CALLS as usize

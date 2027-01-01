@@ -1,11 +1,8 @@
 //! 4 簇频点计划 —— Uncore DSU 频 + Jank 闭环 uclamp 同拍产出（纯面）。
 //!
-//! 语境（电源热控闭环线任务 1）：berry-power 常驻主循环每拍拉 `0x40`
-//! per-CPU util 快照 → [`crate::util::UtilTrack::ingest_snapshot_direct`]
-//! 直通落位 → **本面**把 per-CPU util 按簇拓扑折成 4 簇目标频
-//! （Little/Mid/Big/Prime 四阶——槽数 = berry-emface `EM_DOMAINS_MAX`/
-//! `EM_TIERS_MAX` 同值 4），并按最大簇频算 Uncore DSU/L3 频、按连续掉帧
-//! 数算 Jank 闭环 uclamp。
+//! 优先使用受权 PM 时钟域快照（0x83/11），同一次采样获取在线位图、EM
+//! 域与占空比。旧协议 0x40 只提供占空比。PM 写面有四个档位，不等于有四个
+//! 物理域；同档多域先分开求频，再合并为该档的一个 PM 票。
 //!
 //! 数学零第二实现（W3-Q14 纪律）：
 //! - 单簇目标频 = [`crate::util::schedutil_freq_khz_headroom`]（1.25x 裕度
@@ -21,14 +18,12 @@
 //!
 //! ## 留窗（如实注，不做假接线）
 //!
-//! - **簇拓扑来源**：运行期 v1 = 单频域（全部在线 CPU 同簇，QEMU virt
-//!   形态——[`single_domain_topology`]），其余三簇显式缺席；真机
-//!   1+3+4/四簇拓扑由 EM 注册面（CP-09/CP-19）供表后走
-//!   [`crate::PowerCore::freq_plan_for`]，本面表形已按 4 簇通用。
-//! - **Jank 帧统计源**：`0x40` 快照只带 util，另从私有显示反馈收取连续超期数；
+//! - **簇拓扑来源**：`plan_sample` 只使用内核已注册的频段和掩码。
+//!   QEMU virt 的默认表仍为单域；没有平台 OPP 表时不从核号推测物理簇。
+//! - **Jank 帧统计源**：快照不带帧信息，另从私有显示反馈收取连续超期数；
 //!   未授端点或反馈过期均不增加提频。
-//! - **Uncore 访存停顿率**：PMU/LLC 停顿率遥测未接——`mem_stall_q10`
-//!   初值 0（计算受限 → DSU 跟随半频省电），输入口已开。
+//! - **Uncore 访存停顿率**：BPM2 按在线核报告 Q10 峰值。缺少设备计数或使用旧报文时
+//!   不加速。DSU 是建议值，不表示物理时钟已经写入。
 
 use crate::util::{dsu_target_freq_khz, jank_boost_uclamp, schedutil_freq_khz_headroom};
 
@@ -123,8 +118,8 @@ pub fn cluster_max_util(utils: &[u32], cpu_mask: u32) -> u32 {
     max
 }
 
-/// 单频域运行期拓扑（v1 运行形态：全部在线 CPU 同簇，QEMU virt 单频域；
-/// 其余三簇缺席）。
+/// 旧版协议的兼容拓扑：全部 CPU 同一频率域，其余三簇缺席。
+/// 收到 BPM1 时使用 [`plan_sample`] 的实际时钟域，无须调用此接口。
 ///
 /// `capacity`/`fmax_khz` 由调用侧从 `PolicyParams` 注入（**单源**——拓扑
 /// 不复制策略参数）；`fmin_khz` 取 [`CLUSTER_FMIN_KHZ`]（QEMU virt EM
@@ -177,6 +172,27 @@ pub fn plan_freqs(
     let dsu_khz = dsu_target_freq_khz(max_cluster, mem_stall_q10, dsu.min_khz, dsu.max_khz);
     let jank_uclamp = jank_boost_uclamp(jank_misses, jank_base_uclamp);
     FreqPlan { clusters_khz, dsu_khz, jank_uclamp }
+}
+
+/// 真实时钟域按掩码分别取最大占空比，切勿按逻辑核号猜档位。
+/// `duty` 以本核忙时间为分母（满载始终是 1024），小核不再除一次架构算力。
+/// 同档多域最终共用 PM 绝对帽，必须取该档最高请求，域内仍由内核按独立
+/// OPP、热帽和运行压力裁决。无效样本不出计划，也不意味着清零。
+pub fn plan_sample(
+    sample: &berry_emface::pm::Sample, cap_khz: Option<u32>, dsu: DsuParams,
+    mem_stall_q10: u32, jank_misses: u32, jank_base_uclamp: u32,
+) -> Option<FreqPlan> {
+    if !sample.valid() { return None; }
+    let topo = sample.domains.map(|d| ClusterSpec {
+        cpu_mask: d.mask, capacity: 1024, fmin_khz: d.min_khz, fmax_khz: d.max_khz,
+    });
+    let mut result = plan_freqs(&sample.duty, &topo, cap_khz, dsu, mem_stall_q10, jank_misses, jank_base_uclamp);
+    let by_domain = core::mem::take(&mut result.clusters_khz);
+    for (d, requested) in sample.domains.iter().zip(by_domain) {
+        let slot = &mut result.clusters_khz[d.tier as usize];
+        *slot = (*slot).max(requested);
+    }
+    Some(result)
 }
 
 #[cfg(test)]

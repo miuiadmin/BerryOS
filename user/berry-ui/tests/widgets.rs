@@ -147,7 +147,7 @@ fn glyphs(dl: &DisplayList) -> Vec<(u8, i32, i32)> {
 }
 
 /// 单事件 pump（expected=0 → 重采样惰性——坐标透传，press.rs 同形）。
-fn pump_one(ui: &mut Ui<64>, phase: u8, x: u32, y: u32, ts: u64) -> Vec<Msg> {
+fn pump_one<const N: usize>(ui: &mut Ui<N>, phase: u8, x: u32, y: u32, ts: u64) -> Vec<Msg> {
     let ev = PtrEvent::from_wire(phase, 1, x, y, ts, 0, 0);
     ui.push_pointer(ev).unwrap();
     ui.pump_input(0).iter().copied().collect()
@@ -326,6 +326,111 @@ fn button_click_fires_on_tap() {
         vec![berry_ui::WidgetEvent { node: btn, event: 7, value: 0 }],
         "Click → on_tap"
     );
+}
+
+fn button_spec(on_tap: u32) -> ViewSpec {
+    ViewSpec {
+        kind: ViewKind::Button,
+        key: 0,
+        props: Props::Button(ButtonProps {
+            label: TextBuf::new(b"OK").unwrap(),
+            style: ButtonStyle::Filled,
+            on_tap,
+        }),
+    }
+}
+
+#[test]
+fn remove_reclaims_full_event_queue_before_take_in_order() {
+    let (mut ui, btn, tog, ..) = widget_scene();
+    let mut ts = 0;
+    let mut tap = |ui: &mut Ui<64>, y| {
+        ts += 2;
+        pump_one(ui, PHASE_DOWN, 26, y, ts - 1);
+        pump_one(ui, PHASE_UP, 26, y, ts);
+    };
+    // 交错装满，保留的 Toggle 事件按时序必须是 1、0、1、0。
+    let mut expected = Vec::new();
+    for i in 0..berry_ui::WIDGET_EVENT_MAX {
+        if i % 2 == 0 {
+            tap(&mut ui, 24);
+        } else {
+            tap(&mut ui, 64);
+            expected.push((tog, 9, (i / 2 % 2 == 0) as u32));
+        }
+    }
+    assert_eq!(ui.lost_widget_events(), 0);
+    tap(&mut ui, 24);
+    assert_eq!(ui.lost_widget_events(), 1, "确实已满");
+
+    ui.remove(btn).unwrap();
+    let root = ui.root();
+    let new = ui.add(root, button_spec(42)).unwrap();
+    ui.layout();
+    while expected.len() < berry_ui::WIDGET_EVENT_MAX {
+        tap(&mut ui, 24);
+        expected.push((new, 42, 0));
+    }
+    assert_eq!(ui.lost_widget_events(), 1, "取走事件之前就应能填满空出的槽");
+    let events = ui.take_events();
+    assert_eq!(events.len(), expected.len());
+    assert_eq!(events.iter().map(|e| (e.node, e.event, e.value)).collect::<Vec<_>>(), expected);
+    assert!(ui.take_events().is_empty());
+}
+
+#[test]
+fn remove_during_down_clears_gesture_and_widget_queue() {
+    // 根之外只有一个槽，保证排队的 UP 在同槽换代后才被 pump。
+    let mut ui = Ui::<2>::new(120, 80);
+    let root = ui.root();
+    let btn = ui.add(root, button_spec(7)).unwrap();
+    ui.layout();
+    pump_one(&mut ui, PHASE_DOWN, 32, 24, 1);
+    let click = pump_one(&mut ui, PHASE_UP, 32, 24, 2);
+    assert!(matches!(click.as_slice(), [Msg::Release { .. }, Msg::Click { node }] if *node == btn));
+    let down = pump_one(&mut ui, PHASE_DOWN, 32, 24, 3);
+    assert!(matches!(down.as_slice(), [Msg::Press { node, .. }] if *node == btn));
+    ui.push_pointer(PtrEvent::from_wire(PHASE_UP, 1, 32, 24, 4, 0, 0)).unwrap();
+    ui.remove(btn).unwrap();
+    let new = ui.add(root, button_spec(8)).unwrap();
+    ui.layout();
+    assert_ne!(btn, new);
+    assert_eq!(ui.node_at(32, 24), Some(new));
+    assert!(ui.pump_input(0).is_empty());
+    assert!(ui.take_events().is_empty());
+
+    pump_one(&mut ui, PHASE_DOWN, 32, 24, 5);
+    let click = pump_one(&mut ui, PHASE_UP, 32, 24, 6);
+    assert!(matches!(click.as_slice(), [Msg::Release { .. }, Msg::Click { node }] if *node == new));
+    assert!(ui.take_events().iter().map(|e| (e.node, e.event)).eq([(new, 8)]));
+}
+
+#[test]
+fn remove_subtree_keeps_other_pointer_and_double_click_window() {
+    let (mut ui, _, tog, ..) = widget_scene();
+    let root = ui.root();
+    let group = ui.add(root, ViewSpec {
+        kind: ViewKind::Col,
+        key: 0,
+        props: Props::Col(ColProps { gap: 0, w: None, h: None, cross: CrossAlign::Stretch }),
+    }).unwrap();
+    let child = ui.add(group, button_spec(42)).unwrap();
+    ui.layout();
+    // 第一指在 Toggle 上连点，第二指按在即将删除的子树内。
+    pump_one(&mut ui, PHASE_DOWN, 26, 64, 1);
+    pump_one(&mut ui, PHASE_UP, 26, 64, 2);
+    pump_one(&mut ui, PHASE_DOWN, 26, 64, 3);
+    ui.push_pointer(PtrEvent::from_wire(PHASE_DOWN, 2, 32, 24, 4, 0, 0)).unwrap();
+    assert!(ui.pump_input(0).iter().eq([&Msg::Press { node: child, x: 32, y: 24 }]));
+    ui.push_pointer(PtrEvent::from_wire(PHASE_UP, 2, 32, 24, 5, 0, 0)).unwrap();
+    ui.push_pointer(PtrEvent::from_wire(PHASE_UP, 1, 26, 64, 6, 0, 0)).unwrap();
+    ui.remove(group).unwrap();
+    assert!(ui.pump_input(0).iter().copied().eq([
+        Msg::Release { node: tog, x: 26, y: 64 },
+        Msg::Click { node: tog },
+        Msg::DoubleClick { node: tog },
+    ]));
+    assert!(ui.take_events().iter().map(|e| (e.node, e.value)).eq([(tog, 1), (tog, 0)]));
 }
 
 // ---------- ④ Slider 拖跟：DragStart 跳位 + DragMove 跟手 ----------

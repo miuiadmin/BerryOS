@@ -163,13 +163,14 @@ pub fn scrim(t: &Tokens) -> Color {
     Color { r: p.r / 5 * 3, g: p.g / 5 * 3, b: p.b / 5 * 3 }
 }
 
-fn radius_px(vp_r: u32, density: crate::Density) -> u16 {
-    radius_px_scaled(vp_r, density, crate::tokens::RADIUS_SCALE_DEFAULT)
-}
-
-/// 圆角令牌（vp）→ 像素：乘密度再乘全局主题圆角系数（千分比，1000 = 100%）。
-pub fn radius_px_scaled(vp_r: u32, density: crate::Density, radius_scale: u16) -> u16 {
-    crate::tokens::DesignScale::new(density, crate::tokens::FONT_SCALE_DEFAULT, radius_scale).radius_px(vp_r)
+/// 圆角令牌（vp）→ 像素：**只乘密度**。`RectProps.radius` 是基准像素，paint 的
+/// `scaled_r` 在绘制时再乘全局主题圆角系数（`Ui::radius_scale`）。此前这里多乘一次
+/// radius_scale 再交给 Rect：@1、500‰ 下搜索框半径 24→12→6（应 12），初始 0 后改回
+/// 1000 也保持方角（基准被乘成 0 存进 props）。`radius_px_scaled` 因此删除——它只被
+/// 这三处（浮动底栏/Snackbar/搜索框）用错。
+pub fn radius_px(vp_r: u32, density: crate::Density) -> u16 {
+    let px = density.vp(vp_r);
+    if px > u16::MAX as u32 { u16::MAX } else { px as u16 }
 }
 
 fn rect(bg: Color, radius: u16) -> ViewSpec {
@@ -391,13 +392,12 @@ pub fn top_app_bar<const N: usize>(
     let bar_h = fit_h(ui, spec.bar_height(d), title_block);
     let total_h = bar_h.saturating_add(top_inset);
     let bg_color = spec.bg.unwrap_or(t.bg_page);
-    let frame = ui.add(parent, col(0, None, Some(total_h), CrossAlign::Stretch))?;
+    // 栏高 = 内容 + 状态栏 inset，inset 部分**绑定**（键盘/旋转跟随；背景铺满整栏含 inset）。
+    let frame = ui.add(parent, col(0, None, None, CrossAlign::Stretch))?;
     let layers = pattern::stack(ui, frame)?;
     let bg = ui.add(layers, rect(bg_color, 0))?;
-    let inner = ui.add(layers, col(0, None, Some(total_h), CrossAlign::Stretch))?;
-    if top_inset > 0 {
-        pattern::spacer(ui, inner, 1, top_inset)?;
-    }
+    let inner = ui.add(layers, col(0, None, None, CrossAlign::Stretch))?;
+    pattern::inset_spacer(ui, inner, pattern::InsetEdge::Top, 0, true)?;
     let bar = ui.add(inner, row(0, None, Some(bar_h), CrossAlign::Center))?;
     pattern::spacer(ui, bar, pad, 1)?;
     let mut back = None;
@@ -664,20 +664,20 @@ fn tab_bar_build<const N: usize>(
         return Err(UiError::NodeBad);
     }
     let d = ui.density();
-    let rs = ui.radius_scale();
     let icon = crate::vp(BAR_ICON_VP, d);
     let gap = crate::vp(TAB_GAP_VP, d);
     // 栏内容行的设计高是 48vp（图标 24vp、缝、小字）；字号比例变大后小字更高时栏跟着长。
     let font = Type::of(ui, body_font(d));
     let bar_h = fit_h(ui, crate::vp(BOTTOM_BAR_VP, d), icon.saturating_add(gap).saturating_add(font.line_h()));
     let idle_bg = bg_override.unwrap_or(if floating { t.bg_comp } else { t.bg_page });
-    let radius = if floating { radius_px_scaled(BOTTOM_BAR_VP / 2, d, rs) } else { 0 };
+    let radius = if floating { radius_px(BOTTOM_BAR_VP / 2, d) } else { 0 };
     let bottom_pad = if floating { 0 } else { ui.insets().bottom };
     let total_h = bar_h.saturating_add(bottom_pad);
-    let frame = ui.add(parent, col(0, None, Some(total_h), CrossAlign::Stretch))?;
+    // 底部 inset 部分绑定留白（非浮动栏；浮动栏的边距由骨架的绑定留白负责）。
+    let frame = ui.add(parent, col(0, None, None, CrossAlign::Stretch))?;
     let layers = pattern::stack(ui, frame)?;
     let bg = ui.add(layers, rect(idle_bg, radius))?;
-    let inner = ui.add(layers, col(0, None, Some(total_h), CrossAlign::Stretch))?;
+    let inner = ui.add(layers, col(0, None, None, CrossAlign::Stretch))?;
     let bar = ui.add(
         inner,
         vspec(
@@ -709,8 +709,8 @@ fn tab_bar_build<const N: usize>(
             font,
         });
     }
-    if bottom_pad > 0 {
-        pattern::spacer(ui, inner, 1, bottom_pad)?;
+    if !floating {
+        pattern::inset_spacer(ui, inner, pattern::InsetEdge::Bottom, 0, true)?;
     }
     let out =
         NavigationBar { frame, bg, bar, cells, n, active, tokens: *t, idle_bg, radius, floating, height: total_h, parent };
@@ -773,10 +773,11 @@ pub fn bottom_app_bar<const N: usize>(
     let icon = crate::vp(BAR_ICON_VP, d);
     let bg_color = bg.unwrap_or(t.bg_page);
     let total_h = bar_h.saturating_add(bottom_inset);
-    let frame = ui.add(parent, col(0, None, Some(total_h), CrossAlign::Stretch))?;
+    // 底部 inset 部分绑定留白（背景铺满整栏含 inset）。
+    let frame = ui.add(parent, col(0, None, None, CrossAlign::Stretch))?;
     let layers = pattern::stack(ui, frame)?;
     let bg_node = ui.add(layers, rect(bg_color, 0))?;
-    let bar = ui.add(layers, col(0, None, Some(total_h), CrossAlign::Stretch))?;
+    let bar = ui.add(layers, col(0, None, None, CrossAlign::Stretch))?;
     let line = ui.add(bar, row(0, None, Some(bar_h), CrossAlign::Center))?;
     pattern::spacer(ui, line, pad, 1)?;
     let mut nodes = [None; ACTIONS_MAX];
@@ -790,9 +791,7 @@ pub fn bottom_app_bar<const N: usize>(
     }
     pattern::flex(ui, line, 1)?;
     pattern::spacer(ui, line, pad, 1)?;
-    if bottom_inset > 0 {
-        pattern::spacer(ui, bar, 1, bottom_inset)?;
-    }
+    pattern::inset_spacer(ui, bar, pattern::InsetEdge::Bottom, 0, true)?;
     let out = BottomAppBar { frame, bg: bg_node, bar: line, actions: nodes, bg_color, height: total_h, parent };
     // 叠层（或根）里的缺省位是左上角：贴底栏自己贴到父容器的底沿；挂在纵向列或行里时由那个容器摆。
     out.anchor_bottom(ui)?;
@@ -907,28 +906,19 @@ pub fn scaffold<const N: usize>(
     let top = match &spec.top {
         Some(ts) => Some(top_app_bar(ui, main_col, t, ts)?),
         None => {
-            if ins.top > 0 {
-                pattern::spacer(ui, main_col, 1, ins.top)?;
-            }
+            // 顶/底/侧留白一律 inset 绑定：键盘弹出、旋转出侧 cutout 时跟随，不是构造期定死。
+            pattern::inset_spacer(ui, main_col, pattern::InsetEdge::Top, 0, true)?;
             None
         }
     };
 
-    let content = if ins.left > 0 || ins.right > 0 {
+    let content = {
         let band = ui.add(main_col, row(0, None, None, CrossAlign::Stretch))?;
         ui.set_flex(band, 1)?;
-        if ins.left > 0 {
-            pattern::spacer(ui, band, ins.left, 1)?;
-        }
+        pattern::inset_spacer(ui, band, pattern::InsetEdge::Left, 0, false)?;
         let c = ui.add(band, col(0, None, None, CrossAlign::Stretch))?;
         ui.set_flex(c, 1)?;
-        if ins.right > 0 {
-            pattern::spacer(ui, band, ins.right, 1)?;
-        }
-        c
-    } else {
-        let c = ui.add(main_col, col(0, None, None, CrossAlign::Stretch))?;
-        ui.set_flex(c, 1)?;
+        pattern::inset_spacer(ui, band, pattern::InsetEdge::Right, 0, false)?;
         c
     };
 
@@ -945,23 +935,19 @@ pub fn scaffold<const N: usize>(
             )?;
             ui.set_hit_transparent(line, true)?;
             let side = crate::vp(FLOATING_BAR_MARGIN_X_VP, d);
-            let lp = pattern::spacer(
-                ui,
-                line,
-                ins.left.saturating_add(side),
-                1,
-            )?;
+            let lp = pattern::inset_spacer(ui, line, pattern::InsetEdge::Left, side, false)?;
             ui.set_hit_transparent(lp, true)?;
             let pill = floating_tab_bar(ui, line, t, items, active, bg)?;
             ui.set_props(line, row(0, None, Some(pill.height), CrossAlign::Center).props)?;
             ui.set_flex(pill.frame, 1)?;
-            let rp = pattern::spacer(ui, line, ins.right.saturating_add(side), 1)?;
+            let rp = pattern::inset_spacer(ui, line, pattern::InsetEdge::Right, side, false)?;
             ui.set_hit_transparent(rp, true)?;
-            let bp = pattern::spacer(
+            let bp = pattern::inset_spacer(
                 ui,
                 layer,
-                1,
-                ins.bottom.saturating_add(crate::vp(FLOATING_BAR_MARGIN_BOT_VP, d)),
+                pattern::InsetEdge::Bottom,
+                crate::vp(FLOATING_BAR_MARGIN_BOT_VP, d),
+                true,
             )?;
             ui.set_hit_transparent(bp, true)?;
             BottomBar::Tabs(pill)
@@ -973,9 +959,7 @@ pub fn scaffold<const N: usize>(
             BottomBar::Actions(bottom_app_bar(ui, main_col, t, actions, bg)?)
         }
         BottomBarSpec::None => {
-            if ins.bottom > 0 {
-                pattern::spacer(ui, main_col, 1, ins.bottom)?;
-            }
+            pattern::inset_spacer(ui, main_col, pattern::InsetEdge::Bottom, 0, true)?;
             BottomBar::None
         }
     };
@@ -1010,9 +994,16 @@ pub fn scaffold<const N: usize>(
                 ),
             )?;
             a11y(ui, node, ROLE_BUTTON, if f.label.is_empty() { b"fab" } else { f.label });
-            let rp = pattern::spacer(ui, fab_row, ins.right.saturating_add(margin), 1)?;
+            // FAB 基线 = 底部 inset + (栏高或浮动栏边距) + FAB 边距：inset 部分绑定，其余进 pad。
+            let rp = pattern::inset_spacer(ui, fab_row, pattern::InsetEdge::Right, margin, false)?;
             ui.set_hit_transparent(rp, true)?;
-            let bp = pattern::spacer(ui, fab_layer, 1, bottom_base.saturating_add(margin))?;
+            let bp = pattern::inset_spacer(
+                ui,
+                fab_layer,
+                pattern::InsetEdge::Bottom,
+                bottom_base.saturating_sub(ins.bottom).saturating_add(margin),
+                true,
+            )?;
             ui.set_hit_transparent(bp, true)?;
             Some(node)
         }
@@ -1374,6 +1365,10 @@ pub struct Dialog {
     pub scrim: NodeId,
     /// 面板（圆角底）。
     pub panel: NodeId,
+    /// 标题（登记了换行：长标题按面板内宽断行）。
+    pub title: NodeId,
+    /// 正文（登记了换行；无正文为 None）。
+    pub body: Option<NodeId>,
     /// 确认钮。
     pub confirm: Option<NodeId>,
     pub cancel: Option<NodeId>,
@@ -1386,9 +1381,12 @@ impl Dialog {
     }
 }
 
-/// 模态对话框：压暗的遮罩盖满所在的叠层，面板按内容的实尺寸居中。`parent` 传页面骨架的根叠层
-/// （[`Scaffold::frame`]）就会盖住整页并铺到物理四边。点遮罩本身不关，关闭走取消钮、
-/// 确认钮或返回键。面板是圆角底加内容（没有投影——绘图核的阴影留给后续刀）。
+/// 模态对话框：压暗的遮罩盖满所在的叠层，面板按内容的实尺寸**在安全区内**居中。
+/// `parent` 传页面骨架的根叠层（[`Scaffold::frame`]）就会盖住整页并铺到物理四边；遮罩
+/// 可以压到 cutout 上，面板的宽度上限与中心取自 [`Ui::display_rect`]——此前按整幅
+/// frame_size/host 居中，刘海、状态栏、底部导航带或左右 cutout 下面板会压进系统区。
+/// 点遮罩本身不关，关闭走取消钮、确认钮或返回键。面板是圆角底加内容（没有投影——
+/// 绘图核的阴影留给后续刀）。
 pub fn dialog<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
@@ -1396,10 +1394,11 @@ pub fn dialog<const N: usize>(
     spec: &DialogSpec<'_>,
 ) -> Result<Dialog, UiError> {
     let d = ui.density();
-    let (vw, _) = ui.frame_size();
+    let safe = ui.display_rect();
     let pad = crate::vp(DIALOG_PAD_VP, d);
     let side = crate::vp(BAR_PAD_VP, d) * 2;
-    let panel_w = crate::vp(DIALOG_VP, d).min(vw.saturating_sub(side)).max(1);
+    let room = (safe.w.max(0) as u32).saturating_sub(side);
+    let panel_w = crate::vp(DIALOG_VP, d).min(room).max(1);
     let radius = radius_px(PANEL_RADIUS_VP, d);
     let root = ui.add(parent, vspec(ViewKind::Stack, Props::Stack(StackProps { align: StackAlign::Start })))?;
     let scrim = ui.add(root, rect(scrim(t), 0))?;
@@ -1416,12 +1415,30 @@ pub fn dialog<const N: usize>(
     let inner_w = panel_w.saturating_sub(pad.saturating_mul(2)).max(1);
     let inner = ui.add(padded, col(crate::vp(12, d), Some(inner_w), None, CrossAlign::Start))?;
     let title = ui.add(inner, text(t.font_primary, Type::of(ui, title_font(d)), spec.title)?)?;
+    // 长标题/正文按面板内宽换行（L5 首刀；此前单行溢出面板被裁）。
+    ui.set_text_wrap(title, true)?;
     a11y(ui, title, ROLE_TEXT, spec.title);
-    if !spec.body.is_empty() {
+    let body = if !spec.body.is_empty() {
         let b = ui.add(inner, text(t.font_secondary, Type::of(ui, body_font(d)), spec.body)?)?;
+        ui.set_text_wrap(b, true)?;
         a11y(ui, b, ROLE_TEXT, spec.body);
-    }
-    let buttons = ui.add(inner, row(crate::vp(BAR_GAP_VP, d), Some(inner_w), None, CrossAlign::Center))?;
+        Some(b)
+    } else {
+        None
+    };
+    // 按钮放不下就竖排（Material 同律）：两标签固有宽 + 缝 > 面板内宽 → 改为纵向 Stretch
+    // 列、各按钮满内宽；放得下照旧横排居中。
+    let gap = crate::vp(BAR_GAP_VP, d);
+    let labels = [spec.cancel, spec.confirm];
+    let n_labels = labels.iter().flatten().count() as u32;
+    let need: u32 = labels.iter().flatten().map(|l| ui.button_width(l)).sum::<u32>()
+        + gap.saturating_mul(n_labels.saturating_sub(1));
+    let stacked = n_labels == 2 && need > inner_w;
+    let buttons = if stacked {
+        ui.add(inner, col(gap, Some(inner_w), None, CrossAlign::Stretch))?
+    } else {
+        ui.add(inner, row(gap, Some(inner_w), None, CrossAlign::Center))?
+    };
     pattern::flex(ui, buttons, 1)?;
     let mut cancel = None;
     if let Some(label) = spec.cancel {
@@ -1432,6 +1449,9 @@ pub fn dialog<const N: usize>(
                 Props::Button(ButtonProps { label: TextBuf::new(label)?, style: ButtonStyle::Text, on_tap: spec.on_cancel }),
             ),
         )?;
+        if stacked {
+            ui.set_fill_width(n, true)?; // 竖排：等宽满内宽（Material 同律）
+        }
         a11y(ui, n, ROLE_BUTTON, label);
         cancel = Some(n);
     }
@@ -1444,6 +1464,9 @@ pub fn dialog<const N: usize>(
                 Props::Button(ButtonProps { label: TextBuf::new(label)?, style: ButtonStyle::Filled, on_tap: spec.on_confirm }),
             ),
         )?;
+        if stacked {
+            ui.set_fill_width(cn, true)?;
+        }
         a11y(ui, cn, ROLE_BUTTON, label);
         confirm = Some(cn);
     }
@@ -1452,28 +1475,37 @@ pub fn dialog<const N: usize>(
     let panel_h = content.h.max(1) as u32;
     ui.set_props(panel, Props::Rect(RectProps { bg: t.w.card_bg, w: Some(panel_w), h: Some(panel_h), radius }))?;
     ui.layout();
-    let host = ui.bounds(root)?;
-    let x = (host.w.saturating_sub(panel_w as i32) / 2).max(0);
-    let y = (host.h.saturating_sub(panel_h as i32) / 2).max(0);
+    let x = safe.x.saturating_add((safe.w.saturating_sub(panel_w as i32) / 2).max(0));
+    let y = safe.y.saturating_add((safe.h.saturating_sub(panel_h as i32) / 2).max(0));
     ui.set_offset(panel, x, y)?;
     ui.set_offset(c, x, y)?;
-    Ok(Dialog { root, scrim, panel, confirm, cancel })
+    Ok(Dialog { root, scrim, panel, title, body, confirm, cancel })
 }
 
 /// 底部抽屉（与 [`pattern::Sheet`] 同一个句柄：跟手拖拽开合，没有遮罩）。
 pub type BottomSheet = pattern::Sheet;
 
-/// 底部抽屉：面板宽等于视口，高是面板内容的高加底部安全区；调用方把 `frame` 锚在视口底沿，
-/// 往 `content` 里加内容时自己给底部留出安全区那么高。
+/// 底部抽屉：面板宽 = **安全区宽**（不铺到左右 cutout 上），高是面板内容的高加底部
+/// 安全区，`frame` 自动锚在安全区底沿——closed 时面板顶 = 安全区底，open 时占安全区
+/// 底部 `panel_h + bottom` 那一段。此前取整屏宽、不锚底，调用方漏锚就从父容器顶部出现，
+/// 横屏侧刘海下面板铺进 cutout。往 `content` 里加内容时自己给底部留出安全区那么高。
 pub fn bottom_sheet<const N: usize>(
     ui: &mut Ui<N>,
     parent: NodeId,
     t: &Tokens,
     panel_h: u32,
 ) -> Result<BottomSheet, UiError> {
-    let (vw, _) = ui.frame_size();
-    let h = panel_h.saturating_add(ui.insets().bottom);
-    pattern::Sheet::attach(ui, parent, t, vw, h)
+    let safe = ui.display_rect();
+    let w = safe.w.max(0) as u32;
+    let h = panel_h.saturating_add(ui.insets().bottom).min(safe.h.max(0) as u32).max(1);
+    let sh = pattern::Sheet::attach(ui, parent, t, w, h)?;
+    // 锚定按**实际布局位置**算差值：parent 是 root 时 RootGuide 已把 frame 内缩进安全区，
+    // parent 是 bleed 的骨架 frame 时 frame 在 (0,0)——两种挂法都落到同一绝对位置。
+    ui.layout();
+    let fb = ui.bounds(sh.frame)?;
+    let target_y = safe.y.saturating_add(safe.h).saturating_sub(h as i32);
+    ui.set_offset(sh.frame, safe.x.saturating_sub(fb.x), target_y.saturating_sub(fb.y))?;
+    Ok(sh)
 }
 
 /// 提示条句柄（帧拍轮询 [`snackbar_expired`]，到期把 `node` 摘掉）。
@@ -1498,10 +1530,9 @@ pub fn snackbar<const N: usize>(
     bottom_lift: u32,
 ) -> Result<Snackbar, UiError> {
     let d = ui.density();
-    let rs = ui.radius_scale();
     let font = Type::of(ui, body_font(d));
     let pad = crate::vp(DIALOG_PAD_VP / 2, d);
-    let radius = radius_px_scaled(crate::tokens::shape::SNACKBAR, d, rs);
+    let radius = radius_px(crate::tokens::shape::SNACKBAR, d);
     let w = font.width(ui, msg).saturating_add(pad * 2);
     let h = font.line_h().saturating_add(pad * 2);
     let (vw, vh) = ui.frame_size();
@@ -1548,12 +1579,11 @@ pub fn search_bar<const N: usize>(
     spec: &SearchBarSpec<'_>,
 ) -> Result<SearchBar, UiError> {
     let d = ui.density();
-    let rs = ui.radius_scale();
     let h = crate::vp(BOTTOM_BAR_VP, d);
     let pad = crate::vp(BAR_PAD_VP, d);
     let frame = ui.add(parent, col(0, None, Some(h), CrossAlign::Stretch))?;
     let layers = pattern::stack(ui, frame)?;
-    let bg = ui.add(layers, rect(t.w.input_bg, radius_px_scaled(BOTTOM_BAR_VP / 2, d, rs)))?;
+    let bg = ui.add(layers, rect(t.w.input_bg, radius_px(BOTTOM_BAR_VP / 2, d)))?;
     let inner = ui.add(layers, col(0, None, Some(h), CrossAlign::Stretch))?;
     let band = ui.add(inner, row(0, None, Some(h), CrossAlign::Center))?;
     pattern::spacer(ui, band, pad, 1)?;

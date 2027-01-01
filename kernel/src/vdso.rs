@@ -3,8 +3,8 @@
 //!
 //! 一次完整 SVC 包络（入口 19 存 + KERN_LOCK 全对 + 尾三查 + 恢复 19 读）
 //! 换两条本可在 EL0 执行的指令（`mrs cntvct_el0` + 页内参数乘除）——审计
-//! 判词「整号消灭」。机制：boot 建**全局单页 VMO**（内容 = magic + CNTFRQ
-//! 快照，boot 后恒定不变 → 无 seqlock 面），每个用户 AS 装配期把同一 VMO
+//! 判词「整号消灭」。机制：boot 建**全局单页 VMO**（时钟头 boot 后恒定；
+//! 另一缓存行只存一个可更新的动效预算原子字），每个用户 AS 装配期把同一 VMO
 //! 以 `Perm::UserRo` 映到固定 [`VDSO_VA`]（布局与换算单源 =
 //! `user/berry-vdsoface`，双消费 = 本模块 + berry-sys fast path）。
 //!
@@ -36,7 +36,7 @@ static mut VDSO_VMO: Option<Vmo> = None;
 /// DAIF 屏蔽单线程窗——与 `sysver` 成像同款 boot 语境。CNTFRQ 快照是纯 MRS
 /// 读，无 timer::init 依赖——boot 序详见 main.rs 调用点注）。
 ///
-/// 页内容：magic + freq 快照 + seq=0 + 余零。失败 = expect 炸响（boot 可信
+/// 页内容：magic + freq 快照 + seq=0；0x40 为预算字，余零。失败 = expect 炸响（boot 可信
 /// 语境——一页帧都拿不到的机器没有继续的意义，`UserProcess::build` 同款
 /// 裁决）。
 pub fn init() {
@@ -51,8 +51,13 @@ pub fn init() {
     hdr[VDSO_OFF_FREQ..VDSO_OFF_FREQ + 8].copy_from_slice(&freq.to_le_bytes());
     hdr[VDSO_OFF_SEQ..VDSO_OFF_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
     vmo.write(0, &hdr).expect("vdso: 填页");
-    // SAFETY: boot 单线程（DAIF 屏蔽）唯一写点；此后恒 Option::Some 只读。
+    // SAFETY: 页已提交且由全局 VMO 永久持有，KVA 为线性映射，独立字天然
+    // 对齐。此后仅以 AtomicU32 访问此字，映射和记账只动页表和 ledger。
+    let kva = berry_mm::va::phys_to_virt(vmo.page_pa(0).expect("vdso: 已提交页"));
+    let addr = kva + berry_vdsoface::VDSO_OFF_MOTION;
     unsafe { VDSO_VMO = Some(vmo) };
+    let slot = unsafe { &*(addr as *const core::sync::atomic::AtomicU32) };
+    berry_sched::tier::install_motion_slot(slot);
 }
 
 /// 页里频率快照的内核侧镜像（[`init`] 写定）——ktest 取频口样本对拍 `timer::cntfrq`

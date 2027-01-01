@@ -26,15 +26,15 @@ use alloc::vec::Vec;
 use berry_gfx::cmd::MaskRef;
 use berry_text::cache::{GlyphCache, GlyphKey as CacheKey, GlyphMask};
 use berry_text::font::{glyph_bitmap, Font, ScaledFont};
-use berry_text::layout::{layout, TextStyle};
+use berry_text::layout::{layout, FontMetrics, FontSource, TextStyle, MISSING_GLYPH};
 
 use crate::metrics::{
     line_height_for_em, tier, GlyphBox, GlyphGeom, GlyphKey, Placed, Shaped, TextEm, TextEngine,
-    TextMetrics, MAX_TEXT_PX,
+    TextMetrics, FACE_CUSTOM_BASE, FACE_MONO, FACE_SANS, FACE_SERIF, MAX_TEXT_PX,
 };
 
-/// 单引擎最多装载的字体脸槽数（0 号为主系统字库，1..MAX_FACES 供可换字体与等宽/衬线脸）。
-pub const MAX_FACES: usize = 4;
+/// 单引擎最多装载的字体脸槽数（0=Sans 主字库，1=Mono 等宽，2=Serif 衬线，3..8 供应用自定义与回落脸）。
+pub const MAX_FACES: usize = 8;
 /// 一个像素在 26.6 定点里的单位数。
 const PX: i32 = 64;
 
@@ -44,9 +44,9 @@ const PX: i32 = 64;
 // 0 号脸是主系统字库：构造时必给、类型上不可空，其余脸号顺次追加；当前脸只能切到
 // 已装载的槽位，所以取当前字库没有失败路径。
 pub struct VectorText<'f> {
-    /// 0 号脸：主系统字库。
+    /// 0 号脸：主系统无衬线字库（同时充当缺字回落终点）。
     first: Font<'f>,
-    /// 1..MAX_FACES 号脸：可换字体、等宽或衬线脸；未装载的槽位为空。
+    /// 1..MAX_FACES 号脸：1=Mono / 2=Serif / 3..=7 自定义与扩展脸；未装载的槽位为空。
     extra: [Option<Font<'f>>; MAX_FACES - 1],
     active_face: u16,
     cache: GlyphCache,
@@ -55,6 +55,94 @@ pub struct VectorText<'f> {
     /// 字形存储那一路的登记表：键 → 蒙版在调用方字形存储区里的位置与几何。
     registered: BTreeMap<GlyphKey, GlyphGeom>,
     line: Vec<Placed>,
+}
+
+/// 多脸自动回落字形源：优先查 `primary` 槽位，缺字自动回落至 0 号主字库（如 Mono 遇汉字自动取
+/// BerrySansSC），再顺次尝试其余已装槽位。返回的 `gid: u32` 高 16 位编码命中的脸号、低 16 位
+/// 编码该脸内的字形号（与 `MISSING_GLYPH = u32::MAX` 互不冲突）。
+struct FallbackSource<'a, 'f> {
+    vt: &'a VectorText<'f>,
+    primary: u16,
+    em26: i32,
+}
+
+impl<'a, 'f> FallbackSource<'a, 'f> {
+    fn new(vt: &'a VectorText<'f>, requested_face: u16, em26: i32) -> Self {
+        let primary = if vt.face_for(requested_face).is_some() { requested_face } else { FACE_SANS };
+        Self { vt, primary, em26 }
+    }
+
+    fn pack(face: u16, gid: u16) -> u32 {
+        (u32::from(face) << 16) | u32::from(gid)
+    }
+
+    fn unpack(packed: u32) -> (u16, u16) {
+        ((packed >> 16) as u16, (packed & 0xFFFF) as u16)
+    }
+
+    fn scaled(&self, face: u16) -> ScaledFont<'a> {
+        let f = self.vt.face_for(face).unwrap_or(&self.vt.first);
+        ScaledFont::new(f, self.em26)
+    }
+}
+
+impl FontSource for FallbackSource<'_, '_> {
+    fn em(&self) -> i32 {
+        self.em26
+    }
+
+    fn glyph(&self, cp: char) -> Option<u32> {
+        let u = u32::from(cp);
+        // 1. 优先命中首选脸（如 Mono 下的 ASCII / 制表符 / 块元素）。
+        if let Some(f) = self.vt.face_for(self.primary) {
+            if let Some(gid) = f.glyph(u) {
+                return Some(Self::pack(self.primary, gid));
+            }
+        }
+        // 2. 自动回落至 0 号系统主字库（如 Mono 下遇汉字/全角标点自动回落 BerrySansSC）。
+        if self.primary != FACE_SANS {
+            if let Some(gid) = self.vt.first.glyph(u) {
+                return Some(Self::pack(FACE_SANS, gid));
+            }
+        }
+        // 3. 兜底遍历其余已装载槽位（自定义/多语种回落脸）。
+        for slot in 1..MAX_FACES as u16 {
+            if slot == self.primary {
+                continue;
+            }
+            if let Some(f) = self.vt.face_for(slot) {
+                if let Some(gid) = f.glyph(u) {
+                    return Some(Self::pack(slot, gid));
+                }
+            }
+        }
+        None
+    }
+
+    fn advance(&self, gid: u32) -> i32 {
+        if gid == MISSING_GLYPH {
+            return self.scaled(self.primary).advance(MISSING_GLYPH);
+        }
+        let (face, raw) = Self::unpack(gid);
+        self.scaled(face).advance(u32::from(raw))
+    }
+
+    fn kern(&self, prev: u32, next: u32) -> i32 {
+        if prev == MISSING_GLYPH || next == MISSING_GLYPH {
+            return 0;
+        }
+        let (f1, g1) = Self::unpack(prev);
+        let (f2, g2) = Self::unpack(next);
+        // 等宽脸禁用比例字距；跨脸不调字距。
+        if f1 != f2 || f1 == FACE_MONO {
+            return 0;
+        }
+        self.scaled(f1).kern(u32::from(g1), u32::from(g2))
+    }
+
+    fn metrics(&self) -> FontMetrics {
+        self.scaled(self.primary).metrics()
+    }
 }
 
 /// 一个字形在这一行里的落位（整段并图那一路的工作记录）。
@@ -99,6 +187,34 @@ impl<'f> VectorText<'f> {
         None
     }
 
+    /// 把字库装进指定约定槽位（`FACE_SANS`=0、`FACE_MONO`=1、`FACE_SERIF`=2 或 `3..MAX_FACES`）；
+    /// 槽位越界返 `false`。已有内容时覆盖并清空缓存/登记表防串字形。
+    pub fn set_slot(&mut self, slot: u16, font: Font<'f>) -> bool {
+        if slot == FACE_SANS {
+            self.first = font;
+            self.registered.clear();
+            return true;
+        }
+        let Some(dst) = self.extra.get_mut(usize::from(slot - 1)) else {
+            return false;
+        };
+        *dst = Some(font);
+        self.registered.clear();
+        true
+    }
+
+    /// 在自定义区（[`FACE_CUSTOM_BASE`]..[`MAX_FACES`]）分配一张自定义脸，不挤占 Mono/Serif 约定槽。
+    pub fn add_custom_face(&mut self, font: Font<'f>) -> Option<u16> {
+        for slot in FACE_CUSTOM_BASE..MAX_FACES as u16 {
+            let idx = usize::from(slot - 1);
+            if self.extra[idx].is_none() {
+                self.extra[idx] = Some(font);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
     /// 已装载的字体脸数（至少 1）。
     pub fn face_count(&self) -> usize {
         1 + self.extra.iter().filter(|f| f.is_some()).count()
@@ -112,10 +228,6 @@ impl<'f> VectorText<'f> {
         } else {
             false
         }
-    }
-
-    fn active_font(&self) -> &Font<'f> {
-        self.face_for(self.active_face).unwrap_or(&self.first)
     }
 
     /// 按脸号取字库：0 号恒在；其余脸号没装载或越界返 `None`。
@@ -139,19 +251,23 @@ impl<'f> VectorText<'f> {
 
     /// 取一个字形的蒙版：缓存里有就拿，没有就光栅后存进去。没有墨的字形
     /// （空格一类）返 `Ok(None)`；读不出来、数越界返 `Err`。
-    fn fetch(&mut self, gid: u32, x26: i32, em26: i32) -> Result<Option<PlacedBitmap>, ()> {
+    fn fetch(&mut self, packed_gid: u32, x26: i32, em26: i32) -> Result<Option<PlacedBitmap>, ()> {
         let size = u16::try_from(em26).map_err(|_| ())?;
-        let gid = u16::try_from(gid).map_err(|_| ())?;
+        let (fid, gid) = if packed_gid == MISSING_GLYPH {
+            (self.resolved_face(self.active_face), 0u16)
+        } else {
+            FallbackSource::unpack(packed_gid)
+        };
         // 相位：横向四分之一像素一档；纵向取整像素。
         let phase = u8::try_from(x26.div_euclid(PX / 4) & 3).map_err(|_| ())?;
         let px = i32::try_from(x26.div_euclid(PX)).map_err(|_| ())?;
-        let fid = self.active_face;
         let key = CacheKey { font: fid, gid: u32::from(gid), size, phase };
         if let Some((mask, _)) = self.cache.get(key) {
             let hit = PlacedBitmap { px, key, mask, cached: true };
             return Ok((mask.w != 0 && mask.h != 0).then_some(hit));
         }
-        let bmp = glyph_bitmap(self.active_font(), gid, em26, phase, 0).map_err(|_| ())?;
+        let font = self.face_for(fid).unwrap_or(&self.first);
+        let bmp = glyph_bitmap(font, gid, em26, phase, 0).map_err(|_| ())?;
         if bmp.w == 0 || bmp.h == 0 {
             return Ok(None);
         }
@@ -204,7 +320,7 @@ fn ceil_px(v26: i32) -> u32 {
 }
 
 /// 把一段文字排成一行（不限宽）。
-fn one_line(text: &str, sf: &ScaledFont<'_>, style: &TextStyle) -> berry_text::layout::Layout {
+fn one_line(text: &str, sf: &dyn FontSource, style: &TextStyle) -> berry_text::layout::Layout {
     layout(text, sf, i32::MAX, style)
 }
 
@@ -249,6 +365,43 @@ pub fn install_faces(ui: &mut crate::UiMain, faces: &[&'static [u8]], slab_bytes
     n
 }
 
+/// 按约定槽位一次装配系统字体家族（Sans=0 / Mono=1 / Serif=2）及可选自定义脸：
+/// - `sans` 为必选主字库（解析失败返 `false` 且不装）；
+/// - `mono` / `serif` 按需落进 `FACE_MONO` / `FACE_SERIF`（即使 `mono` 缺席，`serif` 仍落 2 号槽不串位）；
+/// - `custom` 追加至 `FACE_CUSTOM_BASE..MAX_FACES`。
+pub fn install_system(
+    ui: &mut crate::UiMain,
+    sans: &'static [u8],
+    mono: Option<&'static [u8]>,
+    serif: Option<&'static [u8]>,
+    custom: &[&'static [u8]],
+    slab_bytes: usize,
+) -> bool {
+    let Ok(font0) = Font::parse(sans) else {
+        return false;
+    };
+    let mut vt = VectorText::new(font0, slab_bytes);
+    if let Some(bytes) = mono {
+        if let Ok(f) = Font::parse(bytes) {
+            let _ = vt.set_slot(FACE_MONO, f);
+        }
+    }
+    if let Some(bytes) = serif {
+        if let Ok(f) = Font::parse(bytes) {
+            let _ = vt.set_slot(FACE_SERIF, f);
+        }
+    }
+    for &b in custom {
+        if let Ok(f) = Font::parse(b) {
+            if vt.add_custom_face(f).is_none() {
+                break;
+            }
+        }
+    }
+    ui.set_text_engine(Box::leak(Box::new(vt)));
+    true
+}
+
 /// 落笔清单：泄一份 [`RECORDS`] 条的缓冲（进程里取一次、帧循环里逐帧递给
 /// [`crate::Ui::render_text_frame`] 的 `TextScratch::glyphs`）。
 pub fn records() -> &'static mut [MaskRef] {
@@ -273,10 +426,24 @@ impl<'f> VectorText<'f> {
         true
     }
 
-    fn measure_em(&self, text: &[u8], em26: i32, height: u32) -> (u32, u32) {
+    fn resolved_face(&self, face: u16) -> u16 {
+        if self.face_for(face).is_some() { face } else { FACE_SANS }
+    }
+
+    fn style_for_face(&self, face: u16) -> TextStyle {
+        let mut st = self.style;
+        // 等宽脸不加中西文比例间距，保持列对齐。
+        if self.resolved_face(face) == FACE_MONO {
+            st.cjk_latin_gap_q8 = 0;
+        }
+        st
+    }
+
+    fn measure_em_with_face(&self, text: &[u8], em26: i32, height: u32, face: u16) -> (u32, u32) {
         let Ok(s) = core::str::from_utf8(text) else { return (0, height) };
-        let sf = ScaledFont::new(self.active_font(), em26);
-        (ceil_px(one_line(s, &sf, &self.style).width), height)
+        let sf = FallbackSource::new(self, face, em26);
+        let st = self.style_for_face(face);
+        (ceil_px(one_line(s, &sf, &st).width), height)
     }
 
     fn shape_em(
@@ -288,8 +455,9 @@ impl<'f> VectorText<'f> {
         bytes: &mut [u8],
     ) -> Option<Shaped> {
         let lay = {
-            let sf = ScaledFont::new(self.active_font(), em26);
-            one_line(core::str::from_utf8(text).ok()?, &sf, &self.style)
+            let sf = FallbackSource::new(self, self.active_face, em26);
+            let st = self.style_for_face(self.active_face);
+            one_line(core::str::from_utf8(text).ok()?, &sf, &st)
         };
         let mut plan = core::mem::take(&mut self.plan);
         plan.clear();
@@ -363,10 +531,14 @@ impl<'f> VectorText<'f> {
 
     fn plan_em(&mut self, text: &[u8], em26: i32, x: i32) -> Option<usize> {
         let size = u16::try_from(em26).ok()?;
-        let fid = self.active_face;
+        let fallback_fid = self.resolved_face(self.active_face);
+        // 整行验证一次，之后按 cluster 索引取首字符——`&str` 的切片不再验证
+        //（旧形对每个字形 `from_utf8(text[cluster..])` 重新验证到行尾，整行 O(n²)）。
+        let s = core::str::from_utf8(text).ok()?;
         let lay = {
-            let sf = ScaledFont::new(self.active_font(), em26);
-            one_line(core::str::from_utf8(text).ok()?, &sf, &self.style)
+            let sf = FallbackSource::new(self, self.active_face, em26);
+            let st = self.style_for_face(self.active_face);
+            one_line(s, &sf, &st)
         };
         let mut line = core::mem::take(&mut self.line);
         line.clear();
@@ -374,22 +546,24 @@ impl<'f> VectorText<'f> {
         if let Some(first) = lay.lines.first() {
             line.reserve(first.glyphs.len());
             for g in &first.glyphs {
-                if text
-                    .get(g.cluster as usize..)
-                    .and_then(|s| core::str::from_utf8(s).ok())
-                    .and_then(|s| s.chars().next())
-                    .is_some_and(char::is_whitespace)
-                {
+                let starts_space = (g.cluster as usize) < s.len()
+                    && s.is_char_boundary(g.cluster as usize)
+                    && s[g.cluster as usize..].chars().next().is_some_and(char::is_whitespace);
+                if starts_space {
                     continue;
                 }
+                let (fid, raw_gid) = if g.gid == MISSING_GLYPH {
+                    (fallback_fid, 0u16)
+                } else {
+                    FallbackSource::unpack(g.gid)
+                };
                 match (
-                    u16::try_from(g.gid),
                     i32::try_from(g.x.div_euclid(PX)),
                     u8::try_from(g.x.div_euclid(PX / 4) & 3),
                 ) {
-                    (Ok(gid), Ok(px), Ok(phase)) => line.push(Placed {
+                    (Ok(px), Ok(phase)) => line.push(Placed {
                         x: x.saturating_add(px),
-                        key: GlyphKey { font: fid, gid: u32::from(gid), size, phase },
+                        key: GlyphKey { font: fid, gid: u32::from(raw_gid), size, phase },
                     }),
                     _ => {
                         bad = true;
@@ -408,17 +582,32 @@ impl TextMetrics for VectorText<'_> {
     fn measure(&self, text: &[u8], scale: u8) -> (u32, u32) {
         let fs = tier(scale);
         let height = u32::try_from(fs.cell_h()).unwrap_or(u32::MAX);
-        self.measure_em(text, fs.em26(), height)
+        self.measure_em_with_face(text, fs.em26(), height, self.active_face)
     }
 
     fn measure_px(&self, text: &[u8], em_px: u16) -> (u32, u32) {
         let clamped = em_px.clamp(1, MAX_TEXT_PX);
-        self.measure_em(text, i32::from(clamped) * PX, line_height_for_em(clamped))
+        self.measure_em_with_face(text, i32::from(clamped) * PX, line_height_for_em(clamped), self.active_face)
     }
 
     /// 宽按 em 量，行框取有效字号自带的行框（四档文字在用户比例下字格高同乘比例，连续像素文字按 em 推）。
     fn measure_em(&self, text: &[u8], em: TextEm) -> (u32, u32) {
         (self.measure_px(text, em.em).0, em.line_h)
+    }
+
+    fn measure_face(&self, text: &[u8], scale: u8, face: u16) -> (u32, u32) {
+        let fs = tier(scale);
+        let height = u32::try_from(fs.cell_h()).unwrap_or(u32::MAX);
+        self.measure_em_with_face(text, fs.em26(), height, face)
+    }
+
+    fn measure_px_face(&self, text: &[u8], em_px: u16, face: u16) -> (u32, u32) {
+        let clamped = em_px.clamp(1, MAX_TEXT_PX);
+        self.measure_em_with_face(text, i32::from(clamped) * PX, line_height_for_em(clamped), face)
+    }
+
+    fn measure_em_face(&self, text: &[u8], em: TextEm, face: u16) -> (u32, u32) {
+        (self.measure_px_face(text, em.em, face).0, em.line_h)
     }
 }
 
@@ -445,6 +634,15 @@ impl TextEngine for VectorText<'_> {
 
     fn placed(&self, i: usize) -> Option<Placed> {
         self.line.get(i).copied()
+    }
+
+    fn take_line(&mut self) -> Option<alloc::vec::Vec<Placed>> {
+        Some(core::mem::take(&mut self.line))
+    }
+
+    fn restore_line(&mut self, line: alloc::vec::Vec<Placed>) -> bool {
+        self.line = line;
+        true
     }
 
     fn lookup(&self, key: GlyphKey) -> Option<GlyphGeom> {
@@ -653,7 +851,7 @@ mod tests {
         // 空格的字形本身光栅出来是零尺寸的几何，一个字节不写。
         let space = GlyphKey {
             font: 0,
-            gid: u32::from(e.active_font().glyph(u32::from(b' ')).unwrap()),
+            gid: u32::from(e.face_for(0).unwrap().glyph(u32::from(b' ')).unwrap()),
             size: u16::try_from(tier(0).em26()).unwrap(),
             phase: 0,
         };

@@ -33,6 +33,7 @@ struct Edge {
 }
 
 /// 依赖边定容表（§3.10 表形态；Ui.deps 的单源实现——lib.rs 委托消费）。
+#[derive(Clone, Copy)]
 pub(crate) struct DepTable {
     edges: [Option<Edge>; crate::DEP_EDGES_MAX],
 }
@@ -95,7 +96,16 @@ impl DepTable {
         }
     }
 
-    /// 全清（lib.rs `reset_arena` 的随行面——整树重建后旧边全悬空）。
+    /// 事务回滚/树重挂后的生存性收口：仅保留当前arena中仍匹配generation的边。
+    pub(crate) fn retain_live(&mut self, nodes: &[Option<crate::Node>]) {
+        for edge in self.edges.iter_mut() {
+            if edge.as_ref().is_some_and(|e| crate::live_slot(nodes, NodeId(e.node)).is_err()) {
+                *edge = None;
+            }
+        }
+    }
+
+
     pub(crate) fn clear(&mut self) {
         self.edges = [None; crate::DEP_EDGES_MAX];
     }

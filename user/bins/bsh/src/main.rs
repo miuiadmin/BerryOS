@@ -4981,15 +4981,20 @@ fn run_output(
     // C-2c 挂账刀：fs gift 装配（挂账文档 §② 根因修法——裸 spawn 的子
     // 进程 fs_h()==0，libc 文件 op 全体降级 ENOENT（与文件缺失不可区分）
     //；uu 家族文件参数面（cat <f>/grep <f>/df …）自此真可达）。fs 缺席
-    // = 裸形态降级（无 fsmgr 不死 shell——零漂移面）。
-    let mut gift_buf = [0 as Handle; 2];
-    let gifts: Option<&[Handle]> = match fs_gifts() {
-        Some((r, f)) => {
-            gift_buf = [r, f];
-            Some(&gift_buf[..])
-        }
-        None => None,
+    // = 裸形态降级（无 fsmgr 不死 shell——零漂移面）。netd 在位时同步装配
+    // net_gifts 三元，让交互 `run netprobe` 与任意 std::net 二进制在生产镜像可达。
+    let mut gift_buf = [0 as Handle; 3];
+    let gift_n: usize = if let Some((r, f, n)) = net_gifts() {
+        gift_buf = [r, f, n];
+        3
+    } else if let Some((r, f)) = fs_gifts() {
+        gift_buf[0] = r;
+        gift_buf[1] = f;
+        2
+    } else {
+        0
     };
+    let gifts: Option<&[Handle]> = if gift_n > 0 { Some(&gift_buf[..gift_n]) } else { None };
     let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
     let spec = SpawnSpec {
         name: full.as_bytes(),
@@ -5054,9 +5059,8 @@ fn run_output(
         // Err = ELF 坏或资源耗尽（-ENOMEM 降级，PROCESS_MAX 出帽不杀 shell）。
         // gifts 未被 take（早退点全在 env send 前）——显式补关防泄漏
         //（未装配/未成的 0 值关返 -EBADF 无害，照关省一分支）。
-        if gifts.is_some() {
-            let _ = berry_handle_close(gift_buf[0]);
-            let _ = berry_handle_close(gift_buf[1]);
+        for &h in &gift_buf[..gift_n] {
+            let _ = berry_handle_close(h);
         }
         writeln!(out, "bsh: run: {}: spawn failed", name).unwrap();
         (Vec::new(), 126)

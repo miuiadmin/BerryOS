@@ -94,6 +94,13 @@ jobs:
           just image-gpt
           cp out/gpt/berryos.img out/gpt/manifest.txt out/
           python3 tools/gate20-run.py --verify-image out/berryos.img
+          python3 -B tools/check-bap-all.py
+
+      - name: Release 黑盒 E2E 硬门禁（冷启持久化 J1 + 强制断电恢复 J5 + 真实网络栈 J6）
+        env:
+          AAVMF_CODE: /home/linuxbrew/.linuxbrew/share/qemu/edk2-aarch64-code.fd
+        run: |
+          just e2e-prod --image out/berryos.img --accel tcg --journeys J1,J5,J6
 
       - name: EFI 引导冒烟（AAVMF 挂盘自举，boot 相）
         env:

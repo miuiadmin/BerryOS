@@ -66,7 +66,14 @@ name = "noktest"
 kind = "string"
 injectors = ["tools/berry/src/qemu.rs spawn_image（恒注 string=1；spawn_kernel 不注）", "tools/smoke.sh reaplb 取证相（单核单核靴与 reaplb 键同注 string=1——只验探针，开机自检链整段不跑）"]
 consumer = "kernel/src/main.rs（常量 NOKTEST_PROBE_NAME；在位即生产形——开机双模式契约 §9）"
-polarity = "极性反转：在位=跳过 ktest+bench、不拉起 4-0 的 sleeper/waker 验收对；缺席=全跑（smoke 断言面）"
+polarity = "极性反转：在位=跳过 ktest+bench、不拉起 4-0 的 sleeper/waker 验收对；EFI 发布盘默认生产形（无需本键）；-kernel/测试形缺席=全跑（smoke 断言面）"
+
+[[keys]]
+name = "ktest"
+kind = "string"
+injectors = ["tools/smoke-image.sh（EFI 发布盘测试形态，主靴与面板双靴注 string=1）", "tools/gui8-smoke.py（EFI 测试形态注 string=1）", "tools/bcts-run.sh 与 tools/bctsrun/src/imglaunch.rs（EFI 镜像腿注 string=1）"]
+consumer = "kernel/src/main.rs（常量 KTEST_PROBE_NAME；在位强制测试形态——压过 EFI 默认生产形，跑 ktest/bench + demo-face 演示舰队）"
+polarity = "极性反转：在位=强制测试形态（自检/演示舰队/APP ok/PAGE ok 标记面）；缺席=EFI 发布盘默认生产形（无 fw_cfg 私有键也跳过 ktest/演示舰队、默认 100Hz 调度片）"
 
 [[keys]]
 name = "rtc"
@@ -349,6 +356,20 @@ kind = "string"
 injectors = ["tools/smoke-smp.sh（相 11 段，string=1）"]
 consumer = "kernel/src/main.rs（REAPSMP_PROBE_NAME；相 11 门控打 `REAPSMP gate on` 后武装副核挂环点与驱动任务 task_reapsmp_driver——两幕：副核忙任务上压队触发回收让点、CPU0 把一批家核为副核的占位任务压进 REAPQ；收尾打 `REAPSMP ok park= iters= xlen= xkick= xus= xsgi=` 或 `REAPSMP FAIL`）"
 polarity = "smp_active 且在位=开；缺席或单核 boot=不跑臂（run/smoke 零扰动，EFI 天然缺席）。值面不解析"
+
+[[keys]]
+name = "easdt"
+kind = "string"
+injectors = ["tools/probe-arm-dt.py（合成异构 DT 注入 EAS 放置探针）"]
+consumer = "kernel/src/main.rs（platform_cpu::eas_dt_probe；检测 opt/berry/easdt 在位后运行异构容量放置决策自证）"
+polarity = "在位=运行 EAS 异构放置探针；缺席=零行零副作用"
+
+[[keys]]
+name = "form"
+kind = "string"
+injectors = ["tools/smoke-form-ready-matrix.py（多形态面板规格注入）"]
+consumer = "kernel/src/main.rs（覆盖/声明设备形态与面板参数供启动期读取）"
+polarity = "在位=应用指定形态配置；缺席=默认形态"
 
 [[keys]]
 name = "term"

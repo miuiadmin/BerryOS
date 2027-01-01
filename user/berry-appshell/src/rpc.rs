@@ -196,7 +196,8 @@ pub fn expect_ok(
     rhs: &mut [Handle; 8],
     what: &str,
 ) {
-    let (n, _) = rpc(ch, req, attach, rep, rhs);
+    let (n, nh) = rpc(ch, req, attach, rep, rhs);
+    for h in rhs.iter().take(nh) { close_h(*h); }
     match berry_guiproto::parse_status_rep(&rep[..n]) {
         Some(berry_guiproto::ST_OK) => {}
         Some(st) => fail(&alloc::format!("{what} st={st}")),

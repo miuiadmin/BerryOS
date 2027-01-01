@@ -19,6 +19,10 @@
 //! tick；level 配合「先重武装 timer、再 EOIR」最稳。QEMU ICFGR 对 PPI 可能强制 level，
 //! 写 level 与读回一致。
 
+mod routes;
+pub use routes::install_cpu_targets;
+pub(crate) use routes::{cpu_count, target_mpidr};
+
 use crate::mmio;
 use crate::{GICD_BASE, GICC_BASE, GICR_BASE, GICR_STRIDE, KERNEL_VA_BASE};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -126,7 +130,10 @@ const GICR_IGRPMODR0: usize = GICR_SGI_OFFSET + 0x0D00;
 /// GICv3 `GICR_WAKER.ProcessorSleep`（bit 1：1 = 睡眠）。
 const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
 /// GIC 版本（2 / 3）——[`init`] 探测后单写点，运行期只读。
-static GIC_VERSION: AtomicU8 = AtomicU8::new(2);
+/// 检测到的 GIC 版本（2 或 3），[`init`] 写一次后只读；导出给 `smp.rs` 副核汇编
+/// `secondary_entry` 直读，避免依赖 Apple HVF 上未置位的 `GICD_TYPER[25:24]` 启发式。
+#[no_mangle]
+pub static GIC_VERSION: AtomicU8 = AtomicU8::new(2);
 
 /// IRQ27 优先级（0=最高）。PMR 取探测掩码（QEMU virt 八位全实现 = `0xFF` 全放行，
 /// 故任意值通过）；取 0xa0 避开 secure 预留口径。写入寄存器前由 `set_priority`
@@ -152,11 +159,26 @@ pub fn is_v3() -> bool {
     GIC_VERSION.load(Ordering::Relaxed) == 3
 }
 
-/// 探测 GIC 版本：读 `GICD_TYPER`，GICv3 QEMU 机型 bits[25:24] 恒置 1
-/// （A3V + No1N），GICv2 该两位恒 0（只有 bits[7:5] 的 CPU 数）。
+/// 探测 GIC 版本：按 ARM GIC 架构权威位 `GICD_PIDR2.ArchRev`（bits[7:4]）优先判定：
+/// - 先读首 4KiB 内的 GICv2 `GICD_PIDR2`（`+0x0FE8`——GICv2 与 GICv3 均映射）：
+///   若 ArchRev == 2 即确认为 GICv2，绝不触碰 4KiB 以外的 `+0xFFE8`（QEMU TCG GICv2
+///   在 `+0xFFE8` 会触发同步外部中止 ISS=0x10）；
+/// - 否则读 GICv3 `GICD_PIDR2`（`+0xFFE8`）：ArchRev 为 3 或 4 即为 GICv3（兼容 Apple HVF
+///   内核态 vGICv3，不依赖可选的 `GICD_TYPER.{A3V,No1N}` 同时置位）；
+/// - 兜底回落 `GICD_TYPER` bits[25:24] 启发式。
 unsafe fn detect_version() -> u8 {
+    const GICD_PIDR2_V2: usize = 0x0FE8;
+    const GICD_PIDR2_V3: usize = 0xFFE8;
     // 非 QEMU 板已由 MADT 确认 v3；其 A3V/No1N 组合不必与 QEMU 相同。
     if crate::alt_board() {
+        return 3;
+    }
+    let rev_v2 = (mmio::read(dist_base() + GICD_PIDR2_V2) >> 4) & 0xf;
+    if rev_v2 == 2 {
+        return 2;
+    }
+    let rev_v3 = (mmio::read(dist_base() + GICD_PIDR2_V3) >> 4) & 0xf;
+    if rev_v3 == 3 || rev_v3 == 4 {
         return 3;
     }
     let typer = mmio::read(dist_base() + GICD_TYPER);
@@ -170,7 +192,7 @@ unsafe fn detect_version() -> u8 {
 /// 当前核的 GICv3 redistributor 基址；另一板型走 EFI 单核入口。
 fn redist_base(cpu: usize) -> usize {
     let base = if crate::high_mmio() {crate::HIGH_GICR} else if crate::alt_board() { crate::ALT_GICR_BASE } else { GICR_BASE };
-    KERNEL_VA_BASE + base + cpu * GICR_STRIDE
+    KERNEL_VA_BASE + base + routes::redist_slot(cpu) * GICR_STRIDE
 }
 
 /// 初始化 GIC（GICv2/GICv3 双路）：distributor + CPU interface，启用 IRQ27。
@@ -236,9 +258,7 @@ unsafe fn init_v3() {
     //    对它重算位宽仍闭环）。
     let banks = dist_sanitize();
     BANKS.store(banks as u8, Ordering::Relaxed);
-    if crate::alt_board() {
-        icc_sre_enable(); // EFI 不保证 ICC_SRE_EL1.SRE；先于 icc_pri_bits 的首次 ICC 访问。
-    }
+    icc_sre_enable(); // EFI / HVF 不保证 ICC_SRE_EL1.SRE 已开；先于 icc_pri_bits 的首次 ICC 访问。
     let bits = icc_pri_bits();
     let mask = prio_mask_of(bits);
     PRIO_BITS.store(bits as u8, Ordering::Relaxed);
@@ -279,6 +299,209 @@ unsafe fn init_v3() {
 
 /// GICv3 当前核初始化：redistributor + CPU interface 系统寄存器。
 /// CPU0 由 [`init_v3`] 调；副核由 `secondary_main` 的
+// ── K3 刀 3-3 真机前置④：GICv3 redistributor 睡眠握手 ─────────────────────────────
+// power down 前：`GICR_WAKER.ProcessorSleep = 1`，轮询 `ChildrenAsleep = 1`（redistributor 已把本核
+// 的唤醒边沿/挂起状态收口，此后除 WAKER 外的 GICR 访问被忽略）；唤醒后：清 ProcessorSleep，轮询
+// ChildrenAsleep = 0 再碰别的 GICR。GICv2（无 redistributor）恒 true。轮询有上限——握不成返 false，
+// 调用方按"没握成"处理（不进 power down）。QEMU 的 GICv3 模型实现 WAKER 语义（ktest 钉）。
+
+/// `GICR_WAKER.ChildrenAsleep`（bit 2）。
+const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
+/// WAKER 轮询上限（MMIO 读次数；真机微秒级、TCG 下也只是慢一点）。
+const GICR_WAKER_POLL_MAX: u32 = 1_000_000;
+
+/// 是否 GICv3（有 redistributor）。
+pub fn is_v3_pm() -> bool {
+    is_v3()
+}
+
+/// 本核 redistributor SGI 帧基址（ktest 搅乱/读回 banked 寄存器用；GICv2 返 0）。
+pub fn redist_sgi_base_for_ktest() -> usize {
+    if !is_v3() {
+        return 0;
+    }
+    redist_base(crate::smp::cpu_id()) + GICR_SGI_OFFSET
+}
+
+/// ktest 搅乱口：写本核 redistributor SGI 帧内相对偏移 `off`（GICv2 无动作）。
+pub fn redist_sgi_write_for_ktest(off: usize, v: u32) {
+    if !is_v3() {
+        return;
+    }
+    // SAFETY: 本核 banked 寄存器，IRQ 屏蔽、单写者。
+    unsafe { mmio::write(redist_base(crate::smp::cpu_id()) + GICR_SGI_OFFSET + off, v) }
+}
+
+/// 本核 GICR_WAKER 原值（ktest 钉握手前后；GICv2 返 0）。
+pub fn waker_for_ktest() -> u32 {
+    if !is_v3_pm() {
+        return 0;
+    }
+    // SAFETY: 只读 MMIO；GIC 已初始化（ktest 期副核未起、本核 redistributor 在位）。
+    unsafe { mmio::read(redist_base(crate::smp::cpu_id()) + GICR_WAKER) }
+}
+
+/// 睡眠握手进入：ProcessorSleep=1 → 等 ChildrenAsleep=1。返 false = 超时/非 v3 之外的情形未握成。
+pub fn cpu_pm_enter() -> bool {
+    if !is_v3_pm() {
+        return true;
+    }
+    let rbase = redist_base(crate::smp::cpu_id());
+    // SAFETY: 本核 redistributor 帧 single-writer（调用方 IRQ 屏蔽、本核上下文）。
+    unsafe {
+        let waker = mmio::read(rbase + GICR_WAKER);
+        mmio::write(rbase + GICR_WAKER, waker | GICR_WAKER_PROCESSOR_SLEEP);
+        let mut n = 0;
+        while mmio::read(rbase + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP == 0 {
+            n += 1;
+            if n >= GICR_WAKER_POLL_MAX {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 睡眠握手退出：清 ProcessorSleep → 等 ChildrenAsleep=0。
+pub fn cpu_pm_exit() -> bool {
+    if !is_v3_pm() {
+        return true;
+    }
+    let rbase = redist_base(crate::smp::cpu_id());
+    // SAFETY: 同上。
+    unsafe {
+        let waker = mmio::read(rbase + GICR_WAKER);
+        mmio::write(rbase + GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
+        let mut n = 0;
+        while mmio::read(rbase + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP != 0 {
+            n += 1;
+            if n >= GICR_WAKER_POLL_MAX {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `GICR_ICFGR0`（SGI 触发配置，per-CPU）。
+const GICR_ICFGR0: usize = GICR_SGI_OFFSET + 0x0C00;
+/// `GICR_IACTIVER0`（SGI/PPI 活跃状态读面，per-CPU）。
+const GICR_IACTIVER0: usize = GICR_SGI_OFFSET + 0x0300;
+
+/// per-CPU GICR 状态（刀 3-3 前置④的第二半边）：power down 前存、唤醒握手后恢复——redistributor
+/// 的 banked 寄存器在 core power down 后是否保持取决于实现（Linux `gic_cpu_save/restore` 同集：
+/// IGROUPR0 / ISENABLER0 / ISPENDR0 / IACTIVER0 / IPRIORITYR0..7 / ICFGR0..1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GicCpuState {
+    pub igroupr0: u32,
+    pub isenabler0: u32,
+    pub ispendr0: u32,
+    pub iactiver0: u32,
+    pub ipriorityr: [u32; 8],
+    pub icfgr: [u32; 2],
+    /// CPU 接口系统寄存器（power down 后复位——PMR/BPR0/CTLR/IGRPEN1 要装回，否则唤醒后中断投递
+    /// 的门槛/使能全是复位值；Linux `gic_cpu_pm_notifier` 同集）。GICv2 没有 ICC_*，由 `is_v3` 门住。
+    pub icc_pmr: u64,
+    pub icc_bpr0: u64,
+    pub icc_ctlr: u64,
+    pub icc_igrpen1: u64,
+}
+
+fn read_icc(reg: &str) -> u64 {
+    let v: u64;
+    // SAFETY: 只读 ICC 系统寄存器（GICv3 机型、EL1）。
+    unsafe {
+        match reg {
+            "pmr" => core::arch::asm!("mrs {}, ICC_PMR_EL1", out(reg) v, options(nostack, preserves_flags)),
+            "bpr0" => core::arch::asm!("mrs {}, ICC_BPR0_EL1", out(reg) v, options(nostack, preserves_flags)),
+            "ctlr" => core::arch::asm!("mrs {}, ICC_CTLR_EL1", out(reg) v, options(nostack, preserves_flags)),
+            _ => core::arch::asm!("mrs {}, ICC_IGRPEN1_EL1", out(reg) v, options(nostack, preserves_flags)),
+        }
+    }
+    v
+}
+
+fn write_icc(reg: &str, v: u64) {
+    // SAFETY: 只写 ICC 系统寄存器（GICv3 机型、EL1）；值为本核保存的原值。
+    unsafe {
+        match reg {
+            "pmr" => core::arch::asm!("msr ICC_PMR_EL1, {0}", in(reg) v, options(nostack, preserves_flags)),
+            "bpr0" => core::arch::asm!("msr ICC_BPR0_EL1, {0}", in(reg) v, options(nostack, preserves_flags)),
+            "ctlr" => core::arch::asm!("msr ICC_CTLR_EL1, {0}", in(reg) v, options(nostack, preserves_flags)),
+            _ => core::arch::asm!("msr ICC_IGRPEN1_EL1, {0}", in(reg) v, options(nostack, preserves_flags)),
+        }
+    }
+}
+
+/// 存本核 GICR 状态（GICv2 无 redistributor → None）。须在 [`cpu_pm_enter`] **之前**（睡眠后 GICR
+/// 除 WAKER 外被忽略）。
+pub fn cpu_pm_save() -> Option<GicCpuState> {
+    if !is_v3() {
+        return None;
+    }
+    let r = redist_base(crate::smp::cpu_id());
+    // SAFETY: 本核 redistributor 帧，IRQ 屏蔽、本核上下文，只读。
+    unsafe {
+        let mut ipriorityr = [0u32; 8];
+        for (i, slot) in ipriorityr.iter_mut().enumerate() {
+            *slot = mmio::read(r + GICR_IPRIORITYR0 + i * 4);
+        }
+        Some(GicCpuState {
+            igroupr0: mmio::read(r + GICR_IGROUPR0),
+            isenabler0: mmio::read(r + GICR_ISENABLER0),
+            ispendr0: mmio::read(r + GICR_ISPENDR0),
+            iactiver0: mmio::read(r + GICR_IACTIVER0),
+            ipriorityr,
+            icfgr: [mmio::read(r + GICR_ICFGR0), mmio::read(r + GICR_ICFGR1)],
+            icc_pmr: read_icc("pmr"),
+            icc_bpr0: read_icc("bpr0"),
+            icc_ctlr: read_icc("ctlr"),
+            icc_igrpen1: read_icc("igrpen1"),
+        })
+    }
+}
+
+/// 恢复本核 GICR 状态（须在 [`cpu_pm_exit`] **之后**）。序同 Linux `gic_cpu_restore`：组 → 优先级 →
+/// 触发 → 全清后按写 1 置位寄存器回填使能/挂起/活跃。GICv2 无动作。
+pub fn cpu_pm_restore(st: &GicCpuState) {
+    if !is_v3() {
+        return;
+    }
+    let r = redist_base(crate::smp::cpu_id());
+    // SAFETY: 同上，写本核 banked 寄存器。
+    unsafe {
+        mmio::write(r + GICR_IGROUPR0, st.igroupr0);
+        for (i, &v) in st.ipriorityr.iter().enumerate() {
+            mmio::write(r + GICR_IPRIORITYR0 + i * 4, v);
+        }
+        mmio::write(r + GICR_ICFGR0, st.icfgr[0]);
+        mmio::write(r + GICR_ICFGR1, st.icfgr[1]);
+        mmio::write(r + GICR_ICENABLER0, !0);
+        mmio::write(r + GICR_ISENABLER0, st.isenabler0);
+        mmio::write(r + GICR_ICPENDR0, !0);
+        mmio::write(r + GICR_ISPENDR0, st.ispendr0);
+        mmio::write(r + GICR_ICACTIVER0, !0);
+        mmio::write(r + GICR_IACTIVER0, st.iactiver0);   // 写 1 置活跃（ICACTIVER 是写 1 去活）
+    }
+    // CPU 接口：先装回门槛/分组使能，最后 CTLR（使能位）。
+    write_icc("pmr", st.icc_pmr);
+    write_icc("bpr0", st.icc_bpr0);
+    write_icc("igrpen1", st.icc_igrpen1);
+    write_icc("ctlr", st.icc_ctlr);
+}
+
+/// ktest 搅乱口：写 ICC_PMR_EL1（GICv2 无动作）。
+pub fn icc_pmr_write_for_ktest(v: u64) {
+    if is_v3() {
+        write_icc("pmr", v);
+    }
+}
+
+/// ktest 读面：ICC_PMR_EL1（GICv2 返 0）。
+pub fn icc_pmr_for_ktest() -> u64 {
+    if is_v3() { read_icc("pmr") } else { 0 }
+}
+
 /// [`enable_cntv_this_core`]/[`enable_sgi_this_core`] 首调触发（幂等）。
 unsafe fn gicv3_init_this_core() {
     let cpu = crate::smp::cpu_id();
@@ -527,7 +750,7 @@ unsafe fn set_priority(irq: usize, prio: u8) {
 }
 
 unsafe fn set_target(irq: usize, target: u8) {
-    mmio::write_u8(dist_base() + GICD_ITARGETSR + irq, target);
+    mmio::write_u8(dist_base() + GICD_ITARGETSR + irq, routes::v2_targets(target));
 }
 
 /// `cfg`：0b01=level、0b10=edge（见模块注释，定时器/PL011 均电平）。ICFGR 组
@@ -555,13 +778,13 @@ unsafe fn set_config(irq: usize, cfg: u32) {
 /// MMIO 写；boot 单线程、DAIF 屏蔽窗内调用（使能后首中断须 handler 已就绪）。
 pub unsafe fn enable_spi(irq: usize, prio: u8, target: u8, cfg: u32) {
     if is_v3() {
-        // GICv3：SPI 段路由走 64 位 `GICD_IROUTER`（Aff0 = 逻辑核号）。
-        // target 语义沿用 v2 位图（bit0=CPU0），转成首个置位核号。
+        // SPI 路由按首个置位逻辑核查询完整 Aff3:Aff2:Aff1:Aff0。
+        if target == 0 { return; }
+        let Some(target_cpu) = target_mpidr(target.trailing_zeros() as usize) else { return };
         let group_off = dist_base() + GICD_IGROUPR + 4 * (irq / 32);
         let mut group = mmio::read(group_off);
         group |= 1u32 << (irq % 32);
         mmio::write(group_off, group);
-        let target_cpu = target.trailing_zeros() as u64;
         mmio::write_u64(dist_base() + GICD_IROUTER + 8 * irq, target_cpu);
         mmio::write_u8(dist_base() + GICD_IPRIORITYR + irq, prio & prio_mask());
         set_config(irq, cfg);
@@ -588,6 +811,7 @@ pub unsafe fn enable_spi(irq: usize, prio: u8, target: u8, cfg: u32) {
 /// MMIO 写；副核 DAIF 屏蔽窗内调用（secondary_main 起手，使能后首中断须
 /// 探测环已就位）。
 pub unsafe fn enable_cntv_this_core() {
+    routes::note_local_interface();
     if is_v3() {
         // GICv3：redistributor + CPU interface 系统寄存器（幂等）。
         gicv3_init_this_core();
@@ -682,41 +906,23 @@ pub enum SgiTarget {
 /// 不动 distributor 全局面，仅本寄存器写即投递）。
 pub unsafe fn send_sgi(id: u8, target: SgiTarget) {
     if is_v3() {
-        // GICv3：`ICC_SGI1R_EL1`——target list bits[15:0] 只覆盖本簇（16 核）；
-        // 跨簇（QEMU `virt` 的 16 核/簇布局）按 Aff1 拆多发，32 位全域可达。
-        let (list, cluster_base): (u32, usize) = match target {
-            SgiTarget::List(m) => (m, 0),
-            SgiTarget::Others => {
-                let me = crate::smp::cpu_id();
-                let n = crate::smp::nr_cpus();
-                let mut mask = 0u32;
-                for c in 0..n {
-                    if c != me {
-                        mask |= 1u32 << c;
-                    }
-                }
-                (mask, 0)
-            }
-            SgiTarget::Self_ => (1u32 << crate::smp::cpu_id(), 0),
+        let online = crate::smp::online_cpu_mask();
+        let list = online & match target {
+            SgiTarget::List(m) => m,
+            SgiTarget::Others => !(1u32 << crate::smp::cpu_id()),
+            SgiTarget::Self_ => 1u32 << crate::smp::cpu_id(),
         };
-        let clusters = (crate::smp::nr_cpus() + 15) / 16;
-        for c in 0..clusters {
-            let slice = (list >> (16 * c)) as u64 & 0xFFFF;
-            if slice == 0 {
-                continue;
-            }
-            let val = ((id as u64 & 0xf) << 24)
-                | (((c + cluster_base) as u64 & 0xff) << 16)
-                | slice;
-            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-            icc_sgi1r_write(val);
-            core::arch::asm!("isb", options(nostack, preserves_flags));
-        }
+        routes::send_v3(id, list);
         return;
     }
 
     let (filter, list) = match target {
-        SgiTarget::List(m) => (0u32, (m as u32) << 16),
+        // GICv2 列表仅 [23:16]；逻辑核 8/9 直接左移会污染 TargetListFilter。
+        SgiTarget::List(m) => {
+            let valid = m & crate::smp::online_cpu_mask() & 0xff;
+            if valid == 0 { return; }
+            (0u32, u32::from(routes::v2_targets(valid as u8)) << 16)
+        }
         SgiTarget::Others => (1u32 << 24, 0),
         SgiTarget::Self_ => (2u32 << 24, 0),
     };

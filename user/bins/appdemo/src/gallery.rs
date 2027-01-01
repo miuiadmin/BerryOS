@@ -926,7 +926,10 @@ struct SectionOut {
 /// ScrollProps 收口 + press_map 登记。Err = 容量/文本域违例 → 调用方
 /// fail 收口。
 pub fn build_all(ui: &mut UiMain) -> Result<Gallery, UiError> {
-    let (vp_w, vp_h) = ui.viewport();
+    // 铺到边窗：视口含系统栏安全区，滚动视口与内容高都按内容带（减上下安全区）量。
+    let (vp_w, vp_full) = ui.viewport();
+    let ins = ui.insets();
+    let vp_h = vp_full.saturating_sub(ins.top).saturating_sub(ins.bottom);
     let t = Tokens::pick(Theme::Light);
     let root = ui.root();
 
@@ -973,7 +976,7 @@ pub fn build_all(ui: &mut UiMain) -> Result<Gallery, UiError> {
     // 真值），content_height 实测入册（ScrollProps 单漏斗）。
     ui.layout();
     let b = ui.bounds(tail)?;
-    let content_h = (b.y + b.h) as u32;
+    let content_h = ((b.y + b.h) as u32).saturating_sub(ins.top);
     ui.set_props(
         scroll,
         Props::Scroll(ScrollProps { content_height: content_h, offset_y: 0 }),

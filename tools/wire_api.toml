@@ -415,6 +415,20 @@ stability = "frozen"
 since = "api1"
 
 [[op]]
+proto = "berry-guiproto"
+name = "OP_WM_LAYOUT"
+op = 0x72
+stability = "frozen"
+since = "api1"
+
+[[op]]
+proto = "berry-guiproto"
+name = "OP_WM_HINGE"
+op = 0x73
+stability = "frozen"
+since = "api1"
+
+[[op]]
 proto = "berry-netdproto"
 name = "OP_DNS_QUERY"
 op = 0x01

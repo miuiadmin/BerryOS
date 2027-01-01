@@ -409,6 +409,9 @@ def build_volume_puts(puts: list, vol_sectors: int = DISK_SECTORS,
     def alloc_chain(nbytes: int) -> int:
         nonlocal next_clus
         nclus = max(1, (nbytes + spc * SECTOR - 1) // (spc * SECTOR))
+        remaining = clusters - (next_clus - 2)
+        if nclus > remaining:
+            raise SystemExit(f"mkfat: --put FAIL: 卷容量不足：需要 {nclus} 簇，剩余 {remaining} 簇")
         first = next_clus
         for i in range(nclus):
             fat_set(fat, first + i, first + i + 1)
@@ -424,10 +427,7 @@ def build_volume_puts(puts: list, vol_sectors: int = DISK_SECTORS,
     def emit_dir(node: dict, parent_clus: int) -> int:
         """分配目录簇并排放内容，返回首簇。序 = 自簇 → 文件链（名序）→
         子目录递归（名序，子目录簇先于其自身子内容）。"""
-        nonlocal next_clus
-        first = next_clus
-        fat_set(fat, first, eoc)
-        next_clus += 1
+        first = alloc_chain(0)  # 目录也必须在写 FAT 表之前检查剩余簇。
         entries = [dir_entry(b".          ", 0x10, first, 0),
                    dir_entry(b"..         ", 0x10, parent_clus, 0)]
         files = sorted((n, d) for n, d in node.items() if not isinstance(d, dict))
@@ -560,6 +560,21 @@ def selftest_puts() -> int:
     # fat_sz 收敛 >2、链回读仍等于源；显式 2048 扇区与默认调用产物逐字节
     # 一致（V-0a 引导盘零漂移的构造性证明）；过小卷 loud 拒。
     big = bytes((i * 11 + 5) % 256 for i in range(1_100_000))
+    # 10 扇区的微型卷只有一簇：刚好放满合法；多一个字节、目录或大文件都应
+    # 在分配点退出，不能等到 fat12_set 越界或 fat16_set 隐式扩容才发现。
+    full = (b"/K.ELF", bytes(SPC * SECTOR))
+    if build_volume_puts([full], 10)[1]["next_clus"] != 3:
+        print("mkfat: selftest FAIL: 最后一个簇未能分配")
+        return 1
+    for over in [[(full[0], full[1] + b"x")], [full, (b"/D/Z", b"")], [(full[0], big * 2)]]:
+        try:
+            build_volume_puts(over, 10)
+        except SystemExit as error:
+            if "卷容量不足" in str(error):
+                continue
+            raise
+        print("mkfat: selftest FAIL: 容量不足仍接受文件或目录")
+        return 1
     puts2 = puts + [(b"/KERNEL.ELF", big)]
     vol2, geo2 = build_volume_puts(puts2, 8192)
     if len(vol2) != 8192 * SECTOR or geo2["fat_sz"] <= 2:

@@ -53,11 +53,8 @@ use alloc::vec;
 use berry_gfx::cmd::Rect as GfxRect;
 #[cfg(not(test))]
 use berry_gfx::cmd::{CommandEncoder, GlyphPos};
-#[cfg(not(test))]
 use berry_gfx::color::{TextureDesc, TextureFormat};
-#[cfg(not(test))]
-use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
-#[cfg(not(test))]
+use berry_gfx::pass::PassDescriptor;
 use berry_gfx::queue::Queue;
 // 无条件：HostHooks::on_panel_caps 签名引用 gp::PanelCapsRep（纯 wire
 // 类型——host 测试面可见；guiproto 本 host 安全零 syscall 面）。
@@ -229,13 +226,14 @@ pub enum BusyStep {
 ///（[`busy_jitter_ns`] 的产物，越界夹到上限内）。
 pub fn busy_step_plan(cap_dl: &mut u64, now_ns: u64, jitter_ns: u64) -> BusyStep {
     if *cap_dl == 0 {
-        *cap_dl = now_ns + PRESENT_BUSY_RETRY_CAP_NS;
+        *cap_dl = now_ns.saturating_add(PRESENT_BUSY_RETRY_CAP_NS);
         return BusyStep::FirstLog;
     }
     if now_ns >= *cap_dl {
         return BusyStep::CapReached;
     }
-    BusyStep::Sleep(now_ns + PRESENT_BUSY_RETRY_STEP_NS + jitter_ns.min(PRESENT_BUSY_RETRY_JITTER_NS - 1))
+    BusyStep::Sleep(now_ns.saturating_add(PRESENT_BUSY_RETRY_STEP_NS)
+        .saturating_add(jitter_ns.min(PRESENT_BUSY_RETRY_JITTER_NS - 1)))
 }
 
 /// 步进抖动（纯函数，host 测试面）：以调用点的单调钟读数做整数散列，取 [0,
@@ -283,7 +281,7 @@ pub fn busy_verdict(plan: BusyStep, drop_on_busy: bool, tries: u32) -> BusyVerdi
 /// 稳态等待帽推算（纯函数，host 测试面）：min(引擎 next_wakeup, IDLE
 /// 帽, 应用额外帽（armed 窗类）)——三者取最早，None 让位。
 pub fn wait_deadline(next_wakeup: Option<u64>, t_now: u64, extra: Option<u64>) -> u64 {
-    let cap = t_now + IDLE_CAP_NS;
+    let cap = t_now.saturating_add(IDLE_CAP_NS);
     let mut d = next_wakeup.map_or(cap, |t| t.min(cap));
     if let Some(e) = extra {
         d = d.min(e);
@@ -348,6 +346,11 @@ pub trait HostHooks {
     /// 帧前步进（snap 动画 tick 类）。
     fn on_tick(&mut self, ui: &mut UiMain, t_now: u64);
 
+    /// 折叠动画的 WM 线：`ui` 在本帧提交前给出当前插值角度的
+    /// `OP_WM_HINGE` 请求（9B 含 opcode）。默认空实现；Launcher 等有 WM
+    /// 通道的宿主覆写并发送，普通应用不受影响。
+    fn on_hinge_req(&mut self, _ui: &mut UiMain, _wire: &[u8; 9]) {}
+
     /// 帧呈现回执（`presented` = 本 pump 累计呈现数——首帧 == 1；标记
     /// 面归应用：LAUNCH ok 类恰一次语义在回调内自管）。
     fn on_presented(&mut self, ui: &mut UiMain, presented: u64);
@@ -399,6 +402,9 @@ pub trait HostHooks {
         0
     }
 
+    /// 动态事件唤醒句柄；宿主在通道硬错后返回 0，使等待集立即降级为表查拍。
+    fn event_wake_handle(&mut self) -> Handle { 0 }
+
     /// 渲染让位（GUI lane 债修 2026-11-20：launcher 侧 render_hold 实现的
     /// trait 声明——默认 false（非 launcher 实现者零改），launcher spawn
     /// 守卫窗内 true 避让 guifbd present 域单飞窗）。
@@ -444,8 +450,16 @@ pub struct PumpCfg {
     pub surface_id: u32,
     /// 整帧清屏底色（FULL 帧先铺底再回放 DisplayList）。
     pub clear_bg: (u8, u8, u8),
-    /// 额外唤醒通道客户端端（0 = 无）：只进稳态等待集（READABLE 即醒），帧循环不读它——消费归 `on_head`（launcher 的 wmd 表变更订阅端：WM_EVT_TABLE 尽力而达，醒了就查一次表）。
-    pub evt: Handle,
+}
+
+/// 旧页或未来布局不应解除最后一份有效限制。缓存原字而非新开定时器或请求。
+#[inline]
+fn apply_motion_word<const N: usize>(ui: &mut berry_ui::Ui<N>, last: &mut u32, word: u32) {
+    if word == *last { return; }
+    if let Some(limit) = berry_gfx::tier::MotionCeiling::from_word(word) {
+        ui.set_system_motion_ceiling(Some(limit));
+    }
+    *last = word;
 }
 
 /// 帧循环入口（永不返回）。启动半程 = present GETINFO 能力断言 + 跨代
@@ -461,7 +475,8 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     //    + 几何真值源（present 权威；与 wm 缓存一致性 = 内部不变量，
     //    失配 fail loud）。——
     let m = enc_req(gp::encode_present_req(&mut req, &gp::PresentReq::Getinfo));
-    let (n, _) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+    let (n, nh) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+    for h in rhs.iter().take(nh) { close_h(*h); }
     let pinfo = match gp::parse_getinfo_rep(&rep[..n]) {
         Some(i) => i,
         None => fail(&format!("present getinfo bad st={}", rep[0])),
@@ -475,7 +490,8 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             pinfo.version_present, pinfo.format_bits, pinfo.max_credits
         ));
     }
-    let (vp_w, vp_h) = ui.viewport();
+    // GETINFO 是整帧缓冲的尺寸；刘海、侧边缺口及键盘只裁内容布局。
+    let (vp_w, vp_h) = ui.frame_size();
     if pinfo.display_w != vp_w || pinfo.display_h != vp_h {
         fail(&format!(
             "disp mismatch wm {}x{} present {}x{}",
@@ -492,7 +508,8 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     let mut caps: Option<gp::PanelCapsRep> = None;
     if pinfo.version_hdi >= 2 {
         let m = gp::encode_panel_caps_req(&mut req);
-        let (n, _) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         match gp::parse_panel_caps_rep(&rep[..n]) {
             Some(c) if c.current_hz > 0 && c.current_period_ns > 0 => caps = Some(c),
             _ => fail(&format!("panel caps bad st={}", rep[0])),
@@ -602,8 +619,12 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
     let mut input_buf = [0u8; gp::INPUT_REP_MAX];
     let mut input_hs = [0 as Handle; 8];
 
+    let mut motion_word = 0;
     loop {
         let t_now = now();
+        // 系统压力只发布适用于所有窗口的上限；宿主计划、用户偏好和呈现历史仍独立。
+        // 只搭已有的事件/帧唤醒，不为读取预算增加 RPC、SVC 或闲置刷新。
+        apply_motion_word(ui, &mut motion_word, berry_sys::vdso_motion_word());
         // 本迭代收到真实输入应答（B2 落画节流让位旗——输入响应优先，
         // 有新输入的拍不节流；键盘帧同计——on_key 消费面的树变更同样
         // 需要即刻落画）。
@@ -781,7 +802,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 input_down_fails += 1;
                 input_down_total += 1;
                 let delay_ns = input_rearm_backoff_ns(input_down_fails);
-                input_rearm_at = now() + delay_ns;
+                input_rearm_at = now().saturating_add(delay_ns);
                 diag(&format!(
                     "input recv err={s} -- backoff fails={} retry_in_ms={} rearms={}",
                     input_down_fails,
@@ -809,7 +830,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                     } else {
                         input_down_fails += 1;
                         let delay_ns = input_rearm_backoff_ns(input_down_fails);
-                        input_rearm_at = now() + delay_ns;
+                        input_rearm_at = now().saturating_add(delay_ns);
                         diag(&format!(
                             "input rearm fail fails={} retry_in_ms={}",
                             input_down_fails,
@@ -834,7 +855,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 input_down_fails = 1;
                 input_down_total += 1;
                 let delay_ns = input_rearm_backoff_ns(input_down_fails);
-                input_rearm_at = now() + delay_ns;
+                input_rearm_at = now().saturating_add(delay_ns);
                 diag(&format!(
                     "input poll arm failed -- backoff fails=1 retry_in_ms={}",
                     delay_ns / 1_000_000
@@ -868,7 +889,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
         //    逐字节现状。skipped(0)：节流拍零提交零 target 消费，expected
         //    域无读者（构造器单源语义见 frame.rs）。
         let is_ink = hooks.ink_surface();
-        let (vw, vh) = ui.viewport();
+        let (vw, vh) = ui.frame_size();
         let pace_beat = should_pace_beat(
             input_beat,
             is_ink,
@@ -877,7 +898,18 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             t_now,
             vw as u64 * vh as u64,
         );
-        let out = if pace_beat {
+        // 空应答与其它通道可以先于下一动效采样到达。仍处理消息，但不要
+        // 采一帧再把下一次闹钟往后推；等待仍按引擎原期限与应用闹钟取小。
+        let defer_motion = !input_beat && !is_ink && ui.can_defer_motion_frame(t_now);
+        // 先按本拍时刻取值、再决定是否提交：终点帧在 sink 被 render tick
+        // 出槽前仍会被捕获；pace/defer 跳帧则不发送，保持像素与 WM 几何同拍。
+        let hinge_wire = if pace_beat || defer_motion {
+            None
+        } else {
+            let mut wire = [0u8; 9];
+            ui.wm_hinge_req(t_now, &mut wire).map(|_| wire)
+        };
+        let out = if pace_beat || defer_motion {
             berry_ui::frame::FrameOutcome::skipped(0)
         } else {
             ui.render_text_frame(
@@ -887,6 +919,13 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 &mut enc,
             )
         };
+        if let Some(wire) = hinge_wire.as_ref() {
+            // Open/Closed 平台和短面板可能在最后一次像素变化之后才到终点。
+            // sink 已在本次 tick 出槽时仍交付最后一个角，不为它强制提交空帧。
+            if out.drew || ui.wm_hinge_req(t_now, &mut [0; 9]).is_none() {
+                hooks.on_hinge_req(ui, wire);
+            }
+        }
         // 文字引擎在位却退回点阵的段数变了就报给宿主（现役恒为零）。
         if ui.text_tally().fallbacks != text_fb {
             text_fb = ui.text_tally().fallbacks;
@@ -932,36 +971,18 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                     if let Err(e) = Queue::new().submit_clear_transparent(&dl, ifb, idesc, None) {
                         fail(&format!("ink raster submit {e:?}"));
                     }
-                } else {
-                    let mut q = Queue::new();
-                    for r in &dmg.rects[..dmg.count as usize] {
-                        let gr = GfxRect::new(
-                            i32::try_from(r.x).unwrap_or(0),
-                            i32::try_from(r.y).unwrap_or(0),
-                            i32::try_from(r.w).unwrap_or(0),
-                            i32::try_from(r.h).unwrap_or(0),
-                        );
-                        if let Err(e) = q.clear_transparent(ifb, idesc, Some(gr)) {
-                            fail(&format!("ink clear {e:?}"));
-                        }
-                    }
-                    let pass = PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)));
-                    if let Err(e) = q.submit(&dl, ifb, idesc, &pass) {
-                        fail(&format!("ink raster submit {e:?}"));
-                    }
+                } else if let Err(e) = dmg.raster_incremental(&dl, ifb, idesc, true) {
+                    fail(&format!("ink raster submit {e:?}"));
                 }
                 *ivmo
             } else {
-                let pass = if full {
-                    PassDescriptor::clear(cfg.clear_bg.0, cfg.clear_bg.1, cfg.clear_bg.2)
+                let result = if full {
+                    let pass = PassDescriptor::clear(cfg.clear_bg.0, cfg.clear_bg.1, cfg.clear_bg.2);
+                    Queue::new().submit(&dl, fb, &desc, &pass)
                 } else {
-                    // 增量帧：Load+Store + K 矩形并集包络（写侧约束——soft
-                    // 光栅只在 dirty 域动笔，域外像素保持上帧）。
-                    PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)))
+                    dmg.raster_incremental(&dl, fb, &desc, false)
                 };
-                if let Err(e) = Queue::new().submit(&dl, fb, &desc, &pass) {
-                    fail(&format!("raster submit {e:?}"));
-                }
+                if let Err(e) = result { fail(&format!("raster submit {e:?}")); }
                 vmo
             };
 
@@ -1004,11 +1025,12 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 {
                     fail("dup alias");
                 }
-                let (n, _) = rpc(cfg.hw, &req[..m], &[alias], &mut rep, &mut rhs);
+                let (n, nh) = rpc(cfg.hw, &req[..m], &[alias], &mut rep, &mut rhs);
                 if let Some(t) = gp::parse_submit_ack(&rep[..n]) {
                     break t;
                 }
                 if n == 1 && rep[0] == gp::ST_BUSY {
+                    for h in rhs.iter().take(nh) { close_h(*h); }
                     let t = now();
                     let plan = busy_step_plan(&mut busy_dl, t, busy_jitter_ns(t));
                     match busy_verdict(plan, drop_on_busy, busy_tries) {
@@ -1027,7 +1049,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                             // 睡到 plan 给的时刻（步进 + 抖动）。
                             let until = match plan {
                                 BusyStep::Sleep(u) => u,
-                                _ => t + PRESENT_BUSY_RETRY_STEP_NS,
+                                _ => t.saturating_add(PRESENT_BUSY_RETRY_STEP_NS),
                             };
                             if berry_thread_sleep(until) != 0 {
                                 fail("busy retry sleep");
@@ -1047,7 +1069,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                 // 丢帧后睡一步（步进 + 抖动）再醒：前台态带内帧 1 Hz 一帧，撞忙即丢若立刻 wake
                 // 回环顶会立刻重画再撞——每秒几百次 RPC 加几百行诊断的紧环；睡一步让让位也有节拍。
                 let t = now();
-                if berry_thread_sleep(t + PRESENT_BUSY_RETRY_STEP_NS + busy_jitter_ns(t)) != 0 {
+                if berry_thread_sleep(t.saturating_add(PRESENT_BUSY_RETRY_STEP_NS).saturating_add(busy_jitter_ns(t))) != 0 {
                     fail("busy retry sleep");
                 }
                 ui.wake(now());
@@ -1066,11 +1088,12 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             ));
             let mut cb_dl = 0u64;
             let done = loop {
-                let (n, _) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
+                let (n, nh) = rpc(cfg.hw, &req[..m], &[], &mut rep, &mut rhs);
                 if let Some(d) = gp::parse_frame_done_rep(&rep[..n]) {
                     break d;
                 }
                 if n == 1 && rep[0] == gp::ST_BUSY {
+                    for h in rhs.iter().take(nh) { close_h(*h); }
                     busy_step("frame callback busy（present 单飞让位重试）", &mut cb_dl);
                     continue;
                 }
@@ -1092,13 +1115,14 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             // ST_BUSY 步进重试：presarb 不闸本 op，但中继收发帽到点的快答
             // 与 stale 清场封锁对一切 present op 一律 ST_BUSY（瞬态）——单趟
             // 即 fail 会把泵 park 成活死。查询幂等，重发安全。
-            let (n, _) = rpc_present_stable(
+            let (n, nh) = rpc_present_stable(
                 cfg.hw,
                 &req[..m],
                 &mut rep,
                 &mut rhs,
                 "frame timing busy（present 单飞让位重试）",
             );
+            for h in &rhs[..nh] { close_h(*h); }
             let rec = match gp::parse_frame_timing_rep(&rep[..n]) {
                 Some(r) => r,
                 None => fail(&format!("frame timing bad st={}", rep[0])),
@@ -1168,13 +1192,14 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             };
             let m = enc_req(gp::encode_present_req(&mut req, &vreq));
             // ST_BUSY 步进重试（幂等票面，重发安全；口径同 FRAME_TIMING）。
-            let (n, _) = rpc_present_stable(
+            let (n, nh) = rpc_present_stable(
                 cfg.hw,
                 &req[..m],
                 &mut rep,
                 &mut rhs,
                 "vote busy（present 单飞让位重试）",
             );
+            for h in &rhs[..nh] { close_h(*h); }
             match gp::parse_status_rep(&rep[..n]) {
                 Some(gp::ST_OK) => {}
                 Some(st) => fail(&format!("vote st={st}")),
@@ -1217,8 +1242,9 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
             hs[n] = hi;
             n += 1;
         }
-        if cfg.evt != 0 {
-            hs[n] = cfg.evt; // 额外唤醒通道（launcher 表变更订阅端）——醒后归 on_head 消费
+        let evt = hooks.event_wake_handle();
+        if evt != 0 {
+            hs[n] = evt; // 额外唤醒通道——醒后归 on_head 消费
             n += 1;
         }
         let mut extra = [0 as Handle; EXTRA_WAKE_MAX];
@@ -1275,6 +1301,9 @@ fn rpc_present_stable(
         if !(n == 1 && rep[0] == gp::ST_BUSY) {
             return (n, nh);
         }
+        for h in rhs.iter().take(nh) {
+            close_h(*h);
+        }
         busy_step(what, &mut cap_dl);
     }
 }
@@ -1296,7 +1325,7 @@ fn input_arm(h: Handle) -> bool {
             return false;
         }
         if deadline == 0 {
-            deadline = now() + 10_000_000_000;
+            deadline = now().saturating_add(10_000_000_000);
         }
         let mut obs = 0u64;
         if berry_object_wait_one(h, SIGNAL_WRITABLE, deadline, &mut obs) != 0 {
@@ -1312,6 +1341,31 @@ mod tests {
     use super::*;
     use berry_guiproto::Rect;
 
+    #[test]
+    fn motion_publication_old_or_damaged_page_never_reopens_budget() {
+        use berry_gfx::tier::{EffectsTier, MotionCeiling};
+        let mut ui = berry_ui::Ui::<8>::new(320, 480);
+        let mut word = 0;
+        let before = ui.motion_budget();
+        apply_motion_word(&mut ui, &mut word, 0);
+        assert_eq!(ui.motion_budget(), before);
+        let off = MotionCeiling { tier: EffectsTier::E0None, fps_cap: 0, blur: false };
+        for v in [off.to_word(), 0, 0, 2 << 24, (1 << 24) | 0x1000, u32::MAX] {
+            apply_motion_word(&mut ui, &mut word, v);
+            assert_eq!(ui.vote_hint().max_hz, 0);
+            assert!(!ui.motion_budget().enabled && !ui.motion_budget().blur);
+        }
+        let dim = MotionCeiling { tier: EffectsTier::E2SimpleFadeSlide, fps_cap: 30, blur: false };
+        apply_motion_word(&mut ui, &mut word, dim.to_word());
+        assert_eq!(ui.motion_budget().fps_cap, 30);
+        assert!(ui.motion_budget().enabled && !ui.motion_budget().springs);
+        ui.set_motion_policy(berry_ui::MotionPolicy { reduce_motion: true, ..ui.motion_policy() });
+        let normal = MotionCeiling { tier: EffectsTier::E4LiquidGlassOptical, fps_cap: 240, blur: true };
+        apply_motion_word(&mut ui, &mut word, normal.to_word());
+        assert_eq!(ui.motion_budget().fps_cap, 240);
+        assert!(!ui.motion_budget().enabled);
+    }
+
     fn dmg(rects: &[(u32, u32, u32, u32)], full: bool) -> DamageSet {
         let mut d = DamageSet {
             rects: [Rect { x: 0, y: 0, w: 0, h: 0 }; berry_guiproto::DAMAGE_MAX],
@@ -1323,6 +1377,48 @@ mod tests {
             d.rects[i] = Rect { x, y, w, h };
         }
         d
+    }
+
+    #[test]
+    fn sparse_bands_keep_hinge_gap_and_padding_unchanged() {
+        use berry_gfx::cmd::{Color, CommandEncoder};
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.fill_rect(GfxRect::new(0, 0, 64, 96), Color { r: 255, g: 64, b: 32 }).unwrap();
+        let dl = enc.finish();
+        for ink in [false, true] {
+            let desc = if ink { TextureDesc::new_alpha(64, 96, 272, TextureFormat::Rgbx) }
+                else { TextureDesc::new(64, 96, 272, TextureFormat::Rgbx) }.unwrap();
+            for regions in [[(0, 0, 64, 4), (0, 92, 64, 4)], [(0, 0, 6, 96), (58, 0, 6, 96)]] {
+                let d = dmg(&regions, false);
+                let mut fb = [0x31u8; 272 * 96];
+                let mut reference = fb;
+                if ink { Queue::new().submit_clear_transparent(&dl, &mut reference, &desc, None).unwrap(); }
+                else { Queue::new().submit(&dl, &mut reference, &desc, &PassDescriptor::load()).unwrap(); }
+                d.raster_incremental(&dl, &mut fb, &desc, ink).unwrap();
+                for y in 0..96u32 {
+                    for x in 0..68u32 {
+                        let at = (y * 272 + x * 4) as usize;
+                        let dirty = regions.iter().any(|&(a,b,w,h)| x>=a && x<a+w && y>=b && y<b+h);
+                        let expected = if dirty { &reference[at..at+4] } else { &[0x31;4][..] };
+                        assert_eq!(&fb[at..at+4], expected, "{x},{y} ink={ink}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_damage_blends_only_once() {
+        use berry_gfx::cmd::{Color, CommandEncoder};
+        let desc = TextureDesc::new(64, 96, 256, TextureFormat::Rgbx).unwrap();
+        let mut fb = [0u8; 256 * 96];
+        let mut enc = CommandEncoder::new();
+        enc.set_alpha(128).unwrap();
+        enc.fill_rect(GfxRect::new(0, 0, 64, 96), Color { r: 255, g: 255, b: 255 }).unwrap();
+        let d = dmg(&[(0,0,64,3), (0,0,4,96)], false);
+        d.raster_incremental(&enc.finish(), &mut fb, &desc, false).unwrap();
+        assert_eq!(fb[0], 128);
     }
 
     /// 包络 = K 矩形并集外接（含分离带）；饱和加法（u32 界右下角不回卷：
@@ -1355,6 +1451,11 @@ mod tests {
     /// 晚于 IDLE 帽时收帽；额外帽（armed 窗类 3s 准时醒）最早者胜。
     #[test]
     fn wait_deadline_takes_earliest() {
+        let mut limit = 0;
+        assert_eq!(busy_step_plan(&mut limit, u64::MAX - 3, 0), BusyStep::FirstLog);
+        assert_eq!(busy_step_plan(&mut limit, u64::MAX - 1, u64::MAX), BusyStep::Sleep(u64::MAX));
+        assert_eq!(busy_step_plan(&mut limit, u64::MAX, 0), BusyStep::CapReached);
+        assert_eq!(wait_deadline(None, u64::MAX - 3, Some(u64::MAX - 1)), u64::MAX - 1);
         let now = 1_000_000_000;
         // 无定时无额外 = IDLE 帽。
         assert_eq!(wait_deadline(None, now, None), now + IDLE_CAP_NS);

@@ -327,7 +327,7 @@ fn scaffold_keeps_controls_inside_under_large_font_and_flat_radius() {
     let t = Tokens::pick(Theme::Light);
     let d = Density::THREE;
     let inset_top: i32 = 117;
-    let insets = || berry_ui::desc::Insets { top: inset_top as u32, right: 0, bottom: 135, left: 0 };
+    let insets = || berry_ui::desc::Insets { top: inset_top as u32, right: 0, bottom: 135, left: 0, hinge: None };
     let mut title_h = 0;
     for fs in [tokens::FONT_SCALE_DEFAULT, 1300, tokens::FONT_SCALE_MAX] {
         let mut ui = UiMain::new(1080, 1920);
@@ -565,12 +565,17 @@ mod vector_faces {
         assert!(vt.set_face(0));
         assert!(vt.shape_px(b"AB", 42, 0, 40, &mut buf).is_some());
         assert_eq!(vt.cached_glyphs(), both, "switching back hits face 0's cache");
-        // The table holds four faces; a fifth is refused and never becomes selectable.
+        // The table holds eight faces (Sans / Mono / Serif + 5 custom slots); a ninth is
+        // refused and never becomes selectable.
         assert_eq!(vt.add_face(Font::parse(FONT_A).unwrap()), Some(2));
         assert_eq!(vt.add_face(Font::parse(FONT_B).unwrap()), Some(3));
-        assert_eq!(vt.face_count(), 4);
-        assert_eq!(vt.add_face(Font::parse(FONT_A).unwrap()), None, "MAX_FACES = 4");
-        assert!(!vt.set_face(4), "a refused face is not selectable");
+        assert_eq!(vt.add_face(Font::parse(FONT_A).unwrap()), Some(4));
+        assert_eq!(vt.add_face(Font::parse(FONT_B).unwrap()), Some(5));
+        assert_eq!(vt.add_face(Font::parse(FONT_A).unwrap()), Some(6));
+        assert_eq!(vt.add_face(Font::parse(FONT_B).unwrap()), Some(7));
+        assert_eq!(vt.face_count(), 8);
+        assert_eq!(vt.add_face(Font::parse(FONT_A).unwrap()), None, "MAX_FACES = 8");
+        assert!(!vt.set_face(8), "a refused face is not selectable");
         assert_eq!(vt.font_face(), 0);
     }
 

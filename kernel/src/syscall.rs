@@ -298,6 +298,14 @@ pub(crate) fn telemetry_out_len(op: u64, len: u64) -> Option<usize> {
                 Some((len as usize).min(berry_telface::BOOT_EV_CAP))
             }
         }
+        // op=9 CPU owner ACK 定长快照：len 门 = 40B 冻结下限；写回恒 40B（memstat 同族）。
+        TELEMETRY_OP_CPUACK => {
+            if (len as usize) < CPU_ACK_REC_V1 {
+                None
+            } else {
+                Some(CPU_ACK_REC_V1)
+            }
+        }
         _ => None,
     }
 }
@@ -635,10 +643,11 @@ extern "C" fn sys_power_off(_tf: &mut TrapFrame) -> i64 {
 
 /// 0x84 op 域常量**单源 = berry-telface**（klog=0 / memstat=1 / rings=2 /
 /// wsrc=3 / procstat=4 / klogfollow=5 / bootev=6 / rings_v2=7 /
-/// klogfollow_v2=8——内核派发与 berry-sys 包装同引此，消内核/用户双写）；
-/// 后续波次自 op=9 起按落地序取号（add-only 纪律下预留号无执法值）。
+/// klogfollow_v2=8 / cpuack=9——内核派发与 berry-sys 包装同引此，消内核/
+/// 用户双写）；后续波次自 op=10 起按落地序取号（add-only 纪律下预留号无执法值）。
 use berry_telface::{
     TELEMETRY_OP_KLOG, TELEMETRY_OP_KLOGFOLLOW, TELEMETRY_OP_KLOGFOLLOW_V2, TELEMETRY_OP_BOOTEV,
+    TELEMETRY_OP_CPUACK, CPU_ACK_REC_V1,
     TELEMETRY_OP_MEMSTAT, TELEMETRY_OP_PROCSTAT, TELEMETRY_OP_RINGS, TELEMETRY_OP_RINGS_V2,
     TELEMETRY_OP_WSRC,
 };
@@ -1156,7 +1165,23 @@ extern "C" fn sys_telemetry_open(tf: &mut TrapFrame) -> i64 {
                 Err(e) => e as i64,
             }
         }
-        _ => ERR_NOT_SUPPORTED as i64, // op 域外（后续波次自 op=8 起按落地序取号）
+        // op=9 CPU owner ACK 快照（热插拔状态机观测面）：len 冻结下限门 → 读
+        // telemetry 台账 → 栈上 40B 装配 → 单发整段拷出（memstat 同款；定长
+        // 小件零 static stage）。台账与 ACK 编码单源在 telemetry/berry-sched。
+        TELEMETRY_OP_CPUACK => {
+            if (len as usize) < CPU_ACK_REC_V1 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let el1 = caller_is_el1(tf);
+            let rec = crate::telemetry::cpu_ack_snapshot();
+            let mut raw = [0u8; CPU_ACK_REC_V1];
+            berry_telface::cpu_ack_rec_write(&rec, &mut raw);
+            match copy_to_user(el1, ptr, &raw) {
+                Ok(()) => CPU_ACK_REC_V1 as i64,
+                Err(e) => e as i64,
+            }
+        }
+        _ => ERR_NOT_SUPPORTED as i64, // op 域外（后续波次自 op=10 起按落地序取号）
     }
 }
 
@@ -2807,6 +2832,21 @@ pub(crate) fn apply_sched_attr_to_task(task_ptr: usize, attr: crate::process::Sc
             berry_sched::apply_uclamp_for_intent(&mut *tp, attr.intent);
         }
     }
+    if attr.flags & crate::process::SA_FLAG_PHASE != 0 {
+        // K4 刀 1：phase 直写 Task；IoBound 的 timer slack 放宽到 bg 档（与 intent BACKGROUND
+        // 同律——等 IO 的任务不必被精确定时唤醒，允许更深 idle）。None/其他类不动 slack。
+        unsafe {
+            (*tp).phase = attr.phase;
+            if attr.phase == berry_sched::PHASE_IO_BOUND {
+                let bg = berry_sched::intent::timer_slack_ns_for_intent(berry_sched::INTENT_BACKGROUND);
+                (*tp).timer_slack_ns = (*tp).timer_slack_ns.min(bg);
+            }
+        }
+    }
+    if attr.flags & crate::process::SA_FLAG_AFFINITY != 0 {
+        // SAFETY: 同上——task 归调用方独占（spawn 窗 / setattr 的 IRQ 屏蔽窗）。
+        unsafe { (*tp).affinity = attr.affinity };
+    }
     if attr.flags & crate::process::SA_FLAG_POLICY != 0
         && attr.policy == 3
         && attr.flags & crate::process::SA_FLAG_BUDGET != 0
@@ -2877,6 +2917,17 @@ extern "C" fn sys_thread_start(tf: &mut TrapFrame) -> i64 {
     // 恒 0，帽结构性不可达）。
     if proc.live_threads >= crate::process::MAX_THREADS_PER_PROC {
         return ERR_NO_MEMORY as i64;
+    }
+    // 亲和 mask ∩ 可调度集（与 setattr / process_start 同律）：线程继承/覆写的亲和在 start 时
+    // 复核——setattr 时的在线集到 start 可能已热插拔变化，全空则 EINVAL。**在一切不可逆变更
+    // 前**（下方 started/live_threads/retain）：拒时对象状态零变化、零泄漏。
+    {
+        let eff0 = crate::process::SchedAttr::merge(proc.sched_attr, thrd.sched_attr);
+        if eff0.flags & crate::process::SA_FLAG_AFFINITY != 0
+            && eff0.affinity & berry_sched::schedulable_cpu_mask() == 0
+        {
+            return ERR_INVALID_ARG as i64;
+        }
     }
     let ht_ptr = &raw mut proc.ht as *mut HandleTable as usize;
     // 任务装配 try 化 + 前置于一切不可逆变更（process_start H2 纪律；本号无
@@ -3032,6 +3083,17 @@ extern "C" fn sys_process_start(tf: &mut TrapFrame) -> i64 {
     if thrd.started || proc.started || proc.state != ProcState::Alive {
         return ERR_BAD_STATE as i64;
     }
+    // 亲和 mask ∩ 可调度集（与 setattr 同律）：setattr/create 时校验的是当时的在线集，start 时
+    // 可能已变（热插拔）——全空则 EINVAL。**必须在一切不可逆变更前**（bootstrap 迁移 /
+    // started / live_threads / retain 都在下方）：拒时调用者表与对象状态零变化、零泄漏。
+    {
+        let eff0 = crate::process::SchedAttr::merge(proc.sched_attr, thrd.sched_attr);
+        if eff0.flags & crate::process::SA_FLAG_AFFINITY != 0
+            && eff0.affinity & berry_sched::schedulable_cpu_mask() == 0
+        {
+            return ERR_INVALID_ARG as i64;
+        }
+    }
     // bootstrap 迁移：调用者表 → 子进程表（子入口 x0 = 子表新值）。
     // 两张不同表的 &mut（t = 调用者表、proc.ht = 子表）无别名。
     // K4 转发权门：迁移即能力委托——bootstrap 须持 RIGHT_TRANSFER（判定单源
@@ -3106,6 +3168,14 @@ extern "C" fn sys_process_start(tf: &mut TrapFrame) -> i64 {
         }
     };
     apply_sched_attr_to_task(task_ptr, eff);
+    // S-3 b-1 终裁的"b-2 偷取迁移就绪后评估对进程根放开"：偷取/唤醒迁核/排空/汇聚点五处亲和
+    // 落位已闭合，放开面 = **显式声明亲和的进程根**（`eff.affinity ≠ 0`——用户显式要求跨核 >
+    // "垄断者 = 进程"的默认性能判据）。无亲和的进程根照旧恒家核（服务/IPC 公民默认形态）。
+    // spread=true 后 affinity 四处落位把它钉在声明的核集内。
+    if eff.affinity != 0 {
+        // SAFETY: task 刚 prepare、未入环、IRQ 屏蔽窗（与上方 apply 同契约）。
+        unsafe { (*(task_ptr as *mut berry_sched::Task)).spread = true };
+    }
     // Wave 0 W0-7b：注入进程级不透明单调策略键（不暴露 EL1 堆指针）。
     // SAFETY: task_ptr 刚由 try_prepare_user 返回且尚未入环。
     unsafe { berry_sched::set_task_policy_key(task_ptr, proc.policy_key) };
@@ -4081,7 +4151,7 @@ fn insert_suspend_token(
 // 用 SCHED_ATTR_SIZE/MAX、admission 记账面用 SA_F_BUDGET/FREEZE_READY，
 // 既有名零改动）。
 use berry_safeck::{
-    DL_UTIL_MAX_Q12, SA_F_BUDGET, SA_F_FREEZE_READY, SCHED_ATTR_MAX, SCHED_ATTR_SIZE,
+    DL_UTIL_MAX_Q12, SA_F_AFFINITY, SA_F_BUDGET, SA_F_FREEZE_READY, SCHED_ATTR_MAX, SCHED_ATTR_SIZE, SCHED_ATTR_V2_SIZE,
 };
 
 /// 读入并校验一个 `berry_sched_attr`（带调用方传入的 admission 基线 `cur_u`）。
@@ -4170,7 +4240,12 @@ extern "C" fn sys_sched_setattr(tf: &mut TrapFrame) -> i64 {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
+        // 亲和 mask ∩ 可调度集 非空（EINVAL 先于 EBADF——错序纪律）。核数在运行期可变（热插拔），
+    // 这里只拒"当下全空"；之后核全下线由 place() 的回退律兜底（mask 内最闲核 → 仍空则 CPU0）。
+    if attr.flags & SA_F_AFFINITY != 0 && attr.affinity & berry_sched::schedulable_cpu_mask() == 0 {
+        return ERR_INVALID_ARG as i64;
+    }
+let Ok(t) = caller_table(tf) else { return ERR_BAD_HANDLE as i64 };
     // 精确类型门控：先 Thread（覆盖），再 Process（默认）。两者都需 SET_POLICY。
     let obj = match t.get_raw(h, ObjType::Thread, RIGHT_SET_POLICY) {
         Ok((o, _)) => o,
@@ -4309,6 +4384,9 @@ extern "C" fn sys_sched_getattr(tf: &mut TrapFrame) -> i64 {
     raw[12] = attr.policy;
     raw[13] = attr.intent;
     raw[14] = attr.freeze_clock;
+    // K4 phase 此前**漏回写**（字节 15 恒 0——用户设 IO_BOUND 后 getattr 读回 None）；
+    // 亲和刀一并补。
+    raw[15] = attr.phase;
     raw[16..24].copy_from_slice(&attr.min_ns.to_le_bytes());
     raw[24..32].copy_from_slice(&attr.max_ns.to_le_bytes());
     raw[32..40].copy_from_slice(&attr.deadline_ns.to_le_bytes());
@@ -4335,6 +4413,10 @@ extern "C" fn sys_sched_getattr(tf: &mut TrapFrame) -> i64 {
     }
     let mut out = [0u8; SCHED_ATTR_MAX];
     out[..SCHED_ATTR_SIZE].copy_from_slice(&raw);
+    // v2 亲和：out_size ≥ 64 时回写字节 56..60（v1 读者 out_size=56 不受影响）。
+    if out_size >= SCHED_ATTR_V2_SIZE {
+        out[56..60].copy_from_slice(&attr.affinity.to_le_bytes());
+    }
     match copy_to_user(el1, attr_ptr, &out[..out_size]) {
         Ok(()) => 0,
         Err(e) => e as i64,
@@ -4638,6 +4720,10 @@ const PE_ZERO: berry_sched::policy::Entry = berry_sched::policy::Entry {
 /// `class_of_task`（`Task.band_hint` 优先于 `intent_effective`）。
 /// 陈旧 gen / 满覆盖 → -EAGAIN（同 op=1）。
 ///
+/// op=11 (PM_SAMPLE) 只读：p1=出参，p2=152，p3/p4=0。BPM1 小端格式见
+/// `berry_emface::pm`；EM 覆盖不全或在线集变化返回 -EAGAIN，出参不变。
+/// 该操作和 STATUS 同样需要 MANAGE 与 can_grant_policy，和 AI 写权限分离。
+///
 /// 其他 op → -ENOTSUP。全 op 面 p4 保留 0（非 0 → -EINVAL，options 纪律）。
 ///
 /// 门控（arch-r2 High 收口）：`auth` = Process handle，须过 `get_raw` 三门控
@@ -4685,8 +4771,9 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
     // 同 op=2 只读面，不受门。
     // `tier_init` 前静态门恒 `true`（ktest 纯函数面零漂移）；`sched::init`
     // 后按平台 CPU 分级落位。
-    if op != 2 && op != 7 && op != 8 && op != 10 && !berry_sched::tier::ai_advisor_enabled() {
-        return ERR_ACCESS_DENIED as i64;
+    // op=11/12 也只读，仅在 MANAGE + can_grant_policy 两道验证之后取本机时钟域。
+    if !matches!(op, 2 | 7 | 8 | 10 | 11 | 12 | 13 | 14) && !berry_sched::tier::ai_advisor_enabled() {
+        return ERR_ACCESS_DENIED as i64; // 只读面（STATUS/PM 11/12/13/memstat）不吃 AI 门
     }
     let el1 = caller_is_el1(tf);
     match op {
@@ -4839,6 +4926,55 @@ extern "C" fn sys_policy_bind(tf: &mut TrapFrame) -> i64 {
                 return e as i64;
             }
             0
+        }
+        // PM_SAMPLE v2：保持 v1 严格长度不变，新增独立只读操作，授权与保留字段同 v1。
+        12 => {
+            if p2 != berry_sched::em::PM_SAMPLE_V2_BYTES as u64 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let Some(raw) = berry_sched::em::pm_sample_v2().and_then(|s| s.encode()) else {
+                return ERR_AGAIN as i64;
+            };
+            match copy_to_user(el1, p1, &raw) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            }
+        }
+        14 => {
+            // K3 电源闭环：只报电量/市电（`tier::set_power_supply`——其余压力字段保留）。
+            // p1 = battery_pct（0..=100，超拒）、p2 = on_ac（0/1，其他拒）、其余保留位须 0。
+            // 返回 1 = 生效了变化 / 0 = 同值去抖（幂等）。
+            if p2 > 1 || p3 != 0 || rsv != 0 || p1 > 100 {
+                return ERR_INVALID_ARG as i64;
+            }
+            berry_sched::tier::set_power_supply(p1 as u8, p2 == 1) as i64
+        }
+        13 => {
+            // K3/K4 遥测：BPM3 = v2 + 8B（accel_max/accel_n/cstates_n/cpu_suspend/freq_driver）
+            if p2 != berry_sched::em::PM_SAMPLE_V3_BYTES as u64 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let Some(raw) = berry_sched::em::pm_sample_v3().and_then(|s| s.encode()) else {
+                return ERR_AGAIN as i64;
+            };
+            match copy_to_user(el1, p1, &raw) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            }
+        }
+        // PM_SAMPLE v1：p1=152B 出参，p2=实际字节数，p3/p4 保留。独立于
+        // 0x40 原始 EWMA 接口，不扩展无句柄面。无有效 EM 或换核时不伪造拓扑。
+        11 => {
+            if p2 != berry_sched::em::PM_SAMPLE_BYTES as u64 || p3 != 0 {
+                return ERR_INVALID_ARG as i64;
+            }
+            let Some(raw) = berry_sched::em::pm_sample().and_then(|s| s.encode()) else {
+                return ERR_AGAIN as i64;
+            };
+            match copy_to_user(el1, p1, &raw) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            }
         }
         _ => ERR_NOT_SUPPORTED as i64, // 未定义 op（options 纪律）
     }

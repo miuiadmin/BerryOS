@@ -56,6 +56,23 @@ pub fn place(open: &[Handle], budget: usize, cursor: &mut usize, hs: &mut [Handl
     (take, open.len() > take)
 }
 
+/// pager 全槽空时的小睡起点（供给阻塞收货由内核 0x23 承担——本臂只防空转烧 CPU）。
+pub const PAGER_IDLE_POLL_NS: u64 = 50 * 1_000_000;
+/// 空闲小睡的几何退避上限：系统真闲（连续整圈零活槽）时 50→100→…→1000 ms，任何一圈见到活槽
+/// 即回到 50 ms。此前固定 50 ms——aarch64 安静镜像（demo-face=off）里 BSP 的定时器唤醒
+/// 几乎全是它（`A64 BSP-TICKLESS ... wsrc[timer]≈26/s`，末次唤醒者 `user_svcmgr_pager`）：
+/// 轮询型守护让 tickless BSP 永远闲不下来。退避后空闲稳态 BSP 定时器唤醒 ≤ 1/s + 1。
+pub const PAGER_IDLE_POLL_MAX_NS: u64 = 1_000 * 1_000_000;
+/// 下一圈空闲小睡：翻倍到上限（`main.rs` 的 pager 主环在零活槽臂调用；活槽臂复位为起点）。
+pub const fn pager_next_idle_ns(cur: u64) -> u64 {
+    let doubled = cur.saturating_mul(2);
+    if doubled > PAGER_IDLE_POLL_MAX_NS {
+        PAGER_IDLE_POLL_MAX_NS
+    } else {
+        doubled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +160,19 @@ mod tests {
         // 内核私有常量 `WAIT_MANY_MAX = 16`（kernel/src/syscall.rs）——镜像值改了
         // 须两边同改：这里钉住字面量。
         assert_eq!(WAIT_MANY_MAX, 16);
+    }
+    /// pager 空闲退避：50 ms 起翻倍到 1 s 封顶；命中后由主环复位（这里只钉纯函数）。
+    #[test]
+    fn pager_idle_poll_backs_off_geometrically_and_caps() {
+        let mut cur = PAGER_IDLE_POLL_NS;
+        let mut steps = 0;
+        while cur < PAGER_IDLE_POLL_MAX_NS {
+            cur = pager_next_idle_ns(cur);
+            steps += 1;
+        }
+        assert_eq!(cur, PAGER_IDLE_POLL_MAX_NS);
+        assert_eq!(steps, 5, "50→100→200→400→800→1000(ms)：恰 5 步到上限");
+        assert_eq!(pager_next_idle_ns(PAGER_IDLE_POLL_MAX_NS), PAGER_IDLE_POLL_MAX_NS);
+        assert_eq!(pager_next_idle_ns(0), 0, "零起点不放大（防御：0 翻倍仍 0，主环不会传 0）");
     }
 }

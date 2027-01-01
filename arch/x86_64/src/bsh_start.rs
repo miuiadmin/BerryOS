@@ -24,7 +24,6 @@ static EXIT_RIP: AtomicUsize = AtomicUsize::new(0);
 // access for the whole child run; nothing is shared but the console.
 #[cfg(feature = "bsh-exec")]
 mod child {
-    pub(super) const PAGE: usize = 4096;
     // Structural pin: the three stub byte patterns are shared by every
     // manifest child (same berry-libc crt0); the entry address and baked
     // length are per-spec. The kernel ELF stays under its 1 MiB staging
@@ -100,13 +99,12 @@ global_asm!(
 );
 extern "C" {
     static mut bsh_pt: [u64; 1536];
+    static __kernel_start: u8;
     static __kernel_end: u8;
     #[cfg(feature = "bsh-exec")]
     static mut child_pt: [u64; 1536];
     #[cfg(feature = "bsh-exec")]
     static sys_kstack_top: u8;
-    #[cfg(feature = "bsh-exec")]
-    static mut sys_user_rsp: u64;
     #[cfg(feature = "bsh-exec")]
     static mut sysret_main_rsp: u64;
 }
@@ -439,21 +437,18 @@ static mut PARENT_R15: u64 = 0;
 
 #[cfg(feature = "bsh-exec")]
 unsafe fn reply_sysret(code: u64) -> ! {
-    // Mirrors syscall_entry's reply epilogue from a fresh frame: the eight
-    // syscall words at [sys_kstack_top-64, sys_kstack_top) were restored by
-    // run_child, sys_user_rsp points at the parent's stack.
+    // run_child restored [rip, rflags, pad, user_rsp] at the top of the parent
+    // syscall stack. The channel arguments and syscall number are discarded.
     unsafe {
         core::arch::asm!(
             "movabsq $sys_kstack_top, %rsp",
-            "subq $64, %rsp",
-            "addq $32, %rsp",
+            "subq $32, %rsp",
             // Capture the reply value from rdi BEFORE the hygiene xors.
             "movq %rdi, %rax",
             "xor %edi, %edi",
             "xor %esi, %esi",
             "xor %r8d, %r8d",
             "xor %r9d, %r9d",
-            "addq $16, %rsp",
             "popq %rcx",
             "popq %r11",
             "movq {srbx}(%rip), %rbx",
@@ -462,7 +457,7 @@ unsafe fn reply_sysret(code: u64) -> ! {
             "movq {s13}(%rip), %r13",
             "movq {s14}(%rip), %r14",
             "movq {s15}(%rip), %r15",
-            "movq sys_user_rsp(%rip), %rsp",
+            "movq 8(%rsp), %rsp",
             "sysretq",
             in("rdi") code,
             srbx = sym PARENT_RBX,
@@ -517,13 +512,9 @@ unsafe fn child_done(code: i64) -> ! {
 
 #[cfg(feature = "bsh-exec")]
 unsafe fn run_child() -> i64 {
-    extern "C" {
-        fn enter_user(rip: usize, rsp: usize, rflags: u64, bootstrap: usize) -> u64;
-    }
     let top = core::ptr::addr_of!(sys_kstack_top) as *mut u64;
-    let mut frame = [0u64; 8];
-    core::ptr::copy_nonoverlapping(top.sub(8), frame.as_mut_ptr(), 8);
-    let saved_user_rsp = core::ptr::read_volatile(core::ptr::addr_of!(sys_user_rsp));
+    let mut frame = [0u64; 4];
+    core::ptr::copy_nonoverlapping(top.sub(frame.len()), frame.as_mut_ptr(), frame.len());
     let saved_main_rsp = core::ptr::read_volatile(core::ptr::addr_of!(sysret_main_rsp));
     let saved_exit_rip = EXIT_RIP.load(Ordering::Relaxed);
     let saved_fs = rdmsr(FS);
@@ -546,9 +537,8 @@ unsafe fn run_child() -> i64 {
     asm!("mov cr3, {}", in(reg) core::ptr::addr_of_mut!(pml4).cast::<u64>(), options(nostack));
     wrmsr(FS, saved_fs);
     EXIT_RIP.store(saved_exit_rip, Ordering::Relaxed);
-    core::ptr::write_volatile(core::ptr::addr_of_mut!(sys_user_rsp), saved_user_rsp);
     core::ptr::write_volatile(core::ptr::addr_of_mut!(sysret_main_rsp), saved_main_rsp);
-    core::ptr::copy_nonoverlapping(frame.as_ptr(), top.sub(8), 8);
+    core::ptr::copy_nonoverlapping(frame.as_ptr(), top.sub(frame.len()), frame.len());
     result
 }
 
@@ -895,9 +885,11 @@ unsafe fn execute(file: &[u8]) -> Option<()> {
 }
 
 pub(super) unsafe fn run(base: usize, pa: usize, len: usize) {
+    let kernel_start = core::ptr::addr_of!(__kernel_start) as usize;
+    let kernel_end = core::ptr::addr_of!(__kernel_end) as usize;
     if base != BASE
-        || core::ptr::addr_of!(__kernel_end) as usize > BASE
-        || pa < END
+        || kernel_start < 32 << 20 || kernel_end <= kernel_start
+        || pa < kernel_end
         || pa % PAGE != 0
         || len == 0
         || len > 2 * 1024 * 1024

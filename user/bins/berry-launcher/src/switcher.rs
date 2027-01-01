@@ -14,7 +14,7 @@
 use berry_appproto as appp;
 use berry_appshell::recents::{
     card_scale, compute_poses, dim_alpha, fit_card, header_alpha, header_metrics, stacked_clip_width,
-    thumb_radius_px, zoom_full_rect, CardLayout, HeaderMetrics, SwitcherAction, SwitcherCtrl,
+    thumb_radius_px, zoom_full_rect, CardLayout, CardPose, HeaderMetrics, SwitcherAction, SwitcherCtrl,
     SwitcherViewport, CARD_RADIUS_VP, RECENTS_MAX,
 };
 use berry_appshell::rpc::{close_h, rpc};
@@ -23,7 +23,7 @@ use berry_appshell::thumb::ShadowSpec;
 use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
 use berry_guiproto as gp;
-use berry_libc::io::app_cli_h;
+use crate::gifts::app_cli_h;
 use berry_locale::Lang;
 use berry_sys::Handle;
 use berry_ui::desc::{IconProps, ImageProps, Props, RectProps, RowProps, ScrollProps};
@@ -74,14 +74,24 @@ impl CardSlot {
 /// 缩略图是整屏的几分之一（360×640 的小图放大到卡位约两倍；每槽 2 MiB 装得下 1440 宽面板的缩略图带投影）。
 const THUMB_SCALE_DIV: u32 = 3;
 
+/// 仅记录当前竖向拖动卡的直属节点，裁窗内部子树跟随父节点一起移动。
+/// 最多为卡面、占位图标、遮罩、标题四个节点，不额外分配 UI 槽。
+#[derive(Clone, Copy)]
+struct Lift {
+    idx: usize,
+    nodes: [Option<(NodeId, i32, i32)>; 4],
+}
+
 /// 卡片切换器活跃实例（存在 = 切换器开着）。
 pub struct Switcher {
     /// 挂在 `ui.root()` 下的总容器（关切换器时 `ui.remove(root)` 整棵摘掉）。
     root: NodeId,
-    /// 卡片层容器（每次拖动/弹簧推进重排只删重挂这一层，底图不动）。
+    /// 卡片层容器（拖动/弹簧推进时先建好新层再替换，底图不动）。
     cards_host: NodeId,
+    lift: Option<Lift>,
     /// 带区底图容器（挂在桌面的带区底图槽里；关切换器时整棵摘掉）。
     bands: NodeId,
+    blur_layers: [Option<NodeId>; 3],
     pub ctrl: SwitcherCtrl,
     /// 是不是从应用进来的（前卡就是刚收起的那个应用）——退出时没滑过就回到它（`frameloop` 的
     /// `resume_switcher_card`）。
@@ -117,8 +127,10 @@ pub fn open(
     from_app: bool,
     t_now: u64,
     band_slot: NodeId,
+    pane_host: NodeId,
 ) -> Result<Option<Switcher>, UiError> {
     let (vp_w, vp_h) = ui.viewport();
+    if vp_w == 0 || vp_h <= status_h.saturating_add(nav_h) { return Ok(None); }
     // 标题行与卡角的度量照 iOS 实测换算、随现行密度走（含用户的显示比例），不再按屏幕档位取定值。
     let density = berry_appshell::display::spec_for(vp_w, vp_h).density;
     let metrics = header_metrics(density);
@@ -198,7 +210,8 @@ pub fn open(
     if count == 0 {
         return Ok(None);
     }
-    let blur_ok = wallcache::ensure_blur_band(status_h, content_h);
+    let budget = ui.motion_budget();
+    let blur_ok = budget.blur && wallcache::ensure_blur_band(vp_h, status_h, content_h);
     // 两条带（状态栏带、导航带）的底图烘没烘出来；没烘出来时两条带只铺纯暗底。
     let bands_blur = blur_ok && wallcache::blur_bands_ready();
     // 前卡的落位与标题行度量打进串口：上机验收对着 iOS 的比例表核，不必从截屏里量。
@@ -225,13 +238,12 @@ pub fn open(
         thumb_radius,
         fallback_r
     );
-    if !blur_ok {
+    if budget.blur && !blur_ok {
         elog!("launcher: recents blur background unavailable -- flat dark backdrop");
     }
 
     // 2. 挂切换器叠层根与带区底图：任何一步建树失败都成对回滚（不留孤儿暗底锁死桌面）。
-    let ui_root = ui.root();
-    let root = stack(ui, ui_root)?;
+    let root = stack(ui, pane_host)?;
     let mut bands_opt: Option<NodeId> = None;
     let res: Result<Switcher, UiError> = (|| {
         ui.set_offset(root, 0, status_h as i32)?;
@@ -254,8 +266,9 @@ pub fn open(
                 }),
             },
         )?;
+        let mut blur_layers = [None; 3];
         if blur_ok {
-            let _blur = ui.add(
+            let blur = ui.add(
                 root,
                 ViewSpec {
                     kind: ViewKind::Image,
@@ -267,9 +280,9 @@ pub fn open(
                     }),
                 },
             )?;
+            blur_layers[0] = Some(blur);
         }
         let cards_host = stack(ui, root)?;
-        ui.set_hit_transparent(cards_host, true)?;
 
         // 2b. 带区底图：状态栏带与导航带各铺「暗底 + 虚化壁纸」，挂在桌面的带区底图槽里（壁纸之上、
         //     内容列之下）——压的是两条带背后的壁纸，状态栏的字与三枚导航键在内容列里、画在它上面、
@@ -279,30 +292,29 @@ pub fn open(
         bands_opt = Some(bands);
         ui.set_hit_transparent(bands, true)?;
         let nav_y = vp_h.saturating_sub(nav_h);
-        fn put(ui: &mut UiMain, bands: NodeId, y: u32, h: u32, spec: ViewSpec) -> Result<(), UiError> {
-            if h == 0 {
-                return Ok(());
-            }
+        fn put(ui: &mut UiMain, bands: NodeId, y: u32, h: u32, spec: ViewSpec) -> Result<Option<NodeId>, UiError> {
+            if h == 0 { return Ok(None); }
             let n = ui.add(bands, spec)?;
             ui.set_offset(n, 0, y as i32)?;
-            Ok(())
+            Ok(Some(n))
         }
         put(ui, bands, 0, status_h, ViewSpec { kind: ViewKind::Rect, key: 0, props: Props::Rect(RectProps { bg: Color { r: 20, g: 22, b: 30 }, w: Some(vp_w), h: Some(status_h), radius: 0 }) })?;
         if bands_blur {
-            put(ui, bands, 0, status_h, ViewSpec { kind: ViewKind::Image, key: 0, props: Props::Image(ImageProps { res: wallcache::WALLPAPER_BLUR_TOP, w: Some(vp_w), h: Some(status_h) }) })?;
+            blur_layers[1] = put(ui, bands, 0, status_h, ViewSpec { kind: ViewKind::Image, key: 0, props: Props::Image(ImageProps { res: wallcache::WALLPAPER_BLUR_TOP, w: Some(vp_w), h: Some(status_h) }) })?;
         }
         put(ui, bands, nav_y, nav_h, ViewSpec { kind: ViewKind::Rect, key: 0, props: Props::Rect(RectProps { bg: Color { r: 20, g: 22, b: 30 }, w: Some(vp_w), h: Some(nav_h), radius: 0 }) })?;
         if bands_blur {
-            put(ui, bands, nav_y, nav_h, ViewSpec { kind: ViewKind::Image, key: 0, props: Props::Image(ImageProps { res: wallcache::WALLPAPER_BLUR_BOT, w: Some(vp_w), h: Some(nav_h) }) })?;
+            blur_layers[2] = put(ui, bands, nav_y, nav_h, ViewSpec { kind: ViewKind::Image, key: 0, props: Props::Image(ImageProps { res: wallcache::WALLPAPER_BLUR_BOT, w: Some(vp_w), h: Some(nav_h) }) })?;
         }
 
         let mut ctrl = SwitcherCtrl::new(layout);
-        ctrl.open(count, 0, from_app, t_now);
+        ctrl.open(count, 0, from_app && budget.springs, t_now);
         let mut sw = Switcher {
             root,
-            cards_host,
+            cards_host, lift: None,
             bands,
-            ctrl,
+            blur_layers,
+            ctrl: ctrl.clone(),
             vp,
             cards,
             count,
@@ -314,7 +326,7 @@ pub fn open(
             lang,
             from_app,
         };
-        rebuild_cards(ui, &mut sw, reg)?;
+        build_cards(ui, &mut sw, reg, cards_host, ctrl)?;
         ui.wake(t_now);
         Ok(sw)
     })();
@@ -331,6 +343,55 @@ pub fn open(
     }
 }
 
+/// 在桌面显示树事务中重排现有卡片：不做 RPC、不改图集，不复用旧树的坐标和节点。
+/// 拉伸旧的带区虚化图会造成错位，本次使用普通暗底；下次打开再按新尺寸烘焙。
+pub(crate) fn reflow(
+    ui: &mut UiMain, old: &Switcher, desktop: &crate::desktop::Desktop, lang: Lang, now: u64,
+) -> Result<Switcher, UiError> {
+    let (w, h) = ui.viewport();
+    let top = desktop.status_h;
+    let bottom = h.saturating_sub(desktop.nav_h);
+    if w == 0 || bottom <= top { return Err(UiError::NodeBad); }
+    let density = berry_appshell::display::spec_for(w, h).density;
+    let metrics = header_metrics(density);
+    let vp = SwitcherViewport {
+        vp_w: w, vp_h: h, content_top: top, content_bottom: bottom, header_h: metrics.height,
+        slop: berry_ui::drag_slop_px_for(desktop.sys.big),
+    };
+    let root = stack(ui, desktop.pane_host)?;
+    let bands = stack(ui, desktop.band_slot)?;
+    ui.set_offset(root, 0, top as i32)?;
+    ui.set_hit_transparent(root, true)?;
+    ui.set_hit_transparent(bands, true)?;
+    for (host, y, height) in [(root, 0, bottom - top), (bands, 0, top), (bands, bottom, h - bottom)] {
+        let face = ui.add(host, ViewSpec { kind: ViewKind::Rect, key: 0, props: Props::Rect(RectProps {
+            bg: Color { r: 20, g: 22, b: 30 }, w: Some(w), h: Some(height), radius: 0,
+        }) })?;
+        ui.set_offset(face, 0, y as i32)?;
+    }
+    let cards_host = stack(ui, root)?;
+    let mut ctrl = old.ctrl.clone();
+    ctrl.on_cancel(now);
+    let mut sw = Switcher {
+        root, cards_host, lift: None, bands, blur_layers: [None; 3], ctrl: ctrl.clone(), vp, cards: old.cards, count: old.count,
+        metrics, title_tier: if desktop.sys.big { FontSize::S24x48 } else { FontSize::S16x32 },
+        thumb_radius: old.thumb_radius, fallback_r: density.vp(CARD_RADIUS_VP) as u16,
+        settle_logged: false, lang, from_app: old.from_app,
+    };
+    build_cards(ui, &mut sw, icons::registry(), cards_host, ctrl)?;
+    Ok(sw)
+}
+
+/// 预算可以在动画静止期间撤销。只移除三个覆盖层，保留底色、卡片和手势。
+/// 本次打开只降不升，避免压力来回变化时重建和闪烁。
+pub fn sync_backdrop(ui: &mut UiMain, sw: &mut Switcher, now: u64) {
+    if sw.blur_layers[0].is_none() || ui.motion_budget().blur { return; }
+    for layer in &mut sw.blur_layers {
+        if let Some(node) = layer.take() { let _ = ui.remove(node); }
+    }
+    ui.wake(now);
+}
+
 /// 关闭切换器：整棵摘除子树、清缩略图标记并唤醒桌面整帧重画。
 pub fn close(ui: &mut UiMain, sw: Switcher, t_now: u64) {
     let _ = ui.set_hit_transparent(sw.cards_host, false);
@@ -345,14 +406,19 @@ pub fn close(ui: &mut UiMain, sw: Switcher, t_now: u64) {
 
 /// 切换悬浮 / 堆叠排布（设置改了之后若切换器正好开着，当场重排）。
 pub fn set_layout(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry], layout: CardLayout, t_now: u64) {
-    if sw.ctrl.layout != layout {
-        sw.ctrl.layout = layout;
-        let _ = rebuild_cards(ui, sw, reg);
-        ui.wake(t_now);
+    if sw.ctrl.layout == layout {
+        return;
     }
+    let mut next = sw.ctrl.clone();
+    next.layout = layout;
+    if let Err(e) = rebuild_cards(ui, sw, reg, next) {
+        elog!("launcher: recents layout rebuild err={e:?}");
+        return;
+    }
+    ui.wake(t_now);
 }
 
-/// 喂一枚内容带内的指针事件（屏幕坐标），必要时重排并返回到点动作。
+/// 喂一枚已转换到当前桌面分区的指针事件，必要时重排并返回到点动作。
 pub fn on_pointer(
     ui: &mut UiMain,
     sw: &mut Switcher,
@@ -361,89 +427,235 @@ pub fn on_pointer(
     t_now: u64,
 ) -> Option<SwitcherAction> {
     let (x, y) = (ev.x as i32, ev.y as i32);
+    if ev.phase == gp::PHASE_DOWN {
+        sw.ctrl.on_down(&sw.vp, x, y, t_now);
+        return None;
+    }
+    let mut next = sw.ctrl.clone();
     let mut act = None;
     match ev.phase {
-        gp::PHASE_DOWN => sw.ctrl.on_down(&sw.vp, x, y, t_now),
-        gp::PHASE_MOVE => {
-            sw.ctrl.on_move(&sw.vp, x, y, t_now);
-            let _ = rebuild_cards(ui, sw, reg);
-            ui.wake(t_now);
-        }
-        gp::PHASE_UP => {
-            act = sw.ctrl.on_up(&sw.vp, x, y, t_now);
-            let _ = rebuild_cards(ui, sw, reg);
-            ui.wake(t_now);
-        }
-        gp::PHASE_CANCEL => {
-            sw.ctrl.on_cancel(t_now);
-            let _ = rebuild_cards(ui, sw, reg);
-            ui.wake(t_now);
-        }
-        _ => {}
+        gp::PHASE_MOVE => next.on_move(&sw.vp, x, y, t_now),
+        gp::PHASE_UP => act = next.on_up(&sw.vp, x, y, t_now),
+        gp::PHASE_CANCEL => next.on_cancel(t_now),
+        _ => return None,
     }
+    // MOVE 只可能改变横向位置或甩出偏移。小于锁轴阈值的抖动和同点重复
+    // 采样仍需更新速度、时戳和手势轴，但不拆换视图，不要求整帧重绘。
+    // UP/CANCEL 仍走事务路径，保证终态动作和失败回滚语义不变。
+    if ev.phase == gp::PHASE_MOVE && next.scroll == sw.ctrl.scroll
+        && next.dismiss_state() == sw.ctrl.dismiss_state()
+    {
+        sw.ctrl = next;
+        return None;
+    }
+    if ev.phase == gp::PHASE_MOVE {
+        let (before, n) = sw.ctrl.poses(&sw.vp);
+        let (after, m) = next.poses(&sw.vp);
+        if translate_lift(ui, sw, &mut next, &before, n, &after, m) {
+            sw.ctrl = next;
+            return None;
+        }
+    }
+    if let Err(e) = rebuild_cards(ui, sw, reg, next) {
+        elog!("launcher: recents pointer phase={} rebuild err={e:?}", ev.phase);
+        // 终止事件不会再来：从上一帧的位置取消拖动，避免一直按着、弹簧永不再走。
+        if matches!(ev.phase, gp::PHASE_UP | gp::PHASE_CANCEL) {
+            sw.ctrl.on_cancel(t_now);
+        }
+        return None;
+    }
+    ui.wake(t_now);
     act
+}
+
+/// 仅在已建好的非零竖向移动区间内复用节点。第一拍、落位、越过系统栏
+/// 标题边界、进出缩放及任何结构变化仍由事务重建；不在此消费终态动作。
+fn translate_lift(
+    ui: &mut UiMain, sw: &mut Switcher, next: &mut SwitcherCtrl,
+    before: &[CardPose], n: usize, after: &[CardPose], m: usize,
+) -> bool {
+    let Some(lift) = sw.lift.as_mut() else { return false };
+    let old = &sw.ctrl;
+    let idx = lift.idx;
+    let (a, ay) = old.dismiss_state();
+    let (b, by) = next.dismiss_state();
+    if a != Some(idx) || a != b || ay == 0.0 || by == 0.0 || old.scroll != next.scroll
+        || old.open_t != 1.0 || next.open_t != 1.0 || old.layout != next.layout
+        || old.count != next.count || old.focus_index() != next.focus_index() { return false; }
+    let Some(p) = before[..n].iter().find(|p| p.idx == idx && p.visible) else { return false };
+    let Some(q) = after[..m].iter().find(|q| q.idx == idx && q.visible) else { return false };
+    let top = sw.vp.content_top as i32;
+    if (p.header_y >= top) != (q.header_y >= top) { return false; }
+    let Some((x, y, w, h)) = old.hit_rects[idx] else { return false };
+    let dy = q.y - p.y;
+    if dy == 0 { return true; }
+    // 只在 SDK 整批通过后提交位移缓存和命中面；旧句柄触发原有重建路径。
+    let mut updates = [(sw.cards_host, 0, 0); 4];
+    let mut count = 0;
+    for &(id, ox, oy) in lift.nodes.iter().flatten() {
+        updates[count] = (id, ox, oy.saturating_add(dy));
+        count += 1;
+    }
+    if ui.set_offsets(&updates[..count]).is_err() { return false; }
+    for (node, &update) in lift.nodes.iter_mut().flatten().zip(&updates[..count]) {
+        *node = update;
+    }
+    next.hit_rects[idx] = Some((x, y.saturating_add(dy), w, h));
+    true
+}
+
+/// 只比较同一视口、同一批卡片自动推进前后的绘制输入。布局重建、换卡和
+/// 手势终态仍走原事务路径。几何相同也可能跨越遮挡、标题或透明度阈值。
+fn same_card_frame(sw: &Switcher, next: &SwitcherCtrl) -> bool {
+    let (before, n) = sw.ctrl.poses(&sw.vp);
+    let (after, m) = next.poses(&sw.vp);
+    same_card_frame_from(sw, next, &before, n, &after, m)
+}
+
+/// `before`/`n`、`after`/`m` 须为 `sw.ctrl` 与 `next` 各自的 `poses(&sw.vp)`；
+/// 调用方在循环或多判定中复用同一份几何，避免重算。
+fn same_card_frame_from(
+    sw: &Switcher, next: &SwitcherCtrl, before: &[CardPose], n: usize, after: &[CardPose], m: usize,
+) -> bool {
+    let old = &sw.ctrl;
+    if old.count != next.count || old.layout != next.layout || old.focus_index() != next.focus_index()
+        || old.is_settled() != next.is_settled() { return false; }
+    let (a, ay) = old.dismiss_state();
+    let (b, by) = next.dismiss_state();
+    if a != b || (ay == 0.0) != (by == 0.0) { return false; }
+    if n != m || before[..n] != after[..m] { return false; }
+    for p in &before[..n] {
+        if !p.visible { continue; }
+        let d = p.idx as f32 - old.scroll;
+        let e = p.idx as f32 - next.scroll;
+        if dim_alpha(d) != dim_alpha(e) || header_alpha(d) != header_alpha(e) { return false; }
+        if next.layout == CardLayout::Stacked {
+            if (d >= 1.0) != (e >= 1.0)
+                || old.is_focus_animating(p.idx) != next.is_focus_animating(p.idx) { return false; }
+        } else if (d.abs() <= 0.65) != (e.abs() <= 0.65) { return false; }
+    }
+    true
+}
+
+pub(crate) fn cards_due(ui: &UiMain, sw: &Switcher, first: u64, interval: u64) -> u64 {
+    let budget = ui.motion_budget();
+    if interval == 0 || !sw.ctrl.is_animating() || sw.ctrl.is_dragging() || !budget.springs || !budget.enabled
+        || ui.kind_of(sw.cards_host).is_err() { return first; }
+    let mut preview = sw.ctrl.clone();
+    let mut due = first;
+    let (before, n) = sw.ctrl.poses(&sw.vp);
+    let cap = preview.motion_deadline(budget).unwrap_or(u64::MAX);
+    // 最多预览七个采样、100ms。任何待提交动作立即到期；按住、甩出和
+    // 结构变化保留逐拍重试。每次都从实际提交的锚点计算。
+    for _ in 0..7 {
+        if due >= cap { return cap.min(due); }
+        let (_, act) = preview.tick_budgeted(due, budget);
+        let (after, m) = preview.poses(&sw.vp);
+        if act.is_some() || !preview.is_animating()
+            || !same_card_frame_from(sw, &preview, &before, n, &after, m) { break; }
+        let next = due.saturating_add(interval);
+        if next.saturating_sub(first).saturating_add(interval) > 100_000_000 { break; }
+        due = next.min(cap);
+        preview = sw.ctrl.clone();
+    }
+    due
 }
 
 /// 推进一拍弹簧；画面有变化则重排卡片并唤醒渲染。
 pub fn on_tick(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry], t_now: u64) -> Option<SwitcherAction> {
-    let (dirty, act) = sw.ctrl.tick(t_now);
-    if dirty {
-        let _ = rebuild_cards(ui, sw, reg);
-        ui.wake(t_now);
+    let mut next = sw.ctrl.clone();
+    let (dirty, act) = next.tick_budgeted(t_now, ui.motion_budget());
+    // 亚像素帧只推进物理状态与截止时间，保留旧节点、命中矩形和剩余槽位。
+    if !dirty {
+        sw.ctrl = next;
+        return act;
     }
+    if act.is_none() && next.is_animating() {
+        // 两个判定共用同一份前后几何，next.poses() 只算一次。
+        let (before, n) = sw.ctrl.poses(&sw.vp);
+        let (after, m) = next.poses(&sw.vp);
+        if same_card_frame_from(sw, &next, &before, n, &after, m) {
+            sw.ctrl = next;
+            return act;
+        }
+        if translate_lift(ui, sw, &mut next, &before, n, &after, m) {
+            sw.ctrl = next;
+            return None;
+        }
+    }
+    if let Err(e) = rebuild_cards(ui, sw, reg, next) {
+        // 不派发未提交帧的 Select / Dismiss；原弹簧仍在，下一拍可重试。
+        elog!("launcher: recents tick rebuild err={e:?}");
+        return None;
+    }
+    ui.wake(t_now);
     act
 }
 
-/// 从卡片数组里摘掉已关掉的一张，并同步控制器与视图；若已经空了返回 `true`（宿主关切换器）。
+/// 从卡片数组里摘掉一张，并同步控制器与视图；若已经空了返回 `true`（宿主关切换器）。
 pub fn remove_card(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry], idx: usize, t_now: u64) -> bool {
     if idx >= sw.count {
         return sw.count == 0;
     }
-    for j in idx..sw.count - 1 {
-        sw.cards[j] = sw.cards[j + 1];
-    }
-    sw.count -= 1;
-    sw.cards[sw.count] = CardSlot::EMPTY;
-    sw.ctrl.remove_card(idx);
-    if sw.count == 0 {
+    let old_cards = sw.cards;
+    let mut next = sw.ctrl.clone();
+    next.remove_card(idx);
+    sw.cards.copy_within(idx + 1..sw.count, idx);
+    sw.cards[next.count] = CardSlot::EMPTY;
+    if next.count == 0 {
+        sw.count = 0;
+        sw.ctrl = next;
         return true;
     }
-    let _ = rebuild_cards(ui, sw, reg);
+    if let Err(e) = rebuild_cards(ui, sw, reg, next) {
+        sw.cards = old_cards;
+        elog!("launcher: recents remove idx={idx} rebuild err={e:?}");
+        return false;
+    }
     ui.wake(t_now);
     false
 }
 
-/// 重建 `cards_host` 下的全部卡片节点（按控制器算出的从底到顶 z 序与当前弹簧几何）。
-fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result<(), UiError> {
-    let _ = ui.set_hit_transparent(sw.cards_host, false);
-    let _ = ui.remove(sw.cards_host);
+/// 旧层和控制器在建树期间仍有效；`remove` 连带回收子树的命中透明与不透明度登记。
+fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry], next: SwitcherCtrl) -> Result<(), UiError> {
     let host = stack(ui, sw.root)?;
-    ui.set_hit_transparent(host, true)?;
-    sw.cards_host = host;
-
-    let top_y = sw.vp.content_top as i32;
-    if sw.count == 0 {
-        sw.ctrl.hit_rects = [None; RECENTS_MAX];
-        return Ok(());
+    if let Err(e) = build_cards(ui, sw, reg, host, next) {
+        if let Err(cleanup) = ui.remove(host) {
+            elog!("launcher: recents rollback host err={cleanup:?}");
+        }
+        return Err(e);
     }
+    Ok(())
+}
+
+/// 按候选控制器算出的从底到顶 z 序与当前弹簧几何建层，全部成功后才提交。
+fn build_cards(
+    ui: &mut UiMain,
+    sw: &mut Switcher,
+    reg: &[AppEntry],
+    host: NodeId,
+    mut next: SwitcherCtrl,
+) -> Result<(), UiError> {
+    ui.set_hit_transparent(host, true)?;
+    let top_y = sw.vp.content_top as i32;
 
     // 进出缩放的整屏起点跟着焦点卡的快照走：铺到边应用的快照与视口同形，起点是整幅视口——首帧与
     // 应用在现场铺满的那一屏对得上，收回时也回到那一屏（旧窗的快照只有内容带那么大，起点仍是内容带）。
-    if let Some(i) = sw.ctrl.focus_index().filter(|&i| i < sw.count) {
+    next.zoom_full = next.focus_index().map(|i| {
         let card = &sw.cards[i];
         let (snap_w, snap_h) = if card.has_frame {
             (card.card_w, card.card_h)
         } else {
             (sw.vp.vp_w, sw.vp.vp_h)
         };
-        sw.ctrl.zoom_full = Some(zoom_full_rect(&sw.vp, snap_w, snap_h));
-    }
+        zoom_full_rect(&sw.vp, snap_w, snap_h)
+    });
 
-    let (poses, n) = sw.ctrl.poses(&sw.vp);
+    let (poses, n) = next.poses(&sw.vp);
     // 每张卡实际画出来的矩形先算齐（既登记给控制器做命中，也供堆叠旧卡按紧邻前卡的真实左沿算裁剪宽）。
     let mut faces: [Option<(i32, i32, u32, u32)>; RECENTS_MAX] = [None; RECENTS_MAX];
     for p in &poses[..n] {
-        if !p.visible || p.idx >= sw.count {
+        if !p.visible || p.idx >= next.count {
             continue;
         }
         let card = &sw.cards[p.idx];
@@ -456,24 +668,24 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
         let by = p.y + (p.h.saturating_sub(bh) / 2) as i32;
         faces[p.idx] = Some((bx, by, bw.max(1), bh.max(1)));
     }
-    sw.ctrl.hit_rects = faces;
     let metrics = sw.metrics;
     let icon_px = metrics.icon_px;
     let title_gap = metrics.title_gap;
     let shadow = ShadowSpec::CARD_DEFAULT;
     let thumb_radius = sw.thumb_radius;
     let fallback_r = sw.fallback_r;
-    let (dismiss_idx, dismiss_y) = sw.ctrl.dismiss_state();
+    let (dismiss_idx, dismiss_y) = next.dismiss_state();
 
     // 这一段落定时每张卡建没建标题行（落定的串口行带上，上机验收分得清「没建」与「建了很淡」）。
+    let mut lift = None;
     let mut hdr_built = [false; RECENTS_MAX];
     for p in &poses[..n] {
-        if !p.visible || p.idx >= sw.count {
+        if !p.visible || p.idx >= next.count {
             continue;
         }
         let Some((bx, by, bw, bh)) = faces[p.idx] else { continue };
         let card = &sw.cards[p.idx];
-        let d = p.idx as f32 - sw.ctrl.scroll;
+        let d = p.idx as f32 - next.scroll;
         // 离焦点越远：卡面越暗（盖一层同圆角的黑）、自己的标题越淡——两条曲线在 `recents` 里。
         let (dim_a, hdr_a) = (dim_alpha(d), header_alpha(d));
         // 卡面在屏上的圆角半径：缩略图里烘进去的半径按放大倍数换算；占位卡是 fallback_r。
@@ -483,6 +695,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
             u32::from(fallback_r)
         };
 
+        let mut parts = [None; 4];
         // —— 卡片本体：预乘圆角投影缩略图（或无帧时的暗灰圆角卡面）——
         // 压暗遮罩挂在哪一层、卡面左上角在这一层里的偏移；卡面没被更新的卡盖住的宽（给标题行判用）。
         let (dim_at, face_w): ((NodeId, i32, i32), u32) = if card.has_frame {
@@ -497,9 +710,9 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
             // 窗宽按真实左沿差 + 左侧投影 + 前卡屏上圆角半径 + 2px 抗缝算，兼顾混排与圆角不留缺口。
             let front_moving = p.idx > 0 && dismiss_idx == Some(p.idx - 1) && dismiss_y != 0.0;
             // 裁窗的宽，连同前卡的左沿（卡面没被前卡盖住的那一段到它为止——标题行判「露不露得出」用）。
-            let clip: Option<(u32, i32)> = if sw.ctrl.layout == CardLayout::Stacked
+            let clip: Option<(u32, i32)> = if next.layout == CardLayout::Stacked
                 && d >= 1.0
-                && !sw.ctrl.is_focus_animating(p.idx)
+                && !next.is_focus_animating(p.idx)
                 && dismiss_idx != Some(p.idx)
                 && !front_moving
                 && p.idx > 0
@@ -579,6 +792,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                         },
                     )?;
                     ui.set_offset(img, img_x, img_y)?;
+                    parts[0] = Some((img, img_x, img_y));
                     ((host, bx, by - top_y), bw)
                 }
             }
@@ -597,6 +811,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                 },
             )?;
             ui.set_offset(box_n, bx, by - top_y)?;
+            parts[0] = Some((box_n, bx, by - top_y));
             if let Some(ic) = card.icon_id {
                 // 占位卡面正中放应用图标（两倍标题行图标）。
                 let big = icon_px * 2;
@@ -611,6 +826,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                 let ox = bx + (bw.saturating_sub(big) / 2) as i32;
                 let oy = by - top_y + (bh.saturating_sub(big) / 2) as i32;
                 ui.set_offset(icn, ox, oy)?;
+                parts[1] = Some((icn, ox, oy));
             }
             ((host, bx, by - top_y), bw)
         };
@@ -633,6 +849,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                 },
             )?;
             ui.set_offset(ov, ox, oy)?;
+            parts[2] = Some((ov, ox, oy));
             ui.set_opacity(ov, dim_a)?;
         }
 
@@ -656,7 +873,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
         let show_hdr = p.header_y >= top_y
             && face_w > (bw * metrics.inset_permille) / 1000 + 8
             && hdr_clip_w.map_or(true, |cw| cw >= icon_px + 8)
-            && if sw.ctrl.layout == CardLayout::Stacked {
+            && if next.layout == CardLayout::Stacked {
                 true
             } else {
                 d.abs() <= 0.65
@@ -692,6 +909,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                         },
                     )?;
                     ui.set_offset(win, hx, hy)?;
+                    parts[3] = Some((win, hx, hy));
                     hdr
                 }
                 None => {
@@ -705,6 +923,7 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                         },
                     )?;
                     ui.set_offset(hdr, hx, hy)?;
+                    parts[3] = Some((hdr, hx, hy));
                     hdr
                 }
             };
@@ -733,7 +952,21 @@ fn rebuild_cards(ui: &mut UiMain, sw: &mut Switcher, reg: &[AppEntry]) -> Result
                 ui.set_opacity(hdr, hdr_a)?;
             }
         }
+        // 竖向移动时本卡不走后排裁剪窗；邻卡的裁剪只在进入/退出移动态时重算。
+        if dismiss_idx == Some(p.idx) && dismiss_y != 0.0 && parts[0].is_some() {
+            lift = Some(Lift { idx: p.idx, nodes: parts });
+        }
     }
+
+    // 首建直接填 open 分配的层；重排到这里才摘旧层。此后没有可失败的建树操作。
+    if host != sw.cards_host {
+        ui.remove(sw.cards_host)?;
+        sw.cards_host = host;
+    }
+    sw.lift = lift;
+    next.hit_rects = faces;
+    sw.count = next.count;
+    sw.ctrl = next;
 
     // 排布落定（`SwitcherCtrl::is_settled`：手指没按着、弹簧都停了、进出缩放停在卡位）时把每张露着的卡
     // 实际画出来的矩形打一行串口：上机验收拿它对几何，不从截屏里量卡沿（多卡时旧卡只露一截，截屏里量不准）。
@@ -778,11 +1011,10 @@ pub(crate) struct LiveRow {
     pub(crate) sid: u16,
 }
 
-pub(crate) fn query_live_apps() -> Vec<LiveRow> {
+/// 栈内借用应答；任务栏只需四项状态，不分配卡片表，也不获取缩略图。
+pub(crate) fn with_live_apps<T>(map: impl FnOnce(&[appp::LiveEntry<'_>]) -> T) -> Option<T> {
     let app_h = app_cli_h();
-    if app_h == 0 {
-        return Vec::new();
-    }
+    if app_h == 0 { return None; }
     let mut req = [0u8; 4];
     let m = appp::encode_live_request(&mut req);
     let mut rep = [0u8; 256];
@@ -792,17 +1024,17 @@ pub(crate) fn query_live_apps() -> Vec<LiveRow> {
         close_h(h);
     }
     let mut parsed = [appp::LiveEntry { id: b"", sid: 0, visible: false }; appp::LIVE_MAX];
-    let Some(cnt) = appp::parse_live_reply(&rep, n, &mut parsed) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(cnt);
-    for e in &parsed[..cnt] {
+    let cnt = appp::parse_live_reply(&rep, n, &mut parsed)?;
+    Some(map(&parsed[..cnt]))
+}
+
+pub(crate) fn query_live_apps() -> Vec<LiveRow> {
+    with_live_apps(|entries| entries.iter().map(|e| {
         let mut id = [0u8; appp::ID_LEN];
         let il = e.id.len().min(appp::ID_LEN);
         id[..il].copy_from_slice(&e.id[..il]);
-        out.push(LiveRow { id, id_len: il, sid: e.sid });
-    }
-    out
+        LiveRow { id, id_len: il, sid: e.sid }
+    }).collect()).unwrap_or_default()
 }
 
 pub(crate) fn query_snapshot(wm_h: Handle, sid: u16) -> Option<(gp::WmSnapRep, Option<Handle>)> {
@@ -833,4 +1065,314 @@ pub(crate) fn query_snapshot(wm_h: Handle, sid: u16) -> Option<(gp::WmSnapRep, O
 
 fn icon_of(e: &AppEntry) -> Option<u16> {
     (e.icon != icons::NO_ICON).then_some(e.icon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_cards(ui: &mut UiMain) -> Switcher {
+        let parent = ui.root();
+        let root = stack(ui, parent).unwrap();
+        let cards_host = stack(ui, root).unwrap();
+        let mut ctrl = SwitcherCtrl::new(CardLayout::Stacked);
+        ctrl.open(2, 0, false, 1);
+        let mut cards = [CardSlot::EMPTY; RECENTS_MAX];
+        cards[0].wid = 10;
+        // 第二张是内容带快照，删掉第一张会改变 zoom_full。
+        cards[1] = CardSlot { wid: 11, has_frame: true, card_w: 360, card_h: 556, ..CardSlot::EMPTY };
+        let metrics = header_metrics(gp::Density::THREE);
+        let mut sw = Switcher {
+            root, cards_host, lift: None, bands: stack(ui, parent).unwrap(), blur_layers: [None; 3], ctrl: ctrl.clone(), from_app: false,
+            vp: SwitcherViewport {
+                vp_w: 1080, vp_h: 1920, content_top: 117, content_bottom: 1785, header_h: metrics.height, slop: 24,
+            },
+            cards, count: 2, metrics, title_tier: FontSize::S24x48, thumb_radius: 44, fallback_r: 90,
+            settle_logged: false, lang: Lang::En,
+        };
+        build_cards(ui, &mut sw, &[], cards_host, ctrl).unwrap();
+        sw
+    }
+
+    #[test]
+    fn equal_rectangles_do_not_hide_a_stacked_clip_boundary() {
+        let mut ui = UiMain::new(1080, 1920);
+        let sw = two_cards(&mut ui);
+        let mut next = sw.ctrl.clone();
+        assert!(same_card_frame(&sw, &next));
+        next.scroll = f32::EPSILON;
+        assert_eq!(next.poses(&sw.vp), sw.ctrl.poses(&sw.vp));
+        assert!(!same_card_frame(&sw, &next), "back card loses its clip at d < 1");
+    }
+
+    #[test]
+    fn stale_lift_header_does_not_move_face_or_publish_hits() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        sw.ctrl.on_down(&sw.vp, 540, 900, 1);
+        let mut first = sw.ctrl.clone();
+        first.on_move(&sw.vp, 540, 860, 100_000_000);
+        rebuild_cards(&mut ui, &mut sw, &[], first).unwrap();
+        let parts = sw.lift.unwrap().nodes;
+        let (face, _, _) = parts[0].unwrap();
+        let (header, _, _) = parts[3].unwrap();
+        ui.remove(header).unwrap();
+        ui.layout();
+        ui.drain_damage();
+        let rect = ui.bounds(face).unwrap();
+        let hits = sw.ctrl.hit_rects;
+        let mut next = sw.ctrl.clone();
+        next.on_move(&sw.vp, 540, 840, 200_000_000);
+        let (before, n) = sw.ctrl.poses(&sw.vp);
+        let (after, m) = next.poses(&sw.vp);
+        assert!(!translate_lift(&mut ui, &mut sw, &mut next, &before, n, &after, m));
+        assert_eq!(sw.lift.unwrap().nodes, parts);
+        assert_eq!(ui.bounds(face).unwrap(), rect);
+        assert!(ui.damage().is_empty());
+        assert_eq!(next.hit_rects, hits);
+        assert_eq!(sw.ctrl.hit_rects, hits);
+        rebuild_cards(&mut ui, &mut sw, &[], next).unwrap();
+        assert_eq!(sw.ctrl.hit_rects[0].unwrap().1, hits[0].unwrap().1 - 20);
+    }
+
+    #[test]
+    fn vertical_drag_reuses_layer_and_moves_hit_face() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        let event = |phase, y| gp::PointerEvent { phase, x: 540, y, pointer_id: 1,
+            device_id: gp::DEV_POINTER, ..crate::inputfeed::zero_event() };
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_DOWN, 900), 1);
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 860), 100_000_000);
+        ui.layout();
+        ui.drain_damage();
+        let host = sw.cards_host;
+        let nodes = sw.lift.unwrap().nodes;
+        assert!(nodes[0].is_some() && nodes[3].is_some());
+        let bounds = nodes.map(|n| n.map(|(id, _, _)| ui.bounds(id).unwrap()));
+        let face = sw.ctrl.hit_rects[0].unwrap();
+        let other = sw.ctrl.hit_rects[1];
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 840), 200_000_000);
+        assert_eq!(host, sw.cards_host, "pure translation rebuilt layer");
+        assert_eq!(sw.ctrl.hit_rects[0], Some((face.0, face.1-20, face.2, face.3)));
+        assert_eq!(sw.ctrl.hit_rects[1], other);
+        assert!(!ui.damage().is_empty());
+        assert!(!ui.damage().full);
+        for (node, before) in nodes.iter().zip(bounds) {
+            if let (Some((id, _, _)), Some(mut expected)) = (node, before) {
+                expected.y -= 20;
+                assert_eq!(ui.bounds(*id).unwrap(), expected, "retained card part");
+            }
+        }
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_UP, 840), 220_000_000);
+        ui.layout();
+        ui.drain_damage();
+        let bouncing = sw.cards_host;
+        let y = sw.ctrl.hit_rects[0].unwrap().1;
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 280_000_000), None);
+        assert_eq!(sw.cards_host, bouncing, "visible bounce without a header crossing");
+        assert!(sw.ctrl.hit_rects[0].unwrap().1 > y);
+        assert!(!ui.damage().is_empty() && !ui.damage().full);
+    }
+
+    #[test]
+    fn recents_rebound_clock_tracks_visible_frames_and_settlement() {
+        for layout in [CardLayout::Floating, CardLayout::Stacked] {
+            let mut ui = UiMain::new(1080, 1920);
+            let mut sw = two_cards(&mut ui);
+            let mut ctrl = sw.ctrl.clone();
+            ctrl.layout = layout;
+            rebuild_cards(&mut ui, &mut sw, &[], ctrl).unwrap();
+            let event = |phase, y| gp::PointerEvent { phase, x: 540, y, pointer_id: 1,
+                device_id: gp::DEV_POINTER, ..crate::inputfeed::zero_event() };
+            let period = 8_333_333;
+            on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_DOWN, 900), 1);
+            on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 960), 200_000_000);
+            assert_eq!(cards_due(&ui, &sw, 200_000_000 + period, period), 200_000_000 + period);
+            let mut now = 220_000_000;
+            on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_UP, 960), now);
+            let mut skipped = 0;
+            let mut reference = sw.ctrl.clone();
+            while sw.ctrl.is_animating() {
+                ui.layout();
+                ui.drain_damage();
+                let first = now + period;
+                let due = cards_due(&ui, &sw, first, period);
+                assert!((first..=first + 7*period).contains(&due));
+                for t in (first..due).step_by(period as usize) {
+                    assert_eq!(reference.tick_budgeted(t, ui.motion_budget()).1, None);
+                    assert!(reference.is_animating() && same_card_frame(&sw, &reference));
+                    skipped += 1;
+                }
+                assert_eq!(reference.tick_budgeted(due, ui.motion_budget()).1, None);
+                assert_eq!(on_tick(&mut ui, &mut sw, &[], due), None);
+                assert_eq!(reference.poses(&sw.vp), sw.ctrl.poses(&sw.vp));
+                assert_eq!(reference.is_animating(), sw.ctrl.is_animating());
+                now = due;
+                assert!(now < 2_000_000_000);
+            }
+            assert!(skipped > 0, "rebound polled every frame");
+            assert_eq!(sw.ctrl.dismiss_state(), (None, 0.0));
+        }
+    }
+
+    #[test]
+    fn subpixel_rebound_keeps_nodes_until_a_visible_change() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        let event = |phase, y| gp::PointerEvent { phase, x: 540, y, pointer_id: 1,
+            device_id: gp::DEV_POINTER, ..crate::inputfeed::zero_event() };
+        for (phase, y, t) in [(gp::PHASE_DOWN,900,1), (gp::PHASE_MOVE,820,200_000_000),
+                              (gp::PHASE_UP,820,220_000_000)] {
+            assert_eq!(on_pointer(&mut ui, &mut sw, &[], &event(phase, y), t), None);
+        }
+        assert!(sw.ctrl.is_animating());
+        ui.layout();
+        ui.drain_damage();
+        let host = sw.cards_host;
+        let old = sw.ctrl.dismiss_state();
+        let poses = sw.ctrl.poses(&sw.vp);
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 220_100_000), None);
+        assert_ne!(sw.ctrl.dismiss_state(), old);
+        assert_eq!(sw.ctrl.poses(&sw.vp), poses);
+        assert_eq!(host, sw.cards_host, "subpixel tick rebuilt card host");
+        assert!(ui.damage().is_empty());
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 260_000_000), None);
+        assert!(poses.0.iter().find(|p| p.idx == 0).unwrap().header_y < sw.vp.content_top as i32);
+        assert!(sw.ctrl.poses(&sw.vp).0.iter().find(|p| p.idx == 0).unwrap().header_y >= sw.vp.content_top as i32);
+        assert_ne!(host, sw.cards_host, "restoring header requires a new layer");
+        assert!(sw.lift.unwrap().nodes[3].is_some());
+        assert_ne!(sw.ctrl.poses(&sw.vp), poses);
+        assert!(!ui.damage().is_empty());
+    }
+
+    #[test]
+    fn quiet_moves_do_not_replace_card_tree_or_damage_frame() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        ui.layout();
+        ui.drain_damage();
+        let initial = sw.cards_host;
+        let event = |phase, x| gp::PointerEvent { phase, x, y: 900, pointer_id: 1,
+            device_id: gp::DEV_POINTER, ..crate::inputfeed::zero_event() };
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_DOWN, 540), 10);
+        for i in 1..=24 {
+            on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 540+i), 10 + u64::from(i)*1_000_000);
+            assert_eq!(sw.cards_host, initial, "jitter rebuilt cards");
+            assert!(ui.damage().is_empty());
+        }
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 670), 40_000_000);
+        assert_ne!(sw.cards_host, initial);
+        let moved = sw.cards_host;
+        let pos = sw.ctrl.scroll;
+        ui.layout();
+        ui.drain_damage();
+        for i in 1..=32 {
+            on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_MOVE, 670), 40_000_000+i*10_000_000);
+        }
+        assert_eq!(sw.cards_host, moved);
+        assert!(ui.damage().is_empty());
+        assert_eq!(sw.ctrl.scroll, pos);
+        on_pointer(&mut ui, &mut sw, &[], &event(gp::PHASE_UP, 670), 370_000_000);
+        assert!(!sw.ctrl.is_dragging());
+        for i in 1..=60 { sw.ctrl.tick(370_000_000+i*16_000_000); }
+        assert_eq!(sw.ctrl.current(), Some(0), "stationary moves must still damp fling speed");
+    }
+
+    #[test]
+    fn revoking_blur_preserves_cards_and_does_not_rebuild_on_recovery() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        let original = sw.cards_host;
+        let layers = [stack(&mut ui, sw.root).unwrap(), stack(&mut ui, sw.bands).unwrap(),
+                      stack(&mut ui, sw.bands).unwrap()];
+        sw.blur_layers = layers.map(Some);
+        sw.ctrl.on_down(&sw.vp, 540, 900, 1);
+        sync_backdrop(&mut ui, &mut sw, 2);
+        assert_eq!(sw.blur_layers, layers.map(Some));
+        ui.set_system_motion_ceiling(Some(berry_ui::sdk::MotionCeiling {
+            tier: berry_gfx::tier::EffectsTier::E3SpringFluid, fps_cap: 60, blur: false
+        }));
+        sync_backdrop(&mut ui, &mut sw, 3);
+        for n in layers { assert_eq!(ui.kind_of(n), Err(UiError::NodeBad)); }
+        assert!(sw.ctrl.is_dragging());
+        assert_eq!(sw.cards_host, original);
+        assert!(ui.kind_of(original).is_ok());
+        ui.set_system_motion_ceiling(None);
+        ui.drain_damage();
+        sync_backdrop(&mut ui, &mut sw, 4);
+        assert!(ui.damage().is_empty());
+        assert_eq!(sw.blur_layers, [None; 3]);
+    }
+
+    #[test]
+    fn reflow_keeps_cards_and_selection_on_rotated_pane() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        sw.ctrl.open(2, 1, false, 2);
+        sw.from_app = true;
+        let mut slots = vec![berry_ui::layout::DisplayTreeSlot::default(); berry_ui::MAX_NODES];
+        let rotated = ui.try_rebuild_display_tree(&mut slots, |ui| {
+            ui.rotate_display_cw(berry_ui::Insets::ZERO);
+            let layout = crate::layout_io::default_layout(&[]);
+            let d = crate::desktop::build(ui, &layout, &[], b"12:00", Lang::En,
+                crate::settings_io::BootMode::Splash, crate::settings_io::Settings::default())?;
+            reflow(ui, &sw, &d, Lang::En, 5)
+        }).unwrap();
+        assert_eq!(rotated.ctrl.current(), Some(1));
+        assert!(rotated.from_app && rotated.ctrl.hit_rects[1].is_some());
+        assert_eq!(rotated.cards[1].wid, 11);
+        assert_ne!(rotated.root, sw.root);
+        assert_eq!((rotated.vp.vp_w, rotated.vp.vp_h), (1920, 1080));
+    }
+
+    #[test]
+    fn reduced_motion_select_waits_for_successful_rebuild() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        ui.set_motion_policy(berry_ui::MotionPolicy { reduce_motion: true, ..ui.motion_policy() });
+        assert_eq!(sw.ctrl.select_current(2), Some(0));
+        let root = ui.root();
+        let filler = stack(&mut ui, root).unwrap();
+        while stack(&mut ui, filler).is_ok() {}
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 2), None);
+        assert!(sw.ctrl.is_animating());
+        ui.remove(filler).unwrap();
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 3), Some(SwitcherAction::Select(0)));
+        assert_eq!(on_tick(&mut ui, &mut sw, &[], 4), None);
+        assert!(!sw.ctrl.is_animating());
+    }
+
+    #[test]
+    fn partial_rebuild_rolls_back_and_retry_swaps_hosts() {
+        let mut ui = UiMain::new(1080, 1920);
+        let mut sw = two_cards(&mut ui);
+        let old = sw.cards_host;
+        let faces = sw.ctrl.hit_rects;
+        let zoom = sw.ctrl.zoom_full;
+        // 留两个槽：新 host 和第一片叶子能建，之后 NodeFull。
+        let root = ui.root();
+        let filler = stack(&mut ui, root).unwrap();
+        let pair = stack(&mut ui, filler).unwrap();
+        stack(&mut ui, pair).unwrap();
+        while stack(&mut ui, filler).is_ok() {}
+        ui.remove(pair).unwrap();
+        set_layout(&mut ui, &mut sw, &[], CardLayout::Floating, 2);
+        assert_eq!(sw.ctrl.layout, CardLayout::Stacked);
+        assert!(!remove_card(&mut ui, &mut sw, &[], 0, 3));
+        assert_eq!((sw.count, sw.ctrl.count, sw.cards[0].wid, sw.cards[1].wid), (2, 2, 10, 11));
+        assert_eq!((sw.ctrl.hit_rects, sw.ctrl.zoom_full), (faces, zoom));
+        assert_eq!(sw.cards_host, old);
+        assert!(ui.hit_transparent(old));
+        // 两个槽均已归还，旧树也没有被提前摘掉。
+        stack(&mut ui, filler).unwrap();
+        stack(&mut ui, filler).unwrap();
+        assert_eq!(stack(&mut ui, filler), Err(UiError::NodeFull));
+        ui.remove(filler).unwrap();
+        assert!(!remove_card(&mut ui, &mut sw, &[], 0, 4));
+        assert_eq!((sw.count, sw.ctrl.count, sw.cards[0].wid), (1, 1, 11));
+        assert_ne!(sw.ctrl.zoom_full, zoom);
+        assert!(sw.ctrl.hit_rects[1].is_none());
+        assert!(ui.hit_transparent(sw.cards_host));
+        assert_eq!(ui.kind_of(old), Err(UiError::NodeBad));
+    }
 }

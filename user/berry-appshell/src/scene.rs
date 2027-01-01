@@ -119,6 +119,27 @@ pub const GRID_ROWS_MIN_PORTRAIT: u32 = 2;
 pub const GRID_COLS_LANDSCAPE: u32 = 6;
 pub const GRID_ROWS_LANDSCAPE: u32 = 2;
 pub const GRID_ROWS_MIN_LANDSCAPE: u32 = 1;
+/// 形态表的横屏最多列数（Tablet/Desktop 放宽上界；手机仍由形态律钳回 6）。
+pub const GRID_COLS_MAX_LANDSCAPE: u32 = 8;
+
+const fn clamp_grid_cols(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// G5 3b-2 刀 c/d：形态对图标网格的缺省约束。0/2 保持旧手机布局；Watch 用更少列、更多
+/// 可滑动行；Tablet/桌面放宽列数并减少行数，避免大屏图标挤成手机密度。
+pub const fn icon_grid_shape_for_shell(shell: u8, landscape: bool, width_cols: u32) -> (u32, u32, u32) {
+    match (shell, landscape) {
+        (1, _) => (3, 4, 2),                 // Watch: 3 列、4 行、至少 2 行
+        (3, false) => (5, 4, 2),             // Tablet portrait
+        (3, true) => (clamp_grid_cols(width_cols, 5, 8), 2, 1),
+        (4, false) => (6, 3, 1),             // Desktop portrait/窄窗
+        (4, true) => (clamp_grid_cols(width_cols, 6, 8), 2, 1),
+        _ => (if landscape { clamp_grid_cols(width_cols, 4, GRID_COLS_LANDSCAPE) } else { GRID_COLS_PORTRAIT },
+              if landscape { GRID_ROWS_LANDSCAPE } else { GRID_ROWS_PORTRAIT },
+              if landscape { GRID_ROWS_MIN_LANDSCAPE } else { GRID_ROWS_MIN_PORTRAIT }),
+    }
+}
 
 /// 把 3× 密度下的像素基数按当前有理数密度 `d` 缩放（`d == 3/1` 时精确等于原值）。单源是
 /// [`berry_guiproto::Density::px3`]，这里只留应用壳沿用的短名。
@@ -158,6 +179,9 @@ pub struct DesktopGeometry {
     /// 网格的宽与高（整幅的格与缝）。
     pub grid_w: u32,
     pub grid_h: u32,
+    /// 网格 / 坞的左沿 x（像素）：在 `[cutout_left, w − cutout_right]` 可用区内居中；无侧 cutout 即居屏中。
+    pub grid_x0: u32,
+    pub dock_x0: u32,
     /// dock 的高、总宽、四段宽与每格命中内缩（所有分辨率常驻不撤）。
     pub dock_h: u32,
     pub dock_w: u32,
@@ -172,12 +196,107 @@ pub struct DesktopGeometry {
 /// 统一桌面几何（纯函数，无调试档分支）：竖屏 4×5，横屏按逻辑宽自适应 4..=6 列 × 2 行，
 /// dock 在全部朝向与分辨率下均常驻贴近导航带；3×（1080×1920 / 1920×1080）与第一步逐像素相同。
 pub fn desktop_geometry(spec: berry_guiproto::DisplaySpec) -> Option<DesktopGeometry> {
+    desktop_geometry_with_insets(spec, 0, 0, 0)
+}
+
+/// 带顶部 cutout 的桌面几何（异形屏）：`top_inset_px` = WM `WmInsets.status_top`（刘海/挖孔从顶边
+/// 占到的高）。状态栏本来就让出的 `status_h` 之下的那部分才需要额外推：`grid_top` 抬到
+/// `max(原值, inset − status_h)`；页区高随之少、行数随页区重算（放不下的去下一页）、列闭合仍精确。
+/// `inset ≤ status_h`（普通手机：状态栏就是刘海区）→ 与 [`desktop_geometry`] 逐像素同。
+/// Desktop 的 `status_h` 为 0（归任务栏）——刘海直接抬 `grid_top`。
+pub fn desktop_geometry_with_top_inset(
+    spec: berry_guiproto::DisplaySpec,
+    top_inset_px: u32,
+) -> Option<DesktopGeometry> {
+    desktop_geometry_with_insets(spec, top_inset_px, 0, 0)
+}
+
+/// 从 WM 安全区一次推出桌面几何：`status_top` → 顶部 cutout、`cutout_left/right` → 侧 cutout、
+/// `hinge`（折叠中间带）→ 落在**较宽的那一半**（竖带：左半 `[0, x]` / 右半 `[x+w, W]`，右半宽就把它左
+/// 侧整段当 cutout_l、否则把左半当 cutout_r；横带：带下当顶部 cutout——桌面放下半屏）。
+/// `WM_INSETS_ZERO` → 与 [`desktop_geometry`] 逐像素同。
+pub fn desktop_geometry_with_wm(
+    spec: berry_guiproto::DisplaySpec,
+    ins: &berry_guiproto::WmInsets,
+) -> Option<DesktopGeometry> {
+    let (mut top, mut l, mut r) = (u32::from(ins.status_top), u32::from(ins.cutout_left), u32::from(ins.cutout_right));
+    let h = &ins.hinge;
+    // 姿态：合上 → 内屏不出布局（None）；展平 → 铰链只是缝，忽略；半开 → 带当中间 cutout，桌面落较宽的一半。
+    match berry_guiproto::fold_posture(h) {
+        berry_guiproto::FoldPosture::Closed => return None,
+        berry_guiproto::FoldPosture::Flat => {}
+        berry_guiproto::FoldPosture::Half => {
+            // 带当中间 cutout：桌面落较宽的一半（相等取左）；贴边只剩一半就落那一半。
+            // 用 half_panes 归一（线上竖带常以 h == 0 出现），不再自己算带。
+            if let Some((a, b)) = berry_guiproto::half_panes(spec.w.min(u16::MAX as u32) as u16, spec.h.min(u16::MAX as u32) as u16, h) {
+                let vertical = h.vertical_band();
+                let pick = if vertical {
+                    // 竖带：落较宽的一半（相等取左）；贴边只剩一半就落那一半。
+                    match (a, b) {
+                        (Some(x), Some(y)) => Some(if y.w > x.w { y } else { x }),
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    }
+                } else {
+                    // 横带：桌面只落下半（几何模型没有底部 cutout，上半放不下坞/导航）。
+                    b
+                };
+                if let Some(p) = pick {
+                    if vertical {
+                        // 左沿之前的全部当 cutout_l、右沿之后的全部当 cutout_r。
+                        l = l.max(u32::from(p.x));
+                        r = r.max(spec.w.saturating_sub(u32::from(p.x) + u32::from(p.w)));
+                    } else {
+                        // 带底（含带）之前全部当顶部 cutout。
+                        top = top.max(u32::from(p.y));
+                    }
+                }
+            }
+        }
+    }
+    desktop_geometry_with_insets(spec, top, l, r)
+}
+
+/// 按姿态的桌面几何：展平 = 整屏一张；半开 = **两半各一张**（每半是独立小屏：按原密度与形态算列/行，
+/// 窄半走窄窗缩格）；合上 = None（内屏藏起，上游换外屏规格）。两半里贴边的空半为 None。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanesGeometry {
+    Flat(DesktopGeometry),
+    Half(Option<DesktopGeometry>, Option<DesktopGeometry>),
+    Closed,
+}
+
+pub fn desktop_panes(spec: berry_guiproto::DisplaySpec, ins: &berry_guiproto::WmInsets) -> Option<PanesGeometry> {
+    use berry_guiproto::FoldPosture;
+    match berry_guiproto::fold_posture(&ins.hinge) {
+        FoldPosture::Closed => Some(PanesGeometry::Closed),
+        FoldPosture::Flat => desktop_geometry_with_wm(spec, ins).map(PanesGeometry::Flat),
+        FoldPosture::Half => {
+            let (a, b) = berry_guiproto::half_panes(spec.w.min(u16::MAX as u32) as u16, spec.h.min(u16::MAX as u32) as u16, &ins.hinge)?;
+            let one = |p: Option<berry_guiproto::Pane>| -> Option<DesktopGeometry> {
+                let p = p?;
+                let ps = berry_guiproto::display_spec_at_shell(u32::from(p.w), u32::from(p.h), spec.density, spec.shell);
+                desktop_geometry(ps)
+            };
+            Some(PanesGeometry::Half(one(a), one(b)))
+        }
+    }
+}
+
+/// 带三向 cutout 的桌面几何（异形屏）：`cutout_l/r` = WM `WmInsets.cutout_left/right`（横屏侧边
+/// 挖孔/折叠中间带）。可用区 `[cutout_l, w − cutout_r]`：横屏列数按可用宽算、网格与坞在可用区
+/// 居中（`grid_x0` / `dock_x0` 给左沿），竖屏容器 = 可用宽减边。无 cutout → 居屏中（逐像素零漂移）。
+pub fn desktop_geometry_with_insets(
+    spec: berry_guiproto::DisplaySpec,
+    top_inset_px: u32,
+    cutout_l: u32,
+    cutout_r: u32,
+) -> Option<DesktopGeometry> {
     let d = spec.density;
-    let item = d.vp(OH_ITEM_VP);
-    let icon_px = d.vp(54).max(16);
-    let item_pad = d.vp(3).max(2);
-    let cell_gap = d.vp(4).max(2);
-    let grid_gap = scale3(OH_GRID_GAP, d).max(4);
+    let avail_w = spec.w.saturating_sub(cutout_l).saturating_sub(cutout_r);
+    let (mut item, mut icon_px, mut item_pad, mut cell_gap) =
+        (d.vp(OH_ITEM_VP), d.vp(54).max(16), d.vp(3).max(2), d.vp(4).max(2));
+    let mut grid_gap = scale3(OH_GRID_GAP, d).max(4);
     // 坞随密度等比长；逻辑宽铺不下四段时（用户把显示比例调大，逻辑宽跟着变小），整条坞等比缩到网格
     // 留边之内——四段的比例、圆角与烘在段面里的图形都不走形，四枚坞应用永远在屏里、够得着。
     let dock_inset = d.vp(8);
@@ -188,51 +307,91 @@ pub fn desktop_geometry(spec: berry_guiproto::DisplaySpec) -> Option<DesktopGeom
         scale3(251, d).max(16),
     ];
     let dock_h = d.vp(OH_DOCK_VP);
-    let dock_fit_w = spec.w.saturating_sub(d.vp(OH_GRID_MARGIN_VP) * 2).max(1);
+    let dock_fit_w = avail_w.saturating_sub(d.vp(OH_GRID_MARGIN_VP) * 2);
+    if dock_fit_w < 4 { return None; }
     let (mut dock_w, mut dock_h, mut dock_seg_w, mut dock_inset) = fit_dock(dock_seg_w, dock_h, dock_inset, dock_fit_w);
-    let label_px = if d == berry_guiproto::Density::THREE {
+    let mut label_px = if d == berry_guiproto::Density::THREE {
         0
     } else {
         scale3(34, d).clamp(10, 256) as u16
     };
-    let (cols, rows, grid_top, grid_w) = if spec.landscape {
+    let (cols, grid_top, grid_w) = if spec.landscape {
         let margin_px = d.vp(OH_GRID_MARGIN_VP) * 2;
-        let max_cols = ((spec.w.saturating_sub(margin_px) + grid_gap) / (item + grid_gap).max(1))
-            .clamp(4, GRID_COLS_LANDSCAPE);
+        // 上界放到形态表的最多 8 列，再由形态律收口（手机恒 ≤ 6——12 格/页是布局文件容量；
+        // 此前在形态律之前就钳到 6，Desktop/Tablet 的"放宽到 8 列"永远到不了，大屏图标挤成手机密度）。
+        let max_cols = ((avail_w.saturating_sub(margin_px) + grid_gap) / (item + grid_gap).max(1))
+            .clamp(4, GRID_COLS_MAX_LANDSCAPE);
+        let (shape_cols, _, _) = icon_grid_shape_for_shell(spec.shell, true, max_cols);
         (
-            max_cols,
-            GRID_ROWS_LANDSCAPE,
+            shape_cols,
             d.vp(OH_DESKTOP_TOP_LANDSCAPE_VP),
-            max_cols * item + grid_gap * (max_cols - 1),
+            (shape_cols * item + grid_gap * (shape_cols - 1)).min(dock_fit_w),
         )
     } else {
+        let (shape_cols, _, _) = icon_grid_shape_for_shell(spec.shell, false, GRID_COLS_PORTRAIT);
         (
-            GRID_COLS_PORTRAIT,
-            GRID_ROWS_PORTRAIT,
+            shape_cols,
             d.vp(OH_DESKTOP_TOP / OH_DENSITY).saturating_sub(spec.status_h()),
-            spec.w.saturating_sub(d.vp(OH_GRID_MARGIN_VP) * 2),
+            dock_fit_w,
         )
     };
+    // 窄窗缩格（伸缩自如的另一半）：横向上每列只分到 grid_w/cols；图标 + 两侧内边距铺不进这一格
+    //（窄窗/大显示比例）就把格按 slot/need 等比缩——图标、内边距、格高、标签缝同缩，列数不动。
+    // 铺得下（slot ≥ need）时一像素不改（3× 基准逐像素同改前）。
+    // 判据只看图标本体（内边距可以被列吃掉——1080×1920@4× 竖屏 slot 222 < 216+24 但图标 216 铺得下，
+    // 既有像素契约不许动）；图标本体铺不进才缩。
+    // 与 Ui::Grid 实际轨宽一致。极窄窗优先压缩列缝；连 8px 图标也放不下时
+    // 返回 None，让重排事务保留上一棵树，不能提交负间距或零宽触摸目标。
+    grid_gap = grid_gap.min(grid_w.checked_sub(8 * cols)? / (cols - 1).max(1));
+    let slot_w = (grid_w - grid_gap * (cols - 1)) / cols;
+    let need_w = icon_px;
+    if need_w > slot_w {
+        let sc = |v: u32| ((u64::from(v) * u64::from(slot_w)) / u64::from(need_w)).max(1) as u32;
+        item = sc(item);
+        icon_px = sc(icon_px).max(8);
+        item_pad = sc(item_pad).max(1);
+        cell_gap = sc(cell_gap).max(1);
+        // 0 是基准 3× 的固定字档，不是 0 像素；缩格时切到可缩放字号。
+        label_px = (sc(if label_px == 0 { 34 } else { u32::from(label_px) }) as u16).max(8);
+    }
+    // 顶部 cutout：状态栏之下还要再让（inset − status_h）——只抬不少抬。
+    let grid_top = grid_top.max(top_inset_px.saturating_sub(spec.status_h()));
     // 行数随页区的高：页区减去点行与坞，放得下几行 80vp 的行就放几行（至多上表、至少下限），多出来的
     // 应用去下一页。面板基准密度下逐值同改前——放得下全部的行。
-    let host_h = spec.h.saturating_sub(spec.status_h() + grid_top + spec.nav_h());
+    let host_h = spec.h.saturating_sub(spec.status_h() + grid_top + crate::display::bottom_bar_h(spec));
     let room = host_h.saturating_sub(DOT_ROW_H + dock_h);
-    let (rows_full, rows_min) =
-        if spec.landscape { (GRID_ROWS_LANDSCAPE, GRID_ROWS_MIN_LANDSCAPE) } else { (GRID_ROWS_PORTRAIT, GRID_ROWS_MIN_PORTRAIT) };
+    let (_, rows_full, rows_min) = icon_grid_shape_for_shell(spec.shell, spec.landscape, cols);
     let rows = ((room + grid_gap) / (item + grid_gap).max(1)).clamp(rows_min, rows_full);
-    let grid_h = rows * item + grid_gap * (rows - 1);
-    // 行已减到下限还放不下（逻辑高极小的窗）：坞再让出多出来的高——仍按整条等比缩。
-    let room_h = host_h.saturating_sub(grid_h + DOT_ROW_H);
-    if dock_h > room_h && room_h > 0 {
-        let fit_w = ((u64::from(dock_w) * u64::from(room_h)) / u64::from(dock_h)).max(1) as u32;
-        let (w, h, segs, inset) = fit_dock(dock_seg_w, dock_h, dock_inset, fit_w);
-        (dock_w, dock_h, dock_seg_w, dock_inset) = (w, h, segs, inset);
+    let mut grid_h = rows * item + grid_gap * (rows - 1);
+    // 保留正常档位；余量连半个坞都不够时，两者按原高分摊，不能把四个入口挤成 1px。
+    let usable = host_h.checked_sub(DOT_ROW_H)?;
+    if usable.saturating_sub(grid_h) < dock_h.div_ceil(2) {
+        let sc = |v: u32| (u64::from(v) * u64::from(usable) / u64::from(grid_h + dock_h)) as u32;
+        item = sc(item);
+        icon_px = sc(icon_px);
+        item_pad = sc(item_pad).max(1);
+        cell_gap = sc(cell_gap).max(1);
+        grid_gap = sc(grid_gap);
+        label_px = (sc(if label_px == 0 { 34 } else { u32::from(label_px) }) as u16).max(8);
+        grid_h = rows * item + grid_gap * (rows - 1);
     }
+    if icon_px < 8 || item < icon_px + cell_gap + 2 * item_pad + 8 { return None; }
+    let room_h = usable.checked_sub(grid_h)?;
+    if dock_h > room_h {
+        let fit_w = (u64::from(dock_w) * u64::from(room_h) / u64::from(dock_h)) as u32;
+        (dock_w, dock_h, dock_seg_w, dock_inset) = fit_dock(dock_seg_w, dock_h, dock_inset, fit_w);
+    }
+    if dock_h <= 2 * dock_inset || dock_seg_w.iter().any(|&w| w <= 2 * dock_inset) { return None; }
     let filler = host_h.saturating_sub(grid_h + DOT_ROW_H + dock_h);
+    // 侧 cutout：网格与坞都在可用区居中——左沿给出来，Launcher 不再自己拿屏宽居中。
+    let grid_x0 = cutout_l + avail_w.saturating_sub(grid_w) / 2;
+    let dock_x0 = cutout_l + avail_w.saturating_sub(dock_w) / 2;
     Some(DesktopGeometry {
         grid_cols: cols,
         grid_rows: rows,
         grid_top,
+        grid_x0,
+        dock_x0,
         grid_gap,
         item_h: item,
         icon_px,
@@ -257,10 +416,14 @@ pub fn fit_dock(seg_w: [u32; 4], h: u32, inset: u32, fit_w: u32) -> (u32, u32, [
         return (full, h, seg_w, inset);
     }
     let scale = |v: u32| ((u64::from(v) * u64::from(fit_w) + u64::from(full / 2)) / u64::from(full.max(1))) as u32;
-    let mut out = seg_w.map(|v| scale(v).max(1));
-    // 总宽要恰好等于可铺的宽：末段吃下三个零头（各段至多差 1，且每段至少 1 像素——极窄时总宽会多出几像素）。
-    let head: u32 = out[..3].iter().sum();
-    out[3] = fit_w.saturating_sub(head).max(1);
+    let mut out = [0; 4];
+    let mut left = fit_w;
+    for i in 0..3 {
+        // 空间够时给剩余每段留 1px；不足四像素时宁可只呈现前缀也不越界。
+        out[i] = scale(seg_w[i]).max(1).min(left.saturating_sub(3 - i as u32).max(1)).min(left);
+        left -= out[i];
+    }
+    out[3] = left;
     (fit_w, scale(h), out, scale(inset))
 }
 
@@ -879,12 +1042,182 @@ mod tests {
             berry_guiproto::display_spec(1440, 2560),
         ] {
             let g = desktop_geometry(spec).expect("unified display");
-            let column = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + spec.nav_h();
+            let column = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + crate::display::bottom_bar_h(spec);
             assert_eq!(column, spec.h, "{spec:?}: the column closes exactly");
             assert!(g.grid_w <= spec.w && g.dock_w <= spec.w, "{spec:?}: grid & dock fit horizontally");
         }
         assert_eq!((p.grid_cols * p.grid_rows, l.grid_cols * l.grid_rows), (20, 12), "20 cells per page in portrait, 12 in landscape");
         assert!(l.grid_w <= 1920 && l.grid_w % 2 == 1920 % 2, "the landscape grid fits and is centred");
+    }
+
+    /// 窄窗缩格契约：每列只分到 grid_w/cols，图标 + 两侧内边距铺不进就按 slot/need 等比缩——
+    /// 任意显示/密度下 `icon_px ≤ grid_w/cols`（图标本体不互相压；内边距可被列吃掉），列数不动，纵向列闭合仍精确。
+    /// 异形屏·折叠中间带：竖带落在较宽的一半（相等取左）、横带把桌面推到下半屏；零安全区逐像素同。
+    #[test]
+    fn hinge_maps_to_the_wider_pane_or_below_band() {
+        let spec = berry_guiproto::display_spec(1080, 1920);
+        let zero = desktop_geometry_with_wm(spec, &berry_guiproto::WM_INSETS_ZERO).unwrap();
+        assert_eq!(Some(zero), desktop_geometry(spec), "零安全区零漂移");
+        // 竖带 x=530 w=20：左 530 / 右 530 相等 → 取左 → 右半当 cutout_r=550。
+        let g = desktop_geometry_with_wm(spec, &berry_guiproto::WmInsets {
+            hinge: berry_guiproto::Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 90 }, ..berry_guiproto::WM_INSETS_ZERO
+        }).unwrap();
+        assert!(g.grid_x0 + g.grid_w <= 530, "网格在左半：{}..{}", g.grid_x0, g.grid_x0 + g.grid_w);
+        assert!(g.dock_x0 + g.dock_w <= 530, "坞也在左半");
+        // 竖带 x=400 w=40：右半 640 > 左 400 → 取右 → cutout_l=440。
+        let g = desktop_geometry_with_wm(spec, &berry_guiproto::WmInsets {
+            hinge: berry_guiproto::Hinge { x: 400, y: 0, w: 40, h: 1920, angle_deg: 90 }, ..berry_guiproto::WM_INSETS_ZERO
+        }).unwrap();
+        assert!(g.grid_x0 >= 440 && g.grid_x0 + g.grid_w <= 1080, "网格在右半");
+        // 横带 y=500 h=30：桌面在带下——grid_top 至少抬到 530 − status_h。
+        let g = desktop_geometry_with_wm(spec, &berry_guiproto::WmInsets {
+            hinge: berry_guiproto::Hinge { x: 0, y: 500, w: 1080, h: 30, angle_deg: 90 }, ..berry_guiproto::WM_INSETS_ZERO
+        }).unwrap();
+        assert_eq!(g.grid_top, (530u32).saturating_sub(spec.status_h()).max(45), "带底即顶部 cutout");
+        // 安全区里的侧 cutout 与 hinge 叠加取 max。
+        let g = desktop_geometry_with_wm(spec, &berry_guiproto::WmInsets {
+            cutout_left: 60, hinge: berry_guiproto::Hinge { x: 400, y: 0, w: 40, h: 1920, angle_deg: 90 }, ..berry_guiproto::WM_INSETS_ZERO
+        }).unwrap();
+        assert!(g.grid_x0 >= 440);
+    }
+
+    /// 姿态：展平的铰链只是缝（几何同无铰链）；合上不出布局；半开两半各一张几何（窄半按窄窗缩格，坞留边内）。
+    #[test]
+    fn posture_decides_whole_screen_two_panes_or_no_layout() {
+        let spec = berry_guiproto::display_spec(1080, 1920);
+        let flat = desktop_geometry(spec).unwrap();
+        let ins_flat = berry_guiproto::WmInsets { hinge: berry_guiproto::Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 180 }, ..berry_guiproto::WM_INSETS_ZERO };
+        assert_eq!(desktop_geometry_with_wm(spec, &ins_flat), Some(flat), "展平：带只是缝，不分裂");
+        assert_eq!(desktop_panes(spec, &ins_flat), Some(PanesGeometry::Flat(flat)));
+        let ins_closed = berry_guiproto::WmInsets { hinge: berry_guiproto::Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 0 }, ..berry_guiproto::WM_INSETS_ZERO };
+        assert_eq!(desktop_geometry_with_wm(spec, &ins_closed), None, "合上：内屏不出布局");
+        assert_eq!(desktop_panes(spec, &ins_closed), Some(PanesGeometry::Closed));
+        let ins_half = berry_guiproto::WmInsets { hinge: berry_guiproto::Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 90 }, ..berry_guiproto::WM_INSETS_ZERO };
+        let Some(PanesGeometry::Half(Some(left), Some(right))) = desktop_panes(spec, &ins_half) else { panic!("半开两半") };
+        assert_eq!(left.grid_cols, right.grid_cols, "等宽两半同列");
+        for g in [left, right] {
+            assert!(g.grid_w <= 530, "半宽 530：网格装进半屏（缩格律）");
+            assert!(g.dock_w <= 530, "坞也在半屏内");
+            assert!(g.grid_cols >= 4, "列数下限 4");
+        }
+    }
+
+    /// 异形屏·侧 cutout：网格与坞在 `[cutout_l, w − cutout_r]` 可用区居中（`grid_x0/dock_x0` 给左沿），
+    /// 横屏列数按可用宽算；无 cutout → `grid_x0 == (w − grid_w)/2`（与改前居屏中逐像素同）。
+    #[test]
+    fn side_cutouts_center_grid_and_dock_in_the_available_band() {
+        // 零 cutout：居屏中（竖屏与横屏）。
+        for spec in [berry_guiproto::display_spec(1080, 1920), berry_guiproto::display_spec(1920, 1080)] {
+            let g = desktop_geometry(spec).unwrap();
+            assert_eq!(g.grid_x0, (spec.w - g.grid_w) / 2, "{spec:?}: 居屏中");
+            assert_eq!(g.dock_x0, (spec.w - g.dock_w) / 2, "{spec:?}: 坞居屏中");
+        }
+        // 横屏侧边挖孔：左 120 / 右 60 → 可用区 [120, 1860]，网格与坞都在区内且居中。
+        let spec = berry_guiproto::display_spec(1920, 1080);
+        let g = desktop_geometry_with_insets(spec, 0, 120, 60).unwrap();
+        assert!(g.grid_x0 >= 120 && g.grid_x0 + g.grid_w <= 1860, "网格在可用区：{}..{}", g.grid_x0, g.grid_x0 + g.grid_w);
+        assert_eq!(g.grid_x0, 120 + (1740 - g.grid_w) / 2, "可用区内居中");
+        assert!(g.dock_x0 >= 120 && g.dock_x0 + g.dock_w <= 1860, "坞在可用区");
+        // 挖孔宽到吃掉两列：可用宽 1320 → 横屏列数从 6 收到 4。
+        let wide = desktop_geometry_with_insets(spec, 0, 600, 0).unwrap();
+        assert_eq!(wide.grid_cols, 4, "列数按可用宽算");
+        assert!(wide.grid_x0 >= 600 && wide.grid_x0 + wide.grid_w <= 1920);
+        // 竖屏侧 cutout：容器 = 可用宽减边，左沿 = cutout_l + 边。
+        let p = desktop_geometry_with_insets(berry_guiproto::display_spec(1080, 1920), 0, 80, 0).unwrap();
+        assert_eq!(p.grid_x0, 80 + (1000 - p.grid_w) / 2);
+        assert!(p.grid_x0 + p.grid_w <= 1080);
+    }
+
+    /// 异形屏：顶部 cutout 高于「状态栏 + 原留白」的那部分把网格往下推（行数随页区重算、列闭合精确）；
+    /// cutout 在原留白内（普通手机）→ 与无 inset 逐像素同；Desktop 无状态栏 → cutout 直接抬 grid_top。
+    #[test]
+    fn top_cutout_pushes_grid_below_status_bar() {
+        // 竖屏 3×：状态栏 117px、状态栏下本来留 45px；刘海 200px 要再让 83 → grid_top 从 45 抬到 83
+        //（+38——"只抬 inset − status_h 与原留白之差"；刘海 150 只要 33 < 45 → 不动，逐像素同）。
+        let spec = berry_guiproto::display_spec(1080, 1920);
+        let plain = desktop_geometry(spec).unwrap();
+        assert_eq!(plain.grid_top, 45);
+        assert_eq!(desktop_geometry_with_top_inset(spec, 150), Some(plain), "刘海在原留白内 → 不动");
+        let notched = desktop_geometry_with_top_inset(spec, 200).unwrap();
+        assert_eq!(notched.grid_top, 83, "只抬到 inset − status_h");
+        assert!(notched.grid_rows <= plain.grid_rows, "页区变短行数不减");
+        let column = spec.status_h() + notched.grid_top + notched.grid_h + DOT_ROW_H + notched.filler + notched.dock_h + crate::display::bottom_bar_h(spec);
+        assert_eq!(column, spec.h, "列闭合精确");
+        // 刘海不高于状态栏（90 < 117）→ 零漂移。
+        assert_eq!(desktop_geometry_with_top_inset(spec, 90), Some(plain));
+        assert_eq!(desktop_geometry_with_top_inset(spec, 0), Some(plain));
+        // Desktop 横屏无状态栏：cutout 120 直接抬 grid_top。
+        let desk = berry_guiproto::display_spec_at_shell(1920, 1080, berry_guiproto::Density::THREE, 4);
+        let d0 = desktop_geometry(desk).unwrap();
+        let d1 = desktop_geometry_with_top_inset(desk, 120).unwrap();
+        assert_eq!(d1.grid_top, d0.grid_top.max(120));
+        assert!(d1.grid_rows <= d0.grid_rows);
+    }
+
+    /// 窄窗缩格契约：每列只分到 grid_w/cols，图标本体铺不进就按 slot/need 等比缩——
+    #[test]
+    fn narrow_desktop_window_scales_icons_to_fit_slots() {
+        for spec in [
+            berry_guiproto::display_spec_at_shell(400, 700, berry_guiproto::Density::TWO, 4),
+            berry_guiproto::display_spec_at_shell(320, 480, berry_guiproto::Density::TWO, 3),
+            // 窄横窗：列数钳在 4 列下限、容器 456 → slot 114 < 图标 162 → 同样缩格。
+            berry_guiproto::display_spec_at_shell(600, 400, berry_guiproto::Density::THREE, 4),
+            berry_guiproto::display_spec_at_shell(1920, 1080, berry_guiproto::Density::THREE, 4),
+            // 手表：466×466 @2×（233 vp）3 列、坞四段按宽等比缩——图标 108 ≤ slot 123 不缩，列闭合。
+            berry_guiproto::display_spec_at_shell(466, 466, berry_guiproto::Density::TWO, 1),
+            // 平板竖屏 1600×2560 @2.5? 用整数 5/2 密度：5 列。
+            berry_guiproto::display_spec_at_shell(1600, 2560, berry_guiproto::Density::new(5, 2), 3),
+            berry_guiproto::display_spec(1080, 1920),
+            berry_guiproto::display_spec(800, 600),
+        ] {
+            let g = desktop_geometry(spec).expect("geometry");
+            let slot = g.grid_w / g.grid_cols;
+            assert!(g.icon_px <= slot, "{spec:?}: icon {} <= slot {}（内边距可被列吃掉）", g.icon_px, slot);
+            assert!(g.icon_px >= 8 && g.item_h >= 1, "{spec:?}: 缩格有下限");
+            let column = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + crate::display::bottom_bar_h(spec);
+            assert_eq!(column, spec.h, "{spec:?}: the column closes exactly");
+        }
+        // 基准 3× 竖屏：铺得下 → 不缩（与改前逐像素同：图标 162 / 格高 240 / 内边距 9）。
+        let p = desktop_geometry(berry_guiproto::display_spec(1080, 1920)).unwrap();
+        assert_eq!((p.icon_px, p.item_h, p.item_pad), (162, 240, 9));
+        // 400px 窄窗 @2× 确实缩了（修前 icon 108 + pad 8 > slot 58）。
+        let n = desktop_geometry(berry_guiproto::display_spec_at_shell(400, 700, berry_guiproto::Density::TWO, 4)).unwrap();
+        assert!(n.icon_px < 108, "缩格生效：{}", n.icon_px);
+    }
+
+    /// 伸缩自如：宽屏上 Tablet/Desktop 的横屏网格真放宽到 8 列（形态律的"放宽列数"要能到达几何）；
+    /// 手机在同一块屏上仍是 6×2（12 格/页契约）。
+    #[test]
+    fn wide_desktop_landscape_grid_reaches_eight_columns() {
+        // 4K 桌面显示器按 3× 走（1280 vp 逻辑宽——显示器不像手机随分辨率抬密度）；手机档同屏同密度仍 6 列。
+        for shell in [3u8, 4] {
+            let spec = berry_guiproto::display_spec_at_shell(3840, 2160, berry_guiproto::Density::THREE, shell);
+            assert!(spec.landscape);
+            let g = desktop_geometry(spec).expect("wide desktop landscape");
+            assert_eq!(g.grid_cols, 8, "shell {shell}: 4K 横屏放宽到 8 列（此前形态律之前就被钳到 6）");
+            assert!(g.grid_w <= spec.w, "grid fits");
+        }
+        let phone = berry_guiproto::display_spec_at_shell(3840, 2160, berry_guiproto::Density::THREE, 2);
+        let g = desktop_geometry(phone).expect("wide phone landscape");
+        assert_eq!(g.grid_cols, 6, "手机横屏恒 6 列");
+    }
+
+    #[test]
+    fn icon_grid_shape_follows_shell_without_changing_phone_default() {
+        assert_eq!(icon_grid_shape_for_shell(0, false, GRID_COLS_PORTRAIT), (4, 5, 2));
+        assert_eq!(icon_grid_shape_for_shell(0, true, 6), (6, 2, 1));
+        assert_eq!(icon_grid_shape_for_shell(1, false, 6), (3, 4, 2));
+        assert_eq!(icon_grid_shape_for_shell(2, false, 6), (4, 5, 2));
+        assert_eq!(icon_grid_shape_for_shell(3, false, 4), (5, 4, 2));
+        assert_eq!(icon_grid_shape_for_shell(3, true, 6), (6, 2, 1));
+        assert_eq!(icon_grid_shape_for_shell(4, false, 4), (6, 3, 1));
+        assert_eq!(icon_grid_shape_for_shell(4, true, 6), (6, 2, 1));
+        assert_eq!(icon_grid_shape_for_shell(9, true, 6), (6, 2, 1), "未知形态零漂移");
+        // 上界放到 8 后：手机/未知形态仍钳回 6（12 格/页契约），Tablet/Desktop 真能放宽到 8。
+        assert_eq!(icon_grid_shape_for_shell(0, true, 8), (6, 2, 1), "手机横屏恒 ≤ 6 列");
+        assert_eq!(icon_grid_shape_for_shell(9, true, 8), (6, 2, 1), "未知形态同手机");
+        assert_eq!(icon_grid_shape_for_shell(3, true, 8), (8, 2, 1), "Tablet 横屏放宽到 8");
+        assert_eq!(icon_grid_shape_for_shell(4, true, 8), (8, 2, 1), "Desktop 横屏放宽到 8");
     }
 
     /// 两组宽推算：左组 = 时钟 + 间距 + 灯位预留；常规档余量 = 视口减两侧留白与两组；
@@ -1091,7 +1424,7 @@ mod tests {
             let spec = berry_guiproto::display_spec_for(w, h, None, 1000);
             let g = desktop_geometry(spec).expect("unified display spec yields geometry");
             assert!(g.grid_w <= w, "{w}x{h} grid_w {} exceeds width", g.grid_w);
-            let total_h = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.dock_h + spec.nav_h();
+            let total_h = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.dock_h + crate::display::bottom_bar_h(spec);
             assert!(total_h <= h, "{w}x{h} total_h {total_h} exceeds height {h}");
         }
     }
@@ -1105,7 +1438,7 @@ mod tests {
             for permille in (800..=1400).step_by(50) {
                 let spec = berry_guiproto::display_spec_for(w, h, None, permille);
                 let g = desktop_geometry(spec).expect("unified display spec yields geometry");
-                let column = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + spec.nav_h();
+                let column = spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + crate::display::bottom_bar_h(spec);
                 assert_eq!(column, spec.h, "{w}x{h} @{permille}: the column closes exactly");
                 assert!(g.grid_w <= spec.w && g.dock_w <= spec.w, "{w}x{h} @{permille}: grid & dock fit horizontally");
                 let (cols_full, rows_full, rows_min) =
@@ -1144,7 +1477,28 @@ mod tests {
         assert_eq!(fit_dock(seg, 234, 24, 2000), (1002, 234, seg, 24), "fits: untouched");
         let (w, h, out, inset) = fit_dock(seg, 234, 24, 501);
         assert_eq!((w, h, out, inset), (501, 117, [126, 125, 125, 125], 12));
-        assert_eq!(fit_dock([16, 16, 16, 16], 10, 0, 3), (3, 0, [1, 1, 1, 1], 0), "a hair of width still makes four one-pixel segments");
+        for width in 0..1002 {
+            let (w, _, parts, _) = fit_dock(seg, 234, 24, width);
+            assert_eq!((w, parts.iter().sum::<u32>()), (width, width));
+            assert_eq!(parts.iter().filter(|&&x| x != 0).count(), width.min(4) as usize);
+        }
+    }
+
+    #[test]
+    fn compact_landscape_grid_uses_actual_tracks_and_preserves_dock_hits() {
+        for shell in [1, 2, 3, 4] {
+            for (w, h) in [(600, 400), (960, 520), (320, 220), (1080, 1920)] {
+                let spec = berry_guiproto::display_spec_at_shell(w, h, berry_guiproto::Density::THREE, shell);
+                let Some(g) = desktop_geometry(spec) else { assert!(h < 400); continue };
+                let track = (g.grid_w - (g.grid_cols - 1) * g.grid_gap) / g.grid_cols;
+                assert!(g.grid_w <= w && g.icon_px <= track, "{spec:?} {g:?}");
+                assert!(g.dock_h > g.dock_inset * 2 && g.dock_seg_w.iter().all(|v| *v > g.dock_inset * 2));
+                assert_eq!(spec.status_h() + g.grid_top + g.grid_h + DOT_ROW_H + g.filler + g.dock_h + crate::display::bottom_bar_h(spec), h);
+            }
+        }
+        let tiny = berry_guiproto::display_spec_at_shell(600, 400, berry_guiproto::Density::THREE, 4);
+        assert!(desktop_geometry(tiny).unwrap().dock_h >= 60);
+        assert_eq!(desktop_geometry_with_insets(tiny, 0, 260, 300), None);
     }
 
     /// 五形态网格规约逐格钉板：无头两个朝向都无壳；其余四形态 × 两朝向共八格，每格五个字段

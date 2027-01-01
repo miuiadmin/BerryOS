@@ -193,6 +193,14 @@ pub struct Font<'a> {
     gpos: Option<gpos::Gpos<'a>>,
     /// 旧式字距表（`kern`）：只在 `GPOS` 里没有 `kern` 特性时才用。
     kern_tab: Option<&'a [u8]>,
+    /// `cmap` 与 `hmtx` 的整表切片，`parse` 时定位一次。排位热路径每字符各查
+    /// 一次（`glyph`/`advance`），旧形每次 `sfnt.table()` 线性扫表目录（NotoSans
+    /// 约 15 张表）——整行文字就是几十次目录扫描。
+    cmap: &'a [u8],
+    hmtx: &'a [u8],
+    /// 已选的 cmap 子表与格式（字体级常量，`parse` 时选一次）。`None` = 无可用
+    /// 子表，`glyph` 恒返 `None`。
+    cmap_sub: Option<(&'a [u8], u16)>,
 }
 
 impl<'a> Font<'a> {
@@ -224,7 +232,7 @@ impl<'a> Font<'a> {
         if n_hmetrics == 0 {
             return Err(FontError::BadTable("hhea"));
         }
-        let _ = sfnt.need(b"hmtx")?;
+        let hmtx = sfnt.need(b"hmtx")?;
         let typo = sfnt.table(b"OS/2").and_then(|t| {
             let mut r = Rd::new(t);
             r.skip(62).ok()?;
@@ -235,7 +243,8 @@ impl<'a> Font<'a> {
             let gap = r.i16().ok()?;
             Some((asc, desc, gap, fs_selection & (1 << 7) != 0))
         });
-        let _ = sfnt.need(b"cmap")?;
+        let cmap = sfnt.need(b"cmap")?;
+        let cmap_sub = cmap::select(cmap)?;
         let cff = match sfnt.table(b"CFF ") {
             Some(t) => Some(cff::Cff::parse(t)?),
             None => None,
@@ -258,6 +267,9 @@ impl<'a> Font<'a> {
             cff,
             gpos,
             kern_tab,
+            cmap,
+            hmtx,
+            cmap_sub,
         })
     }
 
@@ -278,8 +290,11 @@ impl<'a> Font<'a> {
 
     /// 码点 → 字形号；字库里没有这个码点返 `None`（调用方按缺字符处理）。
     pub fn glyph(&self, cp: u32) -> Option<u16> {
-        let t = self.sfnt.table(b"cmap")?;
-        match cmap::lookup(t, cp) {
+        let lookup = match self.cmap_sub {
+            Some((sub, fmt)) => cmap::lookup_in(sub, fmt, cp),
+            None => Ok(None),
+        };
+        match lookup {
             Ok(Some(g)) if g != 0 && g < self.num_glyphs => Some(g),
             _ => None,
         }
@@ -288,9 +303,8 @@ impl<'a> Font<'a> {
     /// 字形的推进量（设计单位）；字形号越界取缺字符的。
     pub fn advance(&self, gid: u16) -> u16 {
         let gid = if gid < self.num_glyphs { gid } else { 0 };
-        let t = self.sfnt.table(b"hmtx").unwrap_or(&[]);
         let i = usize::from(gid.min(self.n_hmetrics - 1));
-        Rd::new(t).at(i * 4).u16().unwrap_or(0)
+        Rd::new(self.hmtx).at(i * 4).u16().unwrap_or(0)
     }
 
     /// 两字形之间的字距调整量（设计单位，负数是收紧）；查不到返 0。取
@@ -356,9 +370,12 @@ impl<'a> ScaledFont<'a> {
         self.size26
     }
 
-    /// 设计单位 → 26.6 定点像素（四舍五入）。
+    /// 设计单位 → 26.6 定点像素（四舍五入）。排位热路径（`advance`/`kern`）用：
+    /// 输入是 u16 推进量，`2·v·size26 ≤ 2³³`，走 i64 除法——ARM64 上 i128
+    /// 除法是软件模拟（`__udivti3`），每字符两次。
     pub fn scale(&self, v: i64) -> i32 {
-        self.scale_half(2 * v)
+        let per_em = i64::from(self.font.outline_units_per_em()).max(1);
+        ((2 * v * i64::from(self.size26) + per_em / 2).div_euclid(per_em)) as i32
     }
 
     /// 半个设计单位（[`Path`] 的坐标）→ 26.6 定点像素（四舍五入）。
@@ -495,6 +512,15 @@ fn scale_units(v: i64, size26: i32, per_em: u32) -> i32 {
     ((i128::from(v) * i128::from(size26) + per_em / 2).div_euclid(per_em)) as i32
 }
 
+/// [`ScaledFont::scale`] 的 i64 形：输入有界时与 `scale_units(2·v)` 逐位等价。
+#[cfg(test)]
+fn scale_bounded_matches_i128(v: i64, size26: i32, per_em: u32) -> bool {
+    let a = scale_units(2 * v, size26, per_em);
+    let p = i64::from(per_em).max(1);
+    let b = ((2 * v * i64::from(size26) + p / 2).div_euclid(p)) as i32;
+    a == b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +536,14 @@ mod tests {
         // 负 2 的 63 次方加 1 乘 1，加半个单位（2 的 31 次方减 1）恰是负 2 的 31 次方个分母
         // （2 的 32 次方减 1）：商是负 2 的 31 次方，窄化成 32 位是 i32 的最小值。
         assert_eq!(scale_units(i64::MIN + 1, 1, u32::MAX), i32::MIN);
+        // 排位热路径的 i64 形与 i128 形在有界输入下逐位等价。
+        for v in [0i64, 1, 100, 1000, 65535] {
+            for size26 in [8i32 * 64, 16 * 64, 48 * 64, 64 * 1024] {
+                for per_em in [1000u32, 2000, 1 << 14] {
+                    assert!(scale_bounded_matches_i128(v, size26, per_em), "v={v} size26={size26} per_em={per_em}");
+                }
+            }
+        }
         let _ = scale_units(i64::MIN, 64 * 1024, 1 << 14);
     }
 }

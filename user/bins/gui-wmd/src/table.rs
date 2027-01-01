@@ -164,6 +164,77 @@ struct Win {
 /// 单矩形裁剪：C 减 S（半开矩形），保形取四条剩余带面积最大者（并列取
 /// 序靠前——确定性）；空交 = C 原样。u32 中间量（u16+u16 越界面）；结果
 /// ⊆ C ⊆ u16 值域，收窄回写安全。
+/// G5 刀 2a：分屏几何——竖切 SplitV = 左右、横切 SplitH = 上下。
+/// `n == 0` 空、`n == 1` 整屏（单窗不切——分屏是两窗的事）、`n >= 2` 两半（第三扇起不参与）。
+/// 中缝 `SPLIT_GAP` 让两窗不贴死——刀 2b 手势拖动时它是分隔线。
+pub const SPLIT_GAP: u32 = 4;
+
+pub fn split_rects(layout: gp::WmLayout, disp: (u32, u32), n: usize) -> [Option<(u16, u16, u16, u16)>; 2] {
+    let (dw, dh) = (disp.0.max(1), disp.1.max(1));
+    let pack = |x: u32, y: u32, w: u32, h: u32| Some((x as u16, y as u16, w as u16, h as u16));
+    if n == 0 {
+        return [None, None];
+    }
+    if n == 1 {
+        return [pack(0, 0, dw, dh), None];
+    }
+    match layout {
+        gp::WmLayout::SplitV => {
+            let g = SPLIT_GAP.min(dw.saturating_sub(1));
+            let half = (dw - g) / 2;
+            [pack(0, 0, half, dh), pack(half + g, 0, dw - half - g, dh)]
+        }
+        gp::WmLayout::SplitH => {
+            let g = SPLIT_GAP.min(dh.saturating_sub(1));
+            let half = (dh - g) / 2;
+            [pack(0, 0, dw, half), pack(0, half + g, dw, dh - half - g)]
+        }
+        gp::WmLayout::Fullscreen | gp::WmLayout::Free => [pack(0, 0, dw, dh), None],
+    }
+}
+
+/// 折叠姿态下的分屏矩形（屏坐标）：
+/// - 展平 / 无铰链 → 同 [`split_rects`]（铰链只是缝）；
+/// - 合上 → 无布局（内屏藏起）；
+/// - 半开 → 两半各自是可用区：**两窗各占一半**（缝就是铰链带，不再是 `SPLIT_GAP`）；单窗落**较宽的一半**
+///   （相等取左）；贴边只剩一半时退回该半内按 `layout` 再切。
+pub fn split_rects_panes(
+    layout: gp::WmLayout,
+    screen: (u32, u32),
+    hinge: &gp::Hinge,
+    n: usize,
+) -> [Option<(u16, u16, u16, u16)>; 2] {
+    if n == 0 {
+        return [None, None];
+    }
+    match gp::fold_posture(hinge) {
+        gp::FoldPosture::Flat => return split_rects(layout, screen, n),
+        gp::FoldPosture::Closed => return [None, None],
+        gp::FoldPosture::Half => {}
+    }
+    let Some((a, b)) = gp::half_panes(screen.0.min(u16::MAX as u32) as u16, screen.1.min(u16::MAX as u32) as u16, hinge) else {
+        return split_rects(layout, screen, n);
+    };
+    let rect = |p: gp::Pane| (p.x, p.y, p.w, p.h);
+    let wider = match (a, b) {
+        (Some(x), Some(y)) => Some(if y.w > x.w || (y.h > x.h && y.w == x.w) { y } else { x }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    match n {
+        1 => [wider.map(rect), None],
+        _ => match (a, b) {
+            (Some(x), Some(y)) => [Some(rect(x)), Some(rect(y))],
+            (Some(x), None) | (None, Some(x)) => {
+                // 只剩一半：两窗在这一半里按 layout 再切（偏移到屏坐标）。
+                let inner = split_rects(layout, (u32::from(x.w), u32::from(x.h)), n);
+                [inner[0], inner[1]].map(|r| r.map(|(rx, ry, rw, rh)| (rx + x.x, ry + x.y, rw, rh)))
+            }
+            (None, None) => [None, None],
+        },
+    }
+}
+
 fn clip_rect(c: (u32, u32, u32, u32), s: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
     let (x, y, w, h) = c;
     let (sx, sy, sw, sh) = s;
@@ -251,6 +322,8 @@ pub struct WmTable {
     insets: gp::WmInsets,
     /// 界面样式（主题档、显示密度、字号比例、圆角系数；[`gp::OP_WM_STYLE`] 设置，全体图形进程共用）。
     style: gp::WmStyle,
+    /// G5 刀 1：窗口布局形态——刀 1 恒 `Fullscreen`（SET 其他值 ST_BAD；GET 恒 Fullscreen）。
+    layout: gp::WmLayout,
 }
 
 impl WmTable {
@@ -258,6 +331,12 @@ impl WmTable {
     /// 时刻（`boot_ns`——单调钟现值由调用方注入，Port 缝外的唯一时间
     /// 入参）派生 u8。
     pub fn new(disp_w: u16, disp_h: u16, boot_ns: u64) -> Self {
+        Self::new_with_shell(disp_w, disp_h, boot_ns, 0)
+    }
+
+    /// 带形态的构造（G5 3b-2 刀 c）：`shell` = 内核 `ShellKind`（0 未声明）→ 缺省布局
+    /// `gp::default_wm_layout_for`。`new` = shell 0（Fullscreen，零漂移）。
+    pub fn new_with_shell(disp_w: u16, disp_h: u16, boot_ns: u64, shell: u8) -> Self {
         let epoch = (boot_ns & 0xFF) as u8;
         let blank = Win {
             id: 0,
@@ -301,6 +380,7 @@ impl WmTable {
             insets: gp::WM_INSETS_ZERO,
             // 缺省样式：亮色、比例都是 1000、密度随显示尺寸（启动器起机时把设置文件里的值推进来）。
             style: gp::WmStyle::at_density(gp::display_spec(u32::from(disp_w), u32::from(disp_h)).density),
+            layout: gp::default_wm_layout_for(shell),
         }
     }
 
@@ -310,6 +390,13 @@ impl WmTable {
     }
 
     /// 当前推导出的四边安全区（与 `recompute` 同步维护）。
+    /// 喂入铰链姿态（传感器 / 合成器路径；线上形 h 可为 0，消费者按屏算）并立刻重摆：
+    /// 展平 → 同 split_rects；半开 → 两窗各占一半；合上 → 不出新布局（窗保持原位，换屏由上游做）。
+    pub fn set_hinge(&mut self, h: gp::Hinge) {
+        self.insets.hinge = h;
+        self.recompute();
+    }
+
     pub fn insets(&self) -> gp::WmInsets {
         self.insets
     }
@@ -464,6 +551,7 @@ impl WmTable {
             };
         }
         gp::WmSnapshot {
+            layout: self.layout,
             version: self.version,
             disp_w: self.disp_w,
             disp_h: self.disp_h,
@@ -492,30 +580,74 @@ impl WmTable {
     /// 全部**可见**系统层窗（表序确定性；自窗除外——SYSTEM 层携旗不
     /// 自避；SERVICE 层不挖坑——波3 §5 裁决，覆盖语义）。
     fn recompute(&mut self) {
-        // 先把全部非避让窗（包括 SYSTEM 层状态栏/导航带）的 eff 刷到最新 req，再算避让窗——
-        // 单遍扫描下排在 SYSTEM 窗之前的 AVOID_SYS 应用窗会在 WM_SET 改系统窗几何的同一拍
-        // 按旧 eff 裁剪，与下方推导出的 insets 与新表项失配一拍。
-        for i in 0..self.count {
-            if !self.wins[i].avoid_sys {
-                self.wins[i].eff = self.wins[i].req;
+        // 一次从 req 开始：分区 → 标题栏 → 系统遮挡。后两步只能收缩前一步的
+        // 有效矩形，不能重新用 req 覆盖已经选好的半屏；重复重算也不能累计扣减。
+        for w in &mut self.wins[..self.count] { w.eff = w.req; }
+        //
+        // G5 刀 2a：SplitV/SplitH 下，APP 层可见窗（按 z 升序——焦点在前）的前两扇按分屏几何
+        // 覆写 eff；第三扇起、SYSTEM 层仍走 req。Fullscreen/Free 不进此分支。
+        // 半开的折叠屏：物理上就是两半——不论壳设的 Fullscreen/Free，两扇 APP 各占一半（壳的 Split 设定
+        // 只影响展平态与"只剩一半时在该半内怎么切"）。
+        let fold_half = gp::fold_posture(&self.insets.hinge) == gp::FoldPosture::Half;
+        let split = matches!(self.layout, gp::WmLayout::SplitV | gp::WmLayout::SplitH) || fold_half;
+        if split {
+            // 槽位优先级：焦点窗（`self.focus`）> z 小 > 表序。两窗时只需保证焦点在前。
+            let mut apps: [(usize, u8, bool); gp::WM_WINDOWS_MAX] = [(0, 0, false); gp::WM_WINDOWS_MAX];
+            let mut n = 0;
+            for i in 0..self.count {
+                // Launcher 的桌面窗虽为 APP 层，却是系统背景，不占应用分屏席位。
+                if self.wins[i].layer == gp::WM_LAYER_APP && self.wins[i].vis && !self.wins[i].desk {
+                    apps[n] = (i, self.wins[i].z, self.focus == Some(self.wins[i].id));
+                    n += 1;
+                }
+            }
+            // 只求前两席；多于两窗时也保持焦点、z、表序的确定顺序。无需堆或全排序。
+            for slot in 0..n.min(2) {
+                let mut best = slot;
+                for j in slot + 1..n {
+                    let key = |(i, z, focus): (usize, u8, bool)| (!focus, z, i);
+                    if key(apps[j]) < key(apps[best]) { best = j; }
+                }
+                apps.swap(slot, best);
+            }
+            // 折叠姿态进摆放：Closed 无布局、Half 两半各占、Flat 同 split_rects（默认 HINGE_NONE → 零漂移）。
+            let rects = split_rects_panes(self.layout, (self.disp_w as u32, self.disp_h as u32), &self.insets.hinge, n);
+            for (k, r) in rects.iter().enumerate() {
+                if let Some(r) = r {
+                    let (i, _, _) = apps[k];
+                    self.wins[i].eff = *r;
+                }
+            }
+        }
+        // 标题栏取父窗本次的分区矩形。缓存原像，同一父窗即使挂多条也只让位一次。
+        if self.layout == gp::WmLayout::Free {
+            let mut parents = [None; gp::WM_WINDOWS_MAX];
+            for i in 0..self.count {
+                let w = &self.wins[i];
+                if w.layer != gp::WM_LAYER_SYSTEM || w.group & gp::WM_SYS_F_TITLEBAR == 0 || !w.vis {
+                    continue;
+                }
+                let Some(pi) = self.find(w.parent) else { continue };
+                if self.wins[pi].layer != gp::WM_LAYER_APP || !self.wins[pi].vis { continue; }
+                let pr = *parents[pi].get_or_insert(self.wins[pi].eff);
+                self.wins[i].eff = (pr.0, pr.1, pr.2, gp::WM_TITLEBAR_H.min(pr.3));
+                let h = gp::WM_TITLEBAR_H.min(pr.3.saturating_sub(1));
+                self.wins[pi].eff = (pr.0, pr.1.saturating_add(h), pr.2, pr.3.saturating_sub(h));
             }
         }
         for i in 0..self.count {
             if !self.wins[i].avoid_sys {
                 continue;
             }
-            let (mut ex, mut ey, mut ew, mut eh) = (
-                self.wins[i].req.0 as u32,
-                self.wins[i].req.1 as u32,
-                self.wins[i].req.2 as u32,
-                self.wins[i].req.3 as u32,
-            );
+            let (x, y, w, h) = self.wins[i].eff;
+            let (mut ex, mut ey, mut ew, mut eh) = (x as u32, y as u32, w as u32, h as u32);
             let my_id = self.wins[i].id;
             for j in 0..self.count {
                 let s = &self.wins[j];
                 if s.id == my_id
                     || s.layer != gp::WM_LAYER_SYSTEM
                     || !s.vis
+                    || (self.layout == gp::WmLayout::Free && s.parent == my_id && s.group & gp::WM_SYS_F_TITLEBAR != 0)
                     || (s.group & 0x03) == gp::WM_SYS_ROLE_OVERLAY
                 {
                     continue;
@@ -534,7 +666,8 @@ impl WmTable {
         // 同趟由在场可见 SYSTEM 窗推导四边安全区（保证与 AVOID_SYS 有效矩形逐边
         // 一致）：显式角色优先，group == 0 的老系统窗按贴顶/贴底几何兜底；
         // OVERLAY 角色浮于上方不缩安全区。
-        let mut ins = gp::WM_INSETS_ZERO;
+        // 铰链是硬件姿态（set_hinge 设），不由系统窗推导——重算安全区时保留它。
+        let mut ins = gp::WmInsets { hinge: self.insets.hinge, ..gp::WM_INSETS_ZERO };
         let dh = self.disp_h as u32;
         for j in 0..self.count {
             let s = &self.wins[j];
@@ -962,9 +1095,9 @@ impl WmTable {
         self.send_snapshot(p, ch);
     }
 
-    /// OP_WM_INSETS：返回当前由可见 SYSTEM 窗推导的四边安全区（13B）。
+    /// OP_WM_INSETS：返回当前由可见 SYSTEM 窗推导的四边安全区（13B；含铰链时 21B）。
     fn send_insets<P: Port>(&self, p: &mut P, ch: Handle) {
-        let mut out = [0u8; gp::WM_INSETS_REP_LEN];
+        let mut out = [0u8; gp::WM_INSETS_REP_MAX_LEN];
         match gp::encode_wm_insets_rep(&mut out, &self.insets) {
             Some(n) => p.send(ch, &out[..n]),
             None => p.fail(),
@@ -1000,6 +1133,43 @@ impl WmTable {
 
     /// OP_WM_STYLE 设置：样式变了才存并广播 [`gp::WM_EVT_STYLE`]；没变幂等答 OK 不广播。窗几何没变，
     /// 表版本不动（启动器随新密度重排系统栏窗时自会走 CREATE/SET 触发表变更）。
+    /// G5 刀 1：OP_WM_LAYOUT 查询——回当前布局（4B）。
+    fn send_layout<P: Port>(&self, p: &mut P, ch: Handle) {
+        let mut out = [0u8; gp::WM_LAYOUT_REP_LEN];
+        match gp::encode_wm_layout_rep(&mut out, self.layout) {
+            Some(n) => p.send(ch, &out[..n]),
+            None => p.fail(),
+        }
+    }
+
+    /// G5 刀 1：OP_WM_LAYOUT 设置——门与 STYLE 同（已挂接 app 通道 ST_BAD）；刀 1 只放行
+    /// `Fullscreen`（现状）——其余形态是 wire 合法但实现未到，返 ST_BAD 而不是假装接受。
+    fn set_hinge_req<P: Port>(&mut self, p: &mut P, ch: Handle, h: gp::Hinge) {
+        if self.is_unprivileged_privileged_op(ch) {
+            Self::st_rep(p, ch, gp::ST_BAD);
+            return;
+        }
+        if self.insets.hinge != h {
+            self.set_hinge(h);
+            self.bump(p);
+        }
+        Self::st_rep(p, ch, gp::ST_OK);
+    }
+
+    fn set_layout<P: Port>(&mut self, p: &mut P, ch: Handle, layout: gp::WmLayout) {
+        if self.is_unprivileged_privileged_op(ch) {
+            Self::st_rep(p, ch, gp::ST_BAD);
+            return;
+        }
+        // G5 刀 2a/3b-1：四个值全放行。变了才 recompute + bump。
+        if self.layout != layout {
+            self.layout = layout;
+            self.recompute();
+            self.bump(p);
+        }
+        Self::st_rep(p, ch, gp::ST_OK);
+    }
+
     fn set_style<P: Port>(&mut self, p: &mut P, ch: Handle, style: gp::WmStyle) {
         if self.is_unprivileged_privileged_op(ch) {
             Self::st_rep(p, ch, gp::ST_BAD);
@@ -1704,6 +1874,16 @@ impl WmTable {
                 Some(Some(style)) => self.set_style(p, ch, style),
                 None => Self::st_rep(p, ch, gp::ST_BAD),
             },
+            Some(&gp::OP_WM_LAYOUT) => match gp::parse_wm_layout_req(msg) {
+                Some(None) => self.send_layout(p, ch),
+                Some(Some(layout)) => self.set_layout(p, ch, layout),
+                None => Self::st_rep(p, ch, gp::ST_BAD),
+            },
+            // G3 刀 2：OP_WM_HINGE——喂铰链姿态（8B 体）；门同 LAYOUT。
+            Some(&gp::OP_WM_HINGE) => match gp::parse_wm_hinge_req(msg) {
+                Some(h) => self.set_hinge_req(p, ch, h),
+                None => Self::st_rep(p, ch, gp::ST_BAD),
+            },
             _ => Self::st_rep(p, ch, gp::ST_BAD),
         }
     }
@@ -1716,7 +1896,39 @@ mod tests {
     //! 广播 bump 三面（lib.rs 全量 mock 为其私域测试模块——本模块自持
     //! 精简 mock，relay/presarb 每文件自持 mock 同款先例）。
 
-    use super::{WMD_TRACE_CREATE_MAX, WMD_TRACE_DESTROY_MAX, WmTable, WM_EVT_SUBS_MAX};
+    // ── 折叠姿态下的窗口摆放 ────────────────────────────────────────────────
+    #[test]
+    fn split_rects_follow_fold_posture() {
+        use gp::{FoldPosture, Hinge, WmLayout};
+        let screen = (1080u32, 1920u32);
+        let flat = Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 180 };
+        let half = Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 90 };
+        let closed = Hinge { x: 530, y: 0, w: 20, h: 1920, angle_deg: 0 };
+        // 展平：同 split_rects（SplitV 两半带 4px 缝）。
+        assert_eq!(split_rects_panes(WmLayout::SplitV, screen, &flat, 2), split_rects(WmLayout::SplitV, screen, 2));
+        assert_eq!(split_rects_panes(WmLayout::Fullscreen, screen, &flat, 1), [Some((0, 0, 1080, 1920)), None]);
+        // 半开两窗：各占一半，缝就是 20px 铰链带（不是 SPLIT_GAP）。
+        assert_eq!(
+            split_rects_panes(WmLayout::SplitV, screen, &half, 2),
+            [Some((0, 0, 530, 1920)), Some((550, 0, 530, 1920))]
+        );
+        assert_eq!(split_rects_panes(WmLayout::Fullscreen, screen, &half, 2), split_rects_panes(WmLayout::SplitV, screen, &half, 2), "layout 不改半开的各占一半");
+        // 半开单窗：较宽的一半（相等取左）。
+        assert_eq!(split_rects_panes(WmLayout::SplitH, screen, &half, 1), [Some((0, 0, 530, 1920)), None]);
+        let off = Hinge { x: 300, y: 0, w: 20, h: 1920, angle_deg: 90 };
+        assert_eq!(split_rects_panes(WmLayout::SplitH, screen, &off, 1), [Some((320, 0, 760, 1920)), None], "右半 760 更宽");
+        // 半开贴左沿只剩右半：两窗在右半里按 layout 再切（SplitV：1040 → 518/518 缝 4，x 偏 40）。
+        let edge = Hinge { x: 0, y: 0, w: 40, h: 1920, angle_deg: 90 };
+        assert_eq!(split_rects_panes(WmLayout::SplitV, screen, &edge, 2), [Some((40, 0, 518, 1920)), Some((562, 0, 518, 1920))]);
+        // 合上：无布局；空窗：无布局；横带同理上下各一。
+        assert_eq!(split_rects_panes(WmLayout::SplitV, screen, &closed, 2), [None, None]);
+        assert_eq!(split_rects_panes(WmLayout::SplitV, screen, &half, 0), [None, None]);
+        let band = Hinge { x: 0, y: 500, w: 1080, h: 30, angle_deg: 90 };
+        assert_eq!(split_rects_panes(WmLayout::SplitH, screen, &band, 2), [Some((0, 0, 1080, 500)), Some((0, 530, 1080, 1390))]);
+        let _ = (FoldPosture::Flat, FoldPosture::Half, FoldPosture::Closed);
+    }
+
+    use super::{split_rects, split_rects_panes, WMD_TRACE_CREATE_MAX, WMD_TRACE_DESTROY_MAX, WmTable, WM_EVT_SUBS_MAX};
     use crate::{AppRecv, Port, SendEvtStatus};
     use berry_guiproto as gp;
     use berry_sys::Handle;
@@ -2827,7 +3039,265 @@ mod tests {
 
     /// 窗口会话沙箱隔离：WM_ROLE_APP 通道不能伪造 WM_LAYER_SYSTEM 系统窗、
     /// 不能修改全局 WmStyle，且不能销毁/修改/改写系统栏墨色到非自己名下的窗口。
+        // —— G5 刀 2a：Split 布局——两扇 APP 窗各半，SYSTEM 层不动，第三扇起不动 ——
+
+    fn mk_shell_with_two_apps() -> (WmTable, MiniPort, Handle, [u16; 2]) {
+        let (mut t, mut p) = mk();
+        let shell_ch = 44 as Handle;
+        attach_role(&mut t, &mut p, shell_ch, gp::WM_ROLE_SHELL);
+        // 两扇 APP 窗——经 CH_WM 建（CREATE 的 ack 带 VMO gift，走 gifts 不走 replies）。
+        // req 各自要 800×600 整屏——Split 覆写 eff。
+        let w0 = create_flags(&mut t, &mut p, gp::WM_LAYER_APP, 0, 0, (0, 0, 800, 600));
+        let w1 = create_flags(&mut t, &mut p, gp::WM_LAYER_APP, 0, 0, (0, 0, 800, 600));
+        (t, p, shell_ch, [w0, w1])
+    }
+
+    fn eff_of(t: &mut WmTable, p: &mut MiniPort, id: u16) -> (u16, u16, u16, u16) {
+        let s = table_get(t, p);
+        let e = s.entries.iter().take(s.count).find(|e| e.id == id).copied().unwrap();
+        (e.x, e.y, e.w, e.h)
+    }
+
+    fn set_hinge_op(t: &mut WmTable, p: &mut MiniPort, ch: Handle, h: gp::Hinge) {
+        let mut hb = [0u8; 9];
+        let n = gp::encode_wm_hinge_req(&mut hb, &h).unwrap();
+        t.handle_wm(p, ch, &hb[..n], &[]);
+    }
+
+    fn set_layout_req(t: &mut WmTable, p: &mut MiniPort, ch: Handle, l: gp::WmLayout) {
+        let mut ls = [0u8; 8];
+        let n = gp::encode_wm_layout_req(&mut ls, Some(l)).unwrap();
+        t.handle_wm(p, ch, &ls[..n], &[]);
+    }
+
+    // ── G5 刀 3b-1：Free 布局下标题栏跟随所挂 APP 窗 ─────────────────────────────
+
+    fn create_sys_titled(t: &mut WmTable, p: &mut MiniPort, ch: Handle, parent: u16, group: u8) -> u16 {
+        let req = gp::WmCreateReq { layer: gp::WM_LAYER_SYSTEM, flags: 0, parent, group, x: 0, y: 0, w: 1, h: 1 };
+        let mut f = [0u8; 16];
+        let n = gp::encode_wm_create_req(&mut f, &req).unwrap();
+        let g0 = p.gifts.len();
+        t.handle_wm(p, ch, &f[..n], &[]);
+        gp::parse_wm_create_ack(&p.gifts[g0].1).expect("CREATE ack")
+    }
+
+    fn set_geom(t: &mut WmTable, p: &mut MiniPort, ch: Handle, wid: u16, g: (u16, u16, u16, u16)) {
+        let mut f = [0u8; 20];
+        let n = gp::encode_wm_set_req(&mut f, &gp::WmSetReq { mask: gp::WM_SET_F_GEOM, window_id: wid, x: g.0, y: g.1, w: g.2, h: g.3, vis: 1, z: 0 }).unwrap();
+        t.handle_wm(p, ch, &f[..n], &[]);
+    }
+
     #[test]
+    fn shell_background_does_not_steal_panes_and_taskbar_only_clips_the_selected_rect() {
+        let (mut t, mut p) = mk();
+        let shell = 44;
+        attach_role(&mut t, &mut p, shell, gp::WM_ROLE_SHELL);
+        let (desk, _) = create_via_app(&mut t, &mut p, shell, gp::WM_LAYER_APP);
+        let app = |t: &mut WmTable, p: &mut MiniPort| create_flags(t, p, gp::WM_LAYER_APP,
+            gp::WM_CREATE_F_AVOID_SYS, 0, (0, 0, 800, 600));
+        let a = app(&mut t, &mut p);
+        let nav = create_flags(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, gp::WM_SYS_ROLE_NAV, (0, 540, 800, 60));
+        set_layout_req(&mut t, &mut p, shell, gp::WmLayout::SplitV);
+        assert_eq!(eff_of(&mut t, &mut p, a), (0, 0, 800, 540));
+        let b = app(&mut t, &mut p);
+        assert_eq!(eff_of(&mut t, &mut p, b), (0, 0, 398, 540));
+        assert_eq!(eff_of(&mut t, &mut p, a), (402, 0, 398, 540));
+        assert_eq!(eff_of(&mut t, &mut p, desk).2, 800);
+        let c = app(&mut t, &mut p);
+        assert_eq!(eff_of(&mut t, &mut p, c), (0, 0, 398, 540), "第三扇聚焦，入第一席");
+        set_geom(&mut t, &mut p, CH_WM, nav, (0, 520, 800, 80));
+        assert_eq!(eff_of(&mut t, &mut p, c), (0, 0, 398, 520));
+        assert_eq!(insets_of(&mut t, &mut p, CH_WM).nav_bottom, 80);
+    }
+
+    #[test]
+    fn free_title_and_avoid_sys_keep_physical_fold_boundaries() {
+        let (mut t, mut p) = mk();
+        let a = create_flags(&mut t, &mut p, gp::WM_LAYER_APP, gp::WM_CREATE_F_AVOID_SYS, 0, (10, 60, 700, 520));
+        let b = create_flags(&mut t, &mut p, gp::WM_LAYER_APP, gp::WM_CREATE_F_AVOID_SYS, 0, (0, 0, 800, 600));
+        let title = create_sys_titled(&mut t, &mut p, CH_WM, a, gp::WM_SYS_F_TITLEBAR);
+        create_flags(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, gp::WM_SYS_ROLE_NAV, (0, 540, 800, 60));
+        set_layout_req(&mut t, &mut p, CH_WM, gp::WmLayout::Free);
+        set_hinge_op(&mut t, &mut p, CH_WM, gp::Hinge { x: 350, y: 0, w: 20, h: 0, angle_deg: 90 });
+        for _ in 0..2 {
+            t.recompute();
+            assert_eq!(eff_of(&mut t, &mut p, title), (0, 0, 350, 40));
+            assert_eq!(eff_of(&mut t, &mut p, a), (0, 40, 350, 500));
+            assert_eq!(eff_of(&mut t, &mut p, b), (370, 0, 430, 540));
+        }
+        set_hinge_op(&mut t, &mut p, CH_WM, gp::HINGE_NONE);
+        assert_eq!(eff_of(&mut t, &mut p, a), (10, 100, 700, 440));
+    }
+
+    #[test]
+    fn free_layout_titlebar_follows_parent_and_parent_yields() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        // 把 ids[0] 拖到 (100, 50) 600×400（Free 下 req 即自由位置）
+        set_geom(&mut t, &mut p, CH_WM, ids[0], (100, 50, 600, 400));
+        // 挂一扇标题栏窗到 ids[0]
+        let tb = create_sys_titled(&mut t, &mut p, CH_WM, ids[0], gp::WM_SYS_F_TITLEBAR);
+        // Fullscreen 下：标题栏走 req（1×1 at 0,0）——不跟随
+        assert_eq!(eff_of(&mut t, &mut p, tb), (0, 0, 1, 1), "非 Free 不跟随");
+        // SET Free → 标题栏贴 ids[0] 顶 40 高；ids[0] 让位 y+40 h−40
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Free);
+        assert_eq!(t.layout, gp::WmLayout::Free, "Free 放行（刀 3b-1）");
+        assert_eq!(eff_of(&mut t, &mut p, tb), (100, 50, 600, 40), "标题栏贴顶 40 高");
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (100, 90, 600, 360), "APP 窗让位");
+        // 另一扇无标题栏的 APP 窗不受影响
+        assert_eq!(eff_of(&mut t, &mut p, ids[1]), (0, 0, 800, 600), "无标题栏的窗走 req");
+        // 拖 ids[0] → 标题栏跟
+        set_geom(&mut t, &mut p, CH_WM, ids[0], (200, 150, 500, 300));
+        assert_eq!(eff_of(&mut t, &mut p, tb), (200, 150, 500, 40), "跟随新位置");
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (200, 190, 500, 260));
+        // 回 Fullscreen：标题栏回 req、APP 窗回 req
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Fullscreen);
+        assert_eq!(eff_of(&mut t, &mut p, tb), (0, 0, 1, 1));
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (200, 150, 500, 300), "APP 窗回 req");
+    }
+
+    #[test]
+    fn free_layout_titlebar_clamps_to_short_parent() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        set_geom(&mut t, &mut p, CH_WM, ids[0], (0, 0, 600, 20));
+        let tb = create_sys_titled(&mut t, &mut p, CH_WM, ids[0], gp::WM_SYS_F_TITLEBAR);
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Free);
+        // 父高 20 < 40：标题栏 = 20 高，APP 窗让位 h−19 = 1（saturating，不归零）
+        assert_eq!(eff_of(&mut t, &mut p, tb), (0, 0, 600, 20), "标题栏钳到父高");
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (0, 19, 600, 1), "APP 窗留 1px");
+    }
+
+    #[test]
+    fn free_layout_titlebar_without_visible_parent_is_ignored() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        // parent 窗被 HIDE → 标题栏不跟随（CREATE 时 parent 不存在会被 ST_NOENT 拒——那是另一回事）
+        let tb = create_sys_titled(&mut t, &mut p, CH_WM, ids[0], gp::WM_SYS_F_TITLEBAR);
+        let mut f = [0u8; 20];
+        let n = gp::encode_wm_set_req(&mut f, &gp::WmSetReq { mask: gp::WM_SET_F_VIS, window_id: ids[0], x: 0, y: 0, w: 0, h: 0, vis: gp::WM_VIS_HIDE, z: 0 }).unwrap();
+        t.handle_wm(&mut p, CH_WM, &f[..n], &[]);
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Free);
+        assert_eq!(eff_of(&mut t, &mut p, tb), (0, 0, 1, 1), "parent 不可见 → 走 req");
+        // 普通 SYSTEM 窗（无 TITLEBAR 旗）在 Free 下不跟随
+        let plain = create_flags(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, gp::WM_SYS_ROLE_STATUS, (0, 0, 800, 44));
+        assert_eq!(eff_of(&mut t, &mut p, plain), (0, 0, 800, 44), "无旗 SYSTEM 窗走 req");
+    }
+
+    #[test]
+    fn split_rects_pure_function_three_states() {
+        assert_eq!(split_rects(gp::WmLayout::SplitV, (1088, 1920), 0), [None, None], "0 窗空");
+        assert_eq!(split_rects(gp::WmLayout::SplitV, (1088, 1920), 1), [Some((0, 0, 1088, 1920)), None], "1 窗整屏不切");
+        // 1088 − 4 = 1084 / 2 = 542：左 0..542、缝 542..546、右 546..1088 = 542
+        let [l, r] = split_rects(gp::WmLayout::SplitV, (1088, 1920), 2);
+        assert_eq!(l, Some((0, 0, 542, 1920)));
+        assert_eq!(r, Some((546, 0, 542, 1920)));
+        let [t, b] = split_rects(gp::WmLayout::SplitH, (1088, 1920), 2);
+        assert_eq!(t, Some((0, 0, 1088, 958)));
+        assert_eq!(b, Some((0, 962, 1088, 958)));
+        // 奇数宽：1087 − 4 = 1083 / 2 = 541；右 = 1087 − 541 − 4 = 542（右边多 1px）
+        let [l, r] = split_rects(gp::WmLayout::SplitV, (1087, 1920), 3);
+        assert_eq!(l, Some((0, 0, 541, 1920)));
+        assert_eq!(r, Some((545, 0, 542, 1920)), "奇数宽右边多 1px——第三窗起不参与");
+        // Fullscreen/Free 不切
+        assert_eq!(split_rects(gp::WmLayout::Fullscreen, (800, 600), 2), [Some((0, 0, 800, 600)), None]);
+    }
+
+    /// 铰链喂进 WM 后：半开两窗各占一半（缝 = 带宽），系统窗变化不抹掉铰链；展平回到 split_rects。
+    #[test]
+    fn wm_hinge_op_relayouts_through_protocol() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        let hinge = gp::Hinge { x: 390, y: 0, w: 20, h: 0, angle_deg: 90 };
+        set_hinge_op(&mut t, &mut p, shell_ch, hinge);
+        assert_eq!(t.insets().hinge, hinge);
+        let a = eff_of(&mut t, &mut p, ids[0]);
+        let b = eff_of(&mut t, &mut p, ids[1]);
+        let (l, r) = if a.0 == 0 { (a, b) } else { (b, a) };
+        assert_eq!((l.0, l.2, r.0, r.2), (0, 390, 410, 390), "缝 = 20px 铰链带");
+        // 同一状态再走 OP_WM_INSETS：必须安全返回 21B 并恢复完整铰链块。
+        let got = insets_of(&mut t, &mut p, shell_ch);
+        assert_eq!(got.hinge, hinge, "HINGE → INSETS 往返");
+    }
+
+    #[test]
+    fn set_hinge_relayouts_two_windows_and_survives_insets_recompute() {
+        let (mut t, mut p, _shell_ch, ids) = mk_shell_with_two_apps();
+        // 线上形竖带：x=390 w=20 h=0 angle=90（800 宽屏）→ 左 [0,390)、右 [410,800)。
+        t.set_hinge(gp::Hinge { x: 390, y: 0, w: 20, h: 0, angle_deg: 90 });
+        let a = eff_of(&mut t, &mut p, ids[0]);
+        let b = eff_of(&mut t, &mut p, ids[1]);
+        assert!(a != b, "两窗各占一半");
+        let (l, r) = if a.0 == 0 { (a, b) } else { (b, a) };
+        assert_eq!((l.0, l.2, r.0, r.2), (0, 390, 410, 390), "缝 = 20px 铰链带：l={l:?} r={r:?}");
+        assert_eq!((l.3, r.3), (600, 600));
+        // 一扇新的 SYSTEM 状态栏出现 → 安全区重算，铰链仍在、两窗位置不变。
+        let _sys = create_flags(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, gp::WM_SYS_ROLE_STATUS, (0, 0, 800, 44));
+        assert_eq!(t.insets().hinge, gp::Hinge { x: 390, y: 0, w: 20, h: 0, angle_deg: 90 }, "系统窗重算不抹铰链");
+        assert_eq!(t.insets().status_top, 44, "状态栏照常进安全区");
+        // 新系统窗会改焦点/序 → 两窗可能换半，但两半的矩形集合不变。
+        let a2 = eff_of(&mut t, &mut p, ids[0]);
+        let b2 = eff_of(&mut t, &mut p, ids[1]);
+        assert!(
+            (a2, b2) == (a, b) || (a2, b2) == (b, a),
+            "仍在两半：a2={a2:?} b2={b2:?}"
+        );
+        // 展平：回到 split_rects（Fullscreen 布局 → 两窗都整屏）。
+        t.set_hinge(gp::Hinge { x: 390, y: 0, w: 20, h: 0, angle_deg: 180 });
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (0, 0, 800, 600));
+        assert_eq!(eff_of(&mut t, &mut p, ids[1]), (0, 0, 800, 600));
+    }
+
+    #[test]
+    fn split_layout_overwrites_two_app_windows_and_leaves_system_layer() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        let app_a = 55 as Handle;
+        // 加一扇 SYSTEM 状态栏——Split 不该动它
+        let sys_wid = create_flags(&mut t, &mut p, gp::WM_LAYER_SYSTEM, 0, gp::WM_SYS_ROLE_STATUS, (0, 0, 800, 44));
+        let _ = app_a;
+        // 初态 Fullscreen：两扇 APP eff == req（整屏 800×600）
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (0, 0, 800, 600));
+        assert_eq!(eff_of(&mut t, &mut p, ids[1]), (0, 0, 800, 600));
+        // SET SplitV：800−4=796/2=398 → 左 0..398、右 402..800 = 398
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::SplitV);
+        assert_eq!(t.layout, gp::WmLayout::SplitV);
+        let a = eff_of(&mut t, &mut p, ids[0]);
+        let b = eff_of(&mut t, &mut p, ids[1]);
+        assert!(a != b, "两窗各占一半");
+        assert_eq!(a.2, 398, "宽 = (800−4)/2");
+        assert_eq!(b.2, 398);
+        assert!(a.0 == 0 && b.0 == 402 || b.0 == 0 && a.0 == 402, "左右各半：a={a:?} b={b:?}");
+        // SYSTEM 层不动
+        assert_eq!(eff_of(&mut t, &mut p, sys_wid), (0, 0, 800, 44), "SYSTEM 窗 Split 不动");
+        // SET SplitH：600−4=596/2=298 → 上 0..298、下 302..600
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::SplitH);
+        let a = eff_of(&mut t, &mut p, ids[0]);
+        let b = eff_of(&mut t, &mut p, ids[1]);
+        assert_eq!(a.3, 298, "高 = (600−4)/2");
+        assert_eq!(b.3, 298);
+        assert!(a.1 == 0 && b.1 == 302 || b.1 == 0 && a.1 == 302, "上下各半：a={a:?} b={b:?}");
+        // 回 Fullscreen：eff 回 req
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Fullscreen);
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (0, 0, 800, 600));
+        assert_eq!(eff_of(&mut t, &mut p, ids[1]), (0, 0, 800, 600));
+        // Free 放行（刀 3b-1）——Split 测试只验三态；Free 的语义见 free_layout_* 测试
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::Free);
+        assert_eq!(t.layout, gp::WmLayout::Free, "Free 放行");
+        assert_eq!(eff_of(&mut t, &mut p, ids[0]), (0, 0, 800, 600), "Free 下无标题栏的窗走 req");
+    }
+
+    #[test]
+    fn split_layout_focus_window_takes_first_slot() {
+        let (mut t, mut p, shell_ch, ids) = mk_shell_with_two_apps();
+        // 把 ids[1] 聚焦到前（z 更小）——用 SESSION_SHOW
+        let mut req = [0u8; 8];
+        let n = gp::encode_wm_session_req(&mut req, ids[1], gp::WM_SESSION_SHOW).unwrap();
+        t.handle_wm(&mut p, shell_ch, &req[..n], &[]);
+        set_layout_req(&mut t, &mut p, shell_ch, gp::WmLayout::SplitV);
+        let a = eff_of(&mut t, &mut p, ids[0]);
+        let b = eff_of(&mut t, &mut p, ids[1]);
+        // 焦点窗（ids[1]）应在第一槽（左）
+        assert_eq!(b.0, 0, "焦点窗 ids[1] 在左：b={b:?}");
+        assert_eq!(a.0, 402, "非焦点 ids[0] 在右：a={a:?}");
+    }
+
+#[test]
     fn app_channel_sandbox_blocks_cross_owner_and_sys_layer_forgery() {
         let (mut t, mut p) = mk();
         t.ctl = Some(CH_WM);
@@ -2891,6 +3361,45 @@ mod tests {
         let r5s = p.replies.len();
         t.handle_wm(&mut p, shell_ch, &stf[..stn], &[]);
         assert_eq!(p.replies[r5s].1, vec![gp::ST_OK], "SHELL 修改全局 WmStyle 正常通过");
+
+        // —— G5 刀 1：OP_WM_LAYOUT ——
+        // APP_A 查询：放行（与 OP_WM_STYLE 查询同口径——查询无副作用；SET 才门）
+        let mut lq = [0u8; 8];
+        let lqn = gp::encode_wm_layout_req(&mut lq, None).unwrap();
+        let rL = p.replies.len();
+        t.handle_wm(&mut p, app_a, &lq[..lqn], &[]);
+        assert_eq!(p.replies[rL].1, vec![gp::ST_OK, 0, 0, 0], "APP 查询 LAYOUT 放行（同 STYLE 查询）");
+        // APP_A SET：ST_BAD（已挂接 app 不许改全局形态）
+        let mut ls0 = [0u8; 8];
+        let ls0n = gp::encode_wm_layout_req(&mut ls0, Some(gp::WmLayout::Fullscreen)).unwrap();
+        let rL0 = p.replies.len();
+        t.handle_wm(&mut p, app_a, &ls0[..ls0n], &[]);
+        assert_eq!(p.replies[rL0].1, vec![gp::ST_BAD], "APP SET LAYOUT 拒");
+        // SHELL 查询：4B [OK][Fullscreen=0][0][0]
+        let rL2 = p.replies.len();
+        t.handle_wm(&mut p, shell_ch, &lq[..lqn], &[]);
+        assert_eq!(p.replies[rL2].1, vec![gp::ST_OK, 0, 0, 0], "SHELL 查询 LAYOUT 得 Fullscreen");
+        assert_eq!(gp::parse_wm_layout_rep(&p.replies[rL2].1), Some(Ok(gp::WmLayout::Fullscreen)));
+        // SHELL SET Fullscreen：幂等 OK
+        let mut ls = [0u8; 8];
+        let lsn = gp::encode_wm_layout_req(&mut ls, Some(gp::WmLayout::Fullscreen)).unwrap();
+        let rL3 = p.replies.len();
+        t.handle_wm(&mut p, shell_ch, &ls[..lsn], &[]);
+        assert_eq!(p.replies[rL3].1, vec![gp::ST_OK], "SHELL SET Fullscreen 幂等 OK");
+        // SHELL SET SplitV：刀 2a 放行（这里只有 SYSTEM 窗——无 APP 窗可切，eff 不变）
+        let lsn2 = gp::encode_wm_layout_req(&mut ls, Some(gp::WmLayout::SplitV)).unwrap();
+        let rL4 = p.replies.len();
+        t.handle_wm(&mut p, shell_ch, &ls[..lsn2], &[]);
+        assert_eq!(p.replies[rL4].1, vec![gp::ST_OK], "SHELL SET SplitV 放行（刀 2a）");
+        assert_eq!(t.snapshot().layout, gp::WmLayout::SplitV);
+        // 畸形：act=5 → ST_BAD
+        let mut lb = [0u8; 8];
+        lb[0] = gp::OP_WM_LAYOUT; lb[1] = 5;
+        let rL5 = p.replies.len();
+        t.handle_wm(&mut p, shell_ch, &lb, &[]);
+        assert_eq!(p.replies[rL5].1, vec![gp::ST_BAD], "畸形 act 拒");
+        // 快照含 layout=Fullscreen
+        assert_eq!(t.snapshot().layout, gp::WmLayout::SplitV, "快照带 layout（刚 SET 的 SplitV）");
 
         // APP_A 自己销毁自己的窗口仍正常成功
         let r6 = p.replies.len();

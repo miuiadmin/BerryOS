@@ -1689,6 +1689,16 @@ impl TcpMux {
         }
     }
 
+    /// 查询本地端口是否已被任意在用槽（Listen / Pending / Ready / Data）占用，
+    /// 供出站临时端口分配避让。
+    pub(crate) fn has_local_port(&self, port: u16) -> bool {
+        self.slots.iter().any(|s| match s {
+            Slot::Listen { port: p } => *p == port,
+            Slot::Pending(v) | Slot::Ready(v) | Slot::Data(v) => v.sport == port,
+            Slot::Free => false,
+        })
+    }
+
     /// 口上待 accept 的就绪数（Ready 且未死——Closed 弃置不计（accept 幻
     /// 影防线）、Pending 握手中不计）。
     fn ready_on(&self, port: u16) -> usize {

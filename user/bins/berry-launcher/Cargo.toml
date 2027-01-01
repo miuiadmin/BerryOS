@@ -28,6 +28,8 @@ license = "Apache-2.0"
 # heap-4m：launcher 图标常驻面堆提档（PX_CAP 879KiB + UiMain 87KiB 贴
 # 1MiB 悬崖——W3A-IMPL-SA 验收记账债；feature 分档法默认 1MiB 不动）。
 berry-libc = { path = "../../berry-libc", features = ["heap-4m"] }
+# 直接取纯常量；宿主测试不应为 VMO_MAX 链接替换系统 malloc/write 的客体 libc。
+berry-mmap = { path = "../../berry-mmap" }
 berry-sys = { path = "../../berry-sys" }
 berry-guiproto = { path = "../../berry-guiproto" }
 # `vector`：带上矢量文字引擎的实现（字库读取、排面、字形缓存、光栅）——
@@ -48,7 +50,7 @@ berry-tzdb = { path = "../../berry-tzdb" }
 # 开机双模式（契约 §6.1/§6.2）：启动器投 LAUNCH_SPAWN/LAUNCH_READY/LAUNCH_ROUTE/DESKTOP
 # 四条的阶段号常量（号镜像零依赖，已经 berry-sys 传递在席；与 berry-bootprogress::stage
 # 同值互钉）。
-berry-telface = { path = "../../../telface", version = "=0.2.1-beta.13" }
+berry-telface = { path = "../../../telface", version = "=0.2.1-beta.24" }
 
 [profile.release]
 opt-level = "z"

@@ -3,7 +3,7 @@ id = "CAMERA"
 version = "0.1.0"
 entry = "bin/camera"
 type = "app"
-intent = "utility"
+intent = "interactive"
 
 [capabilities]
 console = false

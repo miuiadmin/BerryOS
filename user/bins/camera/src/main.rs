@@ -29,7 +29,7 @@
 //! INPUT_POLL 批拉 + `pump_input`（referee + press_react/widget_react
 //! 同拍）→ MsgBuf 消费（快门 Click/DragEnd 暗框复位）→ `take_events`
 //!（Flash/Flip 切换）→ `render_frame` damage 驱动零空转。RPC 半程族
-//!（`rpc_send`/`rpc_recv`/`rpc`）与 `damage_envelope`/`input_arm` 均
+//!（`rpc_send`/`rpc_recv`/`rpc`）与 `input_arm` 均
 //! launcher/settings/photos 同形拷贝。
 //!
 //! **持久化**：CAMERA.JSN（FAT 数据盘根，`launcher layout_io` 食谱自实现
@@ -50,14 +50,11 @@
 
 mod shutter;
 
-use berry_gfx::cmd::{Color, CommandEncoder, GlyphPos, Rect as GfxRect};
+use berry_gfx::cmd::Color;
 use berry_gfx::font::FontSize;
-use berry_gfx::pass::{LoadOp, PassDescriptor, StoreOp};
-use berry_gfx::queue::Queue;
 use berry_sdk::app_entry;
-use berry_sdk::gui::session::{self, font_bytes, symbol_pack, text_arena, Gui, InputPoll, VoteHint, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
+use berry_sdk::gui::session::{AppConfig, FramePass, InputPoll, UiSession, CHECK_PERIOD_NS, EXIT_FAIL, EXIT_WINDOW_GONE};
 use berry_sdk::gui::session::{exit, now, Poll};
-use berry_sdk::gui::InputItem;
 use berry_sdk::gui::SharedPixels;
 use berry_sdk::storage::{Storage, StorageErr};
 use berry_ui::desc::{
@@ -67,7 +64,7 @@ use berry_ui::desc::{
 use berry_ui::layout::CrossAlign;
 use berry_ui::pattern::{self, TOPBAR_H};
 use berry_ui::theme::{Theme, Tokens};
-use berry_ui::{damage, frame, metrics, UiError, UiMain, ROLE_BUTTON, ROLE_IMAGE, ROLE_TEXT};
+use berry_ui::{metrics, UiError, UiMain, ROLE_BUTTON, ROLE_IMAGE, ROLE_TEXT};
 
 
 /// 默认 vsync 周期（60Hz；present GETINFO 无周期域——launcher 同值）。
@@ -856,73 +853,41 @@ app_entry!("bin/camera", app);
 /// 入口：`app_entry!` 已埋 crt0 锚点、锁跳板并校验 `argv[0]`；开窗到帧缓冲的 GUI 运行时
 /// 由 `berry_sdk::gui::session` 收编（十维 S3），本函数只剩页面装配。
 fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
-    // 页面是深底（Theme::Dark，相机 HUD 暗档）：按页底色亮度报浅墨（位域映射单源在 session::bar_ink_bits）。
-    let ink = session::bar_ink_bits(pattern::ink_style_for(Tokens::pick(Theme::Dark).bg_page));
-    let mut gui = match Gui::open_edge_to_edge(ink) {
-        Ok(g) => g,
+    // 页面是深底（Theme::Dark，相机 HUD 暗档）：整帧清屏底与系统栏墨色都由同一份页底色推出。
+    let t = Tokens::pick(Theme::Dark);
+    let cfg = AppConfig::new("camera")
+        .with_clear_color(t.bg_page.r, t.bg_page.g, t.bg_page.b)
+        .with_light_bar_ink(pattern::ink_style_for(t.bg_page))
+        .with_auto_style(false)
+        .with_glyph_scratch(SCRATCH_GLYPHS)
+        .with_vsync_ns(VSYNC_NS);
+    let mut session = match UiSession::open(cfg) {
+        Ok(s) => s,
         Err(e) => fail(e.as_str()),
     };
     eprintln!(
         "camera: wm v={} {}x{} input={}",
-        gui.wm_version(),
-        gui.disp().0,
-        gui.disp().1,
-        gui.input_alive() as u8
+        session.gui_ref().wm_version(),
+        session.gui_ref().disp().0,
+        session.gui_ref().disp().1,
+        session.gui_ref().input_alive() as u8
     );
     {
-        let (ex, ey, ew, eh) = gui.eff();
-        eprintln!("camera: window wid={} eff={}x{}+{}+{}", gui.wid(), ew, eh, ex, ey);
+        let g = session.gui_ref();
+        let (ex, ey, ew, eh) = g.eff();
+        eprintln!("camera: window wid={} eff={}x{}+{}+{}", g.wid(), ew, eh, ex, ey);
     }
-
-    // —— UI arena 堆置（settings 先例：UiMain 构造中间体 LTO 后仍部分
-    //    落栈 ~29KB；Box::leak = 常驻面 leak 即分配）。
-    // 视口 = 窗的有效矩形（裁决 S4：应用在有效矩形里排版与命中，指针坐标是窗内坐标）。
-    let (vw, vh) = gui.viewport();
     // 显示档位判据在密度不变量上表达（「密度 ≥ 2」；R2 不给二值档位开口子）。
     let big = {
-        let d = gui.display_density();
+        let d = session.gui_ref().display_density();
         d.num as u32 >= d.den as u32 * 2
     };
-    let ui: &'static mut UiMain =
-        Box::leak(Box::new(UiMain::new(vw, vh)));
-    // 系统栏与安全区契约（2026-12-03）：铺到边建窗，系统下发的四边安全区交给界面库——根的子
-    // 默认让开安全区（页面排在状态栏之下、导航带之上），页面底色经整帧清屏铺到两条带背后。
-    // 本应用不硬编码带像素；帧缓冲保持整屏尺寸与整屏坐标系。
-    let ins = gui.insets();
-    ui.set_insets(berry_ui::Insets {
-        top: ins.status_top as u32,
-        right: ins.cutout_right as u32,
-        bottom: ins.nav_bottom as u32,
-        left: ins.cutout_left as u32,
-    });
-    static TEXT_METRICS: berry_ui::ProportionalTextMetrics = berry_ui::ProportionalTextMetrics;
-    ui.set_text_metrics(&TEXT_METRICS);
-    // 系统字库在位（拉起方映射进本进程的私有字库）就装矢量文字引擎——量与画都
-    // 走真字形；不在位照点阵。
-    if let Some(bytes) = font_bytes() {
-        // 板缓存给零：文字走字形存储那一路（见帧循环前的 `text_arena`），整段并图的缓存
-        // 用不上。
-        // 装上装不上都出一行：生产形下应用的标准错误没有落点，但这一行带 `vector font` 标记，
-        // 服务管理器当场转给串口（svcmgr 的 `apptail::STEADY_DIAG_MARKERS`）——生产形的门据此
-        // 断言每个图形应用都装上了字库，而不只是没人出事。
-        if berry_ui::vector::install(ui, bytes, 0) {
-            eprintln!("camera: vector font ok bytes={}", bytes.len());
-        } else {
-            eprintln!("camera: vector font bad");
-        }
-    }
-    // 系统符号包在位（拉起方和字库装在同一枚只读 VMO 里映进本进程）就装上——取景页的闪光、翻转两个圆钮与图标节点的约定图标号由它画出符号。
-    if let Some(pack) = symbol_pack() {
-        let _ = ui.set_symbol_pack(pack);
-    }
-    // 手指闲散按显示档位取（视口是内容带，不拿它判档）：大档 24 像素、紧凑档 8 像素。
+    // 开箱会话已装好系统矢量字库（Sans/Mono/Serif + 自动回落）、符号包、安全区、圆角与字形暂存区。
+    let ui = session.ui();
     ui.set_drag_slop_px(berry_ui::drag_slop_px_for(big));
-    // 圆角系数属于全局界面样式，取窗口管理器下发的那一份（主题圆角的唯一出口）。
-    ui.set_radius_scale(gui.style().radius_permille);
 
     // —— 供件（slab 启动期一次堆置：取景 360×640 ≈ 0.9 MiB 可变 +
     //    快门环 按档边长² 静态；快门环底带色 = theme token 同值预热）。
-    let t = Tokens::pick(Theme::Dark); // 相机 HUD 暗档（theme.rs 双档单源）
     let m = cam_metrics(big);
     let scene_slab: &'static mut [u32] = Box::leak(vec![0u32; SCENE_PX].into_boxed_slice());
     let shutter_px = m.shutter_sz as usize * m.shutter_sz as usize;
@@ -974,71 +939,40 @@ fn app(_ctx: &berry_sdk::AppContext) -> std::process::ExitCode {
     let _ = ui.remove(ph); // 建树占位锚退役
     scene_regen(app.front, app.flash_auto, app.tick, app.scene);
 
-    run(&mut gui, ui, app)
+    run(session, app)
 }
 
 /// 帧循环 + 输入 + 事件消费（settings/photos `run` 镜像；增量 = 取景
 /// 微动节拍 + 瞬态行自撤 + 快门三连（按压暗框/白闪单帧/Saved n）+
 /// Flash/Flip 即时换景）。
-fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
-    let text_bytes = text_arena().unwrap_or(&mut []);
-    let text_records = berry_ui::vector::records();
-    let mut text_fb = 0u64; // 已经出过声的「退回点阵」累计数
-    let scratch: &'static mut [GlyphPos] =
-        Box::leak(vec![GlyphPos { ch: 0, x: 0, y: 0 }; SCRATCH_GLYPHS].into_boxed_slice());
-
-    // —— vsync 协商 + 起振（首帧整帧 damage）。
-    ui.set_vsync(VSYNC_NS, 0);
-    ui.wake(now());
+fn run(mut session: UiSession, mut app: App) -> ! {
     app.next_motion = now() + MOTION_STEP_NS;
-
-    let mut last_vote: Option<frame::VoteBallot> = None; // 票面变化才发
-    let mut presented: u64 = 0; // FRAME_CALLBACK 过链计数（首帧诊断门）
-    let mut force_full = false; // 露出后的第一帧要整帧（收起期间帧缓冲没被提交过）
 
     loop {
         let t_now = now();
 
         // —— 窗在场核对（契约 C4/C6）：窗被系统销掉（主页键、被新应用顶下、wmd 兜底）
         //    即停帧退出，不再往屏上提交；返回键一到自己关（裁决 S1）。
-        let polled = match gui.poll(t_now) {
+        let polled = match session.poll_window(t_now) {
             Ok(p) => p,
             Err(e) => fail(e.as_str()),
         };
         match polled {
-            // 安全区在运行期变了（换导航方式、系统栏增减）：交给界面库重排并整帧重画。
-            Poll::Alive => {
-                if let Some(ins) = gui.take_insets() {
-                    ui.set_insets(berry_ui::Insets {
-                        top: ins.status_top as u32,
-                        right: ins.cutout_right as u32,
-                        bottom: ins.nav_bottom as u32,
-                        left: ins.cutout_left as u32,
-                    });
-                    ui.wake(now());
-                }
-            }
+            // 安全区 / 样式 / 收起露出由 UiSession::poll_window 自动同步。
+            Poll::Alive | Poll::Shown | Poll::Style(_) | Poll::ScrollTop => {}
             // 单页应用没有「应用内后退」：销自己的窗、以 0 退出；wmd 的 500 毫秒兜底
             // 不再被走到（裁决 S1）。
             Poll::Back => {
                 eprintln!("camera: back, closing");
-                gui.destroy();
+                session.gui().destroy();
                 exit(EXIT_WINDOW_GONE);
             }
             // 收起（主页键、被新应用顶下）：停帧驻留、不退出——窗与进程留在后台，等露出。
-            // 收起期间不跑帧循环：只等属主事件通道（露出、表变更）或一秒的兜底拍，回循环顶
-            // 再查表。
             Poll::Hidden => {
-                if let Err(wst) = gui.wait_hidden(now() + CHECK_PERIOD_NS) {
+                if let Err(wst) = session.wait_hidden(now() + CHECK_PERIOD_NS) {
                     fail(&format!("wait hidden err={wst}"));
                 }
                 continue;
-            }
-            // 露出：整帧重画（damage 清空后 wake 置 FULL；提交也按整帧走）。
-            Poll::Shown => {
-                force_full = true;
-                let _ = ui.drain_damage();
-                ui.wake(now());
             }
             Poll::Gone => {
                 eprintln!("camera: window gone (destroyed by system), exiting");
@@ -1046,34 +980,17 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
             }
             // 有效矩形在运行期变了（系统层窗增减）：视口与渲染原点建窗后冻结，照旧提交
             // 就是错位的帧——打诊断行、销窗、以失败码退出（svcmgr 转 exit 行与尾部，失败看得见）。
-            // 界面样式变更（窗口管理器广播）。圆角系数只影响落笔，当场跟。显示密度牵动版式——本应用的版式是
-            // 手算坐标，就地重排不了：密度本应用的几何不读（按显示尺寸写死的像素），不跟。主题档与字号比例本应用还不认（建树时取的是自己的色板与四档
-            // 字号），不设——界面 SDK 阶段三迁到布局容器之后改成就地重排。
-            Poll::Style(style) => {
-                ui.set_radius_scale(style.radius_permille);
-            }
-            // 状态栏轻点回顶：本应用没有可回顶的主滚动视图，无事可做。
-            Poll::ScrollTop => {}
             Poll::Moved(g) => {
                 eprintln!("camera: window geometry moved to {g:?} (viewport frozen), exiting");
-                gui.destroy();
+                session.gui().destroy();
                 exit(EXIT_FAIL);
             }
         }
 
-        // —— 真实输入：收上一轮 INPUT_POLL 应答（事件逐条入引擎）并挂下一轮。
-        //    收发与解码在 berry-sdk::gui::session，这里只认已分注的事件与判读结果。
-        let input = gui.poll_input(|item| match item {
-            InputItem::Pointer { phase, pointer_id, x, y, ts_ns, buttons, pressure } => {
-                let pe = berry_ui::hit::PtrEvent::from_wire(phase, pointer_id, x, y, ts_ns, buttons, pressure);
-                if let Err(e) = ui.push_pointer(pe) {
-                    eprintln!("camera: input push err={e:?}");
-                }
-            }
-            InputItem::Key { .. } => {}
-        });
+        // —— 真实输入：收上一轮 INPUT_POLL 应答（指针自动入引擎）并挂下一轮。
+        let input = session.pump_input(|_ui, _item| {});
         match input {
-            InputPoll::Events => ui.wake(now()),
+            InputPoll::Events => session.wake(now()),
             InputPoll::Again | InputPoll::Pending | InputPoll::NotArmed => {}
             InputPoll::Status(st) => eprintln!("camera: input poll st={st}"),
             InputPoll::BadLen(nb) => eprintln!("camera: input poll rep bad len={nb}"),
@@ -1081,6 +998,8 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
             InputPoll::CloseFailed => fail("handle close"),
         }
 
+        {
+            let ui = session.ui();
         // —— 取景器动画节拍（应用特有）：到点重生成景片、失效取景节点、带抖动的下一拍。
         if t_now >= app.next_motion {
             app.tick = app.tick.wrapping_add(1);
@@ -1162,98 +1081,34 @@ fn run(gui: &mut Gui, ui: &'static mut UiMain, mut app: App) -> ! {
             }
         }
 
-        // —— 渲染（damage 空集零提交——跳过帧零 RPC）。
-        let mut enc = CommandEncoder::new();
-        let out = ui.render_text_frame(t_now, scratch, berry_ui::TextScratch { bytes: text_bytes, glyphs: text_records }, &mut enc);
-        // 文字引擎在位却退回点阵的段数变了就出声（现役进程里恒为零）。
-        if ui.text_tally().fallbacks != text_fb {
-            text_fb = ui.text_tally().fallbacks;
-            eprintln!("camera: text bitmap fallback n={}", text_fb);
         }
-        if out.drew {
-            let dmg = out.damage;
-            let full = force_full || dmg.full || dmg.count == 0;
-            force_full = false;
-            let pass = if full {
-                PassDescriptor::clear(app.t.bg_page.r, app.t.bg_page.g, app.t.bg_page.b)
-            } else {
-                PassDescriptor::new(LoadOp::Load, StoreOp::Store, Some(damage_envelope(&dmg)))
-            };
-            let dl = enc.finish();
-            let (desc, fb) = match gui.frame_texture() {
-                Ok(pair) => pair,
-                Err(e) => fail(e.as_str()),
-            };
-            if let Err(e) = Queue::new().submit(&dl, fb, &desc, &pass) {
-                fail(&format!("raster submit {e:?}"));
-            }
 
-            // SUBMIT：fresh READ dup 别名随行（send 即 take；TRANSFER 保位）。
-            // SUBMIT 的 damage 用屏幕坐标（加上窗原点——裁决 S4；guifbd 不平移、按窗表裁到
-            // 自窗）：整帧 = 窗矩形一条；增量帧 = 引擎的窗内 damage 逐条平移并裁到窗。
-            let mut rects = session::zero_screen_rects();
-            // SUBMIT 的 damage 用屏幕坐标：整帧传 0（session 取窗矩形一条）；增量帧平移并裁到窗。
-            let k = if full {
-                0usize
-            } else {
-                gui.to_screen(&dmg.rects, dmg.count as usize, &mut rects)
-            };
-            let token = match gui.submit(&rects, k, out.rate_hint_hz, out.expected_present_ns) {
-                Ok(t) => t,
-                Err(e) => fail(&format!("submit {}", e.as_str())),
-            };
-            ui.note_submitted();
-
-            let done = match gui.frame_callback(token) {
-                Ok(d) => d,
-                Err(e) => fail(&format!("frame {}", e.as_str())),
-            };
-            ui.note_presented(
-                (ui.telemetry().frames() - 1) as u32,
-                now(),
-                done.status,
-                done.credits,
-            );
-
-            if let Err(e) = gui.release() {
-                fail(&format!("release {}", e.as_str()));
-            }
-
-            presented += 1;
-            if presented == 1 {
-                println!("camera: first frame"); // 诊断面（console=false 走私有对）
-            }
-
-            // 闪光特效节点随首帧提交后摘除（应用特有：取景 HUD 的一拍特效）。
-            if let Some(fx) = app.flash_fx.take() {
-                if let Err(e) = ui.remove(fx) {
-                    eprintln!("camera: flash fx remove err={e:?}");
+        // —— 渲染 + 提交 + 回执 + RELEASE + 帧率投票（UiSession 一步闭环）。
+        match session.render_and_present(t_now, FramePass::Auto) {
+            Ok(p) => {
+                if p.presented && session.presented_count() == 1 {
+                    println!("camera: first frame"); // 诊断面（console=false 走私有对）
+                    // 闪光特效节点随首帧提交后摘除（应用特有：取景 HUD 的一拍特效）。
                 }
-                ui.wake(now());
+                if p.presented {
+                    if let Some(fx) = app.flash_fx.take() {
+                        let ui = session.ui();
+                        if let Err(e) = ui.remove(fx) {
+                            eprintln!("camera: flash fx remove err={e:?}");
+                        }
+                        ui.wake(now());
+                    }
+                }
             }
+            Err(e) => fail(&format!("present {}", e.as_str())),
         }
 
-        let ballot = ui.vote_hint();
-        if last_vote != Some(ballot) {
-            if let Err(e) = gui.vote(VoteHint {
-                sticky: ballot.sticky,
-                scene: ballot.scene,
-                min_hz: ballot.min_hz,
-                max_hz: ballot.max_hz,
-                preferred_hz: ballot.preferred_hz,
-            }) {
-                fail(&format!("vote {}", e.as_str()));
-            }
-            last_vote = Some(ballot);
-        }
-
-        let cap = now() + IDLE_CAP_NS;
-        let mut deadline = ui.next_wakeup().map_or(cap, |t| t.min(cap));
+        let mut deadline = session.next_deadline(IDLE_CAP_NS);
         deadline = deadline.min(app.next_motion);
         if app.saved_until != 0 {
             deadline = deadline.min(app.saved_until);
         }
-        if let Err(e) = gui.wait(deadline) {
+        if let Err(e) = session.wait(deadline) {
             fail(&format!("wait {}", e.as_str()));
         }
     }
@@ -1280,27 +1135,3 @@ fn do_capture(ui: &mut UiMain, app: &mut App) {
     }
     ui.wake(now());
 }
-
-
-/// K 矩形并集包络（增量 pass 的 dirty 域；settings/photos 同形）。
-fn damage_envelope(dmg: &damage::DamageSet) -> GfxRect {
-    let mut x0 = u32::MAX;
-    let mut y0 = u32::MAX;
-    let mut x1 = 0u32;
-    let mut y1 = 0u32;
-    for r in &dmg.rects[..dmg.count as usize] {
-        x0 = x0.min(r.x);
-        y0 = y0.min(r.y);
-        x1 = x1.max(r.x.saturating_add(r.w));
-        y1 = y1.max(r.y.saturating_add(r.h));
-    }
-    let (ew, eh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    GfxRect::new(
-        i32::try_from(x0).unwrap_or(0),
-        i32::try_from(y0).unwrap_or(0),
-        i32::try_from(ew).unwrap_or(0).max(0),
-        i32::try_from(eh).unwrap_or(0).max(0),
-    )
-}
-
-

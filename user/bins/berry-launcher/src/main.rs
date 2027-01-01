@@ -103,9 +103,11 @@ macro_rules! elog {
     ($($arg:tt)*) => { $crate::elog_fmt(format_args!($($arg)*)) };
 }
 
+#[cfg(not(test))]
 mod cbox_io;
 mod desktop;
 mod frameloop;
+mod hinge;
 mod inputfeed;
 mod keynav;
 mod layout_io;
@@ -113,15 +115,41 @@ mod openanim;
 mod settings_io;
 mod switcher;
 mod syspages;
+mod taskbar;
 mod wallcache;
 
 use berry_appshell as appshell;
 
 pub use appshell::icons;
 
-use appshell::rpc::{fail, rpc};
+use appshell::rpc::{close_h, fail, rpc};
 use berry_guiproto as gp;
-use berry_libc::io::{app_cli_h, fs_h, input_h, system_font_bytes, wm_cli_h};
+#[cfg(not(test))]
+use berry_libc::io::{app_cli_h, fs_h, input_h, self_proc_h, system_font_bytes, wm_cli_h};
+
+// 宿主运行真实 UI、重排与输入代码，不拉入客体 CRT 和同名 C 符号。0 是现有
+// 「未收到启动句柄」路径，不模拟成功的 RPC、文件或 VMO 操作。
+#[cfg(not(test))]
+use berry_libc::io as gifts;
+#[cfg(test)]
+mod gifts {
+    use berry_sys::Handle;
+    pub fn app_cli_h() -> Handle { 0 }
+    pub fn fs_h() -> Handle { 0 }
+    pub fn self_vmar_h() -> Handle { 0 }
+    pub fn stdin_h() -> Handle { 0 }
+}
+
+/// 读内核形态（0x83/10 回执 `_rsv` 低字节）；无 auth / 老内核 / 读错 → 0（未声明——零漂移）。
+#[cfg(not(test))]
+fn kernel_shell_kind() -> u8 {
+    let auth: Handle = unsafe { self_proc_h() };
+    if auth == 0 {
+        return 0;
+    }
+    let mut r = berry_sys::TierReceiptV1::default();
+    if berry_sys::policy_tier_receipt(auth, &mut r) == 0 { r.shell_kind() } else { 0 }
+}
 use berry_sys::{berry_boot_event, berry_clock_read, Handle, CLOCK_REALTIME};
 // 开机双模式（契约 §6.1 第 25/26 行）：进程入口投 LAUNCH_SPAWN、字库图标布局就绪投
 // LAUNCH_READY（27/28 两条在 frameloop）——阶段号取 berry-telface 的号镜像（内核车道
@@ -150,6 +178,7 @@ fn boot_stage_post(id: u32) {
 
 // 链接种子（fsmgr/guifbd 同款）：rlib/LTO 按需保留——无引用则 berry-libc
 // 的 crt0（含 `_start`）不进链接；`#[used]` 防死码消除。
+#[cfg(not(test))]
 #[used]
 static CRT0_SEED: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
@@ -171,12 +200,23 @@ fn launcher_fatal_exit() -> ! {
 /// 不认这个 op 时本进程照按设置档排。样式不合法不发（`wm_style` 夹过值域，到不了这里）。
 fn wm_style_push(hw: Handle, req: &mut [u8; 256], rep: &mut [u8; 256], rhs: &mut [Handle; 8], style: &gp::WmStyle) {
     let Some(m) = gp::encode_wm_style_req(req, Some(style)) else { return };
-    let (n, _) = rpc(hw, &req[..m], &[], rep, rhs);
+    let (n, nh) = rpc(hw, &req[..m], &[], rep, rhs);
+    for h in rhs.iter().take(nh) { close_h(*h); }
     match gp::parse_status_rep(&rep[..n]) {
         Some(gp::ST_OK) => {}
         Some(st) => elog_fmt(format_args!("launcher: wm style st={st}")),
         None => elog_fmt(format_args!("launcher: wm style rep bad")),
     }
+}
+
+/// 系统窗用物理帧坐标，栏高用当前树的实际像素。横屏折成竖屏分区后两者的方向可能不同。
+fn shell_rects(frame: (u32, u32), bars: (u32, u32)) -> [(u16, u16, u16, u16); 3] {
+    let w = frame.0.min(u32::from(u16::MAX)) as u16;
+    let h = frame.1.min(u32::from(u16::MAX)) as u16;
+    let top = bars.0.min(u32::from(h)) as u16;
+    let bottom = bars.1.min(u32::from(h - top)) as u16;
+    // 桌面仍声明 AVOID_SYS，底栏由 WM 裁一次，不从请求高度预扣。
+    [(0, 0, w, top), (0, top, w, h - top), (0, h - bottom, w, bottom)]
 }
 
 /// 按新的显示规格改三枚窗的几何（状态栏带、桌面、导航带），一窗一张 `WM_SET`。建窗次序不变、窗号不变，
@@ -188,20 +228,11 @@ fn restyle_windows(
     req: &mut [u8; 256],
     rep: &mut [u8; 256],
     rhs: &mut [Handle; 8],
-    status_wid: u16,
-    desk_wid: u16,
-    nav_wid: u16,
-    spec: gp::DisplaySpec,
+    ids: [u16; 3],
+    frame: (u32, u32),
+    bars: (u32, u32),
 ) {
-    let w = u16::try_from(spec.w).unwrap_or(u16::MAX);
-    let h = u16::try_from(spec.h).unwrap_or(u16::MAX);
-    let sys_h = u16::try_from(spec.status_h()).unwrap_or(0);
-    let nav_h = u16::try_from(spec.nav_h()).unwrap_or(0);
-    for (what, wid, x, y, ww, hh) in [
-        ("status", status_wid, 0, 0, w, sys_h),
-        ("desk", desk_wid, 0, sys_h, w, h.saturating_sub(sys_h)),
-        ("nav", nav_wid, 0, h.saturating_sub(nav_h), w, nav_h),
-    ] {
+    for ((what, wid), (x, y, ww, hh)) in ["status", "desk", "nav"].into_iter().zip(ids).zip(shell_rects(frame, bars)) {
         if wid == 0 {
             continue;
         }
@@ -210,7 +241,8 @@ fn restyle_windows(
             elog_fmt(format_args!("launcher: {what} window restyle enc"));
             continue;
         };
-        let (n, _) = rpc(hw, &req[..m], &[], rep, rhs);
+        let (n, nh) = rpc(hw, &req[..m], &[], rep, rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         match gp::parse_status_rep(&rep[..n]) {
             Some(gp::ST_OK) => {}
             Some(st) => elog_fmt(format_args!("launcher: {what} window restyle st={st}")),
@@ -223,6 +255,7 @@ fn restyle_windows(
 /// libc 符号经包装 fn 抹平 c_char/c_void 差；抽取前各诊断行字节不变）。
 /// `park` 槽绑的是致命失败收口（字段名沿用 Host 结构；运行期 `fail` 经它走
 /// 非零退出），起机门控（wm 礼物缺席、GETINFO 解析失败）仍直接 park。
+#[cfg(not(test))]
 static SHELL_HOST: appshell::Host = appshell::Host {
     tag: "launcher",
     diag: |s| elog_fmt(format_args!("{s}")),
@@ -236,22 +269,27 @@ static SHELL_HOST: appshell::Host = appshell::Host {
     }),
 };
 
+#[cfg(not(test))]
 unsafe fn libc_open(path: *const u8, flags: i32) -> i32 {
     berry_libc::fs::open(path as *const _, flags)
 }
 
+#[cfg(not(test))]
 fn libc_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     berry_libc::io::read(fd, buf as *mut _, len)
 }
 
+#[cfg(not(test))]
 fn libc_write(fd: i32, buf: *const u8, len: usize) -> isize {
     berry_libc::io::write(fd, buf as *const _, len)
 }
 
+#[cfg(not(test))]
 fn libc_close(fd: i32) -> i32 {
     berry_libc::io::close(fd)
 }
 
+#[cfg(not(test))]
 fn main() {
     // —— 开机事件环（契约 §6.1 第 25 行「LAUNCH_SPAWN | berry-launcher | 进程入口」）：
     //    第一条语句——libc boot 已过（env 块两收完毕），进程自此算「起」。
@@ -280,7 +318,8 @@ fn main() {
     let mut rep = [0u8; 256];
     let mut rhs = [0 as Handle; 8];
     let m = gp::encode_wm_getinfo_req(&mut req);
-    let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+    let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+    for h in rhs.iter().take(nh) { close_h(*h); }
     let info = match gp::parse_wm_getinfo_rep(&rep[..n]) {
         Some(i) => i,
         None => fail(&format!("wm getinfo rep bad st={}", rep[0])),
@@ -358,7 +397,8 @@ fn main() {
             Some(m) => m,
             None => fail("syswin enc"),
         };
-        let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         // 切片执法：parse 面按实长验（整缓冲 256B 恒拒——ACK_LEN 协议门）。
         match gp::parse_wm_create_ack(&rep[..n]) {
             Some(id) if id != 0 => status_wid = id,
@@ -380,7 +420,8 @@ fn main() {
             Some(m) => m,
             None => fail("deskwin enc"),
         };
-        let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         match gp::parse_wm_create_ack(&rep[..n]) {
             Some(id) if id != 0 => desk_wid = id,
             _ => fail(&format!("deskwin ack bad st={}", rep[0])),
@@ -403,7 +444,8 @@ fn main() {
             Some(m) => m,
             None => fail("navwin enc"),
         };
-        let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         match gp::parse_wm_create_ack(&rep[..n]) {
             Some(id) if id != 0 => nav_wid = id,
             _ => fail(&format!("navwin ack bad st={}", rep[0])),
@@ -411,7 +453,8 @@ fn main() {
     }
     {
         let m = gp::encode_wm_focus_req(&mut req, desk_wid);
-        let (n, _) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        let (n, nh) = rpc(hw, &req[..m], &[], &mut rep, &mut rhs);
+        for h in rhs.iter().take(nh) { close_h(*h); }
         match gp::parse_status_rep(&rep[..n]) {
             Some(gp::ST_OK) => (),
             _ => fail(&format!("deskwin focus bad st={}", rep[0])),
@@ -450,8 +493,12 @@ fn main() {
     // guest 栈 stack_pages=96 = 384KB（svcmgr 装配注释为单源——main 起最大帧链约
     // 268KB，64 页 = 262144 字节必穿保护页；8 页下 main+0x1c 序言即穿）栈置仍不
     // 稳：Box::leak 堆置（桌面进程终身持有——常驻面无回收语义，leak 即分配）。
-    let ui: &'static mut UiMain =
-        Box::leak(Box::new(UiMain::new(info.disp_w as u32, info.disp_h as u32)));
+    let ui: &'static mut UiMain = {
+        let mut slot = Box::<UiMain>::new_uninit();
+        UiMain::init_in_place(&mut slot, info.disp_w as u32, info.disp_h as u32);
+        // SAFETY: `init_in_place` 已初始化全部字段。
+        Box::leak(unsafe { slot.assume_init() })
+    };
     ui.set_icon_source(wallcache::wrap(
         icons::icon_source(),
         info.disp_w as u32,
@@ -484,7 +531,7 @@ fn main() {
     // 语言、地区与时间制（2026-12-03 桌面三件）读自设置应用的 SETTINGS.CFG——解析单源在
     // berry-prefs；时区由地区定出，偏移含夏令时按 berry-tzdb 的真规则算。启动器只在
     // init 这一窗读文件（fs 通道全系统同一时刻只许一个读者），此后由设置应用经输入通道报来。
-    let prefs = settings_io::load_prefs(if rt_ok { (rt / 1_000_000_000) as i64 } else { 0 });
+    let (prefs, prefs_pristine) = settings_io::load_prefs(if rt_ok { (rt / 1_000_000_000) as i64 } else { 0 });
     // —— 界面样式（2026-12-05 显示适配与设计令牌底座第 4 步）：深色模式与显示大小、字体大小、圆角三个键
     //    构成全局界面样式，窗口管理器持有唯一一份，全体图形进程从它取。设置档要到 fs 就绪之后才读得到，
     //    而三枚窗在那之前已经按面板基准密度建成：这里把设置档对应的样式推进窗口管理器（此后由设置应用
@@ -495,13 +542,22 @@ fn main() {
     let style = prefs.wm_style(spec.density);
     wm_style_push(hw, &mut req, &mut rep, &mut rhs, &style);
     appshell::display::set_density(style.density());
-    let styled = gp::display_spec_at(disp_w, disp_h, style.density());
-    if (styled.status_h(), styled.nav_h()) != (spec.status_h(), spec.nav_h()) {
-        restyle_windows(hw, &mut req, &mut rep, &mut rhs, status_wid, desk_wid, nav_wid, styled);
+    let shell_kind = kernel_shell_kind(); // G5 3b-2 刀 b：形态 → 系统栏几何（Desktop 无 nav/status、Watch 矮）
+    appshell::display::set_shell_kind(shell_kind); // desktop.rs 等 14 处 spec_for 同源
+    let styled = gp::display_spec_at_shell(disp_w, disp_h, style.density(), shell_kind);
+    let bars = (styled.status_h(), appshell::display::bottom_bar_h(styled));
+    if bars != (spec.status_h(), spec.nav_h()) {
+        restyle_windows(hw, &mut req, &mut rep, &mut rhs, [status_wid, desk_wid, nav_wid], (disp_w, disp_h), bars);
     }
     ui.set_radius_scale(style.radius_permille);
     let tzdb = berry_tzdb::Tzdb::baked().ok();
-    let locale = appshell::locale::Locale::from_state(&prefs, tzdb.as_ref());
+    // G5 §2.10 形态通道：内核 TierReceipt._rsv 低字节 = ShellKind（fw_cfg form / DT 注入）。
+    // 只影响 prefs 出厂默认时的 recents 排布（Watch/Phone 堆叠、Tablet/Desktop 悬浮）——用户设过不动。
+    let locale = if prefs_pristine {
+        appshell::locale::Locale::from_state_with_shell(&prefs, tzdb.as_ref(), shell_kind)
+    } else {
+        appshell::locale::Locale::from_state(&prefs, tzdb.as_ref())
+    };
     let mut clock_buf = [0u8; appshell::scene::STATUS_CLOCK_MAX];
     let mut clock_len = 0usize;
     if rt_ok {
@@ -534,12 +590,12 @@ fn main() {
     // 帧循环（W1 静默 park；LAUNCH ok/PAGE ok = W2 产物）。smoke = 段④
     // 两标记的唯一门（CLICK ok / launcher: click ready）；正常 boot 传
     // false = 点击照常 spawn、零新标记。前台真值与导航键按表项的桌面旗标判
-    //（wmd 按本进程的挂接角色打旗），不再把双 CREATE ack 的窗号传下去。
+    //（wmd 按本进程的挂接角色打旗）；三枚自窗号只用于几何重排。
     // 输入代答路由（简报 S5）随帧循环启用：app 域通道在场（APP_SPAWN 回执才带
     // 得回应用输入通道的服务端）就在进帧循环之前打一行 `launcher: route on`
     //（非标记行，每进程一次——门靠它判别镜像里的输入归不归应用）。
     if app_cli_h() != 0 {
         println!("launcher: route on");
     }
-    frameloop::run(hw, input_h(), ui, desktop, locale, smoke, prod_form);
+    frameloop::run(hw, input_h(), ui, desktop, layout, [status_wid, desk_wid, nav_wid], locale, smoke, prod_form);
 }

@@ -15,7 +15,6 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use berry_balface as balface;
-use berry_hal_aarch64 as hal;
 
 use crate::sched::{for_each_sleeper, switches_tt, try_rq_lock, try_rq_unlock, WAIT_ANY};
 use crate::spin::SpinLock;

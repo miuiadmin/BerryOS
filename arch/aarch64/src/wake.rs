@@ -142,7 +142,7 @@ pub(crate) static UNKNOWN_SEEN: AtomicU32 = AtomicU32::new(0);
 
 /// SGI_RESCHED 到达数（全核到达口径；源 = trap.rs 既有 `SGI_SEEN` 臂计数）。
 pub fn sgi_resched_arrivals() -> u32 {
-    crate::trap::SGI_SEEN.load(Ordering::Relaxed)
+    crate::trap::sgi_total()
 }
 
 /// SGI_TLB 到达数（[`TLB_SEEN`] 读点）。

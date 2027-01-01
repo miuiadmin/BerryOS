@@ -101,6 +101,41 @@ fn bouncy_preset_overshoots_then_settles() {
 }
 
 #[test]
+fn fixed_spring_is_independent_of_refresh_and_event_splits() {
+    for preset in [SpringPreset::Smooth, SpringPreset::Bouncy] {
+        for (from, to, velocity) in [(0, 4096, 0), (600, -350, 750), (0, 0, -1200)] {
+            let sample = |frames: u64| {
+                let mut sp = spring(from, to, velocity, preset);
+                sp.step_monotonic(0);
+                for i in 1..=frames { sp.step_monotonic(100_000_000 * i / frames); }
+                let first = (sp.value(), sp.vel_px_s());
+                sp.retarget(200);
+                for i in 1..=frames { sp.step_monotonic(100_000_000 + 100_000_000 * i / frames); }
+                (first, sp.value(), sp.vel_px_s())
+            };
+            for frames in [3, 6, 9, 12, 24, 100, 10_000] {
+                assert_eq!(sample(frames), sample(1), "fixed spring drift {preset:?} {frames}");
+            }
+        }
+    }
+}
+
+#[test]
+fn settled_retarget_does_not_integrate_idle_time() {
+    let mut sp = spring(0, 100, 0, SpringPreset::Smooth);
+    drive_to_done(&mut sp, 256);
+    sp.retarget(100);
+    assert!(sp.done(), "same target must stay settled");
+    sp.retarget(200);
+    assert!(!sp.done());
+    let restart = 60_000_000_000;
+    assert_eq!(sp.step_monotonic(restart), 100, "do not repay the idle minute");
+    assert_eq!(sp.vel_px_s(), 0);
+    assert_eq!(sp.step_monotonic(restart - FRAME_NS), 100);
+    assert!((101..110).contains(&sp.step_monotonic(restart + FRAME_NS)));
+}
+
+#[test]
 fn retarget_continues_from_current_state() {
     // 重定目标 = 以当前位置与当前速度重起算：位置/速度读出在
     // retarget 前后逐位不变（无双跳），续步位移连续，新终点到位。
@@ -158,6 +193,29 @@ fn initial_velocity_points_motion() {
         drive_to_done(&mut sp, 2000);
         assert_eq!(sp.value(), 100);
     }
+}
+
+#[test]
+fn clock_rollback_rebases_without_backward_integration() {
+    // 时钟回拨是宿主恢复/挂起后的确定性边界：回拨步应保持位置/速度，
+    // 并把 last_ns 重锚到回拨后的时刻；下一次正向步与等量正常步逐值一致。
+    let mut reference = spring(0, 100, 0, SpringPreset::Smooth);
+    reference.step(0);
+    reference.step(FRAME_NS);
+    let expected_pos = reference.step(2 * FRAME_NS);
+    let expected_vel = reference.vel_px_s();
+
+    let mut sp = spring(0, 100, 0, SpringPreset::Smooth);
+    sp.step(0);
+    sp.step(FRAME_NS);
+    let pos_before = sp.value();
+    let vel_before = sp.vel_px_s();
+    assert_eq!(sp.step(FRAME_NS / 2), pos_before, "回拨帧不应反向积分");
+    assert_eq!(sp.vel_px_s(), vel_before, "回拨帧不应改变速度");
+
+    // 回拨后从 8ms 重锚到 24ms，实际增量仍为一个 16ms 子步。
+    assert_eq!(sp.step(FRAME_NS + FRAME_NS / 2), expected_pos);
+    assert_eq!(sp.vel_px_s(), expected_vel);
 }
 
 #[test]
@@ -265,6 +323,53 @@ fn engine_spring_layout_prop_and_dead_node_discipline() {
         frames += 1;
         assert!(frames < 1000, "死节点弹簧照常收敛移除");
     }
+}
+
+#[test]
+fn remove_subtree_reclaims_both_tables_and_keeps_sibling_motion() {
+    use berry_ui::anim::{Anim, Easing};
+    use berry_ui::desc::{StackAlign, StackProps, ViewKind};
+    use berry_ui::{UiError, ANIM_MAX};
+
+    let mut ui = Ui16::new(100, 100);
+    let keep = settled(&mut ui);
+    let root = ui.root();
+    let group = ui.add(root, ViewSpec {
+        kind: ViewKind::Stack,
+        key: 0,
+        props: Props::Stack(StackProps { align: StackAlign::Start }),
+    }).unwrap();
+    let child = ui.add(group, rect_spec(10, 10)).unwrap();
+    let anim = |node| Anim {
+        node,
+        prop: AnimProp::OffsetX,
+        from: 0,
+        to: 20,
+        start_ns: 0,
+        dur_ns: FRAME_NS * 2,
+        easing: Easing::Linear,
+    };
+    let spring = |node| SpringProp::new(node, AnimProp::OffsetY, 0, 80, 0, SpringPreset::Smooth);
+    for i in 0..ANIM_MAX {
+        let id = if i == 0 { keep } else { child };
+        ui.anim_add(anim(id)).unwrap();
+        ui.spring_add(spring(id)).unwrap();
+    }
+    frame(&mut ui, 0);
+    ui.remove(group).unwrap();
+    assert!(ui.anim_active());
+    let new = ui.add(root, rect_spec(10, 10)).unwrap();
+    for _ in 1..ANIM_MAX {
+        ui.anim_add(anim(new)).unwrap();
+        ui.spring_add(spring(new)).unwrap();
+    }
+    assert_eq!(ui.anim_add(anim(new)), Err(UiError::AnimFull));
+    assert_eq!(ui.spring_add(spring(new)), Err(UiError::AnimFull));
+    frame(&mut ui, FRAME_NS);
+    let b = ui.bounds(keep).unwrap();
+    assert_eq!(b.x, 10, "兄弟节点动画仍在");
+    assert!(b.y > 0, "兄弟节点弹簧应接着上帧积分");
+    assert_eq!(ui.bounds(new).unwrap().y, 0, "新弹簧首帧持初值");
 }
 
 #[test]

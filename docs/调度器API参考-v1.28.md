@@ -1,6 +1,10 @@
 # 调度器 API 参考
 
-> 版本：v1.28.22（2026-12-09，原地追记不升版）：Wave 2DF CP-14 超支可观测首刀——`stats.rs` +1 pub fn（`band_overruns`〔per-band 预算首越线累计读出口——`SCHED` 行 `ovr=` 消费面；全局单账，越线是带级事件非热路径〕）；合计 298→299，全 safe 非 const。
+> 版本：v1.28.24（增量）：设备树启动、GIC 亲和路由、SMT 与 OPP 发布、x86 协作执行器。
+>
+> 上版：v1.28.23（增量说明，历史计数不作本版统计）。新增异构分片、受权 PM 时钟域快照及用户态动效上限，见下方「异构控制面」。
+>
+> 上版：v1.28.22（2026-12-09，原地追记不升版）：Wave 2DF CP-14 超支可观测首刀——`stats.rs` +1 pub fn（`band_overruns`〔per-band 预算首越线累计读出口——`SCHED` 行 `ovr=` 消费面；全局单账，越线是带级事件非热路径〕）；合计 298→299，全 safe 非 const。
 >
 > v1.28.21（2026-12-09，原地追记不升版）：Wave 2DC CP-13 band 位写路——`policy.rs` +1 pub fn（`bind_band_gen`〔合并式换装：活跃快照整份拷贝 + 逐键改 band——既有键保 weight/EPP/placement、缺席键 band-only 插入；`0x83 op=9 BAND_COMMIT` 的写侧底座〕）＋ `apply` 签名扩 `rq: Option<&Runqueue>` 参（band 覆盖位在环改档经 `Runqueue::density_reclass` 重登密度账本——计数不动）＋ `task.rs` 新增 `Task.band_hint` 字段（字段非 fn 不计）；合计 297→298，全 safe 非 const。
 >
@@ -54,6 +58,98 @@
 - **维护合同**：改 `sched/src/` 任何 `pub fn` 签名或删除/新增 → 同步本文对应条目并升版本号（文件名 + 抬头双标），`docs/索引.md` 标签列同步。
 
 ---
+
+## 异构控制面（v1.28.23–24 增量）
+
+### 平台 CPU 描述与上线顺序
+
+`kernel/src/platform_cpu.rs` 从同一份 DTB 提取处理器表、频段与早期分级参数，原始字节不随调度器常驻。`dtbface::cpus` 最多 32 个 CPU 节点（包括禁用者），逻辑槽 0 是启动核，其余启用节点按文档顺序编号。`CpuMap::cluster_members` 是 32 位**文档序**位图，不是可调度位图。GICv2 读本地接口位；virt GICv3 从 redistributor 的 TYPER 找到硬件帧，SGI 按完整亲和域分组。没有 RSS 支持时不截断 Aff0≥16 的目的核。最终上线以心跳与实际身份为准。
+
+无 DT 的默认 virt 由 GICv2 `GICD_TYPER.CPUNumber` 或 GICv3 `GICR_TYPER` 的亲和号、Last 与 VLPIS 步长确定候选范围，最大 32 个逻辑槽。单核不发 CPU_ON。已安装的 DT 路由优先，枚举结果从不直接当作在线集合。
+
+ARM virt 的 PSCI 启动在第一次内存写入前检查上下文标记与逻辑槽号。副核各自使用 128 B 报告与已有 16 KiB 栈的物理地址，开 MMU 后切回同槽高半地址。主核只在 HB1 发布后读取报告；HB2 表示本地中断接收端已就绪，不等于调度许可。主核先写在场标记、发布在线位，再通过邮箱放行。心跳超时或身份不符时该槽终止，迟到者不进入调度环，也不阻止尝试后续槽。这不等价于固件 CPU_OFF 或同槽重试。
+
+`python3 -B tools/probe-arm-late.py` 在临时 HAL 副本注入两次迟到，分别以 GICv2、GICv3 验证 CPU1 延迟到 CPU3 完成 HB1 后才写报告、CPU2 错过 HB2，最终在线位图为 `0x19`，CPU3、4 收到两类 SGI；不更改正常内核的等待上限。
+
+`sched::boot_smt_peers` 在关 IRQ 的启动窗口检查并安装同胞图。`sched::smt_siblings(cpu)` 返回排除自身的当前可投放同胞。`plan_parallel` 空输入采用平台关系，显式输入增补而不覆盖。不要根据 LLC 或连续编号推断 SMT。
+
+[OPP 解析器](../dtbface/src/cpus/opp.rs) 支持至多四个物理频域，每域 16 个频点。仅 `opp-shared` 合并调频域。顶端容量根据全体有效 CPU 的 `capacity-dmips-mhz × fmax_khz` 归一化；未提供频段时仅比较完整的 DMIPS 表。功率读取 `opp-microwatt` 或按单电源电压和动态系数估算。未识别的硬件 bin、不完整或冲突表，不向 PM 提交部分模型。`unsafe em::boot_clear` 清理自测域，需在副核启动前；原生对称 virt 没有 OPP 时使用既有占位表。此接口不是电压调节或硬件写频驱动。
+
+运行 `python3 -B tools/probe-arm-dt.py <kernel>` 验证原生 17/32 核与注入的单核（`solo`：1 在线核带 OPP/空闲表——`slots=1 opp_domains=1 smt_threads=0`、`EASDT big==little`）、重排、禁用、异构、损坏表、DT 电池（`battery` case：`caps battery_mwh=3500`）与 DT 空闲状态进注册表并驱动选档（合成表按簇给不同 `cpu-idle-states`：`CPU-DT idle_states=2 groups=2 mask=12|192`（启动核簇进全局表、顶容量簇按核掩码注册簇表），`IDLEDT ok n=3 d3ms=2 ps1=1048576`——3 ms 定时器选 cluster-sleep、深度 1 的 power_state 是 DT 的 `arm,psci-suspend-param` 原值；`IDLEDT cluster cpu=<top> n=2 d3ms=1 ps1=1073741825`——大核核经同一取表口看到自己簇的表）与 EAS 真拓扑放置（合成异构表带 `opt/berry/easdt` 键：`EASDT ok big=<cpu>/<cap> mid=<cpu>/<cap> little=<cpu>/<cap> burst=<cpu>/<cap>`——重活落最高容量域、中等活（400）落放得下的最小域、轻活从大核 prev 迁到最低容量域、同一 400 带延迟敏感+epp_perf 回顶域；合成 EM 功耗随域平方（线性无能量梯度、与 prev 平局）；无 EM `EASDT skip`）；`--lockdep` 对应带锁检查的内核。测试里的容量与 SMT 为固件描述，不是物理测量。原生核容量按 `-cpu cortex-a72` 的 MIDR 表对拍（750、占位域 Big 档）；`QEMU_ACCEL=tcg` 可强制 TCG（2026-12-23 已用 `PROBE_CASES=solo,sparse,battery QEMU_ACCEL=tcg QEMU_PROBE_TIMEOUT=300` 交叉验过 solo/sparse/battery：per-cluster 行与 hvf 逐字同），`QEMU_PROBE_TIMEOUT`（TCG 整靴 300 级）、`PROBE_CASES=sparse,battery,…`、`PROBE_DUMP=<path>` 可调。
+
+### `berry_sched::plan_parallel(affinity, siblings, work, grain, max_workers, mode) -> parallel::Plan`
+
+按 `Online ∩ affinity − reserved` 取候选，用同一次 CPU 画像计算有效容量和不变工作量。`siblings` 是逻辑 CPU 索引的 SMT 同胞位图，不是 LLC 掩码；未知传 `&[]`。空掩码表示没有可投递对象。`Plan::range(cpu)` 为左闭右开区间；未选中或越界为空。`grain` 为最小片长，整批较小时只切一片。批量为 0 或 `max_workers=0` 时不投递。`Burst` 优先独立核，再按折减权重考虑 SMT；`Balanced` 跳过已用物理核的同胞与余量很小的核；`Saver` 只选一个。热严重、储备电量或 AOD 等状态可收紧请求。
+
+`plan_parallel` 和超时唤醒批次按物理频域上限折算可用容量：取热压后容量与 `原始容量 × 本域限频比例` 的较小值，同一热帽不重复扣减。每批每性能层读取一次聚合票，使用各域自己的 `fmax`，无 EM 时保留平台容量。短时空闲低频不等于长期频率上限。同一规则用于 EAS v2 唤醒、队列负载均衡、排空迁移、PI 失配判定与偷取前的双核容量复核。运行中检查只查本核所属域，运行记账仍按已应用频率。限频后原本等容的两核可能不再适用对称快路径；解除限制后空闲旧归属可恢复优先。容量为线性 Q10 估计，不代表实测吞吐；首次放置进入 spawn-EAS 时，以 EM 顶容量和当前可用容量取小判过载，并要求核的剩余容量容纳新任务估计量。策略偏好指向的核也要通过保留核和容量检查。若无候选，返回 None 让常规负载均衡接手，而非拒绝创建任务。首次放置与 EAS v2 唤醒的前后能耗均使用同一份频率约束快照。域离线过滤时同步压紧域与 kHz 上限。评分按不超过上限的最高 OPP 封顶，低于最低点时按最低点近似；DSU 档差也只计到此上限。候选资格仍按连续的 Q10 容量判断，不将离散功耗点当作硬件吞吐承诺。
+
+EAS v2 对称快路径按候选位一次检查有效容量并记录最低负载，零容量及保留位不参与。仅当有效核等容时采用结果：空闲原归属优先，否则先比负载，同载依次偏好原归属、空闲核、低编号。发现容量不同即转入异构评分。
+
+EAS v2 严格适配阶段只在域内发现首个可行候选时统计一次背景负载、峰值、原 OPP 和电源轨空闲状态。保留核只贡献背景，不参与候选。每个候选的增量按新旧工作量之差折算；同分保留原归属。统计只在当次选核内有效，不跨唤醒复用。过载回退按域遍历候选位，访存型任务同一轮记录全域和非 Prime 最优项。只有存在仍有余量的可用 Big/Mid 才避开 Prime。依次比较剩余容量、原归属、有效容量，再按域序和域内低编号打破平局。
+
+`plan_parallel` 在候选容量相同且非零余量一致时省去逐核重复排名。有同胞时按低编号一次筛选独立核，双向检查单向边；Balanced 不追加同胞，Burst 在独立核不足时再按编号补选，追加权重折半且至少为一，随后仍检查最小粒度。全忙、单发或小批次不等权仍走原判序。异构非省电批次有非零余量、候选数及可派发上限均至少 8 时，按余量、容量降序和编号升序一次排序；先选独立核，再按同一顺序为 Burst 补入被推迟的同胞。Balanced 在异构尾部裁剪前检查少一核的连续算力上界：即使去掉最慢核也赶不上原完成时间时，直接保留原分片。恰好相等仍进行逐核整数检查。加权分片裁剪时，份额不足 `grain` 的核按权重升序一次排序处理，不再每轮重搜最慢核；权重相同时低编号先被固定，与原逐轮判序一致。固定慢核后其余份额只会更不足，故提前退出条件不变。比例分配后不足一行的余量按"下一行完成最早"逐行分配，平局低编号；余量 ≤ 活跃核数 − 1，每行线性扫描，总比较上界 32×31，对 no_std 内核属可接受常数，不引入堆或排序。等权输出按低编号顺序取核，使用商余进位生成 `floor(work × k / keep)` 边界；Balanced 在相同整数最长分片下保留最少核数，Saver 单发，Burst 受最小粒度和调用方上限约束。
+
+`partition` 的契约不变量（与实现分离，由 4096 组随机输入的性质测试守护）：①输出核集 ⊆ 输入；②至少保留一个核；③`ends` 单调不减；④被剔除核分片为 0；⑤分片总和恰等于 `work`；⑥活跃核至少 1 行，且当 `grain × live ≤ work` 时活跃核至少 `grain`；⑦每核分片与 `work × w / sum` 的偏差不超过 `grain × live + live`（固定慢核让剩余核多承担的上界）。输入契约：权重为 spare capacity（≤ 1024），`grain ≤ work`，`g × sum` 与 `work × w` 不溢 u64。
+
+Balanced 模式的"最晚完成时间"按 `len / weight` 交叉比较（`a.len × b.weight > b.len × a.weight`），不是按行数——行数相同时高权重核完成得更快。自洽性契约（由 2048 组场景的穷举性质测试守护）：①去掉任一已选核，完成时间不缩短；②加回任一被排除核，完成时间不延长；③没有任何子集能在相同完成时间下用更少的核。这三条不依赖外部参考模型，只用 `plan()` 对不同 `allowed` 的独立调用。
+
+Saver 恒单工作者，三级判序（由 8192 组场景的规则对照测试守护，测试把规则直接翻译成独立排序）：①全忙（`peak == 0`）时有负载数据的核优先，同则高容量；②轻载（`spare × 2 ≥ cap`）时小容量优先，同则大余量；③拥挤（`spare × 2 < cap`）时大余量优先，同则小容量。平局低编号。等权（cap 与 spare 全同）时走 `equal_plan` 快速路径，`keep = 1`，所有核等价，契约是选最低编号（由 12288 组场景守护，含 CPU31 最高位）。
+
+Burst 对 Balanced 的支配性（由 9216 组场景的性质测试守护，含单向 SMT 边）：①Burst 核集 ⊇ Balanced 核集——无尾部裁剪，至少选 Balanced 选的全部核；②Burst 完成时间 ≤ Balanced——多核不会更慢。两条只用 `plan()` 对不同 `mode` 的独立调用，不依赖 Burst 内部判序。
+
+省电单发不预支未来升频收益。`plan_parallel` 取不变工作量与 `duty × 有效容量 / 1024` 的较大值计忙，再对剩余余量计算 SMT 竞争。若存在至少半数容量空闲的候选，优先选择其中较小的核；全部不足半数时改选剩余量最大的核，余量相同再选小核。全无余量时优先有负载数据的高容量核以保证进展。此规则只改变本批派发，不下调或放开现有热帽，不扩张亲和集。
+
+`with_peer_pressure` 把 SMT 同胞的占空比折算成本核的额外忙碌：`shared = max(1, free × 1024 / (1024 + Σ peer_duty))`，返回 `capacity − shared`。契约（由 cap × busy × peer_duty 穷举测试守护）：peer 有压力时返回值 ∈ [busy, capacity)——只会更忙，不会凭空变闲，且至少扣 1 单位，保证 `plan()` 不会把有同胞压力的核当满余量核；`busy ≥ capacity`、peer 无压力或 `peers` 只含自身位时原样返回。
+
+限频来源变化时，每个有在线成员的物理域按本域当前最大算力需求重新选 OPP，并取当前全部上限与本域最高频率的最小值。放宽限制时无需等待下一次 tick 才更新活跃目标。无需求时只收紧旧请求，不因撤帽创造新提升。模拟平台的应用频率、调度请求与物理传感器测量是不同口径。
+
+`finish_cpu_offline` 成功清除在线位和本核需求后，先释放 RQ/REAPQ，再在该性能层的编程门内复核在线状态，按剩余成员重新计算受影响物理域的目标。排空中仍计入运行需求。最后一个成员离线时清空域目标与应用频率，不清能耗历史和限频来源；重新上线时不复活旧任务请求。
+
+空闲降档遇到同层编程门竞争，或取门后发现频率帽、在线集合或同域需求已变化时，零需求槽以一次条件更新保留 `NEEDS_EVAL`。该标记不计入算力与访存停顿。下次正常 idle 或调度评估按最新需求重算，不补发旧频点，不在 tick 阻塞，也不为此单独唤醒深睡核心。若后续没有评估机会，实际降档仍可能推迟。
+
+`cpu_util` 返回 0..1024 的占空比，不是硬件算力。处于 masked-WFI 等待时，已结清运行账且占空比非零的核心发布起点和基值，远端按经过的完整 10 ms 窗口投影空闲衰减。查询不写回 EWMA，不发 IPI 或定时唤醒；活跃核直接读账。等待结束时由本核在开放 IRQ 前结算，读者发现等待状态改变时回读已结算值。无运行账的短暂重查不额外消耗衰减窗口；有运行账的片段仍在入睡前结清。该读数供选核和 PM 使用，不替代在线代际、运行队列和实际频率检查。
+
+`plan_parallel` 将观测范围和派发范围分开。亲和集外、保留或排空中的同胞线程仍会争用执行单元，采样其 EWMA 占空比但不向其派发；已下线的历史值不参与。`parallel::with_peer_pressure` 仅把候选的可用余量乘以 `1024 / (1024 + Σ同胞占空比)`，保留至少一个正余量单位，不写回全局利用率。它是并行批次的争用估计，不是硬件吞吐计数器，也不改变通用任务的亲和或优先级。
+
+在静态余量模型下，`grain` 是最小合法工作量，不是为每个核额外增加的固定份额。异构候选中，如果其它核在最慢核完成最小片的时间内已经能覆盖全部工作，可以不唤醒该核。其余按比例分配整数行，只有比例份额不足的核需要保底，余行优先交给下一行完成最早的核。Burst 维持等权切分边界。Balanced 在已筛选的工作核内，先确定最晚完成时间，再用尽量少的工作核保持该时间。等权时先算最长分片，再向上取整求所需核数；异构时按余量从大到小累加该时间内能处理的整数行数，并对保留核重新分片。这里假定每行代价相同，不包含缓存失效、实际唤醒延迟和内存带宽竞争；不代表真机耗时。
+
+内核调用者仍需在实际入队时核对目标 RQ 和生命周期代际；计划不是所有权。**生产状态**：截至本版，`plan_parallel` 的调用方只有 `kernel::ktest`（含 `balface::parallel` 的参考模型对照与契约性质测试），不在任何运行时热路径上；x86 `pvh-smp` 直接用更底层的 `parallel::plan()`。本入口的优化与验证是为第一个生产调用方准备的。对于不参加调度的执行器，直接用 `berry_sched::parallel::plan(allowed, capacity, busy, siblings, work, grain, max_workers, mode)`，自行保证 `allowed` 是已就绪的执行器。x86 `pvh-smp` 在 [双任务协作队列](../arch/x86_64/src/pvh_smp/runq.rs) 上反复投递五批矩阵行，以 2:1 行配额让出、恢复和回收独立内核栈，见 [工作实现](../arch/x86_64/src/pvh_smp/work.rs) 与 [硬件中断对拍](../tools/probe-x86-smp.py)。AP **没有**成为通用任务调度核，默认 PVH 与 EFI 均不启用此探针。
+
+**热路径审计记录**（`tools/callers.py` 确认生产状态后逐个评估；"不动"指收益不足以抵消契约改动，非遗漏）：`place()` 保留掩码读一次复用（已合并）；`snapshot_peer_loads` 每核两次 Relaxed 原子读加一次 HAL 快照——已是最低开销；`try_steal_one` 循环内 `try_steal_one_from` 重复 `cpu_phase` 检查——只在空闲时调用且首个源核多数命中，拆层涉及三个调用方契约，不动；`on_irq_tick` 的 `preempt_count()` 重读——已逐个确认 7691 行到 7747 行之间的 `stuck_poll`/`watchdog_poll`/`sweep_expired`/`expire_timeouts`/`retighten_wake_src` 均不写 preempt 计数（`sched.rs` 内 `preempt_disable/enable` 的调用方只有 `print_window_enter/exit`，传递三层不可达），重读与首读恒同值；但它是原作者针对 PRINT_LOCK 窗的防御（G43），且只在 `expired` 为真的那一拍才求值，频率低，保留。
+
+**`cpu_id()` 单读规则**：`hal::smp::cpu_id()` 内含 `read_volatile`，编译器不做 CSE；但在 IRQ 屏蔽窗内（`PSTATE.I=1`）本核不迁移，`tpidr_el1` 在整个窗口内恒定——函数入口读一次存 `me`，函数体内（含 RQ 锁进出、切换统计、park 入口）一律复用，不得重读。已按此规则合并：`on_irq_tick_inner`（5→1）、`try_preempt`（3→1）、`block_current`（4→1，调用方契约 IRQ 屏蔽）、`yield_now_impl`（3→1，入口自 `disable_irq`）、`idle_loop`（6→2，SMP/UP 互斥分支各一次）、`park_prepare_idle`、`park_recheck`、`departed_store`、`reap_yield_due_now`、`reap_pending_here`（各 2→1）。`switch_away_forever_with` 的两处读在不同 `match` 臂且 park 臂以 `halt()` 终止，不在同次执行，不合并。IRQ 开启窗内（如可被抢占的 SVC 路径）**不适用**此规则。
+
+**全局掩码读的评估**：`schedulable_cpu_mask()` 原为 O(在线核数) 扫描——`online_cpu_mask()` 单次 Acquire 读后，对每个在线核再读一次 `CPU_PHASE[cpu]`。**aarch64 已 O(1) 化**：新增 `SCHEDULABLE_CPU_MASK` 原子量，与 `ONLINE_CPU_MASK` 分离（后者含 Draining，前者不含），在全部 phase 转换点同窗维护——`publish_cpu_online`/`republish_cpu_online` CAS 成功后 `fetch_or`，`begin_cpu_offline` CAS 成功后 `fetch_and !`，`set_online_mask` 批量 `store(mask)`；`mark_cpu_quiesced`/`finish_cpu_offline` 转换时该位已在 Draining 时清掉，无需操作。不同核同时转换时 `fetch_or`/`fetch_and` 对不同位 RMW，原子性由指令保证。一致性由 `hal::smp::schedulable_mask_consistency_kt()` 探针守护（O(1) 缓存 vs O(N) 扫描逐位比较），ktest 在 publish、set_online_mask、热插拔四步（begin/mark/finish/republish）后各断言一次。**x86_64-hal 不做 O(1) 化**：它的 raw online mask 来自 `TOPOLOGY_HOOK` 函数指针（每次 `raw_online_mask()` 调一次外部回调），另有 `FORCED_OFFLINE` 覆盖位和 `set_phase_kt` fixture——HAL 不知道 hook 返回值何时变化，缓存无法与真源同窗；要 O(1) 化必须改 hook 契约（让 HAL 在 mask 变化时收到通知），改动面比 ARM 大一个量级，且 x86 `pvh-smp` 是协作式双任务队列、`schedulable_cpu_mask()` 调用频率远低于 ARM。
+
+`reap_target_cpu_mask()`（13 个生产调用方）同模式 O(1) 化：新增 `REAP_TARGET_CPU_MASK`（Online ∪ Draining），与 `SCHEDULABLE_CPU_MASK` 同窗维护，唯一差异在 Draining——`begin_cpu_offline` 清 schedulable 但保留 reap_target（Draining 核仍可排水），`mark_cpu_quiesced` 才清 reap_target。一致性探针 `reap_target_mask_consistency_kt()` 与 schedulable 的同形；ktest 在热插拔四步后同时断言两个位图，并显式钉住 `begin_cpu_offline` 之后的分裂态：`schedulable & (1<<31) == 0` 且 `reap_target & (1<<31) != 0`。`drain_ready_owned` 循环内每搬一个任务重读 `schedulable_cpu_mask()` 是**故意**的：IRQ 屏蔽不阻止其他核下线——O(1) 化后此重读代价已可忽略。
+
+**排查完整性**：`sched/src` 全部文件（`sched.rs`/`class.rs`/`runqueue.rs`/`policy.rs`/`util.rs`/`dvfs.rs`/`em.rs`/`stuck.rs`/`frame_token.rs`/`stats.rs`）已按三类模式穷尽——①同函数多次 `cpu_id()`（IRQ 屏蔽窗内合并，10 处）；②同函数多次全局掩码读（`place()` 保留掩码合并，其余为故意防御重读）；③O(N) 掩码扫描（`schedulable`/`reap_target` 在 aarch64 已 O(1) 化，x86 因 hook 契约不做）。`kernel/src`（非 ktest）无同函数重复读。`arch/aarch64/src` 全部文件（`gic.rs`/`kern_lock.rs`/`smp.rs`/`timer.rs`/`tlbshoot.rs` 等）已扫：`send_sgi` 的两处 `cpu_id()` 在互斥 `match` 臂、`with_print_lock` 的 `daif_raw()` 是 debug_assert 入口快照、`wait_secs` 的 `cntvct()` 是轮询——三处均非重复。`arch/x86_64-hal` 只有两个 O(N) 扫描（`schedulable`/`reap_target`，与 ARM 同构），`pvh-smp` 核数 ≤ 2、N=2，不改 hook 契约。剩余候选均属"重构换常数因子"或"需真机测量"，不在阅读确认范围内。
+
+**公开函数生产状态全扫**（`sched.rs`/`balface/lib.rs`/`parallel.rs`/`em.rs`/`dvfs.rs` 共 262 个 `pub fn`，人工核对后分类）：①**函数族包装**——`place_route_multi_llc_cap`/`pull_peer_multi_llc_cap`/`wake_migrate_multi_llc_cap`/`idle_steal_order` 等双核形只被测试直调，生产路径调对应 `*_online` 全域形；双核形是判序单源的宿主钉板面，不是死代码。②**`_kt` 探针族**——`rq_unlink_kt`/`sleepq_unlink`/`misfit_count_kt` 等只被 `kernel::ktest` 调用，是运行时 ktest 的直调口。③**`lib.rs` 公开 API**——`nr_online_cpus`/`set_sched_mode`/`em_domain_for_cpu`/`cpu_last_cstate`/`em_max_freq_khz`/`em_opp_power_mw`/`intent_settle_current`/`reapq_kick_epoch_mismatch_total` 经 `pub use` 导出，调用方在工具扫描目录之外或尚未出现。④**真正无调用方**——`plan_parallel`（仅 ktest）。`dvfs::account_energy_uj` 原列此处，已删除：零调用、无 ktest 覆盖、且直接加 `part.whole` 到分片 `tier_uj` 而绕过 `charge()` 的 remainder 累积——与生产路径 `charge_running` 记账口径不一致，留着是陷阱。能量记账链路：`charge_running`（`class.rs` tick/切换路径）→ `Task.energy_uj` → `syscall.rs` 汇总 → `telface` 遥测 → `berryctl` 读取，完整；只读估算用 `estimate_energy_uj`（ktest 钉板）。
+
+`pvh-smp` 的 BSP 与每个 AP 分别读取 CPUID `0x1f` 或 `0x0b` 的 SMT 层，核对本地 xAPIC ID，按去掉线程位后的完整物理编号分组，保留插槽等高位。未获得一致拓扑证据时不猜相邻编号为同胞。`TOPO leaders` 表示每组已启动线程中的最低逻辑槽，不是在线调度位图。检测到同胞或至少 17 个逻辑线程时第三批 Balanced 以全体执行器为候选、每物理核至多取一条；第一和第五批 Burst 按首线程 1、同胞 1/2 的模型切分，第四批 Saver 只用 BSP。各核原始容量仍为 1024；以上权重不是实测性能。`tools/probe-x86-smp.py --extended` 额外核对双插槽、稀疏 APIC、缺席同胞和 32 线程的任务回执及中断序列。
+
+### `berry_sched::em::pm_sample_v2()` 与 `0x83/12 PM_SAMPLE_V2`
+
+`berry_sys::policy_pm_sample_v2(auth, &mut bytes)` 保持与 op=11 相同的进程权限和保留位检查，p2 必须为 156。前四字节是 `BPM2`，4..152 沿用 BPM1 的字段布局；152..156 为小端 u32 可调度核最大访存停顿请求（Q10，0..1024）。0 只表示没有附加提频请求，不能由此断言存在计数器或实测零停顿。采集与拓扑验证共用同一组 CPU epoch。`berry-power` 首次明确收到“不支持”才协商 BPM1；坏包、缺权或采样期换核不降级，也不增加额外轮询时钟。
+
+内核 `dvfs_snapshot(tier)` 从每核同一原子字读取算力需求和停顿率。该档有有效工作时以各活跃域的最高应用频率和全局最大停顿率计算共享 DSU 建议；无有效工作该档返回 0。空闲、离线和换表撤销旧票，换表标记不计入需求。服务端另用自己的设备参数和负载计划求 DSU 建议，两者均不是物理时钟写入确认。
+
+### `berry_sched::em::pm_sample() -> Option<PmSample>` 与 `0x83/11 PM_SAMPLE`
+
+`berry_sys::policy_pm_sample(auth, &mut bytes)`：沿用 Process MANAGE 和 `can_grant_policy` 双门，非 AI 注入，不受 AI 写开关影响。p1 是输出地址，p2 是 152，p3/p4 为零。拓扑切换或模型不完整返回 `-EAGAIN`，长度或保留位错误返回 `-EINVAL`。旧 `0x40` 仍只读原始占空比。新服务仅在初始确认旧操作未实现时退回旧协议；缺权、坏报文或运行期暂缺样本不改用猜测的时钟域，也不续租历史频率票。
+
+| BPM1 小端字节 | 定义 |
+|---|---|
+| 0..4、4..8 | ASCII `BPM1`，可投放 CPU 的 `u32` 位图 |
+| 8..88 | 4 个域，每个 5 个 `u32`：成员掩码、性能层级 0..3、顶容量、最低 kHz、最高 kHz。缺席槽全零；在场掩码不重叠且刚好覆盖可投放核 |
+| 88..152 | CPU0..31 的 `u16` EWMA 占空比，0..1024；掩码外为零 |
+
+[共享编解码器](../emface/src/pm.rs) 不依赖 Rust 结构体填充。每个物理域独立求频，同档多个域取请求最大值写该档 `CAP_SRC_PM`。内核把各来源绝对帽与 **该域自己的** `fmax × 压力因子 / 1024` 取小，重上线也恢复约束。`dvfs::estimate_energy_uj` 只读估算（ktest 钉板）。调度 tick 和切出走 `charge_running`：以固定系统计数器频率为分母，将 `delta_cycles × power_mW × 1000` 的余数分别保存在任务与每核每档账本中。任务迁移时只携带自己的余数，CPU 档位余数留在原核。两种视图各自向下取整，未满 1 μJ 的尾数可能造成暂时差异；任务销毁时其不足 1 μJ 的尾数不转给别的任务。对外整数单位不变，累计值饱和，不表示实测电量。`unsafe em::boot_qemu_virt()` 只在 IRQ 屏蔽且无并发读者时清除自测临时域，登记一个对称占位域，不是硬件 OPP 发现器。
+
+### `tier::install_motion_slot` / `tier::motion_word`
+
+平台初始化时绑定一个永驻的 `&'static AtomicU32`，无映射时返回 0。压力换装沿用 `0x83/8`；AArch64 用户只读 vDSO `+0x40` 的单字只含格式、效果档、帧率上限和模糊许可。时钟头、`0x83/10` 完整回执与权限不变。执行端再与图形能力、用户偏好和呈现反馈取交集，见 [Berry UI SDK](BerryUI-SDKS0ControlSpecAPIGovernance-v1.0.md)。
 
 ## 一、调度核心（class.rs + sched.rs）
 
@@ -279,7 +375,7 @@ EEVDF+EDF 混合调度核：spawn 家族、freeze/thaw、抢占控制、SLEEPQ �
 > sched | 4-4 fastpath 定点唤醒：唤醒同窗 `find_single_waiter_locked` 找到的唯一睡眠者。
 
 ### `try_preempt() -> bool`
-> sched | 4-4 直切点（§7「直切投递」，seL4 direct switch 的 v1 形态）。
+> sched | 4-4 直切点（§7「直切投递」，seL4 direct switch 的 v1 形态）。入口读一次 `cpu_id()`，RQ 锁进出（`rq_lock_of`/`rq_unlock_of`）与切出/切入统计（`note_switch_prev`/`note_switch_next`）复用同一值；IRQ 屏蔽下 `tpidr_el1` 在调用期间不变，函数内不得重新读取。
 
 ### `for_each_sleeper(mut f: impl FnMut(&mut Task))`
 > sched | 遍历全局 SLEEPQ 上所有睡眠者（head → tail）；契约：IRQ 屏蔽窗内。
@@ -345,7 +441,7 @@ EEVDF+EDF 混合调度核：spawn 家族、freeze/thaw、抢占控制、SLEEPQ �
 > sched | F5 限流垄断者强制让点判据（02634905，2026-11-16）：`cur` 持 `HELD_THROTTLE` 位即应让点（限流 cur 不再续跑、核回 idle/park）。消费点 = `sched.rs` 让点路径（`go.is_none()` 臂）。v1.11 随迁〔02634905，经 c3717d95c 跨根收口入 base〕。
 
 ### `on_irq_tick(_tf: &mut hal::trap::TrapFrame)` `unsafe extern "C"`
-> sched | IRQ tick 槽（HAL `exception_irq` 经函数指针调）：expire 超时/片记账/pick 重调度。
+> sched | IRQ tick 槽（HAL `exception_irq` 经函数指针调）：expire 超时/片记账/pick 重调度。本体入口读一次 `cpu_id()`（IRQ 屏蔽下 `tpidr_el1` 在 handler 期间不变），reap 门、参与门、Draining 判定、LB tick 计数与副核让点分支复用同一值；handler 内不得重新读取。
 
 ### `on_sgi_resched(_tf: &mut hal::trap::TrapFrame)` `unsafe extern "C"`
 > sched | SGI 重调度槽（副核经 eret 回 park 环承接；不进 tick 语义面）。
@@ -356,11 +452,26 @@ EEVDF+EDF 混合调度核：spawn 家族、freeze/thaw、抢占控制、SLEEPQ �
 ### `nearest_dl_throttle_wake() -> Option<u64>`
 > sched | S5-c 逐任务限流的停泊醒源（深 park 醒源刀 2026-11-18）：`dl_on_ring()==0` 门常闭早退；门开 try_rq_lock（F3 非阻塞）只走本核环，过滤律镜像 lazy_unthrottle 四与门前三（**刻意不判到期**——过期 vd 必须入 min：停泊核要在已过期 vdeadline 醒），返被限流 DL 的 min vdeadline；try 失败返有界兜底臂 now+一片（锁竞争漏醒窗两形态〔对核偷取扫描持锁/SVC 窗放锁〕的严格更优收口——审查轮勘正）。阻塞 rq_lock 形违 F3 红线。
 
+### 每核空闲预测与共享执行资源
+
+`cpu_last_cstate(cpu)` 是最近一次空闲建议，不是固件下电回执。TEO 的命中与拦截桶均按次衰减；8 槽 Menu 短睡均值只计入实际早于预定时刻的非定时唤醒。按时完成的短定时事件推进历史环、淘汰旧样本，但不拉低下一次长睡眠的中断估计。
+
+主核和副核使用相同的约束：非 Online 或已声明的 SMT 同胞仍有队列工作时只建议 C0；保留与排空中的同胞也参与检查。没有 SMT 描述时跳过同胞扫描。深睡偏置只调整回本判据，退出延迟仍受真实剩余时间和平台尾延迟帽双重限制。此判断不充当物理簇下电同步屏障。
+
+### 定时到期的批次放置
+
+到期和普通信号唤醒共用最终入队检查，但定时中断不逐任务跑全域能耗评分。仅对可迁移、已离开 CPU、非实时截止类的用户线程，在家核占空比超过 819/1024 且仍有工作时尝试分流。节能偏置、定时合并、UltraSaver 或距上次迁移不足 2 ms 时仍回家。首次需要时才建立一份候选表，按可投递集合减保留核、排除运行队列非空及物理同胞仍在工作的核；占空比至少 768/1024 的目标不参与。
+
+可用余量为 `有效容量 × (1024 − 占空比) / 1024`，需覆盖线程当前有效需求。交互或 EPP Perf 取余量最大者，普通线程取够用的最小余量；并列优先同 LLC。最终在目标运行队列锁内再次验证生命周期，按实际入队核消耗同批物理核名额。没有满足条件的目标时不强制改变归属。仅是启发式分流，不是资源预留。
+
+### `sched::sleep_alarm(cpu) -> Option<u64>`
+> sched | 返回以硬件计数器周期为单位的有限睡眠闹钟，不是纳秒。CPU0 镜像全局队头，其它核只跟踪自己的最早有限截止。无期限等待、无闹钟或索引越界返回 `None`。同属一核的最早项被远端取消但仍有其他有限项时，允许一次早醒；在原截止持 SQ 重新投影。插入与删除在既有 SQ 窗内发布纯数值，锁外不读任务指针。`refresh_alarm_kt` 仅用于启动自测。
+
 ### `nearest_deadline_park() -> Option<u64>`
-> sched | [`nearest_deadline`] 的停泊三源形（深 park 醒源刀·审查轮风暴修定形）：追加 `nearest_dl_throttle_wake` 第三源——只供 park 武装点（idle_loop 双臂/secondary_main）；忙核面（tick 收紧臂/block 忙核臂）刻意不含：过期 vd 经 tighten 无 d>now 门写过去 CVAL=IRQ 风暴（每 DL 周期复发至多一片——忙核本有 ≤1 片片尽 pick 兜底零收益）。
+> sched | 停泊时合并 `sleep_alarm`、带限流翻期、逐任务 DL 截止、本核残留限流与排空重试。无任务且没有本地定时等待的副核可停表，靠入队 SGI 唤醒。忙核只收紧到本核闹钟与带翻期的较早者；不把过期 DL 任务截止写入忙核定时器。所有已因其它工作醒来的核仍可在 tick 帮助处理全局过期项。
 
 ### `nearest_deadline() -> Option<u64>`
-> sched | 最近截止时刻两源 min（S-3a tickless park 武装面——子案 §9.5 步 A）：SLEEPQ 队头 wait_deadline + `band::nearest_throttle_wake`（F5 带级护栏）。park 武装点应走三源形 [`nearest_deadline_park`]（含 S5-c 逐任务第三源——深 park 醒源刀 2026-11-18；忙核面刻意不含，见彼注）。
+> sched | 精确查询全局升序 SLEEPQ 队头与限流带截止的较早值。保持 `Some(u64::MAX)`（仅有无限等待）与 `None`（空队）之间的区别。该接口在 IRQ 屏蔽、满足 SQ 锁序时调用；不用于副核本地定时器投影。
 
 ### `yield_slice_return(&self, t: &mut Task, rq: &Runqueue)`（`Fair` 固有方法）
 > class | yield 片归还（moss `yield_slice` 语义的 BerryOS 形态）——让出者不得带片优势。
@@ -902,12 +1013,12 @@ intent（u8）第一类输入：六档词汇表（ADR #58）+ send/recv 两侧�
 > dvfs | 纯函数：运行期压力 → Q10 定点缩放因子（1024 = 不限）。判序取最严重档：`thermal_level >= THERMAL_CRITICAL` 或 `power_reserve` → **256**（25%）；`thermal_level >= THERMAL_SEVERE` 或 `power_mode >= POWER_MODE_AOD` → **512**（50%）；`wake_flood_active` 或 `mem_pressure >= 2` → **768**（75%）；其余（nominal）→ **1024**。ktest `test_runtime_pressure_dvfs` 直测。
 
 #### `apply_runtime_pressure(p: &RuntimePressure)`
-> dvfs | 落账面：逐 DVFS 层级（Little/Mid/Big/Prime）按该层级 `fmax` 折算频率帽（`fmax × factor / 1024`，向下取整），走 `CAP_SRC_POWER` 槽（**不碰** `CAP_SRC_THERMAL` 的 per-CPU 热压联动，避免与热控来源双写竞争）；`factor == 1024` 或该层级无 EM 域（`fmax == 0`）时写 `0`（解除本来源限频——**零漂移**）。调用点 = `tier::set_runtime_pressure` / `tier::runtime_pressure_reset`。
+> dvfs | 独立发布运行压力比例，不写 `CAP_SRC_POWER` 或其余四个绝对上限。每个物理域按 `fmax × factor / 1024` 与五路非零绝对帽取小。`factor == 1024` 只解除比例限制。层级查询取当前在线域的最大 `fmax` 计算压力上限，拓扑改变不沿用已离线快簇的旧值。调用点 = `tier::set_runtime_pressure` / `tier::runtime_pressure_reset`。
 
 ### dvfs 频率帽来源（dvfs.rs，Wave 2CO）
 
 #### `CAP_SRC_PM: usize`
-> dvfs | 频率帽来源常量：**PM governor 服务终裁**（`berry-power` 常驻循环每 50ms 经 0x65 `power_cap_commit` 逐层提交 `FreqPlan` 目标频）。与 `CAP_SRC_POWER` 分席——runtime pressure 内核自适应与用户态服务终裁互不覆盖；聚合面取非零最小值（0 = 无限制）。
+> dvfs | 频率帽来源常量：**PM governor 服务终裁**（`berry-power` 常驻循环每 50ms 经 0x65 `power_cap_commit` 逐层提交 `FreqPlan` 目标频）。与 `CAP_SRC_POWER` 分席——绝对功率墙、运行压力比例与用户态服务终裁互不覆盖；聚合面取非零最小值（0 = 无限制）。
 
 **类型 re-export**：`HardwareCaps`（`berry_tierface` 单源；`sched` 消费面）。
 

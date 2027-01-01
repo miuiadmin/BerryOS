@@ -442,3 +442,36 @@ fn axis_lock_dominant_axis_and_cross_freeze() {
     );
     assert_eq!(msgs.len(), 1, "对角 (5,5) 欧氏 50 ≤ 64 不出手势（仅 Press）");
 }
+
+/// 多行 Edit 点第二行左端：光标落到第二行首（偏移 2），不是首行 0。行几何（y 区间 +
+/// 字节范围）由 paint 每帧记录（`text_edit::EditGeo`），Release 的 (x, y) 据此选行、再在
+/// 行内按 x 选字节——此前只传 x，任何行都按首行算。
+#[test]
+fn multiline_edit_tap_selects_the_tapped_row() {
+    use berry_gfx::cmd::{CommandEncoder, GlyphPos};
+    use berry_guiproto::{PHASE_DOWN, PHASE_UP};
+    use berry_ui::desc::{EditProps, TextBuf};
+    use berry_ui::hit::PtrEvent;
+    let mut ui = berry_ui::UiMain::new(320, 200);
+    let root = ui.root();
+    let e = ui
+        .add(
+            root,
+            ViewSpec { kind: ViewKind::Edit, key: 0, props: Props::Edit(EditProps { placeholder: TextBuf::new(b"").unwrap(), max_len: 64, max_lines: 4, readonly: false }) },
+        )
+        .unwrap();
+    ui.set_input_text(e, b"a\nbcd").unwrap();
+    ui.layout();
+    let b = ui.bounds(e).unwrap();
+    let mut enc = CommandEncoder::new();
+    let mut scratch = [GlyphPos { ch: 0, x: 0, y: 0 }; 16];
+    let _ = ui.render_frame(0, &mut scratch, &mut enc);
+    // @1: EDIT_ROW0 = 12, EDIT_STEP = 20 → row 1 spans [b.y + 32, b.y + 52).
+    let row1_y = (b.y + 12 + 20 + 5) as u32;
+    let x = (b.x + 6) as u32;
+    ui.push_pointer(PtrEvent::from_wire(PHASE_DOWN, 0, x, row1_y, 1, 0, 0)).unwrap();
+    ui.push_pointer(PtrEvent::from_wire(PHASE_UP, 0, x, row1_y, 2, 0, 0)).unwrap();
+    let msgs: Vec<Msg> = ui.pump_input(0).iter().copied().collect();
+    assert!(msgs.iter().any(|m| matches!(m, Msg::Release { node: n, .. } if *n == e)), "the tap releases on the edit: {msgs:?}");
+    assert_eq!(ui.input_caret(e), Some(2), "tap on row 2 near the left edge selects the start of row 2 (bounds={b:?})");
+}

@@ -26,6 +26,31 @@ use berry_gfx::font::FontSize;
 
 /// 连续像素字号上限（em 像素高；512 × 64 = 32768 ≤ u16::MAX，永不溢 `GlyphKey.size`）。
 pub const MAX_TEXT_PX: u16 = 512;
+/// 节点字体脸哨兵值：继承 `Ui` 的当前默认字体族/脸。
+pub const FACE_INHERIT: u8 = u8::MAX;
+/// 约定字体脸槽位（与 `tokens::FontFamily` 一一对应，3.. 供应用自定义脸与回落脸）。
+pub const FACE_SANS: u16 = 0;
+pub const FACE_MONO: u16 = 1;
+pub const FACE_SERIF: u16 = 2;
+pub const FACE_CUSTOM_BASE: u16 = 3;
+
+/// 字体族 → 约定字体脸槽位（Sans=0 / Mono=1 / Serif=2）。
+pub const fn face_for_family(family: crate::tokens::FontFamily) -> u16 {
+    match family {
+        crate::tokens::FontFamily::Sans => FACE_SANS,
+        crate::tokens::FontFamily::Mono => FACE_MONO,
+        crate::tokens::FontFamily::Serif => FACE_SERIF,
+    }
+}
+
+/// 约定字体脸槽位 → 字体族（未知或自定义槽位折回 Sans）。
+pub const fn family_for_face(face: u16) -> crate::tokens::FontFamily {
+    match face {
+        FACE_MONO => crate::tokens::FontFamily::Mono,
+        FACE_SERIF => crate::tokens::FontFamily::Serif,
+        _ => crate::tokens::FontFamily::Sans,
+    }
+}
 
 /// 连续像素字号 `em_px` 的行框高（像素）：`round(em_px × 8 / 7)`，与三档老值精确对齐
 /// （14 → 16、28 → 32、42 → 48），且不低于 `em_px.max(1)`。
@@ -153,6 +178,21 @@ pub trait TextMetrics {
     fn measure_em(&self, text: &[u8], em: TextEm) -> (u32, u32) {
         self.measure_px(text, em.em)
     }
+
+    /// 按指定字体脸槽位测量档位字号宽高（多字体节点覆写用；缺省沿用活动脸）。
+    fn measure_face(&self, text: &[u8], scale: u8, _face: u16) -> (u32, u32) {
+        self.measure(text, scale)
+    }
+
+    /// 按指定字体脸槽位测量连续像素字号宽高（缺省沿用活动脸）。
+    fn measure_px_face(&self, text: &[u8], em_px: u16, _face: u16) -> (u32, u32) {
+        self.measure_px(text, em_px)
+    }
+
+    /// 按指定字体脸槽位测量有效字号宽高（缺省沿用活动脸）。
+    fn measure_em_face(&self, text: &[u8], em: TextEm, _face: u16) -> (u32, u32) {
+        self.measure_em(text, em)
+    }
 }
 
 /// v1 等宽供件：`FontSize` 单源——宽 = `len × cell_w`（u64 累计饱和
@@ -237,6 +277,20 @@ pub trait TextEngine: TextMetrics {
     /// 排位缓冲里的第 `i` 个字形（上一次 [`TextEngine::plan`] 的结果）。
     fn placed(&self, _i: usize) -> Option<Placed> {
         None
+    }
+
+    /// 取走当前排位缓冲（帧内复用：落笔核收集遍排好的位，落笔遍同一节点不再
+    /// 重排）。缺省 `None` = 引擎不支持，调用方照旧每遍 `plan`。
+    #[cfg(feature = "vector")]
+    fn take_line(&mut self) -> Option<alloc::vec::Vec<Placed>> {
+        None
+    }
+
+    /// 恢复 [`Self::take_line`] 取走的排位缓冲，之后 [`Self::placed`] 读它。
+    /// 返 `false` = 引擎不支持，调用方须重新 `plan`。
+    #[cfg(feature = "vector")]
+    fn restore_line(&mut self, _line: alloc::vec::Vec<Placed>) -> bool {
+        false
     }
 
     /// 登记表里查这个键。

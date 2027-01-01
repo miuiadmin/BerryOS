@@ -137,28 +137,34 @@ fn page_frame(
             props: Props::Stack(StackProps { align: StackAlign::Start }),
         },
     )?;
-    ui.add(
-        page,
-        ViewSpec {
-            kind: ViewKind::Rect,
-            key: 0,
-            props: Props::Rect(RectProps { bg: PAGE_BG, w: Some(w), h: Some(h), radius: 0 }),
-        },
-    )?;
-    let content = ui.add(
-        page,
-        ViewSpec {
-            kind: ViewKind::Col,
-            key: 0,
-            props: Props::Col(ColProps {
-                gap: 0,
-                w: Some(w),
-                h: Some(h),
-                cross: CrossAlign::Stretch,
-            }),
-        },
-    )?;
-    Ok((page, content))
+    let result = (|| -> Result<NodeId, UiError> {
+        ui.add(
+            page,
+            ViewSpec {
+                kind: ViewKind::Rect,
+                key: 0,
+                props: Props::Rect(RectProps { bg: PAGE_BG, w: Some(w), h: Some(h), radius: 0 }),
+            },
+        )?;
+        let content = ui.add(
+            page,
+            ViewSpec {
+                kind: ViewKind::Col,
+                key: 0,
+                props: Props::Col(ColProps {
+                    gap: 0,
+                    w: Some(w),
+                    h: Some(h),
+                    cross: CrossAlign::Stretch,
+                }),
+            },
+        )?;
+        Ok(content)
+    })();
+    if result.is_err() {
+        let _ = ui.remove(page);
+    }
+    result.map(|content| (page, content))
 }
 
 /// 应用列表行句柄（命中映射面——Card/Row/Pad/Text 四节点皆归本行）。
@@ -183,6 +189,12 @@ pub struct AppPage {
     /// 行表（前 `rows_n` 激活）。
     pub rows: [AppRow; APP_ROWS_MAX],
     pub rows_n: usize,
+    /// 搜索行右侧的注记节点（原静态 "fixed filters"）：有应用因行数截断/首字母桶满而不可达时，
+    /// 改写成 "+N more — narrow with filters"，否则保持 "fixed filters"。零新节点。
+    pub note: NodeId,
+    /// 注记当前文案（与节点文本同步；a11y 重建时按它回填标签）。
+    pub note_text: [u8; 40],
+    pub note_len: u8,
 }
 
 /// ListItem 行高（big = pattern::LISTITEM_H @3x；紧凑 = 48px @1x 触控
@@ -201,8 +213,9 @@ pub fn build_apps(
     filter: u8,
 ) -> Result<AppPage, UiError> {
     let (page, content) = page_frame(ui, host, w, h)?;
-    let (item_h, item_gap) = item_geometry(big);
-    let title = if big { FontSize::S32x48 } else { FontSize::S16x32 };
+    let result = (|| -> Result<AppPage, UiError> {
+        let (item_h, item_gap) = item_geometry(big);
+        let title = if big { FontSize::S32x48 } else { FontSize::S16x32 };
     let body = if big { FontSize::S24x48 } else { FontSize::S16x32 };
     let small = if big { FontSize::S16x32 } else { FontSize::S8x16 };
     let pad = if big { 36 } else { 12 };
@@ -239,7 +252,9 @@ pub fn build_apps(
             }),
         },
     )?;
-    ui.add(search_row, text_spec(b"fixed filters", GRAY, small)?)?;
+    let note = ui.add(search_row, text_spec(b"fixed filters", GRAY, small)?)?;
+    // 注记进无障碍表：读屏也要知道"有 N 个应用被藏、去筛选"；set_text 会同步该标签。
+    ui.set_a11y(note, berry_ui::ROLE_TEXT, b"fixed filters")?;
     spacer(ui, content, gap)?;
 
     // 固定过滤词表（Search 3b 降级）：选中 = brand 底白字；未选 = 深底
@@ -275,7 +290,7 @@ pub fn build_apps(
         + 3 * gap
         + 48
         + if big { 32 } else { 16 };
-    let budget = h.saturating_sub(fixed);
+    let budget = h.saturating_sub(tab_bar_h(w)).saturating_sub(fixed);
     let pitch = item_h + item_gap;
     let rows_n = ((budget / pitch.max(1)) as usize).clamp(1, APP_ROWS_MAX);
 
@@ -343,9 +358,17 @@ pub fn build_apps(
         let text = ui.add(padding, text_spec(b"", PAGE_BG, body)?)?;
         *r = AppRow { card, row, pad: padding, text, app: None };
     }
-    let mut page = AppPage { node: page, list, words, rows, rows_n };
-    apply_filter(ui, &mut page, filter)?;
-    Ok(page)
+        const BASE: &[u8] = b"fixed filters";
+        let mut note_text = [0u8; 40];
+        note_text[..BASE.len()].copy_from_slice(BASE);
+        let mut page = AppPage { node: page, list, words, rows, rows_n, note, note_text, note_len: BASE.len() as u8 };
+        apply_filter(ui, &mut page, filter)?;
+        Ok(page)
+    })();
+    if result.is_err() {
+        let _ = ui.remove(page);
+    }
+    result
 }
 
 /// 过滤词换选视觉（Text bg 双色翻转——set_props 全换）。
@@ -370,9 +393,41 @@ fn word_face(ui: &mut UiMain, node: NodeId, word: &[u8], selected: bool, small: 
 /// 应用过滤：注册表序扫匹配项装前 `rows_n` 行（set_text 换文 + app 位
 /// 回填）；不足帽位的尾行留空（短列表留白如实——行序稳定优先，不做
 /// 折叠动画面）。幂等；空 label 文本零宽不占视觉面。
+/// 注记文案：`hidden` = 当前筛选桶里匹配但没放上行的应用数（0 → 原注记）。
+pub(crate) fn note_bytes(hidden: usize, buf: &mut [u8; 40]) -> &[u8] {
+    const BASE: &[u8] = b"fixed filters";
+    if hidden == 0 {
+        buf[..BASE.len()].copy_from_slice(BASE);
+        return &buf[..BASE.len()];
+    }
+    let mut n = 0;
+    buf[n] = b'+';
+    n += 1;
+    let mut tmp = [0u8; 10];
+    let mut t = 0;
+    let mut v = hidden;
+    loop {
+        tmp[t] = b'0' + (v % 10) as u8;
+        t += 1;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    while t > 0 {
+        t -= 1;
+        buf[n] = tmp[t];
+        n += 1;
+    }
+    const TAIL: &[u8] = b" more - narrow with filters";
+    buf[n..n + TAIL.len()].copy_from_slice(TAIL);
+    n += TAIL.len();
+    &buf[..n]
+}
+
 pub fn apply_filter(ui: &mut UiMain, page: &mut AppPage, filter: u8) -> Result<(), UiError> {
     let reg = icons::registry();
+    let matched = reg.iter().filter(|e| filter_matches(filter, *e.id_bytes().first().unwrap_or(&b'A'))).count();
     let mut pick = 0usize;
+    let mut shown = 0usize;
     for r in page.rows.iter_mut().take(page.rows_n) {
         let mut found = None;
         while pick < reg.len() {
@@ -389,8 +444,14 @@ pub fn apply_filter(ui: &mut UiMain, page: &mut AppPage, filter: u8) -> Result<(
             None => (None, b""),
         };
         r.app = app;
+        if app.is_some() {
+            shown += 1;
+        }
         ui.set_text(r.text, label)?;
     }
+    let nb = note_bytes(matched.saturating_sub(shown), &mut page.note_text);
+    page.note_len = nb.len() as u8;
+    ui.set_text(page.note, nb)?;
     Ok(())
 }
 
@@ -485,7 +546,12 @@ pub fn build_settings(
     settings: &Settings,
 ) -> Result<SettingsPage, UiError> {
     let (page, content) = page_frame(ui, host, w, h)?;
-    let (item_h, _gap) = item_geometry(big);
+    // 大档的四行控件和四组标题要留出标签栏；横向展开/分区过矮时用现有紧凑档。
+    let big_height = 36 + 48 + 4 * (48 + 32 + 24) + 4 * pattern::LISTITEM_H + 32;
+    let big = big && h.saturating_sub(tab_bar_h(w)) >= big_height;
+    let result = (|| -> Result<SettingsPage, UiError> {
+        let (item_h, _gap) = item_geometry(big);
+
     let title = if big { FontSize::S32x48 } else { FontSize::S16x32 };
     let body = if big { FontSize::S24x48 } else { FontSize::S16x32 };
     let small = if big { FontSize::S16x32 } else { FontSize::S8x16 };
@@ -584,18 +650,23 @@ pub fn build_settings(
         ui.add(content, text_spec(b"1 Home   2 Apps   3 Settings", GRAY, small)?)?;
     }
 
-    Ok(SettingsPage {
-        node: page,
-        boot_toggle,
-        theme_light,
-        theme_dark,
-        anim_seg,
-        vol_slider,
-        boot_label,
-        theme_label,
-        anim_label,
-        vol_label,
-    })
+        Ok(SettingsPage {
+            node: page,
+            boot_toggle,
+            theme_light,
+            theme_dark,
+            anim_seg,
+            vol_slider,
+            boot_label,
+            theme_label,
+            anim_label,
+            vol_label,
+        })
+    })();
+    if result.is_err() {
+        let _ = ui.remove(page);
+    }
+    result
 }
 
 /// Radio 组互斥执法（引擎只置位——清位归本面）。
@@ -649,9 +720,13 @@ pub fn row_press_entries(page: &AppPage, out: &mut [(NodeId, NodeId)]) -> usize 
     n
 }
 
+pub(crate) fn tab_bar_h(width: u32) -> u32 {
+    if width >= 600 { pattern::BOTTOMTABS_H } else { 48 }
+}
+
 /// BottomTabs 建树糖消费封口（desktop.rs 两档共用——big 走 pattern
 /// 冻结名 `bottom_tabs`；紧凑 @1x 镜像同构）。挂在 `parent`（desktop 的
-/// 条宿主 Stack——实例整条重建换选的 z 槽）。返回 (实例根, 页位节点序)。
+/// 零高定位锚——实例自带定高）。返回 (实例根, 页位节点序)。
 pub fn build_tab_bar(
     ui: &mut UiMain,
     parent: NodeId,
@@ -659,7 +734,7 @@ pub fn build_tab_bar(
 ) -> Result<(NodeId, [NodeId; 3]), UiError> {
     let (vp_w, _) = ui.viewport();
     let big = vp_w >= 600;
-    let bar_h = if big { pattern::BOTTOMTABS_H } else { 48 };
+    let bar_h = tab_bar_h(vp_w);
     // 实例根 Col：满宽定高——pattern 的底条 Rect/Row 与页位都落其内，
     // 摘除即整条消失（重建零残）。
     let inst = ui.add(
@@ -675,7 +750,8 @@ pub fn build_tab_bar(
             }),
         },
     )?;
-    let nodes = if big {
+    let result = (|| -> Result<(NodeId, [NodeId; 3]), UiError> {
+        let nodes = if big {
         let slots = [
             TabSlot { icon: icons::NAV_HOME, label: b"Home", selected: selected == 0 },
             TabSlot { icon: icons::NAV_RECENTS, label: b"Apps", selected: selected == 1 },
@@ -745,6 +821,11 @@ pub fn build_tab_bar(
         cells
     };
     Ok((inst, nodes))
+    })();
+    if result.is_err() {
+        let _ = ui.remove(inst);
+    }
+    result
 }
 
 // ---- 纯函数测试面（零 RPC/零 fd——同 settings_io 注）----
@@ -774,6 +855,14 @@ mod tests {
         assert!(!filter_matches(1, b'0'));
     }
 
+    /// 注记：无截断保持原文；有截断给出数量与下一步（筛选词）。两位数边界。
+    #[test]
+    fn note_reports_hidden_apps() {
+        let mut b = [0u8; 40];
+        assert_eq!(note_bytes(0, &mut b), b"fixed filters");
+        assert_eq!(note_bytes(5, &mut b), b"+5 more - narrow with filters");
+        assert_eq!(note_bytes(42, &mut b), b"+42 more - narrow with filters");
+    }
     /// 过滤词表恰四档、域外 filter 值宽容为 ALL（防御面）。
     #[test]
     fn filter_words_and_fallback() {

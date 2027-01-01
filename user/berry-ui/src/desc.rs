@@ -302,20 +302,65 @@ pub struct PadProps {
 /// [`crate::Ui::insets`] 读；[`crate::pattern::page`] 按它把顶栏/底栏的
 /// 背景铺进安全区、内容区夹在两栏之间。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 四边安全区 + 铰链带（G6 刀 1——`WmInsets.hinge` 投影到 UI 侧；`None` = 无铰链/展开态）。
+/// 铰链不是边——`content_rect` 只用四边；布局把铰链当"中间 cutout"是 G3 刀 2 的事。
 pub struct Insets {
     pub top: u32,
     pub right: u32,
     pub bottom: u32,
     pub left: u32,
+    pub hinge: Option<berry_guiproto::Hinge>,
 }
 
+impl From<berry_guiproto::WmInsets> for Insets {
+    fn from(ins: berry_guiproto::WmInsets) -> Self {
+        // 同一底边以遮挡较大的为准；与输入投递和 berry-sdk::SafeInsets 一致。
+        Self {
+            top: ins.status_top.into(),
+            right: ins.cutout_right.into(),
+            bottom: ins.nav_bottom.max(ins.ime_bottom).into(),
+            left: ins.cutout_left.into(),
+            hinge: (ins.hinge != berry_guiproto::HINGE_NONE).then_some(ins.hinge),
+        }
+    }
+}
+
+/// Tabs/Seg 数量上限（切片 UI-健壮性）：此前只校验非零与 active 合法，描述层
+/// 可传 u32::MAX——paint 按 count 逐段/逐页发命令（段宽 0 也画分隔线），单帧
+/// 数十亿次迭代直接卡死。32/64 远超任何真实设计（现役组件 4–8），只拦荒谬值。
+pub const SEGMENT_COUNT_MAX: u32 = 32;
+pub const TAB_COUNT_MAX: u32 = 64;
+
 impl Insets {
+    /// 叠加拓扑面板的 inset：四边取大；铰链以面板为准、面板无则沿用 WM 的。
+    /// 用于把 WM 原始 system_insets 与拓扑 panel_insets 合成有效边距——两侧各自
+    /// 保留原值，面板换掉/消失时不会把上一块面板的铰链或边距遗留进合成结果。
+    pub fn with_panel(&self, panel: &Insets) -> Insets {
+        Insets {
+            top: self.top.max(panel.top),
+            right: self.right.max(panel.right),
+            bottom: self.bottom.max(panel.bottom),
+            left: self.left.max(panel.left),
+            hinge: panel.hinge.or(self.hinge),
+        }
+    }
+
+
     /// 四边全零（无系统栏——老行为）。
-    pub const ZERO: Insets = Insets { top: 0, right: 0, bottom: 0, left: 0 };
+    pub const ZERO: Insets = Insets { top: 0, right: 0, bottom: 0, left: 0, hinge: None };
 
     /// 四边是否全零。
     pub fn is_zero(&self) -> bool {
         *self == Insets::ZERO
+    }
+
+    /// 四边内缩后的物理像素矩形，坐标与布局、触摸同为左闭右开。
+    /// 先收进引擎坐标域，再逐边扣减；对边重叠时该轴为空。
+    pub fn content_rect(self, width: u32, height: u32) -> crate::damage::RectI {
+        use crate::damage::{u32_to_i32_sat as px, RectI};
+        let (w, h) = (px(width), px(height));
+        let (x, y) = (px(self.left).min(w), px(self.top).min(h));
+        RectI::new(x, y, w - x - px(self.right), h - y - px(self.bottom))
     }
 }
 
@@ -1432,8 +1477,8 @@ fn validate_phase1(kind: ViewKind, props: &Props) -> Result<(), AstError> {
         (ViewKind::Scroll, Props::Scroll(p)) if p.offset_y > p.content_height => {
             Err(AstError::BadValue { kind, got: p.offset_y })
         }
-        (ViewKind::Tabs, Props::Tabs(p)) if p.tab_count == 0 => {
-            Err(AstError::BadValue { kind, got: 0 })
+        (ViewKind::Tabs, Props::Tabs(p)) if p.tab_count == 0 || p.tab_count > TAB_COUNT_MAX => {
+            Err(AstError::BadValue { kind, got: p.tab_count })
         }
         (ViewKind::Tabs, Props::Tabs(p)) if p.active >= p.tab_count => {
             Err(AstError::BadValue { kind, got: p.active })
@@ -1460,8 +1505,8 @@ fn validate_p1_nine(kind: ViewKind, props: &Props) -> Result<(), AstError> {
         (ViewKind::Step, Props::Step(p)) if p.value > p.max => {
             Err(AstError::BadValue { kind, got: p.value })
         }
-        (ViewKind::Seg, Props::Seg(p)) if p.segment_count == 0 => {
-            Err(AstError::BadValue { kind, got: 0 })
+        (ViewKind::Seg, Props::Seg(p)) if p.segment_count == 0 || p.segment_count > SEGMENT_COUNT_MAX => {
+            Err(AstError::BadValue { kind, got: p.segment_count })
         }
         (ViewKind::Seg, Props::Seg(p)) if p.active >= p.segment_count => {
             Err(AstError::BadValue { kind, got: p.active })
@@ -2097,8 +2142,8 @@ fn parse_props(kind: ViewKind, src: &[u8]) -> Result<(Props, usize), AstError> {
         ViewKind::Tabs => {
             need(12)?;
             let (tab_count, active, on_switch) = (u32at(0), u32at(4), u32at(8));
-            if tab_count == 0 {
-                return Err(AstError::BadValue { kind, got: 0 });
+            if tab_count == 0 || tab_count > TAB_COUNT_MAX {
+                return Err(AstError::BadValue { kind, got: tab_count });
             }
             if active >= tab_count {
                 return Err(AstError::BadValue { kind, got: active });
@@ -2177,8 +2222,8 @@ fn parse_props(kind: ViewKind, src: &[u8]) -> Result<(Props, usize), AstError> {
         ViewKind::Seg => {
             need(12)?;
             let (segment_count, active, on_change) = (u32at(0), u32at(4), u32at(8));
-            if segment_count == 0 {
-                return Err(AstError::BadValue { kind, got: 0 });
+            if segment_count == 0 || segment_count > SEGMENT_COUNT_MAX {
+                return Err(AstError::BadValue { kind, got: segment_count });
             }
             if active >= segment_count {
                 return Err(AstError::BadValue { kind, got: active });
@@ -2595,7 +2640,7 @@ pub(crate) fn parse_node(
 /// roundtrip 字节相等的前提）。
 fn apply_size_block(
     kind: ViewKind,
-    mut props: Props,
+        mut props: Props,
     src: &[u8],
     pos: &mut usize,
 ) -> Result<Props, AstError> {
@@ -2642,7 +2687,7 @@ fn apply_size_block(
 /// → cross_from_u8 的 UnknownProp。
 fn apply_align_block(
     kind: ViewKind,
-    mut props: Props,
+        mut props: Props,
     src: &[u8],
     pos: &mut usize,
 ) -> Result<Props, AstError> {
@@ -2953,8 +2998,9 @@ fn build_node(
     nodes[slot] = Some(crate::Node {
         gen: gens[slot],
         alive: true,
+        fill_w: false,
         kind: spec.kind,
-        key: spec.key,
+                key: spec.key,
         props: spec.props,
         parent: parent.unwrap_or(u32::MAX),
         first_child: u32::MAX,
@@ -2970,6 +3016,7 @@ fn build_node(
         paint_dirty: true,
         ox: 0,
         oy: 0,
+        shadow_blur: 0,
     });
     // a11y 块载荷落侧表（D12：Node 冻结 19 字段无 a11y 位——表存
     // NodeId（gen<<16|slot，gen 取本槽现行值），发射面三重对拍防悬空）
@@ -3044,7 +3091,7 @@ pub struct DescBuilder {
 #[derive(Clone, Copy)]
 struct BFrame {
     kind: ViewKind,
-    /// 层首字节位（flags 字节 = base+1——块 API 就地点旗）。
+        /// 层首字节位（flags 字节 = base+1——块 API 就地点旗）。
     base: usize,
     /// child_count 占位字节位（块插位 = 当前占位处；end 回填）。
     count_pos: usize,
@@ -3064,7 +3111,7 @@ impl DescBuilder {
             len: 0,
             frames: [BFrame {
                 kind: ViewKind::Root,
-                base: 0,
+                                base: 0,
                 count_pos: 0,
                 children: 0,
                 blocks: 0,
@@ -3374,6 +3421,27 @@ impl Default for DescBuilder {
 
 #[cfg(test)]
 mod tests {
+    // —— G6 刀 1：WmInsets → Insets 带铰链 ——
+    #[test]
+    fn insets_from_wm_carries_hinge() {
+        use berry_guiproto as gp;
+        let none = Insets::from(gp::WM_INSETS_ZERO);
+        assert_eq!(none.hinge, None, "HINGE_NONE → None");
+        assert!(none.is_zero(), "无铰链零边 = ZERO");
+        let hg = gp::Hinge { x: 0, y: 960, w: 1088, h: 4, angle_deg: 0 };
+        let ins = Insets::from(gp::WmInsets { status_top: 100, hinge: hg, ..gp::WM_INSETS_ZERO });
+        assert_eq!(ins.hinge, Some(hg), "铰链透传");
+        assert_eq!(ins.top, 100);
+        assert!(!ins.is_zero(), "有铰链或有边 = 非 ZERO");
+        // 展开态 angle=180 但 h≠0——仍是 Some（刀 2 按角度决定布局是否用）
+        let open = gp::Hinge { angle_deg: 180, ..hg };
+        assert_eq!(Insets::from(gp::WmInsets { hinge: open, ..gp::WM_INSETS_ZERO }).hinge, Some(open));
+        // content_rect 只看四边——铰链不影响
+        let r1 = ins.content_rect(1088, 1920);
+        let r2 = Insets { hinge: None, ..ins }.content_rect(1088, 1920);
+        assert_eq!(r1, r2, "铰链不进 content_rect");
+    }
+
     use super::*;
     use crate::Ui;
     use berry_gfx::cmd::Color;
@@ -3396,6 +3464,39 @@ mod tests {
             "top-level sibling after closed root rejected"
         );
         assert_eq!(b.len(), len_after_root, "rejected begin must not append bytes");
+    }
+
+    /// Tabs/Seg 数量上限：描述层（编码与解析两侧）与 props 校验同律拒收荒谬计数——
+    /// 此前只拦零与 active 越界，paint 按 count 逐段/逐页发命令，u32::MAX 一帧数十亿迭代。
+    #[test]
+    fn builder_and_parser_reject_absurd_tabs_and_segment_counts() {
+        let mut b = DescBuilder::new();
+        b.begin(ViewKind::Root, 0, &Props::Root).unwrap();
+        let before = b.len();
+        assert_eq!(
+            b.begin(ViewKind::Seg, 0, &Props::Seg(SegProps { segment_count: SEGMENT_COUNT_MAX + 1, active: 0, on_change: 0 })),
+            Err(AstError::BadValue { kind: ViewKind::Seg, got: SEGMENT_COUNT_MAX + 1 }),
+            "builder rejects segment_count above the cap"
+        );
+        assert_eq!(
+            b.begin(ViewKind::Tabs, 0, &Props::Tabs(TabsProps { tab_count: TAB_COUNT_MAX + 1, active: 0, on_switch: 0 })),
+            Err(AstError::BadValue { kind: ViewKind::Tabs, got: TAB_COUNT_MAX + 1 }),
+            "builder rejects tab_count above the cap"
+        );
+        assert_eq!(b.len(), before, "rejected begin must not append bytes");
+        b.begin(ViewKind::Seg, 0, &Props::Seg(SegProps { segment_count: SEGMENT_COUNT_MAX, active: 0, on_change: 0 }))
+            .expect("the cap itself is accepted");
+        b.end().unwrap();
+        // Parser side: hand-built wire = kind, flags, count LE, active LE, handler LE.
+        let mut w = vec![KIND_SEG, 0];
+        w.extend_from_slice(&(SEGMENT_COUNT_MAX + 1).to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_node(&w), Err(AstError::BadValue { kind: ViewKind::Seg, got: SEGMENT_COUNT_MAX + 1 }));
+        // Direct props validation agrees.
+        assert!(crate::widget_value_ok(&Props::Seg(SegProps { segment_count: SEGMENT_COUNT_MAX, active: 0, on_change: 0 })));
+        assert!(!crate::widget_value_ok(&Props::Seg(SegProps { segment_count: SEGMENT_COUNT_MAX + 1, active: 0, on_change: 0 })));
+        assert!(!crate::widget_value_ok(&Props::Tabs(TabsProps { tab_count: u32::MAX, active: 0, on_switch: 0 })));
     }
 
     /// DescBuilder::begin 对基础 kind（Root/Rect/Text/Col/Row/Pad/Image/Icon）同样须拒收 kind 与 props 错配。
@@ -3422,7 +3523,7 @@ mod tests {
                 root,
                 ViewSpec {
                     kind: ViewKind::Rect,
-                    key: 0,
+                                        key: 0,
                     props: Props::Rect(RectProps { bg: Color { r: 1, g: 2, b: 3 }, w: Some(10), h: Some(10), radius: 0 }),
                 },
             )
@@ -3432,7 +3533,7 @@ mod tests {
                 root,
                 ViewSpec {
                     kind: ViewKind::Rect,
-                    key: 0,
+                                        key: 0,
                     props: Props::Rect(RectProps { bg: Color { r: 4, g: 5, b: 6 }, w: Some(10), h: Some(10), radius: 0 }),
                 },
             )

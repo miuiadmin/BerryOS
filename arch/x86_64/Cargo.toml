@@ -17,6 +17,26 @@ license = "Apache-2.0"
 [workspace]
 
 [features]
+# PVH 执行 MADT / INIT-SIPI / 双向中断探针，并在自检后进入共享 kernel-only
+# scheduler gate；用户态 AP 调度仍由 per-CPU TSS/GS/TLB 刀补齐。
+pvh-smp = ["bsp-idle-loop"]
+# K1 刀 3：每任务独立 L4 + CR3 切换（docs/x86地址空间切换设计草案-v0.2.md）。
+# 默认关——四用户任务共享内核页表（P7-x16 原行为）；开 = 各自 L4，`activate_aspace`
+# 首次写真 CR3。探针：`probe-x86-smp.py --features k1-aspace`（待加）。
+k1-aspace = []
+# K3 刀 15：HPET 时基（自由计数 + AP oneshot 统一单位；PIT 周期照跑驱动 BSP 边界，BSP 不发
+# 一次性）。QEMU 的 HPET 不置 CNT_SIZE_CAP、legacy 路由会把 IRQ0 从 PIT 改接——只开 ENABLE。
+x86-hpet = []
+# K3 刀 15：BSP 进共享 `idle_loop`（代替 `park()` = hlt 环）+ x86 HAL 的 WFI 语义（IF=0 的
+# hlt 不醒：查 pending 后 sti/hlt/popfq；AP 环 IF=1 仍是裸 hlt）。2026-11 落地链：帧分配器
+# 尾页 bug → .bss 清零伪装成"阻塞任务丢失"；WFI 语义缝 → 单核不派发；探针射落门 → EL0 误判。
+# 默认矩阵 5/5 ×2、扩展 12/12、smp1/smp2 遥测任务 4 次超时唤醒后打印。
+bsp-idle-loop = ["x86-hpet"]
+# 反向开关：回到旧的 BSP `park()` 环（周期拍边界 + AP 侧 sleep handoff）——新模型出问题时的
+# 一键回退；探针：`--features pvh-smp,legacy-bsp-park`。
+legacy-bsp-park = []
+# 调试：sched 运行队列 len/环一致性走环检查（O(n)，不进默认镜像）。
+rq-check = ["berry-sched/rq-check"]
 bsh-exec = ["bsh-start", "bsh-stdio", "bsh-input"] # 第二用户窗换入执行固定子 ELF
 mini-shell = []
 bsh-start = []
@@ -25,9 +45,25 @@ bsh-output = ["bsh-stdio"]
 bsh-input = ["bsh-output"]
 bsh-session = ["bsh-input"]
 
+[lib]
+name = "berry_x86"
+path = "src/lib.rs"
+
+[[bin]]
+name = "berry-x86"
+path = "src/main.rs"
+
 [dependencies]
 berry-loader = { path = "../../user/berry-loader" }
 berry-fbcon = { path = "../../user/berry-fbcon" }
+# P7-x7：调度 HAL 面（单核生命周期 + tick 边界 + IRQ 帧尾形状）自主工作区
+# 迁出成独立 crate（host 可测；根 workspace member）。本 bin 经
+# `use berry_hal_x86_64 as sched_hal;` 消费——路径名零漂移。
+berry-hal-x86_64 = { path = "../x86_64-hal" }
+# P7-x12：接线共享调度器（经 halface 分派壳取 x86 HAL 臂）。首刀只链接 + init +
+# klock_ops 登记 + 只读 ACK 自检；tick 边界接入归下一刀（on_irq_tick idle 臂审计后）。
+berry-sched = { path = "../../sched" }
+berry-fwcfgface = { path = "../../fwcfgface" }
 
 [profile.release]
 opt-level = "z"
