@@ -131,6 +131,7 @@ pub extern "C" fn _start(env: Handle) -> ! {
         berry_power::feedback::Feedback::default()
     };
     let mut pressure_committer = PressureCommitter::new();
+    let mut pressure_fault = false;
     let mut pressure_inputs: PressureInputs;
     let mut line = Line::new();
 
@@ -279,7 +280,24 @@ pub extern "C" fn _start(env: Handle) -> ! {
         if let Some(batt) = core.last_batt {
             let _ = pressure_inputs.ingest_battery(&batt);
         }
-        let _ = commit_pressure_if_complete(&mut pressure_committer, &pressure_inputs, auth);
+        if let Some(result) = commit_pressure_if_complete(&mut pressure_committer, &pressure_inputs, auth) {
+            use berry_power::PressureCommitResult::*;
+            // Emit one diagnostic per transition, not one per sample. Never
+            // convert a missing ACK into another write, or an extra timer.
+            let failed = matches!(result, Held { .. } | Unconfirmed { .. } | Superseded { .. });
+            if failed != pressure_fault {
+                pressure_fault = failed;
+                let state = match result {
+                    Unconfirmed { .. } => "pending",
+                    Superseded { .. } => "superseded",
+                    Held { .. } => "held",
+                    _ => "confirmed",
+                };
+                line.reset();
+                let _ = writeln!(line, "PWRT pressure {state} confirmed_gen={}", pressure_committer.generation());
+                line.flush(console);
+            }
+        }
         let plan_now = core.freq_plan();
         // ② 复用既有 STATUS 对自描述句柄的资格检查，不以 AI COMMIT
         //    结果为门（C0/C1 可读 STATUS、可写 PM）。不会借用别的句柄。

@@ -55,7 +55,7 @@ def boot(kernel, rootfs, log, timeout):
                               stderr=subprocess.STDOUT)
         try:
             while time.monotonic() < deadline:
-                data = log.read_bytes().replace(b'\r', b'')
+                data = log.read_bytes().replace(b'\r\n', b'\n')
                 require(b"kill user task 'user_svcmgr'" not in data, f'supervisor died: {log}')
                 require(b'KERNEL PANIC' not in data, f'kernel panic: {log}')
                 if re.search(rb'APP ok n=\d+\n', data):
@@ -72,9 +72,24 @@ def boot(kernel, rootfs, log, timeout):
                 except subprocess.TimeoutExpired:
                     vm.kill()
                     vm.wait()
-    data = log.read_bytes().replace(b'\r', b'')
-    require(b'panic' not in data, 'unexpected fault')
+    data = log.read_bytes()
+    require(b'panic' not in data.lower() and b"kill user task 'user_svcmgr'" not in data,
+            'unexpected fault')
+    # The receipt digest must describe the file, not its normalized view.
     return data
+
+
+def parse_base_generation(data: bytes) -> int:
+    # One regex group gives bytes, not a tuple. Indexing twice previously
+    # recorded the first character's ASCII value instead of the generation.
+    data = data.replace(b'\r\n', b'\n')
+    marker = re.findall(rb'^TIERLOOP base gen=(0|[1-9][0-9]{0,9}) drop ok recover ok stable ok mm ok\n',
+                        data, re.M)
+    require(len(marker) == data.count(b'TIERLOOP base gen=') == 1,
+            'tier-loop requires a single complete generation marker')
+    generation = int(marker[0])
+    require(generation <= 0xffffffff, 'tier-loop generation outside u32')
+    return generation
 
 
 def main() -> int:
@@ -90,16 +105,14 @@ def main() -> int:
     log = args.output / 'tier-loop.log'
     data = boot(kernel, rootfs, log, args.timeout)
 
-    marker = re.findall(rb'TIERLOOP base gen=(\d+) drop ok recover ok stable ok mm ok\n', data)
-    require(len(marker) == 1, f'tier-loop marker must appear exactly once: {log}')
-    require(int(marker[0][0]) >= 0, f'base generation must parse: {log}')
+    generation = parse_base_generation(data)
 
     receipt = {
         'schema': 'berry.tier-loop.v1',
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                  capture_output=True, text=True, check=True).stdout.strip(),
         'boot': {'log': log.name, 'sha256': sha256(data)},
-        'base_gen': int(marker[0][0]),
+        'base_gen': generation,
         'phases': ['drop', 'recover', 'stable', 'mm'],
     }
     (args.output / 'tier-loop.json').write_text(json.dumps(receipt, indent=2) + '\n',
