@@ -4,7 +4,10 @@
 use super::*;
 use berry_lifecycle as lc;
 use svcctl::{ColdReset, RestartEvent, RestartPlan, RestartReceipt, RestartState, RestartVerdict};
-use svcmgr::warm_slot::{admitted, saved_counter, Restored, IMAGE, SLOT, SNAPSHOT};
+use svcmgr::warm_slot::{
+    admitted, edit_pair, observed_edit, saved_counter, Image, Restored, EDITS, IMAGE, SLOT,
+    SNAPSHOT,
+};
 
 const POLICY: svcctl::RestartPolicy = svcctl::RestartPolicy {
     max_attempts: 8,
@@ -42,7 +45,8 @@ impl Drop for Owned {
 }
 
 struct Supervisor {
-    image: (u64, u64),
+    image: Image,
+    edits: Option<[Image; 2]>,
     service: Option<Instance>,
     state: RestartState,
     generation: u32,
@@ -54,6 +58,7 @@ struct Instance {
     child: ChildHandles,
     lifecycle: Owned,
     state: Owned,
+    output: Owned,
 }
 
 /// Fixed, explicitly opted-in, debuggable slot in the immutable test archive.
@@ -68,7 +73,11 @@ fn admitted_image((pos, len): (u64, u64)) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let (off, size) = cpio_find(H_ROOTFS, IMAGE)?;
+    checked_image(cpio_find(H_ROOTFS, IMAGE)?)
+}
+
+#[inline(never)]
+fn checked_image((off, size): Image) -> Option<Image> {
     let mut head = [0; 4096];
     let n = head.len().min(size as usize);
     if berry_vmo_read(H_ROOTFS, head.as_mut_ptr(), off, n) != 0 {
@@ -156,16 +165,42 @@ impl Instance {
         };
         let mut digits = [0; 10];
         let n = append_u64_dec(&mut digits, 0, generation as u64);
-        let (child, lifecycle, _out) = launch(image, &[mode, &digits[..n]], Some(&state))?;
+        let (child, lifecycle, output) = launch(image, &[mode, &digits[..n]], Some(&state))?;
         Some(Self {
             child,
             lifecycle,
             state,
+            output,
         })
     }
 
     fn stop(self, console: Handle) -> bool {
         park_terminate(console, self.child.hp, b"warm early exit") && self.child.reap().is_ok()
+    }
+
+    /// The isolated child queues its one-byte result before PROBED. Read
+    /// only its own stdout, never the driver's console or a supplied handle.
+    fn observe(&self, generation: u32, console: Handle) -> Result<(), ColdReset> {
+        let (mut byte, mut nb, mut nh) = (0u8, 1usize, 0usize);
+        let mut obs = 0;
+        if berry_channel_recv(
+            self.output.0,
+            &mut byte,
+            &mut nb,
+            core::ptr::null_mut(),
+            &mut nh,
+        ) != 0
+            || nb != 1
+            || nh != 0
+            || berry_object_wait_one(self.output.0, SIGNAL_READABLE, 0, &mut obs) != BERRY_ERR_AGAIN
+        {
+            return Err(ColdReset::InvalidAck);
+        }
+        eco_line(
+            console,
+            observed_edit(generation, byte).ok_or(ColdReset::InvalidAck)?,
+        );
+        Ok(())
     }
 
     fn send(&self, tag: u8) -> bool {
@@ -283,6 +318,10 @@ impl Supervisor {
     #[inline(never)]
     fn restart(&mut self, plan: RestartPlan, console: Handle) -> Option<RestartReceipt> {
         let generation = plan.generation;
+        let candidate = match &self.edits {
+            Some(pair) => *pair.get(generation.checked_sub(1)? as usize)?,
+            None => self.image,
+        };
         self.step(RestartEvent::Request { generation })?;
         let old = self.service.take()?;
         let mut bytes = [0; SNAPSHOT];
@@ -298,29 +337,44 @@ impl Supervisor {
         let reason = match save {
             Err(reason) => reason,
             Ok(saved) => {
-                let next = Instance::spawn(self.image, generation, Some(&bytes))?;
-                eco_line(console, b"warm spawned");
-                match next.confirm(saved, console) {
-                    Ok(verdict) => {
-                        self.service = Some(next);
-                        let diag =
-                            svcctl::ReadyDiag::new(svcctl::ProductReadyState::Ready, 0, 0, b"")?;
-                        if self.step(RestartEvent::Ready { generation, diag })?
-                            != RestartState::Healthy
-                        {
-                            return None;
+                if let Some(next) = Instance::spawn(candidate, generation, Some(&bytes)) {
+                    eco_line(console, b"warm spawned");
+                    let confirmed = next.confirm(saved, console).and_then(|verdict| {
+                        if self.edits.is_some() {
+                            next.observe(generation, console)?;
                         }
-                        return Some(RestartReceipt {
-                            generation,
-                            verdict,
-                        });
-                    }
-                    Err(reason) => {
-                        if !next.stop(console) {
-                            return None;
+                        Ok(verdict)
+                    });
+                    match confirmed {
+                        Ok(verdict) => {
+                            let diag = svcctl::ReadyDiag::new(
+                                svcctl::ProductReadyState::Ready,
+                                0,
+                                0,
+                                b"",
+                            )?;
+                            if self.step(RestartEvent::Ready { generation, diag })
+                                != Some(RestartState::Healthy)
+                            {
+                                next.stop(console);
+                                return None;
+                            }
+                            self.service = Some(next);
+                            self.image = candidate;
+                            return Some(RestartReceipt {
+                                generation,
+                                verdict,
+                            });
                         }
-                        reason
+                        Err(reason) => {
+                            if !next.stop(console) {
+                                return None;
+                            }
+                            reason
+                        }
                     }
+                } else {
+                    ColdReset::InvalidAck
                 }
             }
         };
@@ -346,6 +400,14 @@ impl Supervisor {
 #[inline(never)]
 pub(super) fn arm(console: Handle, sentinel: (u64, u64)) -> Option<()> {
     let image = admitted_image(sentinel)?;
+    // Validate the entire immutable pair before starting any process. The
+    // existing production, sentinel and conflicting-mode guards run first.
+    let edits = edit_pair(image, EDITS.map(|name| cpio_find(H_ROOTFS, name))).ok()?;
+    if let Some(pair) = edits {
+        for candidate in pair {
+            checked_image(candidate)?;
+        }
+    }
     let service = Instance::fresh(image, 0, console)?;
     let Some((driver, control, output)) = launch(image, &[b"drive"], None) else {
         service.stop(console);
@@ -355,6 +417,7 @@ pub(super) fn arm(console: Handle, sentinel: (u64, u64)) -> Option<()> {
     unsafe {
         ACTIVE = Some(Supervisor {
             image,
+            edits,
             service: Some(service),
             state: RestartState::Idle,
             generation: 0,

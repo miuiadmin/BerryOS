@@ -123,7 +123,11 @@ G-eco 五步手工流程（hexyl 已走通）的模板化 + AI 化。四块砖�
 
 ### 6.1 可组合的 AI 测试流程
 
-**测试接口可扩展，生产权限不扩张。** 可为单测、宿主集成和一次性虚拟机自由构造夹具；注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，容量计入调用方缓冲，超额报错而不截断；不添加常驻采集。视图热更只接纯数据：APP_RELOAD guest wire 仅由 UserDebug/Eng + debuggable + 显式 debug gift 开启，BUI1 typed tree 在渲染/语义检查后原子提交。原生服务禁进程内换码：`tools/smoke-warm-restart.py` 只在非生产哨兵镜像中验证显式加入的静态 ELF 计数器；`berry dev-loop --service <child>` 由宿主重编 child、逐代重发 rootfs，经 console 驱动同一 6.3 受控温重启，并以健康探针和新行为双断言。`tools/smoke-dev-loop-service.py` 的回执固定 `layer=native-service`、`transport=rootfs-reemit`、`iterations=2`，坏 ELF 拒绝时保留旧服务。`svcmgr` 验档、停收旧进程、重授最小句柄，更新前后验同一能力边界；恢复 ACK 与健康探针缺一不可。ABI、schema、CRC 和超时负例须实收 `cold_reset`，不记为 `Healthy`。
+**测试接口可扩展，生产权限不扩张。** 注入端只在明确选定的测试环境工作。生产构建沿用应用验签、调试门控和最小句柄授予，不因测试脚本或 AI 调用者身份而放行。穿戴语义按需读取，超额报错，不添加常驻采集。视图热更只接纯数据：APP_RELOAD 仅由 UserDebug/Eng + debuggable + 显式 debug gift 开启，BUI1 在渲染与语义检查后原子提交。
+
+**原生服务预检与实跑分账**：`berry dev-loop --service A [--service B]` 只验证 ARM64 静态 ELF 并计算候选摘要。不得按次数、文件名或源码目录项数生成行为，预检和宿主模型都没有客机健康证明。`tools/smoke-dev-loop-service.py` 仅在非生产 `warm-count` 测试槽使用两份独立编译、逐字节绑定的候选。预装后由 `svcmgr` 在同一次启动中逐代选取，走原有受控重启：保存、验档、停止、重授最小句柄、恢复、独立探针及服务行为核对。候选文件名、代码和句柄均不得来自请求；禁止进程内换码。
+
+只有两次完整生命周期、不同候选及实际服务输出都吻合，才可报告 `berry.dev-loop-e2e.v1`、`layer=native-service`、`transport=rootfs-reemit`、`iterations=2`。坏 ELF 在提交前拒绝和运行中失败后的恢复分别验收；`tools/smoke-warm-restart.py` 的 ABI、schema、CRC 和超时负例须实收 `cold_reset`，不记为 `Healthy`。不据此宣称可上传任意代码、生产可调试或第三方服务已接入。
 
 | 阶段 | 设计与机检验收 | 当前落点 |
 |---|---|---|

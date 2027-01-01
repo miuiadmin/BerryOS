@@ -7,6 +7,13 @@ description = "Opt-in static counter and restart client for the isolated warm re
 
 [workspace]
 
+[features]
+# Isolated native-service test images only. No feature = original 6.3 fault matrix.
+dev-driver = []
+dev-double = []
+dev-triple = []
+dev-wrong = []
+
 [dependencies]
 berry-libc = { path = "../../berry-libc" }
 berry-lifecycle = { path = "../../berry-lifecycle" }
