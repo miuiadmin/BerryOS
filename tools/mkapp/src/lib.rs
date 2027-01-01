@@ -1,8 +1,6 @@
-//! BerryOS app 打包门禁 Rust 件（mkapp.py 首刀——彻底 Rust 化轨道 b 层
-//! #4 刀序第四位）。本刀范围 = **canonical 规范形重发射面**：过检后的
-//! manifest 视图（`M`）+ `M::canonical()` 定序重发射 + Python 现役件
-//! 黄金向量字节级对拍。产线零触碰——tools/mkapp.py 现役不动，后续刀
-//! （check_manifest_text 门禁/BYI1/信封/签名）依 §4 刀序推进。
+//! BerryOS 应用打包与复验。`just build-user` 与 `berry app` 使用 Rust 实现；
+//! Python 实现保留为交叉验证和现有脚本的调用入口。应用身份取自客机使用的
+//! `berry-manifest`，不在宿主实现第二套身份域。
 //!
 //! canonical 规约（SDK-1a §3.1 定序 + GUI-7/同意面/ADR #82 尾增）：
 //! `[app]` → `[compat]?` → `[capabilities]` → `[runtime]?` →
@@ -13,7 +11,8 @@
 
 /// manifest 帽常量（对账锚点：tools/mkapp.py :158-215 常量段镜像；SDK 级
 /// 单一事实源 = user/berry-manifest，双侧同步义务）。
-pub const ID_MAX: usize = 24;
+pub use berry_manifest::{valid_app_id, ID_MAX};
+const ID_RULE: &str = "[A-Za-z0-9._-]、首字符字母数字、禁尾点";
 pub const VERSION_MAX: usize = 16;
 pub const ENTRY_MAX: usize = 32;
 pub const STACK_PAGES_MIN: u32 = 1;

@@ -30,5 +30,5 @@ path = "src/main.rs"
 # berry-manifest 解析产物单源派生（禁止本 crate 内出现第二个 manifest
 # 语义判断）。berry-manifest 同为 no_std+零依赖 crate（svcmgr none target
 # 同款消费），none target 构建链不受影响；零**外部**（crates.io）依赖
-# 纪律不破。消费面 = berry-sign（bin）；lib 模块面暂不 import。
+# 纪律不破。berry-sign 解析清单，lib 的信任账本复用同一应用身份判据。
 berry-manifest = { path = "../berry-manifest" }

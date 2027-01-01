@@ -72,7 +72,7 @@ pub const LINEAGES_MAX: usize = 8;
 pub const LEDGER_SRC_MAX: usize = 4096;
 /// per-app 记录 id 帽 = berry-manifest `ID_MAX` 同源（同步义务——
 /// `LINEAGE_ID_MAX` 帽 SEC_VAL_MAX 的家族惯例）。
-pub const APP_ID_MAX: usize = 24;
+pub const APP_ID_MAX: usize = berry_manifest::ID_MAX;
 /// per-app 记录数帽（**推断**——Q5 冻结点前与 LINEAGES_MAX 同量级）。
 pub const APPS_MAX: usize = 16;
 
@@ -335,7 +335,7 @@ impl TrustLedger {
                 match key {
                     b"id" => {
                         let v = parse_quoted(val)?;
-                        if v.is_empty() || v.len() > APP_ID_MAX || !valid_app_id(v) {
+                        if !berry_manifest::valid_app_id(v) {
                             return Err(LedgerErr::BadLineage);
                         }
                         slot.id_len = v.len();
@@ -674,16 +674,6 @@ fn finish_app(ledger: &mut TrustLedger, have: &AppFields) -> Result<(), LedgerEr
         }
     }
     Ok(())
-}
-
-/// per-app 记录 id 值域：1..=24B、首字符字母数字、`[A-Za-z0-9._-]`——
-/// berry-manifest `ID_RE` 域镜像（同步义务——LINEAGE_ID_MAX 帽家族同款）。
-fn valid_app_id(s: &[u8]) -> bool {
-    let Some((&first, rest)) = s.split_first() else { return false };
-    if !first.is_ascii_alphanumeric() {
-        return false;
-    }
-    rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 /// 偏移式行供给（不消费式 peek + 显式 advance——anchors 值窗跨行延伸须
@@ -1569,6 +1559,7 @@ last_revision = 0
             )
         };
         assert_eq!(ok(&format!("{EXEMPLAR}{}", app(id24))).apps()[0].id(), id24.as_bytes());
+        assert_eq!(bad(&format!("{EXEMPLAR}{}", app("APP."))), LedgerErr::BadLineage);
         assert_eq!(bad(&format!("{EXEMPLAR}{}", app(&format!("{id24}z")))), LedgerErr::BadLineage);
     }
 

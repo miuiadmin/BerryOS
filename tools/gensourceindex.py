@@ -170,9 +170,6 @@ KEYS_HEAD = f"berryos-source-keys v1 format_frozen={KEYS_FROZEN}"
 SID_W = 16                      # source_id 列宽（lineage 帽同宽——列宽即契约）
 
 LINEAGE_RE = re.compile(r"[a-z0-9-]{1,16}")   # mkapp SEC_RE 同款（同步义务）
-ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,23}")  # berry-manifest id 域
-                                              # （lib.rs :706–708：1..=24、首字符
-                                              #  字母数字、[A-Za-z0-9._-]）
 
 
 def die(msg: str) -> None:
@@ -434,8 +431,9 @@ class Index:
 
 def _check_common(entry: Entry, what: str) -> None:
     """构造/解析共域执法（值域单点——encode/parse 同口径）。"""
+    from mkapp import ID_RE
     if not isinstance(entry.id, str) or not ID_RE.fullmatch(entry.id):
-        die(f"{what}: id {entry.id!r} 越域（1..=24B、首字符字母数字、"
+        die(f"{what}: id {entry.id!r} 越域（1..=24B、首字符字母数字、禁尾点、"
             "[A-Za-z0-9._-]——berry-manifest ID 域同源）")
     if not (isinstance(entry.ver, tuple) and len(entry.ver) == 3
             and all(isinstance(v, int) and 0 <= v <= VER_SEG_MAX
@@ -1035,6 +1033,7 @@ def selftest() -> int:
         ("flags 保留位", "保留位", lambda c: c.__setitem__(6, 0x02)),
         ("reserved≠0", "reserved", lambda c: c.__setitem__(7, 1)),
         ("entry_count+1", "越域", lambda c: c.__setitem__(13, 3)),
+        ("id 尾点", "越域", lambda c: c.__setitem__(c.index(b'ZETA') + 3, ord('.'))),
         ("截断 1B", "总长不符", lambda c: c.__delitem__(slice(len(c) - 1,
                                                             len(c)))),
         ("trailer 1B", "总长不符", lambda c: c.extend(b"\x00")),
@@ -1045,6 +1044,8 @@ def selftest() -> int:
         [_mk_entry(eid="A" * 25)], 1, SELFTEST_PK))
     leg_die("id 坏字符", "越域", lambda: build_index(
         [_mk_entry(eid="bad id")], 1, SELFTEST_PK))
+    leg_die("id 尾点", "越域", lambda: build_index(
+        [_mk_entry(eid="APP.")], 1, SELFTEST_PK))
     leg_die("版本段 1000", "越域", lambda: build_index(
         [_mk_entry(ver=(1000, 0, 0))], 1, SELFTEST_PK))
     leg_die("lineage 17B", "越域", lambda: build_index(

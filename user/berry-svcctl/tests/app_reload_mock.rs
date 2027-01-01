@@ -92,6 +92,19 @@ fn app_reload_app_validation_rejects_without_ack_commit() {
 }
 
 #[test]
+fn reload_route_uses_registry_identity_even_for_an_already_issued_gift() {
+    for id in [b"APP.".as_slice(), b".APP", b"A\0B", b"A/B", &[b'A'; 25]] {
+        assert!(AppReloadDebugGift::new(BuildType::Eng, true, id, 7).is_none());
+    }
+    let mut gift = AppReloadDebugGift::new(BuildType::UserDebug, true, b"org.demo", 7).unwrap();
+    assert!(gift.admits_route());
+    gift.app_id[7] = b'.';
+    assert!(!gift.admits_route());
+    gift.app_id_len = u8::MAX;
+    assert!(!gift.admits_route());
+}
+
+#[test]
 fn guest_wire_debug_gift_and_atomic_tree_matrix() {
     let (mut active, mut staging) = ([0u8; 256], [0u8; 256]);
     let mut guest = GuestAppReloadSession::new(&mut active, &mut staging, b"APPDEMO", 7).unwrap();

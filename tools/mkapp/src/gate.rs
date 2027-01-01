@@ -315,18 +315,14 @@ pub fn check_manifest_text(text: &str) -> Result<ManifestView<'static>, Reject> 
     if got != exp_sorted {
         return Err(Reject::new("manifest: [app] 键集应为五键", "manifest.app.keys", "app"));
     }
-    let id: &'static str = Box::leak(check_str(get(&doc, "app.id").unwrap(), "id", ID_MAX, "app.id")?.to_string().into_boxed_str());
-    // ID_RE：[A-Za-z0-9][A-Za-z0-9._-]*
-    let mut id_chars = id.chars();
-    match id_chars.next() {
-        Some(c) if c.is_ascii_alphanumeric() => {}
-        _ => return Err(Reject::new("manifest: id 字符集 [A-Za-z0-9._-]、首字符字母数字", "manifest.id.charset", "app.id")),
+    let id = check_str(get(&doc, "app.id").unwrap(), "id", ID_MAX, "app.id")?;
+    if !crate::valid_app_id(id.as_bytes()) {
+        return Err(Reject::jx(
+            format!("manifest: id 字符集 {}", crate::ID_RULE), "manifest.id.charset", "app.id",
+            Some(format!("\"{}\"", crate::ID_RULE)), None, None,
+        ));
     }
-    for c in id_chars {
-        if !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
-            return Err(Reject::new("manifest: id 字符集 [A-Za-z0-9._-]、首字符字母数字", "manifest.id.charset", "app.id"));
-        }
-    }
+    let id: &'static str = Box::leak(id.to_string().into_boxed_str());
     let version: &'static str = Box::leak(check_str(get(&doc, "app.version").unwrap(), "version", VERSION_MAX, "app.version")?.to_string().into_boxed_str());
     let entry: &'static str = Box::leak(check_str(get(&doc, "app.entry").unwrap(), "entry", ENTRY_MAX, "app.entry")?.to_string().into_boxed_str());
     if !entry.starts_with("bin/") || entry.len() <= 4 {
@@ -699,6 +695,7 @@ mod gate_tests {
             ("app_keys_missing", m(BASE, &[("id = \"demo.app\"\n", "")]), "manifest.app.keys"),
             ("id_len", m(BASE, &[("\"demo.app\"", &format!("\"{}\"", "a".repeat(25)))]), "manifest.app.id.length"),
             ("id_charset", m(BASE, &[("\"demo.app\"", "\".abc\"")]), "manifest.id.charset"),
+            ("id_terminal_dot", m(BASE, &[("\"demo.app\"", "\"demo.\"")]), "manifest.id.charset"),
             ("id_type", m(BASE, &[("id = \"demo.app\"", "id = 5")]), "manifest.app.id.type"),
             ("version_len", m(BASE, &[("\"0.1.0\"", &format!("\"{}\"", "0".repeat(17)))]), "manifest.app.version.length"),
             ("entry_prefix", m(BASE, &[("\"bin/demo\"", "\"sbin/demo\"")]), "manifest.entry.prefix"),

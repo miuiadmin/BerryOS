@@ -2,7 +2,7 @@
 
 use berry_fatfs::name_to_fat11;
 use berry_fsproto::{
-    encode_reply_dir, encode_reply_list, encode_reply_stat, encode_reply_status, DirPage, Req,
+    encode_reply_dir, encode_reply_list, encode_reply_stat, encode_reply_status, sandbox_app_id_valid, DirPage, Req,
     LIST_MAX, ST_BAD, ST_NOENT, TYPE_DIR,
 };
 use berry_fstree::{ReadDirRes, StatRes, Tree};
@@ -36,21 +36,27 @@ pub fn reserved_owner(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// A private endpoint may never write another domain's physical FAT tree.
-/// Compare owner identities by the same FAT11 key used for the first segment
-/// where possible, retaining byte equality for non-FAT app ids that stay in
-/// the RAM overlay.  Missing owner is a malformed physical target and is
-/// refused as a semantic bad request rather than reported as `ST_NOENT`.
+/// FAT aliases apply to the reserved *prefix*, never to the owner identity.
+/// Compare validated application ids byte-for-byte, including RAM-only ids.
 pub fn cross_domain_write(path: &[u8], sender_domain: &[u8]) -> bool {
     let Some(owner) = reserved_owner(path) else {
         return false;
     };
-    if owner.is_empty() {
-        return true;
+    owner != sender_domain || !sandbox_app_id_valid(owner)
+}
+
+/// Convert a server-rewritten private path to its persistent counterpart.
+/// Never project an invalid owner onto FAT, even on read or enumeration.
+/// The shared volatile TMP root has no persistent projection.
+pub fn fat_scoped<'a>(scoped: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let rest = scoped.strip_prefix(b"DATA\0")?;
+    if !sandbox_app_id_valid(first_segment(rest)) {
+        return None;
     }
-    match (name_to_fat11(owner), name_to_fat11(sender_domain)) {
-        (Some(a), Some(b)) => a != b,
-        _ => owner != sender_domain,
-    }
+    let dst = out.get_mut(..4 + rest.len())?;
+    dst[..4].copy_from_slice(b"SBX\0");
+    dst[4..].copy_from_slice(rest);
+    Some(dst)
 }
 
 /// 根由接收端点指定，而不是从请求路径推断。私有根的两个目录都是服务端重写结果。

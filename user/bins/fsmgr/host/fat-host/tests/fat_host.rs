@@ -2647,6 +2647,37 @@ fn fat12_private_tree_boot_keeps_public_launcher_io_and_owners_separate() {
 }
 
 #[test]
+fn private_volume_projection_is_injective_for_canonical_fat_owners() {
+    // Preserve FAT's empty-extension compatibility without inheriting it
+    // for principals. Exercise the same projection used by fsmgr's IO path.
+    assert_eq!(berry_fatfs::name_to_fat11(b"APP"), berry_fatfs::name_to_fat11(b"APP."));
+    assert!(dispatch::public_reserved(b"SBX.\0APP"));
+    assert!(!dispatch::cross_domain_write(b"SBX.\0APP\0NOTE.TXT", b"APP"));
+    assert!(dispatch::cross_domain_write(b"SBX\0APP\0NOTE.TXT", b"APP."));
+    assert!(dispatch::cross_domain_write(b"SBX.\0APP.\0NOTE.TXT", b"APP"));
+    assert!(dispatch::cross_domain_write(b"SBX\0APP.\0NOTE.TXT", b"APP."));
+    let mut out = [0xee; 64];
+    for path in [b"DATA\0APP.".as_slice(), b"DATA\0APP.\0NOTE.TXT", b"DATA\0", b"TMP\0APP"] {
+        assert!(dispatch::fat_scoped(path, &mut out).is_none());
+        assert_eq!(out, [0xee; 64]);
+    }
+    let (mut f, _) = mount16();
+    assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));
+    let cases = [(b"DATA\0APP".as_slice(), b"first".as_slice()), (b"DATA\0APP.X", b"second")];
+    for (dir, data) in cases {
+        assert_eq!(f.mkdir(dispatch::fat_scoped(dir, &mut out).unwrap()), Some(ST_OK));
+        let path = [dir, b"\0NOTE.TXT"].concat();
+        assert_eq!(put_file(&mut f, dispatch::fat_scoped(&path, &mut out).unwrap(), data), (ST_OK, 0));
+    }
+    let mut mounted = remount();
+    for (dir, data) in cases {
+        let path = [dir, b"\0NOTE.TXT"].concat();
+        let physical = dispatch::fat_scoped(&path, &mut out).unwrap();
+        assert_eq!(get_all(&mut mounted, physical).unwrap(), data);
+    }
+}
+
+#[test]
 fn fat11_reserved_aliases_resolve_to_the_same_private_owner_tree() {
     let (mut f, _) = mount16();
     assert_eq!(f.mkdir(b"SBX"), Some(ST_OK));

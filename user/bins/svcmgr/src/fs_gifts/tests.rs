@@ -9,6 +9,25 @@ const VMO: Handle = 4;
 const MAIN: Handle = 5;
 const PRIVATE: Handle = 6;
 
+#[test]
+fn sandbox_wire_and_manifest_agree_at_every_id_position() {
+    let mut bytes = [b'X'; berry_manifest::ID_MAX + 1];
+    for n in 0..=bytes.len() {
+        let id = &mut bytes[..n];
+        let compare = |s: &[u8]| {
+            assert_eq!(berry_fsproto::sandbox_app_id_valid(s), berry_manifest::valid_app_id(s), "{s:?}");
+        };
+        compare(id);
+        for i in 0..n {
+            for byte in 0..=u8::MAX {
+                id[i] = byte;
+                compare(id);
+            }
+            id[i] = b'X';
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Call {
     Create(u64, u32),

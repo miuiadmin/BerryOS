@@ -248,6 +248,10 @@ fn reject_structural_spectrum() {
     expect_die(mangle(&|c: &mut Vec<u8>| c[6] = 0x02), "保留位");
     expect_die(mangle(&|c: &mut Vec<u8>| c[7] = 1), "reserved");
     expect_die(mangle(&|c: &mut Vec<u8>| c[13] = 3), "越域");
+    expect_die(mangle(&|c| {
+        let start = c.windows(4).position(|w| w == b"ZETA").unwrap();
+        c[start + 3] = b'.';
+    }), "越域");
     expect_die(mangle(&|c: &mut Vec<u8>| c.truncate(c.len() - 1)), "总长不符");
     expect_die(mangle(&|c: &mut Vec<u8>| c.extend_from_slice(&[0])), "总长不符");
     // 谎报位/夹带签名。
@@ -276,6 +280,10 @@ fn reject_value_domain() {
     );
     expect_die(
         build_index(&[mk_entry("bad id", (0, 1, 0), 1, "berryos", Some(PK), 1)], 1, &PK, None),
+        "越域",
+    );
+    expect_die(
+        build_index(&[mk_entry("APP.", (0, 1, 0), 1, "berryos", Some(PK), 1)], 1, &PK, None),
         "越域",
     );
     expect_die(

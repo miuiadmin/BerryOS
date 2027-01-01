@@ -144,7 +144,7 @@ use core::str::from_utf8;
 pub const MANIFEST_MAX: usize = 1024;
 /// `.bap` 整包 ≤ 4 MiB（appd 走查几何界，防几何炸弹）。
 pub const BAP_MAX: usize = 4 * 1024 * 1024;
-/// id ≤ 24B，`[A-Za-z0-9._-]`，首字符字母数字。
+/// id ≤ 24B，`[A-Za-z0-9._-]`，首字符字母数字，不以点结尾。
 pub const ID_MAX: usize = 24;
 /// version ≤ 16B（记录不消费）。
 pub const VERSION_MAX: usize = 16;
@@ -731,16 +731,22 @@ fn parse_u32(v: &[u8]) -> Option<u32> {
     Some(n)
 }
 
-/// id 合法性：1..=ID_MAX、首字符字母数字、全串 `[A-Za-z0-9._-]`。
-fn valid_id(id: &[u8]) -> bool {
-    if id.is_empty() || id.len() > ID_MAX {
+/// Canonical application identity, not a filename. Reject empty extensions:
+/// the persistent 8.3 layer cannot distinguish them from absent extensions.
+/// Compare accepted ids byte-for-byte; never trim or case-fold a principal.
+pub const fn valid_app_id(id: &[u8]) -> bool {
+    if id.is_empty() || id.len() > ID_MAX || !id[0].is_ascii_alphanumeric() {
         return false;
     }
-    if !id[0].is_ascii_alphanumeric() {
-        return false;
+    let mut i = 1;
+    while i < id.len() {
+        let b = id[i];
+        if !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b'_' | b'-') {
+            return false;
+        }
+        i += 1;
     }
-    id.iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    id[id.len() - 1] != b'.'
 }
 
 fn set_str<'a>(slot: &mut Option<&'a [u8]>, val: &'a [u8]) -> Result<(), ManifestErr> {
@@ -1117,7 +1123,7 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest<'_>, ManifestErr> {
         return Err(err("missing [capabilities]"));
     }
     let id = f.id.ok_or_else(|| err("missing id"))?;
-    if !valid_id(id) {
+    if !valid_app_id(id) {
         return Err(err("bad id"));
     }
     let version = f.version.ok_or_else(|| err("missing version"))?;
@@ -1199,7 +1205,7 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest<'_>, ManifestErr> {
         _ => return Err(err("bad blob")),
     };
 
-    // 字节集已由 valid_id/parse_string/词表验为 ASCII——from_utf8 必然成功，
+    // 字节集已由 valid_app_id/parse_string/词表验为 ASCII——from_utf8 必然成功，
     // unwrap_or 仅防御（永不 panic 承诺）。
     Ok(Manifest {
         id: from_utf8(id).unwrap_or(""),
@@ -1533,6 +1539,13 @@ stack_pages = 16
     // 17. id 字符集与长度（含首字符非字母数字、空 id）。
     #[test]
     fn reject_bad_id() {
+        for id in ["APP.", "APP..", "APP.X.", "01234567890123456789012."] {
+            assert_eq!(bad(&BASE.replace("APPDEMO", id)).reason_str(), "bad id");
+        }
+        for id in ["X", "0", "APP.X", "org.example-1_a", "A..B", "A_", "012345678901234567890123"] {
+            let source = BASE.replace("APPDEMO", id);
+            assert_eq!(parse(source.as_bytes()).unwrap().id, id);
+        }
         assert_eq!(bad(&BASE.replace("APPDEMO", "-APPDEMO")).reason_str(), "bad id");
         assert_eq!(bad(&BASE.replace("APPDEMO", "APP DEMO")).reason_str(), "bad id");
         assert_eq!(bad(&BASE.replace("APPDEMO", "APP/DEMO")).reason_str(), "bad id");

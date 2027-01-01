@@ -10,9 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "berry-manifest"
+version = "0.2.1-beta.23"
+
+[[package]]
 name = "mkapp"
 version = "0.1.0"
 dependencies = [
+ "berry-manifest",
  "mkcpio",
 ]
 
