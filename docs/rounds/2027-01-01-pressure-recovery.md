@@ -6,4 +6,6 @@
 
 内核独立回执旧解析 `int(marker[0][0])` 取到首个字节的 ASCII 码，例如 16 变成 49。现在只接受一条完整的十进制 u32，验证 0、个位、多位、最大值以及缺行、重复、截断与越界。
 
+第一轮 EFI 实测在 `TIERACK base=16` 行首出现演示线程的单字符输出，整行判据正确报错。只在派生压力测试盘关掉 `demo-face`，探针主动另起新行；保留内核自检与完整行判据，不从回执中删字符。
+
 宿主真实库：`berry-power` 默认 80 项、`frame-probe` 83 项、tierface 29 项、berry-policy 13 项，另过裸 ARM64 `cargo check`。一次性 EFI 验收：先构建 `just build build-boot` 与宿主 `mkimage`，运行 `python3 -B tools/smoke-tier-consume.py --pressure-only --output DIR`。该腿只在派生归档的 `stdhello` 测试槽使用生产提交器，丢弃一次真实写后的观测，独立用 `berry-policy` 读回；四次写与十次提交器读、同代追认、降档与恢复都要满足。另有 `smoke-tier-loop.py --output DIR` 的内核自检；二者不替代完整面板、真实传感器和多写者并发验收。

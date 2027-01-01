@@ -34,7 +34,9 @@ fn main() {
             status
         }
     };
-    println!("TIERACK base={gen}");
+    // A preceding UART writer need not have ended with a newline. Establish
+    // a record boundary, not a permissive host-side prefix match.
+    println!("\nTIERACK base={gen}");
     for thermal_level in [0, 4, 5, 0] {
         let mut inputs = PressureInputs::nominal();
         inputs.thermal_level = Some(thermal_level);

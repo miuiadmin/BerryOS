@@ -400,7 +400,11 @@ def pressure_diagnostic(args, desktop: Path, baseline: int) -> dict:
         archive = work / 'pressure.cpio'
         archive.write_bytes(add_entries(desktop.read_bytes(), [(b'bin/stdhello', probe)])[0])
         log = args.output / 'probe-pressure.log'
-        text = boot(args, archive, log, desktop=True, markers=('TIERPRESS ok', 'EXIT ok'))
+        # The unrelated demo tasks emit individual UART bytes with no line
+        # delimiter. Isolate this leg instead of stripping bytes from evidence.
+        # Kernel self-tests stay on so the producer starts at a nonzero gen.
+        text = boot(args, archive, log, desktop=True, markers=('TIERPRESS ok', 'EXIT ok'),
+                    qemu_args=('-fw_cfg', 'name=opt/berry/demo-face,string=off'))
         result = parse_pressure(text, baseline)
         return {'gen_thermal_effects_projected': result, 'log_sha256': FORM['sha256_path'](log),
                 'kernel_sha256': FORM['sha256_path'](args.kernel), 'probe_sha256': FORM['sha256_path'](probe),
