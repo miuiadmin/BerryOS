@@ -21,8 +21,8 @@ impl SandboxLease {
     };
 }
 
-/// Insert one lease in the bounded table.  `false` means the table is full or
-/// the generation is already present; no existing slot is touched.
+/// Reject invalid identities, exhausted slots and reused generations before
+/// taking ownership of the endpoint. No existing slot is touched on failure.
 pub fn insert<const N: usize>(
     slots: &mut [SandboxLease; N],
     len: &mut usize,
@@ -30,7 +30,9 @@ pub fn insert<const N: usize>(
     fork_txid: u32,
     id: &[u8],
 ) -> bool {
-    if *len >= N || endpoint == 0 || fork_txid == 0 || id.is_empty() || id.len() > APP_ID_MAX {
+    if *len >= N || endpoint == 0 || fork_txid == 0 || id.len() > APP_ID_MAX
+        || !berry_fsproto::sandbox_app_id_valid(id)
+    {
         return false;
     }
     if slots[..*len].iter().any(|slot| slot.fork_txid == fork_txid) {
@@ -71,6 +73,20 @@ mod tests {
 
     fn table() -> ([SandboxLease; N], usize) {
         ([SandboxLease::EMPTY; N], 0)
+    }
+
+    #[test]
+    fn invalid_id_does_not_consume_generation_or_slot() {
+        let (mut slots, mut len) = table();
+        assert!(insert(&mut slots, &mut len, 3, 1, b"APP"));
+        let before = slots;
+        for id in [b"APP.".as_slice(), b"A..", b".APP", b"APP\0X", b"APP/X", &[b'A'; 25]] {
+            assert!(!insert(&mut slots, &mut len, 4, 2, id));
+            assert_eq!(slots, before);
+            assert_eq!(len, 1);
+        }
+        assert!(insert(&mut slots, &mut len, 4, 2, b"APP.X"));
+        assert_eq!(take(&mut slots, &mut len, 2).unwrap().h, 4);
     }
 
     #[test]

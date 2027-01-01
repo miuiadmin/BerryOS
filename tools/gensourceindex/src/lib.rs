@@ -1,11 +1,6 @@
-//! BerryOS 官方源静态实例生成器 Rust 件（gensourceindex.py 首刀——彻底
-//! Rust 化轨道 b 层 #5 刀序第五位）。本刀范围 = **TLV 索引编码/解析 +
-//! 源钥清单冻结行格式 + 自持 SHA-512/256**：`Entry`/`Index` 视图 +
-//! `build_index`（canonical 单形）/`parse_index`（单一解释全量执法）+
-//! `build_keys_listing`/`parse_keys_listing` + `sha512_256`，与 Python
-//! 现役件（tools/gensourceindex.py）黄金向量字节级对拍。产线零触碰——
-//! Python 件现役不动，后续刀（berry-sign 面/product 派生/CLI）依
-//! 彻底Rust化计划 §4 刀序推进后再换轨。
+//! BerryOS 官方源静态实例生成器。Rust 工具生成索引与源钥清单，Python
+//! 入口用于装配和黄金向量对拍。构造、解析两端对应用身份使用 `mkapp`
+//! 转出的 `berry-manifest` 判据，不对签名内容做名称归一化。
 //!
 //! 布局（模块头注推断标注，Python 件同源）：
 //! 头 14B（magic "BSRC" + ver + alg + flags + reserved + index_ver u32 +
@@ -30,8 +25,8 @@ pub const PK_LEN: usize = 32;
 pub const SIG_LEN: usize = 64;
 /// SHA-512/256 摘要长。
 pub const DIGEST_LEN: usize = 32;
-/// berry-manifest ID_MAX（lib.rs :136 同源）。
-pub const ID_MAX: usize = 24;
+/// Canonical application id capacity.
+pub const ID_MAX: usize = mkapp::ID_MAX;
 /// mkapp SEC_RE 帽（berry_assemble VENDOR_MAX 同锚）。
 pub const LINEAGE_MAX: usize = 16;
 /// 三值版本段域（mkapp VER_RE 0..=999 同源）。
@@ -167,19 +162,6 @@ pub struct Index {
     pub src_sig: [u8; SIG_LEN],
 }
 
-/// id 域（1..=24B、首字符字母数字、[A-Za-z0-9._-]——berry-manifest ID 域
-/// 同源；Python `ID_RE.fullmatch` 镜像）。
-fn id_ok(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() || b.len() > ID_MAX {
-        return false;
-    }
-    if !(b[0].is_ascii_alphanumeric()) {
-        return false;
-    }
-    b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-}
-
 /// lineage 域（1..=16B [a-z0-9-]——mkapp SEC_RE 同源；Python
 /// `LINEAGE_RE.fullmatch` 镜像）。
 fn lineage_ok(s: &str) -> bool {
@@ -193,9 +175,9 @@ fn lineage_ok(s: &str) -> bool {
 /// 构造/解析共域执法（值域单点——encode/parse 同口径；Python
 /// `_check_common` 镜像）。
 fn check_common(entry: &Entry, what: &str) -> R<()> {
-    if !id_ok(&entry.id) {
+    if !mkapp::valid_app_id(entry.id.as_bytes()) {
         return Err(die(format!(
-            "{what}: id {:?} 越域（1..=24B、首字符字母数字、[A-Za-z0-9._-]——berry-manifest ID 域同源）",
+            "{what}: id {:?} 越域（1..=24B、首字符字母数字、禁尾点、[A-Za-z0-9._-]——berry-manifest ID 域同源）",
             entry.id
         )));
     }

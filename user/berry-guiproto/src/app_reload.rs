@@ -13,8 +13,7 @@ pub const APP_RELOAD_VERSION: u8 = 1;
 pub const APP_RELOAD_REQUEST_MAGIC: [u8; 4] = *b"ARQ1";
 pub const APP_RELOAD_ACK_MAGIC: [u8; 4] = *b"AAK1";
 
-/// Maximum identity length on the wire (UTF-8/ASCII validation belongs to the
-/// app registry; the codec only excludes NUL and empty identities).
+/// Wire capacity, not an extension of the registry's application id domain.
 pub const APP_RELOAD_APP_ID_MAX: usize = 32;
 /// Maximum diagnostic text in an ACK.
 pub const APP_RELOAD_DIAGNOSTIC_MAX: usize = 96;
@@ -74,20 +73,8 @@ pub struct AppReloadAck<'a> {
     pub diagnostic: &'a [u8],
 }
 
-const fn valid_app_id(id: &[u8]) -> bool {
-    if id.is_empty() || id.len() > APP_RELOAD_APP_ID_MAX {
-        return false;
-    }
-    let mut i = 0;
-    while i < id.len() {
-        let b = id[i];
-        if b == 0 || b == b'/' || b == b'\\' || b.is_ascii_control() {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+pub use berry_manifest::valid_app_id;
+const _: () = assert!(berry_manifest::ID_MAX <= APP_RELOAD_APP_ID_MAX);
 
 fn le16(buf: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(buf.get(off..off + 2)?.try_into().ok()?))
@@ -247,6 +234,12 @@ mod tests {
             assert!(parse_app_reload_request(&out[..cut]).is_none());
         }
         assert!(parse_app_reload_request(&out[..n + 1]).is_none());
+        let mut alias = out;
+        alias[APP_RELOAD_REQUEST_HEADER_LEN + req.app_id.len() - 1] = b'.';
+        assert!(parse_app_reload_request(&alias[..n]).is_none());
+        for app_id in [b"APP.".as_slice(), b"a..", b".APP", b"APP TEST", &[b'A'; 25]] {
+            assert!(encode_app_reload_request(&mut out, &AppReloadRequest { app_id, ..req }).is_none());
+        }
         let mut bad = out;
         bad[5] = 1;
         assert!(parse_app_reload_request(&bad[..n]).is_none());

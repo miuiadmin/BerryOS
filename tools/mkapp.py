@@ -212,7 +212,10 @@ SEC_KEYS = ("profile", "key_lineage", "integrator")  # V3：三键齐备或齐�
 BLOB_FIELD_MAX = 64     # [blob] 单字段帽（V6——形态校验 only，值执法随 berry-assemble/V13）
 BLOB_KEYS = ("license", "origin", "sha256", "size", "usage")  # V6：最低披露五字段（09 号 §4 族）
 
-ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The source index imports this exact predicate; reject rather than strip
+# a terminal dot, which would otherwise select another persistent owner.
+ID_RE = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{ID_MAX - 1}}}(?<!\.)")
+ID_RULE = "[A-Za-z0-9._-]、首字符字母数字、禁尾点"
 APP_KEYS = ("id", "version", "entry", "type", "intent")
 
 # 人读总闸（--json 信封纪律，头注 :91 段）：--json 执行期间关——stdout 只
@@ -414,9 +417,9 @@ def check_manifest_text(text: str) -> M:
                      expected=sorted(APP_KEYS), got=sorted(app))
     _check_str(app["id"], "id", ID_MAX, key="app.id")
     if not ID_RE.fullmatch(app["id"]):
-        raise Reject("manifest: id 字符集 [A-Za-z0-9._-]、首字符字母数字",
-                     code="manifest.id.charset", where="app.id",
-                     expected="[A-Za-z0-9._-]、首字符字母数字")
+        raise Reject("manifest: id 字符集 " + ID_RULE,
+                      code="manifest.id.charset", where="app.id",
+                      expected=ID_RULE)
     _check_str(app["version"], "version", VERSION_MAX, key="app.version")
     _check_str(app["entry"], "entry", ENTRY_MAX, key="app.entry")
     if not app["entry"].startswith("bin/") or len(app["entry"]) <= len("bin/"):
@@ -1517,9 +1520,9 @@ def do_new(app_dir: str, app_id: str, *, gui: bool = False, emit: bool = True) -
         )
     _check_str(app_id, "id", ID_MAX, key="new.id")
     if not ID_RE.fullmatch(app_id):
-        raise Reject("manifest: id 字符集 [A-Za-z0-9._-]、首字符字母数字",
-                     code="new.id", where="id",
-                     expected="[A-Za-z0-9._-]、首字符字母数字")
+        raise Reject("manifest: id 字符集 " + ID_RULE,
+                      code="new.id", where="id",
+                      expected=ID_RULE)
     # slug 直接成为 Cargo.toml 包名——cargo 包名词法拒 '.'（ID_RE 的宽松面
     # 是 schema 既有承诺，打包主路径不拦；--new 产出必须可构建，故此收紧）。
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", slug):
@@ -2229,6 +2232,19 @@ def selftest() -> int:
         )),
     ]
     bad = 0
+    # Keep the existing human-readable transcript stable; check the machine
+    # error and identity bytes, not just the presence of an arbitrary reject.
+    for ident in ("APP.", "APP..", "org.example.", "A" * 23 + "."):
+        try:
+            check_manifest_text(f2_app.replace('id = "X"', f'id = "{ident}"'))
+        except Reject as exc:
+            if exc.code != 'manifest.id.charset':
+                raise
+        else:
+            raise AssertionError(f"noncanonical application identity admitted: {ident}")
+    for ident in ("A", "0", "A.B", "org.example-1_a", "A..B", "A_", "A" * 24):
+        if check_manifest_text(f2_app.replace('id = "X"', f'id = "{ident}"')).id != ident:
+            raise AssertionError(f"application identity rewritten: {ident}")
     for label, text in neg:
         try:
             check_manifest_text(text)

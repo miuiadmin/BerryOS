@@ -159,16 +159,12 @@ pub fn do_new(app_dir: &str, app_id: &str, gui: bool) -> Result<NewSummary, Reje
     check_id(app_id)?;
     // ID_RE：首字符字母数字、余 [A-Za-z0-9._-]（code 无 manifest. 前缀——
     // Python 此门 code="new.id" 原样）
-    let id_ok = app_id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && app_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !id_ok {
+    if !crate::valid_app_id(app_id.as_bytes()) {
         return Err(Reject::jx(
-            "manifest: id 字符集 [A-Za-z0-9._-]、首字符字母数字".to_string(),
+            format!("manifest: id 字符集 {}", crate::ID_RULE),
             "new.id",
             "id",
-            Some("\"[A-Za-z0-9._-]、首字符字母数字\"".to_string()),
+            Some(format!("\"{}\"", crate::ID_RULE)),
             None,
             None,
         ));

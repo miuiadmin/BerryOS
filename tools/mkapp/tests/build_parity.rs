@@ -199,6 +199,20 @@ fn build_parity_oracle() {
         // Python --check 五步交叉复验 Rust 产物
         let (cok, _, cerr) = run_py(&["--check", out_r.to_str().unwrap()], &root);
         assert!(cok, "Python --check 拒 Rust 产物 {id}：{cerr}");
+        if id == "PARITYA" {
+            // A previously packaged identity must pass the same admission
+            // rule. Keep the container and all lengths unchanged.
+            let mut staged = fs::read(&out_r).unwrap();
+            let field = b"id = \"paritya\"";
+            let off = staged.windows(field.len()).position(|w| w == field).unwrap();
+            staged[off + field.len() - 2] = b'.';
+            let legacy = tmp.join("legacy.bap");
+            fs::write(&legacy, staged).unwrap();
+            let name = legacy.to_str().unwrap();
+            assert_eq!(mkapp::check::check_bap(name).err().unwrap().code, "manifest.id.charset");
+            let (ok, diagnostic, _) = run_py(&["--json", "--check", name], &root);
+            assert!(!ok && diagnostic.contains("manifest.id.charset"), "{diagnostic}");
+        }
     }
 
     // 拒面等价抽查：未知顶层内容——双方同拒同文案

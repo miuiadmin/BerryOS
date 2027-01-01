@@ -152,6 +152,11 @@ fn new_parity_oracle() {
             tmp.join("-bad").to_string_lossy().into_owned(),
             "-BAD",
         ),
+        (
+            "new.id",
+            tmp.join("demo.").to_string_lossy().into_owned(),
+            "DEMO.",
+        ),
     ];
     for (want_code, dir, id) in &cases {
         let a: Vec<String> = vec!["--json".into(), "--new".into(), dir.clone(), "--id".into(), (*id).to_string()];

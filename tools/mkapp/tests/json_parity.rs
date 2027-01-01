@@ -122,6 +122,7 @@ fn json_parity_oracle() {
     let cases: Vec<(&str, String, Vec<&str>, &[u8])> = vec![
         ("manifest.syntax.toml", JM.replace("entry = \"bin/jtest\"", "entry == \"bin/jtest\""), vec![], b"\x7fELF"),
         ("manifest.app.id.length", JM.replace("id = \"JTEST\"", "id = \"\""), vec![], b"\x7fELF"),
+        ("manifest.id.charset", JM.replace("id = \"JTEST\"", "id = \"JTEST.\""), vec![], b"\x7fELF"),
         ("manifest.intent.vocab", JM.replace("intent = \"utility\"", "intent = \"urgent\""), vec![], b"\x7fELF"),
         ("stage.bin.count", JM.to_string(), vec!["second"], b"\x7fELF"),
         ("entry.mismatch", JM.replace("entry = \"bin/jtest\"", "entry = \"bin/other\""), vec![], b"\x7fELF"),
@@ -154,6 +155,7 @@ fn json_parity_oracle() {
         let pin: &[(&str, &str)] = match *want_code {
             "manifest.syntax.toml" => &[("\"line\":4", "语法层 line int"), ("\"expected\":null", "expected null"), ("\"got\":null", "got null")],
             "manifest.app.id.length" => &[("\"expected\":\"1..=24\"", "区间串"), ("\"got\":0", "got int")],
+            "manifest.id.charset" => &[("\"expected\":\"[A-Za-z0-9._-]、首字符字母数字、禁尾点\"", "id 规则"), ("\"where\":\"app.id\"", "id 位置")],
             "manifest.intent.vocab" => &[("\"expected\":[\"unspecified\",\"latency_critical\",\"interactive\",\"utility\",\"background\",\"maintenance\"]", "词表 list"), ("\"got\":\"urgent\"", "got 串")],
             "stage.bin.count" => &[("\"expected\":1", "expected int"), ("\"got\":2", "got int"), ("\"where\":\"bin/\"", "where 目录")],
             "entry.mismatch" => &[("\"expected\":\"bin/jtest\"", "expected 条目"), ("\"got\":\"bin/other\"", "got entry")],

@@ -70,7 +70,7 @@ use berry_fsproto::{
 };
 use berry_fstree::{ReadDirRes, ReadRes, StatRes, Tree};
 
-use dispatch::{cross_domain_write, public_reserved, readdir_reply, Root};
+use dispatch::{cross_domain_write, fat_scoped, public_reserved, readdir_reply, Root};
 use fat::{Fat, FatStat, FatStatfs, GetRes};
 use lease::{insert as insert_sandbox, take as take_sandbox, SandboxLease};
 
@@ -139,26 +139,6 @@ fn rewrite_sandbox_path<'a>(
         out[prefix_len] = 0;
         out[prefix_len + 1..total].copy_from_slice(rel);
     }
-    Some(&out[..total])
-}
-
-/// 沙箱面在卷上的保留命名空间：RAM 形 `DATA\0<APP_ID>[\0<rel>]` 映射为
-/// `SBX\0<APP_ID>[\0<rel>]`（首段换名，其余原样）。公面夹具可在卷上种
-/// 同名公面文件（DATA\0<APP_ID>\0<NAME>），私有面若按 RAM 形回落即会
-/// 读到它们——沙箱盲于公面的铁律由保留首段保证；公面对 SBX 前缀的访问
-/// 由服务臂守卫拒绝（见 serve 分支）。非 DATA 首段（不会出现）返回 None。
-fn fat_scoped<'a>(scoped: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
-    const HEAD: usize = 5; // "DATA\0"
-    if !scoped.starts_with(b"DATA\0") || scoped.len() < HEAD {
-        return None;
-    }
-    let rest = &scoped[HEAD..];
-    let total = 4 + rest.len(); // "SBX\0" + rest
-    if total > out.len() {
-        return None;
-    }
-    out[..4].copy_from_slice(b"SBX\0");
-    out[4..total].copy_from_slice(rest);
     Some(&out[..total])
 }
 

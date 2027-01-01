@@ -445,9 +445,11 @@ pub fn encode_stat(out: &mut [u8], txid: u32, path: &[u8]) -> Option<usize> {
     encode_path_op(out, txid, OP_STAT, path, true)
 }
 
-/// 校验 `$appdata` 沙箱 `app_id`（1..=24B，`[A-Za-z0-9._-]`，首字符字母数字，禁 `.`/`..`）。
+/// Independent, dependency-free wire mirror of `berry_manifest::valid_app_id`.
+/// svcmgr's host tests compare every byte position against the registry.
+/// Require a canonical identity before a private root or lease can be created.
 pub fn sandbox_app_id_valid(app_id: &[u8]) -> bool {
-    if app_id.is_empty() || app_id.len() > 24 || !app_id[0].is_ascii_alphanumeric() {
+    if app_id.is_empty() || app_id.len() > 24 || !app_id[0].is_ascii_alphanumeric() || app_id.ends_with(b".") {
         return false;
     }
     app_id
@@ -2764,6 +2766,13 @@ pub mod write_txn {
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, b"../etc"), None);
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, b".hidden"), None);
             assert_eq!(crate::encode_fork_sandbox(&mut b, 7, &[b'A'; 25]), None);
+            for id in [b"A".as_slice(), b"APP", b"APP.X", b"org.demo", &[b'A'; 24]] {
+                let n = crate::encode_fork_sandbox(&mut b, 7, id).unwrap();
+                assert_eq!(crate::parse_request(&b[..n]), Some(crate::Req::ForkSandbox { app_id: id }));
+                b[n - 1] = b'.';
+                assert_eq!(crate::parse_request(&b[..n]), None);
+            }
+            assert_eq!(crate::encode_fork_sandbox(&mut b, 7, b"APP."), None);
         }
 
         #[test]

@@ -996,7 +996,7 @@ pub struct AppReloadDebugGift {
 
 impl AppReloadDebugGift {
     pub fn new(build: BuildType, debuggable: bool, app_id: &[u8], capability_epoch: u64) -> Option<Self> {
-        if app_id.is_empty() || app_id.len() > APP_RELOAD_APP_ID_MAX || app_id.iter().any(|b| *b == 0) {
+        if !berry_guiproto::app_reload::valid_app_id(app_id) {
             return None;
         }
         let mut id = [0u8; APP_RELOAD_APP_ID_MAX];
@@ -1011,8 +1011,10 @@ impl AppReloadDebugGift {
     /// User builds never carry a debug gift. Keeping this predicate next to
     /// the gift makes the production-isolation rule visible to callers.
     pub const fn admits_route(&self) -> bool {
+        let n = self.app_id_len as usize;
         matches!(self.build, BuildType::UserDebug | BuildType::Eng) && self.debuggable
-            && self.app_id_len != 0 && self.app_id_len as usize <= APP_RELOAD_APP_ID_MAX
+            && n <= self.app_id.len()
+            && berry_guiproto::app_reload::valid_app_id(self.app_id.split_at(n).0)
     }
 }
 
