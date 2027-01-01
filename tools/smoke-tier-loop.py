@@ -43,7 +43,8 @@ def boot(kernel, rootfs, log, timeout):
     """
     require(rootfs.stat().st_size <= 32 * 1024**2, 'stock image must fit one fw_cfg volume')
     args = ['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'cortex-a72', '-m', '128M',
-            '-accel', 'tcg', '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
+            '-accel', 'tcg', '-icount', 'shift=0,sleep=off',
+            '-nographic', '-monitor', 'none', '-serial', 'stdio', '-net', 'none',
             '-kernel', kernel,
             '-fw_cfg', 'name=opt/berry/rootfs0,file=' + str(rootfs).replace(',', ',,'),
             '-fw_cfg', 'name=opt/berry/tier-loop-echo,string=1',
@@ -106,6 +107,7 @@ def main() -> int:
 
     receipt = {
         'schema': 'berry.tier-loop.v1',
+        'guest_clock': 'tcg-icount-shift=0,sleep=off',
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                  capture_output=True, text=True, check=True).stdout.strip(),
         'boot': {'log': log.name, 'sha256': sha256(data)},

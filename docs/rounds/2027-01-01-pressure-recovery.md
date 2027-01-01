@@ -8,4 +8,6 @@
 
 第一轮 EFI 实测在 `TIERACK base=16` 行首出现演示线程的单字符输出，整行判据正确报错。只在派生压力测试盘关掉 `demo-face`，探针主动另起新行；保留内核自检与完整行判据，不从回执中删字符。
 
+另一次实靴在用户态前因 `LOADGEN` 延迟断言中止，未作通过处理。两个功能验证入口使用单核 TCG 的 `-icount shift=0,sleep=off` 指令时钟并在回执标注，保留全部内核断言；此处不测墙钟性能。历史轮次的 `base_gen=54` 由旧版首字节解析得到，不用作新基准。
+
 宿主真实库：`berry-power` 默认 80 项、`frame-probe` 83 项、tierface 29 项、berry-policy 13 项，另过裸 ARM64 `cargo check`。一次性 EFI 验收：先构建 `just build build-boot` 与宿主 `mkimage`，运行 `python3 -B tools/smoke-tier-consume.py --pressure-only --output DIR`。该腿只在派生归档的 `stdhello` 测试槽使用生产提交器，丢弃一次真实写后的观测，独立用 `berry-policy` 读回；四次写与十次提交器读、同代追认、降档与恢复都要满足。另有 `smoke-tier-loop.py --output DIR` 的内核自检；二者不替代完整面板、真实传感器和多写者并发验收。
