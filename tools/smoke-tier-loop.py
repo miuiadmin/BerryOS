@@ -77,6 +77,18 @@ def boot(kernel, rootfs, log, timeout):
     return data
 
 
+def parse_base_generation(data: bytes) -> int:
+    # One regex group gives bytes, not a tuple. Indexing twice previously
+    # recorded the first character's ASCII value instead of the generation.
+    marker = re.findall(rb'^TIERLOOP base gen=(0|[1-9][0-9]{0,9}) drop ok recover ok stable ok mm ok\n',
+                        data, re.M)
+    require(len(marker) == data.count(b'TIERLOOP base gen=') == 1,
+            'tier-loop requires a single complete generation marker')
+    generation = int(marker[0])
+    require(generation <= 0xffffffff, 'tier-loop generation outside u32')
+    return generation
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--output', type=Path, required=True)
@@ -90,16 +102,14 @@ def main() -> int:
     log = args.output / 'tier-loop.log'
     data = boot(kernel, rootfs, log, args.timeout)
 
-    marker = re.findall(rb'TIERLOOP base gen=(\d+) drop ok recover ok stable ok mm ok\n', data)
-    require(len(marker) == 1, f'tier-loop marker must appear exactly once: {log}')
-    require(int(marker[0][0]) >= 0, f'base generation must parse: {log}')
+    generation = parse_base_generation(data)
 
     receipt = {
         'schema': 'berry.tier-loop.v1',
         'commit': subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
                                  capture_output=True, text=True, check=True).stdout.strip(),
         'boot': {'log': log.name, 'sha256': sha256(data)},
-        'base_gen': int(marker[0][0]),
+        'base_gen': generation,
         'phases': ['drop', 'recover', 'stable', 'mm'],
     }
     (args.output / 'tier-loop.json').write_text(json.dumps(receipt, indent=2) + '\n',
