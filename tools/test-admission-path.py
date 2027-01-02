@@ -168,11 +168,19 @@ def mask_rust(text: str) -> str:
         # Mask a character literal but leave lifetime syntax ('a) alone.
         if ch == "'" and i + 1 < n:
             if text[i + 1] == "\\":
-                j = min(n, i + 4)
-                if j < n and text[j] == "'":
-                    j += 1
-                    _blank(out, i, j, text)
-                    i = j
+                # Escape char literal: the closing quote sits at i+3 for a
+                # two-char escape ('\n'), or right after the '}' of '\u{...}'.
+                # The old i+4 probe read one past the closing quote, so escape
+                # literals were never masked and '\u{...}' braces leaked into
+                # brace matching.
+                if i + 3 < n and text[i + 2] == "u" and text[i + 3] == "{":
+                    close = text.find("}", i + 4)
+                    q = close + 1 if close != -1 else -1
+                else:
+                    q = i + 3
+                if q != -1 and q < n and text[q] == "'":
+                    _blank(out, i, q + 1, text)
+                    i = q + 1
                     continue
             elif i + 2 < n and text[i + 2] == "'":
                 _blank(out, i, i + 3, text)
@@ -579,7 +587,26 @@ def self_test(root: Path = ROOT) -> int:
         + "    let _ = app_launch(console, fs_a, false, false, id, off, len, step, mf, icons, views);\n"
         + "}\n",
     )
-    return 5
+    # 6) Escape char literals (incl. '\u{...}') must be masked, not left as
+    #    code; lifetimes stay code. Regression for the i+4 off-by-one.
+    for lit, want in (
+        ("'\\n'", "    "),
+        ("'\\t'", "    "),
+        ("'\\\\'", "    "),
+        ("'\\''", "    "),
+        ("'\\u{1F600}'", " " * len("'\\u{1F600}'")),
+        ("b'\\n'", "b    "),
+        ("'a'", "   "),
+    ):
+        got = mask_rust(lit)
+        if got != want:
+            raise AssertionError(f"mask_rust({lit!r}) = {got!r}, want {want!r}")
+    if mask_rust("'a") != "'a":
+        raise AssertionError("lifetime was masked")
+    body = "{ let c = '\\u{1F600}'; }"
+    if _matching(mask_rust(body), 0, "{", "}") != len(body) - 1:
+        raise AssertionError("unicode escape braces broke brace matching")
+    return 6
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -589,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.self_test:
             count = self_test()
-            print(f"admission-path self-test: {count} mutations rejected, baseline green")
+            print(f"admission-path self-test: {count} mutations/mask regressions rejected, baseline green")
         else:
             print(json.dumps(check_source_text(), ensure_ascii=False, sort_keys=True))
         return 0
