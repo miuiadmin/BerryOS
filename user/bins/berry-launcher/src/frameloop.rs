@@ -1528,7 +1528,8 @@ impl LoopHost {
             let pe = PtrEvent::from_wire(phase, 1, x, y, t_now, ev.buttons, ev.pressure);
             if let Err(e) = ui.push_pointer(pe) { elog!("launcher: tablet err={e:?}"); }
         }
-        ui.wake(t_now);
+        // 指针已入队：由 pump_input_at 的 deferred wake 在 pump_input 分发后
+        // 起振（有精确 damage 保矩形）；这里提前 wake 会把空 damage 放大成 FULL。
     }
 }
 

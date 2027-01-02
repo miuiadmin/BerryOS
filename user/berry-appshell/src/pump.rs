@@ -720,6 +720,8 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                                 input_soft_errs
                             ));
                         }
+                        let mut ui_pointer_pushed = false;
+                        let mut ui_key_seen = false;
                         for i in 0..view.count() {
                             if let Some(ev) = view.event(i) {
                                 // —— 键盘帧覆载分流（guiproto DEV_KEYBOARD
@@ -739,6 +741,7 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                                     InputAction::HostKey | InputAction::HostPointer => continue,
                                     InputAction::OnKey => {
                                         hooks.on_key(ui, ev.x as u8, ev.timestamp_ns);
+                                        ui_key_seen = true;
                                         continue;
                                     }
                                     InputAction::Push => {}
@@ -754,16 +757,22 @@ pub fn run(cfg: PumpCfg, ui: &'static mut UiMain, hooks: &mut dyn HostHooks) -> 
                                 );
                                 if let Err(e) = ui.push_pointer(pe) {
                                     diag(&format!("input push err={e:?}"));
+                                } else {
+                                    ui_pointer_pushed = true;
                                 }
                             }
                         }
-                        // 显式 wake 保留：键盘帧分流（on_key continue 不
-                        // push）下 pump_input_at 的 A′ 内建 wake（仅指针
-                        // 输入）不覆盖——本 wake 是键盘路径唯一的起振面；
-                        // 指针路径与 A′ wake 同拍双调，wake 对已 Run 相位
-                        // 幂等且保留精确 damage，仅 wakes 遥测计数 +1。
-                        ui.wake(now());
-                        input_beat = true;
+                        // 指针入队后由 pump_input_at 的 A′ 内建 wake 在
+                        // pump_input 分发完、精确 damage 已落下后再起振。
+                        // 这里若抢在 pump_input 之前无条件 wake，空 damage
+                        // 会被置 FULL：每次触摸/滑动都整屏重画（TCG 下是
+                        // 卡顿主因）。仅纯键盘路径在本拍立即起振。
+                        if ui_key_seen && !ui_pointer_pushed {
+                            ui.wake(now());
+                        }
+                        if ui_pointer_pushed || ui_key_seen {
+                            input_beat = true;
+                        }
                     }
                     Some(Err(gp::ST_EAGAIN)) => {
                         if sampled {

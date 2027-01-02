@@ -790,6 +790,40 @@ fn argb_blit(
         return; // 零尺寸/全出界 = no-op
     };
     let (y_end, x_end) = (vis.y.saturating_add(vis.h), vis.x.saturating_add(vis.w));
+    // Fast path for the common opaque frame + opaque source (wallpaper cache / opaque
+    // icon sheets): vis was already intersected with the texture bound, source pixels are
+    // ARGB 0xAARRGGBB and Rgbx target stores 0x00RRGGBB little-endian, so each visible
+    // pixel is one masked u32 store without per-pixel clip checks or channel repacking.
+    if alpha == 255 && !desc.alpha() && desc.format() == TextureFormat::Rgbx {
+        if let Some(src_len) = (w as usize).checked_mul(h as usize) {
+            if px.len() >= src_len {
+                let stride = desc.stride();
+                let base = target.as_mut_ptr();
+                let mut y = vis.y;
+                while y < y_end {
+                    let row_base = ((y - dy) as usize).saturating_mul(w as usize);
+                    let mut x = vis.x;
+                    let mut dst_off = y as usize * stride + x as usize * 4;
+                    while x < x_end {
+                        let p = px[row_base + (x - dx) as usize];
+                        if p >> 24 != 0 {
+                            let out = p & 0x00FF_FFFF;
+                            // SAFETY: vis ⊆ desc texture bound and clip, stride >= w*4,
+                            // target.len() >= desc.need (submit check); write_unaligned is
+                            // the same LE u32 byte form as put_px/write_px.
+                            unsafe {
+                                core::ptr::write_unaligned(base.add(dst_off) as *mut u32, out.to_le());
+                            }
+                        }
+                        x += 1;
+                        dst_off += 4;
+                    }
+                    y += 1;
+                }
+                return;
+            }
+        }
+    }
     let mut y = vis.y;
     while y < y_end {
         // vis ⊆ dst ⇒ 源行 ∈ [0,dh)——usize 直转安全。行基址乘法在

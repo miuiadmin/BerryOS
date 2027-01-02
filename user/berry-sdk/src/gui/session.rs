@@ -1218,7 +1218,7 @@ impl UiSession {
 
     /// 通知引擎起振。
     pub fn wake(&mut self, t_now: u64) {
-        self.ui.wake(t_now);
+        self.ui.wake_deferred(t_now);
     }
 
     /// 改整帧清屏底色（主题换档等运行期场景；下一次整帧提交生效）。

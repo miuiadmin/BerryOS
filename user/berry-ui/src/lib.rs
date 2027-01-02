@@ -898,6 +898,9 @@ pub struct Ui<const N: usize> {
     /// [`Ui::set_theme_mode`] 换档并置 FULL damage（`set_viewport` 同形）。
     theme: theme::Theme,
     damage: damage::DamageSet,
+    /// [`Self::wake_deferred`] 在空 damage 上记下的 FULL 兜底，延迟到 render 前才落：
+    /// 同一拍稍后由输入分发/应用 Msg 处理标出的精确脏区优先，不再被拆成整屏。
+    wake_full_pending: bool,
     input_buf: [Option<hit::PtrEvent>; INPUT_BUF_MAX],
     input_n: usize,
     gesture: hit::Gesture,
@@ -1296,6 +1299,7 @@ impl<const N: usize> Ui<N> {
             write(addr_of_mut!((*p).radius_scale), tokens::RADIUS_SCALE_DEFAULT);
             write(addr_of_mut!((*p).theme), theme::Theme::Light);
             write(addr_of_mut!((*p).damage), damage::DamageSet::new());
+            write(addr_of_mut!((*p).wake_full_pending), false);
             write(addr_of_mut!((*p).input_buf), [None; INPUT_BUF_MAX]);
             write(addr_of_mut!((*p).input_n), 0);
             write(addr_of_mut!((*p).gesture), hit::Gesture::new());
@@ -1403,6 +1407,7 @@ impl<const N: usize> Ui<N> {
             radius_scale: tokens::RADIUS_SCALE_DEFAULT,
             theme: theme::Theme::Light, // 默认 light 档（旧行为零漂移）
             damage: damage::DamageSet::new(),
+            wake_full_pending: false,
             input_buf: [None; INPUT_BUF_MAX],
             input_n: 0,
             gesture: hit::Gesture::new(),
@@ -4242,6 +4247,7 @@ impl<const N: usize> Ui<N> {
         if self.root_slot == NONE {
             return paint::PaintReport { cmds: 0, drawn_px: 0, culled: 0, overdraw_x256: 0 };
         }
+        self.take_pending_wake_full();
         // 快照都先取齐再借引擎：引擎槽的可变借用要一直活到调用结束。
         let (pressed, texts, focus_slot) =
             (self.pressed_snapshot(), self.input_texts_snapshot(), self.focus_slot());
@@ -4446,7 +4452,7 @@ impl<const N: usize> Ui<N> {
         let had_input = self.input_n > 0;
         let out = self.pump_input(expected);
         if had_input {
-            self.wake(now_ns);
+            self.wake_deferred(now_ns);
         }
         out
     }
@@ -4875,6 +4881,9 @@ impl<const N: usize> Ui<N> {
             let (slot, m) = staging.items[k];
             self.apply_change(slot as usize, m);
         }
+        // 空集 wake 的 FULL 兜底在 layout 之前落：同拍输入/on_msgs/动画已
+        // 标出精确 damage 时保精确矩形（空集才整屏）；首靴/纯 wake 仍 FULL。
+        self.take_pending_wake_full();
         let metrics = metrics_of(&self.te, self.tm);
         let _stat = layout::relayout(
             &mut self.nodes,
@@ -5114,11 +5123,42 @@ impl<const N: usize> Ui<N> {
         // 下一帧必有产出（不欠拍）——**条件化 FULL**：已有脏区时保留既有
         // 矩形集（增量 wake 不把局部脏放大成整屏；空集才置 FULL——修
         // 复轮 finding 9：无条件 FULL 会吞掉先前 invalidate 的精确脏区）。
+        self.wake_full_pending = false;
         if self.damage.is_empty() {
             self.damage.add_full();
         }
         self.spinup_anchor =
             Some(frame::next_vsync_tick(now_ns, self.vsync_period_ns, self.vsync_phase_ns));
+    }
+
+    /// 输入泵/应用输入事件用：起振与 [`Self::wake`] 同，但空 damage 的 FULL
+    /// 兜底推迟到下一次 render 前落盘——同一拍稍后的 Msg 处理（翻页跟手、
+    /// 列表滚动、点击扩散）若标出精确脏区，就保精确矩形而不是整屏重画。
+    pub fn wake_deferred(&mut self, now_ns: u64) {
+        let now_ns = now_ns.max(self.last_now_ns);
+        if self.phase == frame::FramePhase::Idle {
+            self.telem.bump_idle_exits();
+        }
+        self.telem.bump_wakes();
+        self.phase = frame::FramePhase::Run;
+        self.last_work_ns = now_ns;
+        self.last_now_ns = now_ns;
+        if self.damage.is_empty() {
+            self.wake_full_pending = true;
+        } else {
+            self.wake_full_pending = false;
+        }
+        self.spinup_anchor =
+            Some(frame::next_vsync_tick(now_ns, self.vsync_period_ns, self.vsync_phase_ns));
+    }
+
+    fn take_pending_wake_full(&mut self) {
+        if self.wake_full_pending {
+            self.wake_full_pending = false;
+            if self.damage.is_empty() {
+                self.damage.add_full();
+            }
+        }
     }
 
     pub fn note_submitted(&mut self) {
