@@ -196,7 +196,10 @@ def check_all(notes_dir: Path = NOTES_DIR) -> list[str]:
 
 def _inline(text: str) -> str:
     """Markdown 子集 → HTML（先整体转义，只放行 https/http 链接）。"""
-    out = escape(text, quote=False)
+    # quote=True is load-bearing: link URLs are interpolated into href="...",
+    # so a raw double/single quote in the URL would break out of the attribute
+    # and inject an event handler on the public site. Escape quotes too.
+    out = escape(text, quote=True)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
 
     def link(match: re.Match[str]) -> str:
@@ -412,6 +415,13 @@ def self_test() -> int:
         "<strong>" in rendered and "<code>" in rendered
         and '<a href="https://example.org/docs"' in rendered
         and 'notes-zh' in rendered, "标签缺失")
+    xss = '[x](https://a/"onmouseover="document.title=1)'
+    leg("官网渲染链接 URL 引号转义防属性注入",
+        '"onmouseover=' not in _inline(xss) and '&quot;' in _inline(xss),
+        "URL 引号未转义")
+    xss_single = "[x](https://a/'onmouseover='document.title=1)"
+    leg("官网渲染链接 URL 单引号同样转义",
+        "'onmouseover=" not in _inline(xss_single), "单引号未转义")
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         good_path = root / "v0.2.1-beta.99.md"
