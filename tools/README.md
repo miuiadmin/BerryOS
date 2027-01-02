@@ -361,14 +361,17 @@ python3 -B tools/test-watch-cpio-package.py --self-test
 ```sh
 export CARGO_TARGET_DIR=cargo-target
 python3 -B tools/smoke-form-ready-matrix.py --self-test
-python3 -B tools/smoke-form-ready-matrix.py --forms phone tablet r11s-phone --output out/logs/form-ready-matrix --write-doc
+# 快速抽查（只产回执，不写文档）：
+python3 -B tools/smoke-form-ready-matrix.py --forms phone tablet r11s-phone --output out/logs/form-ready-matrix
+# 写文档须跑全形态（或恰好刷新既有块的同键集）：
+python3 -B tools/smoke-form-ready-matrix.py --output out/logs/form-ready-matrix --write-doc
 just verify-product-image qemu-virt-phone
 just verify-product-image qemu-virt-tablet
 ```
 
 `phone`/`tablet` 分别调用 `just image-product qemu-virt-phone` / `qemu-virt-tablet`，正选两份 rootfs、独立编译 `phone-shell` / `tablet-shell`。`r11s-phone` 只读 L1 计划，始终 `NOT_RUN`。可用 `AAVMF_CODE`、`AAVMF_VARS` 指定固件。两靴用 QEMU/TCG `-icount shift=0,sleep=off`，共享互斥网络夹具（本机 18080/18081），每次使用新 pflash 变量盘和数据盘；不并行启动其它占用该夹具的冒烟。
 
-`berry.form-ready-matrix.v1` 对拍唯一 `READY_DIAG`、`sysinfo` 身份与 `berryctl ready` 原样应答，并核对完整 vnet 自检、ABS 校准、窗口订阅、输入轮询、形态壳与 APP_LIST 数量、首帧 ACK。两条实靴缺上述证据或出现 `UNREADY` 时退出非零并保留回执；`--no-build`/`--no-boot` 只记录 `NOT_RUN`。当前触控拓扑未接外部键鼠，首个可选缺项为 `input:keyboard`。`--write-doc` 只写本次选中行；去掉 `--forms` 才跑全表。时间含 TCP/LSN 自检，启动时限、真机触摸和完整 GUI 验收均 `NOT_PROVEN`。
+`berry.form-ready-matrix.v1` 对拍唯一 `READY_DIAG`、`sysinfo` 身份与 `berryctl ready` 原样应答，并核对完整 vnet 自检、ABS 校准、窗口订阅、输入轮询、形态壳与 APP_LIST 数量、首帧 ACK。两条实靴缺上述证据或出现 `UNREADY` 时退出非零并保留回执；`--no-build`/`--no-boot` 只记录 `NOT_RUN`。当前触控拓扑未接外部键鼠，首个可选缺项为 `input:keyboard`。`--write-doc` 有防覆盖门：拒绝 `--no-build`/`--no-boot`（NOT_RUN 不得覆盖实靴证据），且不得丢弃文档块中已记录的形态——须跑全形态，或恰好刷新既有块的同键集；去掉 `--forms` 即跑全表。x86 两臂口径不同：`x86-headless` 纯 bsh 无 `READY_DIAG` 生产者，`x86-desktop` 有生产者、其状态按真实合同记录（回收后常为 `UNREADY`），均不冒充 GUI READY。时间含 TCP/LSN 自检，启动时限、真机触摸和完整 GUI 验收均 `NOT_PROVEN`。
 
 ### Cross-form projection smoke（方向 5.4）
 
