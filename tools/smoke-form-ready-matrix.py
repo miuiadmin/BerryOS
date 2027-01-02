@@ -246,8 +246,12 @@ def parse_boot_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], *,
         notes.append("virtio-tablet ABS only; no external keyboard/mouse. GUI acceptance and physical touch=NOT_PROVEN")
         notes.append("boot-time budget=NOT_PROVEN (TCG instruction clock includes vnet TCP/LSN self-tests)")
     if spec.arch == "x86_64":
-        notes.extend(("READY_DIAG=NOT_PROVEN (x86 product has no svcmgr READY_DIAG producer)",
-                      "desktop/input/GUI services=NOT_PROVEN"))
+        if spec.key == "x86-headless":
+            notes.append("READY_DIAG=NOT_PROVEN (pure-bsh headless image ships no svcmgr READY_DIAG producer)")
+        elif spec.key == "x86-desktop":
+            notes.append("x86-desktop ships an svcmgr READY_DIAG producer; the recorded state reflects the actual "
+                         "contract (often UNREADY after reclaim), not a GUI READY certification")
+        notes.append("desktop/input/GUI services=NOT_PROVEN")
     if diag is None:
         state = "NOT_PROVEN"
         notes.append("NOT_PROVEN(READY_DIAG absent)")
@@ -560,6 +564,44 @@ def render_doc_block(receipt: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _doc_row_keys(path: Path) -> set[str]:
+    """Form keys already recorded in the generated marker block (empty if absent)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    start, end = text.find(BEGIN_MARKER), text.find(END_MARKER)
+    if start < 0 or end < start:
+        return set()
+    keys: set[str] = set()
+    for line in text[start:end].splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if not cells or cells[0] in ("形态", "") or set(cells[0]) <= {"-"}:
+            continue
+        keys.add(cells[0])
+    return keys
+
+
+def _guard_doc_write(receipt: dict[str, Any], args: argparse.Namespace, path: Path) -> None:
+    """A doc write must not erase recorded evidence or publish NOT_RUN rows.
+
+    A partial form set may refresh the same keys or grow the matrix, but it may
+    never drop forms already recorded. Plan-only/no-boot receipts are never boot
+    evidence and must not overwrite the block.
+    """
+    if args.no_build or args.no_boot:
+        raise MatrixError("--write-doc refuses --no-build/--no-boot: NOT_RUN rows must not overwrite boot evidence")
+    selected = {row["matrix_key"] for row in receipt["forms"]}
+    dropped = _doc_row_keys(path) - selected
+    if dropped:
+        raise MatrixError(
+            f"--write-doc would drop recorded forms {sorted(dropped)}; "
+            "run the full matrix or the same form set to refresh the block")
+
+
 def write_doc(receipt: dict[str, Any], path: Path = DOC_PATH) -> None:
     block = render_doc_block(receipt)
     text = path.read_text(encoding="utf-8")
@@ -637,7 +679,9 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
         _write_receipt(output / RECEIPT_NAME, rows)
     receipt = _write_receipt(output / RECEIPT_NAME, rows)
     if args.write_doc:
-        write_doc(receipt, Path(args.doc).resolve())
+        doc_path = Path(args.doc).resolve()
+        _guard_doc_write(receipt, args, doc_path)
+        write_doc(receipt, doc_path)
     print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
     return receipt
 
@@ -716,6 +760,31 @@ def self_test() -> None:
         written = path.read_text(encoding="utf-8")
         require(written.count(BEGIN_MARKER) == 1 and written.count(END_MARKER) == 1,
                 "generated documentation marker count")
+    # Anti-clobber guard: a partial or NOT_RUN write must not erase recorded forms.
+    full_rows = [plan_only_row(spec, _fixture_plan(spec.form), "fixture") for spec in FORM_PRODUCTS.values()]
+    full_receipt = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts", "forms": full_rows,
+                    "hardware": "NOT_PROVEN"}
+    validate_receipt(full_receipt)
+    ok_args = argparse.Namespace(no_build=False, no_boot=False)
+    with tempfile.TemporaryDirectory(prefix="berry-form-ready-guard-") as temp:
+        path = Path(temp) / "matrix.md"
+        path.write_text("# fixture\n\ntext\n", encoding="utf-8")
+        write_doc(full_receipt, path)
+        require(_doc_row_keys(path) == set(FORM_PRODUCTS), "full block records every canonical form")
+        partial = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts",
+                   "forms": [full_rows[0]], "hardware": "NOT_PROVEN"}
+        for bad_args, bad_receipt in ((ok_args, partial),
+                                      (argparse.Namespace(no_build=True, no_boot=False), full_receipt),
+                                      (argparse.Namespace(no_build=False, no_boot=True), full_receipt)):
+            try:
+                _guard_doc_write(bad_receipt, bad_args, path)
+            except MatrixError:
+                continue
+            raise AssertionError("doc-write guard accepted a clobbering/NOT_RUN write")
+        _guard_doc_write(full_receipt, ok_args, path)  # full refresh is allowed
+        same_set = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts",
+                    "forms": full_rows, "hardware": "NOT_PROVEN"}
+        _guard_doc_write(same_set, ok_args, path)
     print(json.dumps({"schema": SCHEMA, "forms": 2, "parser": "PASS", "receipt": "PASS"}, sort_keys=True))
     print("smoke-form-ready-matrix: self-test PASS")
 
