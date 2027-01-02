@@ -6,6 +6,29 @@ use berry_svcctl::{
 
 pub const SLOT: &[u8] = b"warm-count";
 pub const IMAGE: &[u8] = b"selftest/berry-warm-count";
+// Immutable test-archive members, never paths chosen by the RPC client.
+pub const EDITS: [&[u8]; 2] = [b"selftest/berry-warm-one", b"selftest/berry-warm-two"];
+pub type Image = (u64, u64);
+
+/// Both absent selects the original fault matrix. A partial pair must not
+/// silently select the single-image route. Offsets identify archive members.
+pub fn edit_pair(base: Image, edits: [Option<Image>; 2]) -> Result<Option<[Image; 2]>, ()> {
+    match edits {
+        [None, None] => Ok(None),
+        [Some(a), Some(b)] if a.0 != b.0 && a.0 != base.0 && b.0 != base.0 => Ok(Some([a, b])),
+        _ => Err(()),
+    }
+}
+
+/// The expected transformation of the counter is independent of the
+/// RESTORED/PROBED echo. No authority or data is read from a new channel.
+pub fn observed_edit(generation: u32, value: u8) -> Option<&'static [u8]> {
+    match (generation, value) {
+        (1, 4) => Some(b"warm value=4"),
+        (2, 9) => Some(b"warm value=9"),
+        _ => None,
+    }
+}
 pub const SNAPSHOT: usize = lc::HEAD_V1 + warm::WARM_HEAD_LEN + 4;
 
 /// Production and test boots are distinguished by the kernel, not by BWRM.
@@ -80,6 +103,29 @@ impl Restored {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_archive_and_service_observation_are_fail_closed() {
+        let (base, a, b) = ((1, 32), (2, 32), (3, 32));
+        assert_eq!(edit_pair(base, [None, None]), Ok(None));
+        assert_eq!(edit_pair(base, [Some(a), Some(b)]), Ok(Some([a, b])));
+        for pair in [
+            [Some(a), None],
+            [None, Some(b)],
+            [Some(a), Some(a)],
+            [Some(base), Some(b)],
+        ] {
+            assert!(edit_pair(base, pair).is_err());
+        }
+        for gen in 0..=3 {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    observed_edit(gen, byte).is_some(),
+                    matches!((gen, byte), (1, 4) | (2, 9))
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_test_counter_is_admitted() {

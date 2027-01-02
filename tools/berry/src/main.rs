@@ -957,25 +957,25 @@ enum TestCmd {
 
 #[derive(Parser, Debug)]
 struct DevLoopCmd {
-    /// Guest architecture. ARM64 uses rootfs re-emission; x86 keeps FAT16.
-    #[arg(long, default_value = "x86_64", value_parser = ["x86_64", "aarch64"])]
-    arch: String,
+    /// Guest architecture. Defaults to x86_64 for BUI, aarch64 for services.
+    #[arg(long, value_parser = ["x86_64", "aarch64"])]
+    arch: Option<String>,
     /// Source directory snapshot; each `*.toml` edit becomes one iteration.
     #[arg(long)]
     source: Option<PathBuf>,
-    /// Number of deterministic host iterations.
-    #[arg(long, default_value_t = 2)]
-    iterations: u32,
+    /// BUI iterations (default 2); in service mode must equal candidate count.
+    #[arg(long)]
+    iterations: Option<u32>,
     /// Run the local golden/rejection preflight instead of iterations.
     #[arg(long)]
     self_test: bool,
     /// Optional JSON report path.
     #[arg(long)]
     output: Option<PathBuf>,
-    /// Native RustStaticElf child service.  This selects the 6.6 controlled
-    /// warm-restart loop and uses the rootfs-reemit transport.
-    #[arg(long, value_name = "CHILD_ELF")]
-    service: Option<PathBuf>,
+    /// Preflight a native child ELF; repeat once for a distinct second build.
+    /// No service is restarted by this host-only command.
+    #[arg(long, value_name = "CHILD_ELF", conflicts_with = "source")]
+    service: Vec<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -1127,12 +1127,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             commands::events(c.run.as_deref(), c.tail, c.follow, c.filter.as_deref(), cli.json)
         }
         Some(Cmd::DevLoop(c)) => dev_loop::command(
-            &c.arch,
-            c.iterations,
+            c.arch.as_deref().unwrap_or(if c.service.is_empty() { "x86_64" } else { "aarch64" }),
+            c.iterations.unwrap_or(if c.service.is_empty() { 2 } else { c.service.len() as u32 }),
             c.self_test,
             c.output.as_deref(),
             c.source.as_deref(),
-            c.service.as_deref(),
+            &c.service,
         ),
         Some(Cmd::Dev(c)) => reload_assert::command(c, cli.json),
         Some(Cmd::Test(TestCmd::Plan { file, console, verify })) => {

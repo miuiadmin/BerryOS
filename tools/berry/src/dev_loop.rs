@@ -205,9 +205,8 @@ impl ServiceDevLoopSession {
     pub const fn generation(&self) -> u32 { self.generation }
     pub const fn state(&self) -> RestartState { self.state }
 
-    /// Commit a newly emitted child ELF after a 6.3-style controlled restart.
-    /// `behaviour` is the semantic assertion supplied by the host observer;
-    /// an empty assertion is rejected and all failures preserve the old ELF.
+    /// Synthetic fixture model only. A caller-supplied label is not evidence
+    /// of guest execution. Real files take the preflight-only CLI path below.
     pub fn apply(
         &mut self,
         request_id: u64,
@@ -235,7 +234,9 @@ impl ServiceDevLoopSession {
         if !valid_rust_static_elf(child_elf) {
             return Err(ServiceReject::BadElf);
         }
-        if behaviour.trim().is_empty() {
+        if behaviour.trim().is_empty() || child_elf == self.active_elf
+            || !child_elf.ends_with(format!("BERRY_SERVICE_BEHAVIOUR={behaviour}").as_bytes())
+        {
             return Err(ServiceReject::Behaviour);
         }
 
@@ -304,16 +305,9 @@ impl ServiceDevLoopSession {
     }
 }
 
-/// Minimal ELF64 little-endian executable check used before a service restart.
-/// Full admission remains the guest `svcmgr` check; this host gate only avoids
-/// emitting a restart request for an obviously malformed candidate.
+/// Same first-page check as the guest. This is not a health observation.
 pub fn valid_rust_static_elf(bytes: &[u8]) -> bool {
-    bytes.len() >= 20
-        && bytes[0..4] == *b"\x7fELF"
-        && bytes[4] == 2 // ELFCLASS64
-        && bytes[5] == 1 // little endian
-        && u16::from_le_bytes([bytes[16], bytes[17]]) == 2 // ET_EXEC, same as guest loader
-        && u16::from_le_bytes([bytes[18], bytes[19]]) == 183 // EM_AARCH64
+    berry_loader::elf_head_strict(&bytes[..bytes.len().min(4096)], bytes.len() as u64).is_ok()
 }
 
 fn restart_health(diag: &ReadyDiag, policy: RestartPolicy) -> Result<RestartHealth, berry_svcctl::RestartError> {
@@ -411,14 +405,13 @@ pub fn command(
     self_test: bool,
     output: Option<&std::path::Path>,
     source: Option<&std::path::Path>,
-    service: Option<&std::path::Path>,
+    service: &[std::path::PathBuf],
 ) -> crate::error::Result<()> {
-    if let Some(child) = service {
-        // The native-service mode is intrinsically the ARM64/rootfs-reemit
-        // lane; keep the historical x86 default for BUI mode while allowing
-        // the documented `berry dev-loop --service <child>` shorthand.
-        let service_arch = if arch == "x86_64" { "aarch64" } else { arch };
-        return service_command(service_arch, iterations, self_test, output, source, child);
+    if !service.is_empty() {
+        if source.is_some() {
+            return Err(crate::error::BerryError::new(2, "--source is BUI-only"));
+        }
+        return service_command(arch, iterations, self_test, output, service);
     }
     if !matches!(arch, "x86_64" | "aarch64") {
         return Err(crate::error::BerryError::new(2, "--arch must be x86_64 or aarch64"));
@@ -483,80 +476,69 @@ pub fn command(
     Ok(())
 }
 
-fn service_iterations(iterations: u32, source: Option<&std::path::Path>) -> crate::error::Result<u32> {
-    let iterations = if let Some(dir) = source {
-        let mut count = 0u32;
-        let entries = std::fs::read_dir(dir)
-            .map_err(|e| crate::error::BerryError::device(format!("dev-loop service source: {e}")))?;
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| crate::error::BerryError::device(format!("dev-loop service source: {e}")))?;
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-                && entry.path().extension().and_then(|s| s.to_str()) == Some("toml")
-            {
-                count = count.saturating_add(1);
-            }
-        }
-        count.max(1).min(32)
-    } else {
-        iterations
-    };
-    if !(1..=32).contains(&iterations) {
-        return Err(crate::error::BerryError::new(2, "--iterations must be 1..=32"));
-    }
-    Ok(iterations)
-}
-
 fn synthetic_service_elf(tag: &[u8]) -> Vec<u8> {
-    // ELF64 little-endian ET_EXEC/AArch64 header plus a deterministic marker.
-    let mut out = vec![0u8; 64];
+    // Non-running model fixture: one RX program header and a tagged sample.
+    let mut out = vec![0u8; 120];
     out[..4].copy_from_slice(b"\x7fELF");
     out[4] = 2;
     out[5] = 1;
+    out[6] = 1;
     out[16..18].copy_from_slice(&2u16.to_le_bytes());
     out[18..20].copy_from_slice(&0xb7u16.to_le_bytes());
+    out[20] = 1;
+    out[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    out[32] = 64;
+    out[52] = 64;
+    out[54] = 56;
+    out[56] = 1;
+    out[64] = 1;
+    out[68] = 5;
+    out[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+    out[96] = 120;
+    out[104] = 120;
     out.extend_from_slice(b"BERRY_SERVICE_BEHAVIOUR=");
     out.extend_from_slice(tag);
     out
 }
 
-fn service_report(
-    arch: &str,
-    iterations: u32,
-    child: &std::path::Path,
-    receipts: &[ServiceReceipt],
-    bad_elf_refused: bool,
-) -> serde_json::Value {
-    serde_json::json!({
-        "schema": "berry.dev-loop-e2e.v1",
+fn service_preflight(children: &[std::path::PathBuf]) -> crate::error::Result<serde_json::Value> {
+    use std::io::Read;
+    if !(1..=2).contains(&children.len()) {
+        return Err(crate::error::BerryError::new(2, "expected one or two --service candidates"));
+    }
+    let mut previous = None;
+    let mut candidates = Vec::new();
+    for path in children {
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(crate::error::BerryError::protocol(ServiceReject::BadElf.to_string()));
+        }
+        let file = std::fs::File::open(path)?;
+        let cap = mkapp::cpio::BAP_MAX;
+        let mut bytes = Vec::new();
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > cap || !valid_rust_static_elf(&bytes) {
+            return Err(crate::error::BerryError::protocol(ServiceReject::BadElf.to_string()));
+        }
+        let digest = mkapp::cpio::sha256_hex(&bytes);
+        if previous.as_ref() == Some(&digest) {
+            return Err(crate::error::BerryError::protocol("unchanged service candidate"));
+        }
+        candidates.push(serde_json::json!({"sha256":digest, "bytes":bytes.len()}));
+        previous = Some(digest);
+    }
+    Ok(serde_json::json!({
+        "schema": "berry.dev-loop-service-preflight.v1",
+        "status": "PREFLIGHT",
         "layer": SERVICE_LAYER,
         "transport": SERVICE_TRANSPORT,
-        "arch": arch,
+        "arch": "aarch64",
         "service": String::from_utf8_lossy(SERVICE_SLOT),
-        "child": child,
-        "iterations": iterations,
-        "receipts": receipts.iter().map(|r| serde_json::json!({
-            "request_id": r.request_id,
-            "generation": r.generation,
-            "health": r.health,
-            "behavior": r.behaviour,
-            "behaviour": r.behaviour,
-            "old_service_kept": r.old_service_kept,
-        })).collect::<Vec<_>>(),
-        "health": "Healthy",
-        "behavior_asserted": true,
-        "behaviour_asserted": true,
-        "bad_elf": {
-            "status": if bad_elf_refused { "refused" } else { "NOT_RUN" },
-            "old_service_kept": bad_elf_refused,
-        },
-        "console": {
-            "command": "warm-count drive -> svcctl OP_WARM_RESTART",
-            "controlled_restart": true,
-        },
+        "candidates": candidates,
+        "health": "NOT_RUN",
+        "behavior_asserted": false,
+        "behaviour_asserted": false,
         "guest_confirmed": false,
-        "not_proven": ["real_device", "arbitrary_third_party_service"],
-    })
+    }))
 }
 
 fn service_command(
@@ -564,9 +546,11 @@ fn service_command(
     iterations: u32,
     self_test: bool,
     output: Option<&std::path::Path>,
-    source: Option<&std::path::Path>,
-    child: &std::path::Path,
+    children: &[std::path::PathBuf],
 ) -> crate::error::Result<()> {
+    if arch != "aarch64" || iterations as usize != children.len() || !(1..=2).contains(&iterations) {
+        return Err(crate::error::BerryError::new(2, "native service needs aarch64 and one distinct --service ELF per iteration (1–2)"));
+    }
     if self_test {
         let elf1 = synthetic_service_elf(b"counter-initial=1");
         let elf2 = synthetic_service_elf(b"counter-initial=2");
@@ -585,62 +569,20 @@ fn service_command(
             ));
         }
         println!(
-            "berry dev-loop service selftest: PASS layer={} transport={} generations={}->{} health={}",
+            "berry dev-loop service selftest: PASS model_only=true layer={} transport={} generations={}->{} simulated_health={}",
             SERVICE_LAYER, SERVICE_TRANSPORT, r1.generation, r2.generation, r2.health
         );
         return Ok(());
     }
-    if arch != "aarch64" {
-        return Err(crate::error::BerryError::new(
-            2,
-            "native-service dev-loop requires --arch aarch64 (rootfs-reemit transport)",
-        ));
-    }
-
-    let iterations = service_iterations(iterations, source)?;
-    let payload = std::fs::read(child).map_err(|e| {
-        crate::error::BerryError::device(format!("dev-loop service child {}: {e}", child.display()))
-    })?;
-    if !valid_rust_static_elf(&payload) {
-        return Err(crate::error::BerryError::protocol(
-            ServiceReject::BadElf.to_string(),
-        ));
-    }
-    let mut session = ServiceDevLoopSession::new(SERVICE_SLOT, true, true);
-    let mut receipts = Vec::new();
-    for n in 0..iterations {
-        let behaviour = format!("counter-initial={}", n + 1);
-        let receipt = session
-            .apply(n as u64 + 1, n, SERVICE_SLOT, &payload, &behaviour)
-            .map_err(|e| crate::error::BerryError::protocol(e.to_string()))?;
-        receipts.push(receipt);
-    }
-    let old = session.active_elf().to_vec();
-    let bad_elf_refused = matches!(
-        session.apply(
-            iterations as u64 + 1,
-            iterations,
-            SERVICE_SLOT,
-            b"bad-elf",
-            "bad",
-        ),
-        Err(ServiceReject::BadElf)
-    ) && session.active_elf() == old.as_slice();
-    if !bad_elf_refused {
-        return Err(crate::error::BerryError::protocol(
-            "native-service bad ELF refusal did not preserve old service",
-        ));
-    }
-    let report = service_report(arch, iterations, child, &receipts, bad_elf_refused);
+    let report = service_preflight(children)?;
     if let Some(path) = output {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(&report)
-                .map_err(|e| crate::error::BerryError::protocol(e.to_string()))?,
-        )?;
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(path)?;
+        file.write_all(&serde_json::to_vec_pretty(&report)
+            .map_err(|e| crate::error::BerryError::protocol(e.to_string()))?)?;
     }
     println!("{report}");
     Ok(())
@@ -709,6 +651,45 @@ mod tests {
         assert_eq!(b.behaviour, "counter-initial=2");
         assert_eq!(session.state(), RestartState::Healthy);
         assert_eq!(session.active_elf(), second.as_slice());
+    }
+
+    #[test]
+    fn native_service_preflight_binds_real_bytes_and_never_claims_health() {
+        let dir = std::env::temp_dir().join(format!("berry-service-check-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let files = [dir.join("a"), dir.join("b")];
+        let first = service_elf(b"one");
+        let second = service_elf(b"two");
+        for file in &files { std::fs::write(file, &first).unwrap(); }
+        let one = service_preflight(&files[..1]).unwrap();
+        assert_eq!(one["candidates"][0]["sha256"], mkapp::cpio::sha256_hex(&first));
+        assert!(service_preflight(&files).is_err());
+        assert!(service_command("x86_64", 1, false, None, &files[..1]).is_err());
+        assert!(service_command("aarch64", 2, false, None, &files[..1]).is_err());
+        std::fs::write(&files[1], &second).unwrap();
+        let pair = service_preflight(&files).unwrap();
+        assert_eq!(pair["candidates"][1]["sha256"], mkapp::cpio::sha256_hex(&second));
+        assert_eq!(pair["health"], "NOT_RUN");
+        assert_eq!(pair["guest_confirmed"], false);
+        assert_eq!(pair["behaviour_asserted"], false);
+        assert!(pair.get("receipts").is_none());
+        assert!(service_command("aarch64", 2, false, Some(&files[0]), &files).is_err());
+        assert_eq!(std::fs::read(&files[0]).unwrap(), first);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_service_duplicate_or_relabelled_elf_has_no_new_generation() {
+        let mut session = ServiceDevLoopSession::new(SERVICE_SLOT, true, true);
+        let first = service_elf(b"v1");
+        let second = service_elf(b"v2");
+        session.apply(1, 0, SERVICE_SLOT, &first, "v1").unwrap();
+        for (i, (elf, label)) in [(&first, "v1"), (&first, "v2"), (&second, "v1")].into_iter().enumerate() {
+            assert_eq!(session.apply(i as u64 + 2, 1, SERVICE_SLOT, elf, label), Err(ServiceReject::Behaviour));
+            assert_eq!(session.active_elf(), first.as_slice());
+            assert_eq!(session.generation(), 1);
+        }
+        assert!(!valid_rust_static_elf(&first[..20]));
     }
 
     #[test]

@@ -5,6 +5,17 @@ use berry_lifecycle::{self as lc, warm};
 use berry_svcctl::{self as ctl, RestartPlan, RestartReceipt, RestartVerdict, SvcCtlReq};
 use berry_sys::*;
 
+#[cfg(any(
+    all(feature = "dev-driver", feature = "dev-double"),
+    all(feature = "dev-driver", feature = "dev-triple"),
+    all(feature = "dev-double", feature = "dev-triple"),
+    all(
+        feature = "dev-wrong",
+        any(feature = "dev-driver", feature = "dev-double", feature = "dev-triple")
+    ),
+))]
+compile_error!("select at most one development fixture role");
+
 #[used]
 static CRT0: unsafe extern "C" fn() = berry_libc::berry_crt0_anchor;
 
@@ -60,7 +71,8 @@ fn drive() {
     };
     assert_eq!(rpc(b"gui-wmd", 1), [ctl::ST_DENIED]);
     assert_eq!(rpc(b"warm-count", 2), [ctl::ST_BAD]);
-    for generation in 1..=7 {
+    let last = if cfg!(feature = "dev-driver") { 2 } else { 7 };
+    for generation in 1..=last {
         let wire = rpc(b"warm-count", generation);
         let receipt = RestartReceipt::parse(&wire, generation).unwrap();
         let text = match receipt.verdict {
@@ -90,6 +102,11 @@ fn park() -> ! {
 fn serve(born: u32, restoring: bool) {
     let h = io::lifecycle_h();
     assert!(h != 0 && io::state_h() != 0);
+    // A wrong-result candidate must not also satisfy the fallback boot.
+    #[cfg(feature = "dev-wrong")]
+    if !restoring {
+        return;
+    }
     if restoring && born == 5 {
         park(); // suppress RESTORED, not the save
     }
@@ -120,6 +137,21 @@ fn serve(born: u32, restoring: bool) {
                 if born == 6 {
                     park()
                 } // restore ACK alone is not health
+                  // A separate observation on this process's private output,
+                  // not a label printed by the driver or computed from `born`.
+                  // Each candidate implements just one function of restored state.
+                #[cfg(any(feature = "dev-double", feature = "dev-triple", feature = "dev-wrong"))]
+                {
+                    let factor = if cfg!(feature = "dev-double") {
+                        2
+                    } else if cfg!(feature = "dev-triple") {
+                        3
+                    } else {
+                        5
+                    };
+                    let value = u8::try_from(counter.current() * factor).unwrap();
+                    assert_eq!(io::console_write_status(&[value]), (1, None));
+                }
                 lc::encode_frame(&mut frame, lc::TAG_PROBED, counter.current());
                 send(h, &frame);
             }
@@ -127,8 +159,9 @@ fn serve(born: u32, restoring: bool) {
                 if born == 6 {
                     park()
                 } // no SAVED for request 7
-                let abi = if born == 1 { 2 } else { 1 };
-                let schema = if born == 2 { 2 } else { 1 };
+                let faults = !cfg!(any(feature = "dev-double", feature = "dev-triple"));
+                let abi = if faults && born == 1 { 2 } else { 1 };
+                let schema = if faults && born == 2 { 2 } else { 1 };
                 let n = warm::encode_warm_handoff(
                     &mut buf,
                     abi,
