@@ -177,7 +177,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run host mutation tests")
     args = parser.parse_args()
-    return self_test() if args.self_test else self_test()
+    # The flag must gate behavior: this tool is host mutation tests only, so
+    # running without --self-test is a usage error, not a silent identical run.
+    if not args.self_test:
+        parser.error("host mutation tests require --self-test")
+    return self_test()
 
 
 if __name__ == "__main__":
