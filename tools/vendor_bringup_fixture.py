@@ -190,7 +190,9 @@ def self_test(audit, root):
                 release.write_text(release_lock.render_lock(early))
                 bad = copy.deepcopy(doc)
                 bad['bindings']['release_lock_sha256'] = digest(release.read_bytes())
-                reject('unbound BCTS', lambda: check(bad, repo, release, files))
+                # release_lock 的 Stage-5 BCTS 诚实门如今经 board_check→verify_lock
+                # 更早拒同一情形（低阶段虚报 bcts_result=pass），拒因以其为准。
+                reject('bcts_result', lambda: check(bad, repo, release, files))
                 # Change both declarations and refresh all digests. The external versions
                 # may differ, but a self-consistent external set cannot redefine Core.
                 source = repo / 'sources.toml'

@@ -4,6 +4,6 @@
 
 **裁决与实现**：BCTS 通过声明与报告摘要须 Stage 5 绑定，与 vendor_bringup 同律。Stage-0 诚实门后缀扩为 `_evidence_sha256` 或 `_report_sha256`；另加 `stage<5` 联动：拒 `bcts_result='pass'` 与携带 `bcts_report_sha256`。`not-run`/`fail` 且无报告摘要的合法装配锁不误伤。
 
-**机验**：`python3 -B tools/release_lock.py --selftest` 85 腿全绿，新增 L1 虚报 pass/携带 bcts 报告/携带能耗报告/pass+报告 四拒面 + `not-run` 正例；原复现样本现返回 3 条拒因。四级 claim 正例/形态正例/越级虚报拒面不变。自测接 `just test-host`。
+**机验**：`python3 -B tools/release_lock.py --selftest` 85 腿全绿，新增 L1 虚报 pass/携带 bcts 报告/携带能耗报告/pass+报告 四拒面 + `not-run` 正例；原复现样本现返回 3 条拒因。四级 claim 正例/形态正例/越级虚报拒面不变。因 release_lock 诚实门如今经 `board_check→verify_lock` 更早拒低阶段虚报，`vendor_bringup_fixture` 的对应拒面期望拒因同步为 `bcts_result`（拒绝语义不变）；`vendor_bringup.py --self-test`（49 变异拒）、`board_check.py --selftest`（156 腿）均绿。自测接 `just test-host`。
 
 **边界**：本批只修发行锁诚实门阶段联动，不改 claim 分级/BCTS 冻结快照语义；整机 `just check` 针对性宿主门已覆盖并由精确头 CI 复跑。
