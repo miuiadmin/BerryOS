@@ -245,6 +245,9 @@ def parse_boot_receipt(data: bytes, spec: FormProduct, plan: dict[str, Any], *,
     if spec.key in ("phone", "tablet"):
         notes.append("virtio-tablet ABS only; no external keyboard/mouse. GUI acceptance and physical touch=NOT_PROVEN")
         notes.append("boot-time budget=NOT_PROVEN (TCG instruction clock includes vnet TCP/LSN self-tests)")
+    if spec.key == "desktop":
+        notes.append("virtio-mouse (relative) + virtio-keyboard; input:touch optional absent. "
+                     "GUI acceptance and physical input=NOT_PROVEN")
     if spec.arch == "x86_64":
         if spec.key == "x86-headless":
             notes.append("READY_DIAG=NOT_PROVEN (pure-bsh headless image ships no svcmgr READY_DIAG producer)")
@@ -408,6 +411,8 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
     holder = argparse.Namespace(qemu=args.qemu_arm, code=str(code), image=str(image), input_path="qmp")
     if spec.key == "phone":
         holder.display_mode = "480x1000@60"
+    if spec.form == "desktop":
+        holder.keyboard = True
     command = gui["qemu_command"](holder, disk, vars_path, qmp, serial)
     command[command.index("-serial") + 1] = "stdio"
     if "-accel" not in command:
@@ -429,6 +434,13 @@ def _arm_session(spec: FormProduct, image: Path, output: Path, args: argparse.Na
     if spec.form == "watch":
         command[command.index("-m") + 1] = "192M"
     if spec.form == "desktop":
+        # The desktop contract requires input:pointer (a RELATIVE pointer) and
+        # input:keyboard. virtio-tablet is ABS: gui-inputd's boot ACK counts it
+        # only as input:touch (bit0) and never sets the relative-pointer bit, so
+        # swap the tablet for a relative mouse. Keeping both would still prefer
+        # the tablet (cal=Some) and leave input:pointer unverified.
+        at = command.index("virtio-tablet-device,id=tab0")
+        command[at] = "virtio-mouse-device,id=mouse0"
         command += ["-icount", "shift=1,sleep=off"]
     if spec.key in ("phone", "tablet"):
         # Keep host scheduling stalls out of the fixed guest ACK window. This
@@ -746,6 +758,33 @@ def self_test() -> None:
             except MatrixError:
                 continue
             raise AssertionError(f"touch mutation accepted: {token}")
+    # Desktop keyboard + relative-mouse topology: required input:keyboard and
+    # input:pointer are verified; input:touch is optional and absent, so the
+    # verdict is DEGRADED(target=touch), not UNREADY. Locks the mouse-not-tablet
+    # fixture against regression to the ABS-only topology.
+    spec = FORM_PRODUCTS["desktop"]
+    plan = _fixture_plan("desktop")
+    plan["apps"] = {"preset": ["app/FILES.bap"]}
+    plan["product"]["capabilities"] = {"required": ["input:keyboard", "input:pointer"],
+                                       "optional": ["input:touch"]}
+    body = ("state=DEGRADED product=fixture board=qemu-virt reason=OPTIONAL_DEGRADED "
+            "target=touch cap=input:touch policy=optional detail=unavailable form=desktop "
+            "screen=present gpu=ok appd=present launcher=present net=absent\n")
+    capture = ("gui-inputd: up cal=none kb=slot 29\nlauncher: table subscribed\n"
+               "launcher: input poll armed h=9\nLAUNCH ok\n"
+               "launcher: shell=desktop-shell presented=1 apps=1 ack=true\nREADY_DIAG " + body
+               + "bsh> sysinfo\nos BerryOS 1\nmachine aarch64\nboard qemu-virt\nform desktop\n"
+               + f"bsh> berryctl ready\n{body}bsh> ").encode()
+    positive = parse_boot_receipt(capture, spec, plan)
+    require(positive["ready_state"] == "DEGRADED" and
+            positive["required_services_observed"] == positive["required_services"],
+            "desktop keyboard+mouse fixture")
+    try:
+        parse_boot_receipt(capture.replace(b"cap=input:touch", b"cap=input:crown"), spec, plan)
+    except MatrixError:
+        pass
+    else:
+        raise AssertionError("desktop degradation outside the optional contract accepted")
     not_run = plan_only_row(FORM_PRODUCTS["r11s-phone"], _fixture_plan("phone"), "plan-only")
     receipt = {"schema": SCHEMA, "evidence": "QEMU/TCG boot receipts", "forms": [row, not_run],
                "hardware": "NOT_PROVEN"}
