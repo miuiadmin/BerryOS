@@ -100,6 +100,11 @@ def verify(data, log, stability_s):
         if LAUNCH in line:
             launch_seen = True
         if ARMED in line:
+            # Contract (module docstring): arm fires at the end of the boot
+            # self-check window and MUST precede LAUNCH. Counting alone let an
+            # armed-after-LAUNCH log pass; enforce the order explicitly.
+            require(not launch_seen,
+                    f'{log}: reload armed 出现在 LAUNCH 之后（必须先于 LAUNCH）{line[-60:]!r}')
             armed += 1
         elif any(m in line for m in (DOMAIN_LINE, STOP_LINE, RESPAWN, OK_LINE)):
             # 串口混渲染字节前缀（BBBB...eco:）——子串匹配；同名行去重（连
@@ -204,9 +209,29 @@ def boot(args, tmp, log, accelerator=None):
                 vm.wait()
 
 
+def self_test() -> None:
+    """Pure-host regression for the armed-before-LAUNCH order gate (no QEMU)."""
+    good = (b"eco: reload: armed\nLAUNCH v=1\nsvcctl: reload gui-wmd st=0\n"
+            b"berryctl: svcctl-reload done\neco: reload: domain\neco: app 1 killed\n"
+            b"eco: reload: wmd stop\neco: wmd respawn\neco: reload: wmd ok\n"
+            b"eco: reload: done\n")
+    receipt = verify(good, Path("positive.log"), 12)
+    assert receipt["verdict"] == "healthy" and receipt["transaction_verified"], receipt
+    bad = good.replace(b"eco: reload: armed\nLAUNCH v=1", b"LAUNCH v=1\neco: reload: armed")
+    assert bad != good
+    try:
+        verify(bad, Path("armed-after-launch.log"), 12)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("armed-after-LAUNCH was accepted (order gate missing)")
+    print("smoke-svcctl-reload self-test: armed-before-LAUNCH order gate PASS")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--output', type=Path, required=True)
+    ap.add_argument('--output', type=Path)
+    ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--timeout', type=float, default=420)
     ap.add_argument('--stability', type=float, default=12,
                     help='域收口后稳定性窗秒数（TCG 预算）')
@@ -215,6 +240,12 @@ def main():
     ap.add_argument('--code', default=os.environ.get('AAVMF_CODE', '/opt/homebrew/share/qemu/edk2-aarch64-code.fd'))
     ap.add_argument('--vars', default=os.environ.get('AAVMF_VARS', '/opt/homebrew/share/qemu/edk2-aarch64-vars.fd'))
     args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
+    if args.output is None:
+        ap.error('--output is required unless --self-test')
 
     def interrupted(sig, _frame):
         raise SystemExit(128 + sig)

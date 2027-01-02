@@ -45,6 +45,11 @@ def self_test():
     layout = LAYOUT.read_text(encoding='utf-8')
     main = MAIN.read_text(encoding='utf-8')
     svcctl = SVCCTL.read_text(encoding='utf-8')
+    # The moved-to-loop leg must inject at a real post-build runtime anchor in
+    # main.rs. `fn on_presented(` lives in frameloop.rs, not main.rs, so the old
+    # replace was a no-op and the leg silently degraded to a plain marker removal
+    # (leaving the load-time order gate with zero mutation coverage).
+    assert 'frameloop::run(' in main, 'runtime anchor frameloop::run( absent from main.rs'
     legs = [
         ('key-removed', layout.replace(b'BUI.HOT'.decode(), 'XXX.HOT', 1), main, svcctl),
         ('single-source-bypassed', layout.replace('use berry_svcctl::parse_bui_clock_override;\n', '').replace('berry_svcctl::parse_bui_clock_override(', 'parse_bui_local(', 1), main, svcctl),
@@ -52,7 +57,7 @@ def self_test():
         ('marker-duplicated', layout, main + '\n        println!("launcher: BUISWAP gen=1 ok");\n', svcctl),
         ('marker-moved-to-loop', layout,
          main.replace('launcher: BUISWAP gen=1 ok', 'XXX', 1).replace(
-             'fn on_presented(', 'fn on_presented(\n        println!("launcher: BUISWAP gen=1 ok");\n', 1), svcctl),
+             'frameloop::run(', 'println!("launcher: BUISWAP gen=1 ok");\n    frameloop::run(', 1), svcctl),
         ('svcctl-parser-removed', layout, main, svcctl.replace('pub fn parse_bui_clock_override', 'fn hidden_parser', 1)),
     ]
     for name, mut_layout, mut_main, mut_svcctl in legs:
