@@ -289,6 +289,18 @@ def normalize_form(form: str) -> str:
     if form == "server":
         return "server-headless"
     return form
+
+
+def _closure_variant(form: str) -> str | None:
+    """Variant whose projection the forbidden-closure is judged against.
+
+    Must normalize first: a product may legally declare the historical alias
+    `server` (FORMS admits it), and the raw alias would miss the server-headless
+    variant, judging the closure against the full base and falsely rejecting.
+    """
+    return {"server-headless": "server-headless", "watch": "watch"}.get(normalize_form(form))
+
+
 BOOT_KEYS = {"kernel", "params"}
 STORAGE_KEYS = {"image_size_mib", "rootfs_split_mib", "min_power_atomicity"}
 # SDK-2 P2：[product.source] 官方源节（步⑦½ 透传面；schema 家推断——
@@ -1886,7 +1898,7 @@ def resolve_entries(prod: Product, base_manifest: str, user_dir: str):
         # 禁带闭包按**变体投影后的终表**判：无头/手表产品的真实 rootfs 由
         # tools/rootfs_variant.py 从基座表派生（正选锚点），基座表里未被正选的
         # GUI 件不是残留；参考 phone/tablet 在上方验证构建树之前已投影。
-        variant = {"server-headless": "server-headless", "watch": "watch"}.get(prod.form)
+        variant = _closure_variant(prod.form)
         if variant:
             shipped, shipped_links = _variant_derive(dict(final), dict(symlinks), _VARIANTS[variant])
         else:
@@ -3161,6 +3173,13 @@ def selftest() -> int:
                        fp_txt.replace('form    = "phone"',
                                       'form    = "server"\ndesktop_env = true'),
                        "alias-srv-desk.toml")))
+        leg(_closure_variant("server-headless") == "server-headless"
+            and _closure_variant("server") == "server-headless"
+            and _closure_variant("watch") == "watch"
+            and _closure_variant("phone") is None
+            and _closure_variant("desktop") is None
+            and _closure_variant("pc") is None,
+            "禁带闭包变体查表按归一形态（别名 server→server-headless，不按全基座误拒）")
 
         # ---- v4 刀1：档位装载器（夹具正/拒面）----
         good_tier = """schema = 1
