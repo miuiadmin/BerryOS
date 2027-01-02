@@ -66,18 +66,28 @@ def check() -> dict:
 def self_test() -> int:
     m, p, r = MANIFEST.read_text(), PY_MKAPP.read_text(), RS_MKAPP.read_text()
     muts = [
-      ("manifest-sdk", m.replace("major: 0, minor: 1, patch: 0", "major: 0, minor: 2, patch: 0", 1)),
-      ("python-sdk", p.replace("SDK_CURRENT = (0, 1, 0)", "SDK_CURRENT = (0, 2, 0)", 1)),
-      ("rust-sdk", r.replace("SDK_CURRENT: (u32, u32, u32) = (0, 1, 0)", "SDK_CURRENT: (u32, u32, u32) = (0, 2, 0)", 1)),
-      ("manifest-abi", m.replace("ABI_REVISION_V1: u16 = 1", "ABI_REVISION_V1: u16 = 2", 1)),
-      ("python-abi", p.replace("ABI_REVISION_V1 = 1", "ABI_REVISION_V1 = 2", 1)),
-      ("rust-abi", r.replace("ABI_REVISION_V1: u32 = 1", "ABI_REVISION_V1: u32 = 2", 1)),
-      ("missing", m.replace("pub const SDK_CURRENT: SdkVer", "pub const SDK_CURRENT_REMOVED: SdkVer", 1)),
-      ("bad-format", p.replace('SDK_CURRENT_STR = "0.1.0"', 'SDK_CURRENT_STR = "01.1.0"', 1)),
-      ("comment-forgery", p.replace('SDK_CURRENT = (0, 1, 0)', '# SDK_CURRENT = (0, 1, 0) forged', 1)),
+      # Each mutation records the slot it edits (0=manifest, 1=python, 2=rust) so it
+      # is fed back into that same slot. Previously every mutated text was passed as
+      # the python argument, so the manifest/rust legs were "rejected" only because
+      # parse_python cannot parse them — the manifest/rust drift gates were never
+      # actually exercised.
+      ("manifest-sdk", 0, m.replace("major: 0, minor: 1, patch: 0", "major: 0, minor: 2, patch: 0", 1)),
+      ("python-sdk", 1, p.replace("SDK_CURRENT = (0, 1, 0)", "SDK_CURRENT = (0, 2, 0)", 1)),
+      ("rust-sdk", 2, r.replace("SDK_CURRENT: (u32, u32, u32) = (0, 1, 0)", "SDK_CURRENT: (u32, u32, u32) = (0, 2, 0)", 1)),
+      ("manifest-abi", 0, m.replace("ABI_REVISION_V1: u16 = 1", "ABI_REVISION_V1: u16 = 2", 1)),
+      ("python-abi", 1, p.replace("ABI_REVISION_V1 = 1", "ABI_REVISION_V1 = 2", 1)),
+      ("rust-abi", 2, r.replace("ABI_REVISION_V1: u32 = 1", "ABI_REVISION_V1: u32 = 2", 1)),
+      ("missing", 0, m.replace("pub const SDK_CURRENT: SdkVer", "pub const SDK_CURRENT_REMOVED: SdkVer", 1)),
+      ("bad-format", 1, p.replace('SDK_CURRENT_STR = "0.1.0"', 'SDK_CURRENT_STR = "01.1.0"', 1)),
+      ("comment-forgery", 1, p.replace('SDK_CURRENT = (0, 1, 0)', '# SDK_CURRENT = (0, 1, 0) forged', 1)),
     ]
-    for name, changed in muts:
-        try: check_texts(m, changed, r)
+    for name, slot, changed in muts:
+        base = (m, p, r)
+        if changed == base[slot]:
+            raise SystemExit(f"mutation {name} is a no-op (anchor absent in slot {slot})")
+        args = list(base)
+        args[slot] = changed
+        try: check_texts(*args)
         except VersionGateError: continue
         raise SystemExit(f"mutation {name} was accepted")
     print(f"check-sdk-current self-test: {len(muts)} mutations rejected")

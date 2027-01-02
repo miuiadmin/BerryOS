@@ -475,6 +475,12 @@ def selftest() -> int:
             rewritten = tomllib.loads(ledger.read_text(encoding="utf-8"))
             assert next(i for i in rewritten["item"] if i["id"] == "berry_sdk::AppContext") == l4_items[0]
             assert rewritten["retention"] == l4_retention
+            # Extra scalar fields on a retained entry must survive the toml_text
+            # writeback verbatim (str/int/bool), not only the fixed keys + cfg +
+            # breaking + dict subtables. Regression: --sync silently dropped them.
+            scalar_item = dict(l4_items[0], note="retained-scalar-proof", rank=7, flagged=True)
+            scalar_round = tomllib.loads(mod.toml_text(mod.load()["meta"], [scalar_item], l4_retention))
+            assert scalar_round["item"][0] == scalar_item, "toml_text dropped extra scalar fields"
             mod.compare_facade(mod.validate(mod.load()))
             synced_items = mod.validate(mod.load())
             flipped = [dict(i, stability="experimental") if i["id"] == "berry_sdk::AppContext" else i
@@ -813,6 +819,7 @@ def toml_text(meta: dict, items: list[dict], retention: dict | None = None) -> s
 
     条目的 dict 型附加字段（stable 的 `[item.evidence]`）与顶层 `[retention]`
     原样写回——`--sync` 重写账本不得丢证据、不得改稳定性档位。
+    条目的额外标量字段（如备注/证据引用）同样原样写回，不得在重写时静默丢失。
     """
     vocab = lambda key: "[" + ", ".join(_toml_str(v) for v in meta[key]) + "]"  # noqa: E731
     lines = [
@@ -840,6 +847,22 @@ def toml_text(meta: dict, items: list[dict], retention: dict | None = None) -> s
                 fields = ", ".join(f"{k} = {_toml_str(str(v))}" for k, v in change.items())
                 lines.append(f"    {{ {fields} }},")
             lines.append("]")
+        # Preserve any additional scalar fields verbatim (round-trip fidelity).
+        # They must precede the [item.*] subtables: once a subtable is opened,
+        # bare keys would belong to it rather than to the [[item]] itself.
+        handled = {"id", "kind", "module", "since", "channel", "capability",
+                   "owner", "stability", "spec", "cfg", "breaking"}
+        for key in sorted(k for k, v in item.items()
+                          if k not in handled and not isinstance(v, (dict, list))):
+            value = item[key]
+            if isinstance(value, str):
+                lines.append(f"{key} = {_toml_str(value)}")
+            elif isinstance(value, bool):
+                lines.append(f"{key} = {'true' if value else 'false'}")
+            elif isinstance(value, (int, float)):
+                lines.append(f"{key} = {value}")
+            else:
+                lines.append(f"{key} = {_toml_str(str(value))}")
         for table in sorted(k for k, v in item.items() if isinstance(v, dict)):
             lines.append(f"[item.{table}]")
             for key in sorted(item[table]):
