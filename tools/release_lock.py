@@ -622,7 +622,7 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
             errors.append(f"[verification].bringup_stage={stage!r} 与 {claim} 不符")
         elif stage == 0:
             if ("boot_fw" in ver or "evidence_path" in ver or ver.get("recovery_drill_verified")
-                    or any(k.endswith("_evidence_sha256") for k in ver)):
+                    or any(k.endswith("_evidence_sha256") or k.endswith("_report_sha256") for k in ver)):
                 errors.append("L1 阶段 0 仅声明装配，不接受未验证的证据路径")
         else:
             for key in ("boot_fw", "evidence_path"):
@@ -646,6 +646,13 @@ def verify_lock(doc: dict[str, Any], root_dir: Path | None = None) -> list[str]:
                 errors.append(f"[verification].form_factor 须属于 {list(FORM_FACTOR_VALUES)}")
         if "bcts_result" in ver and ver["bcts_result"] not in BCTS_RESULT_VALUES:
             errors.append(f"[verification].bcts_result 须属于 {sorted(BCTS_RESULT_VALUES)}")
+        # BCTS 通过声明与报告摘要须 Stage 5 绑定（与 vendor_bringup 同律）：
+        # 低阶段锁不得虚报 bcts_result='pass' 或携带未绑定的 BCTS 报告摘要。
+        if _is_int(stage) and stage < 5:
+            if ver.get("bcts_result") == "pass":
+                errors.append("[verification].bcts_result='pass' 须 bringup_stage>=5（低阶段不得虚报 BCTS 通过）")
+            if "bcts_report_sha256" in ver:
+                errors.append("bringup_stage<5 不得携带 bcts_report_sha256（未绑定 BCTS 报告）")
         if "recovery_drill_verified" in ver and not isinstance(ver["recovery_drill_verified"], bool):
             errors.append("[verification].recovery_drill_verified 须为布尔值")
 
@@ -1158,6 +1165,24 @@ def _selftest() -> int:
         lambda d: d["verification"].__setitem__("form_factor", "watch"),
         "power_budget_report_sha256",
     )
+    # ③½ Stage-0/低阶段 BCTS 诚实门（与 vendor_bringup 同律）：装配锁不得虚报
+    #    bcts_result=pass 或携带未绑定报告摘要（回归 _report_sha256 后缀漏项）。
+    for label, extra in (
+        ("L1 虚报 bcts_result=pass", {"bcts_result": "pass"}),
+        ("L1 携带 bcts_report_sha256", {"bcts_report_sha256": "5" * 64}),
+        ("L1 携带 power_budget_report_sha256", {"power_budget_report_sha256": "6" * 64}),
+        ("L1 虚报 pass+报告摘要", {"bcts_result": "pass", "bcts_report_sha256": "5" * 64}),
+    ):
+        l1 = _sample_spec("L1_ASSEMBLABLE")
+        l1["verification"].update(extra)
+        l1["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(l1)
+        errs = verify_lock(l1)
+        leg(f"拒面：{label}", errs != [], "; ".join(errs))
+    l1_ok = _sample_spec("L1_ASSEMBLABLE")
+    l1_ok["verification"]["bcts_result"] = "not-run"
+    l1_ok["supply_chain"]["canonical_sha256"] = compute_canonical_sha256(l1_ok)
+    leg("正例：L1 bcts_result=not-run 放行", verify_lock(l1_ok) == [],
+        "; ".join(verify_lock(l1_ok)))
     expect_invalid(
         "拒面：L3_HW_INSTALLED 缺实机证据摘要",
         lambda d: (
