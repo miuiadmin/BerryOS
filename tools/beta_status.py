@@ -17,9 +17,8 @@ def inspect(commit, version):
     version_key(version)
     tag = 'v' + version
     releases = list(site.releases())
-    latest = site.latest(releases)['tag_name'] if any(
-        r.get('draft') is False and r.get('tag_name', '').startswith('v0.') for r in releases
-    ) else None
+    latest_rel = site.latest_opt(releases)
+    latest = latest_rel['tag_name'] if latest_rel else None
     result = dict(schema='berry.beta-status.v1', tag=tag, commit=commit, latest_public=latest,
                   state='UNTAGGED', verified_payloads=False)
     matches = [r for r in releases if r['tag_name'] == tag]
@@ -118,7 +117,28 @@ def self_test():
                 (folder / name).write_text(raw)
             with patch(__name__ + '.fetch', malformed):
                 rejected()
-    print('beta-status: five states and fourteen publication mutations passed')
+    # Single-source supported-release predicate: older / non-beta / draft tags
+    # are ineligible, and an older-only public catalog must report
+    # latest_public=None rather than crash (regression for the weak v0.* guard).
+    assert site.latest_opt([]) is None
+    assert site.latest_opt([{'tag_name': 'v0.2.1-beta.9', 'draft': False}]) is None
+    assert site.latest_opt([{'tag_name': 'v0.1.0', 'draft': False}]) is None
+    assert site.latest_opt([{'tag_name': 'v0.2.1-beta.11', 'draft': True}]) is None
+    assert site.latest_opt([{'tag_name': 'v0.2.1-beta.10', 'draft': False}])['tag_name'] == 'v0.2.1-beta.10'
+    assert site.latest_opt([{'tag_name': 'v0.2.1-beta.9', 'draft': False},
+                            {'tag_name': 'v0.2.1-beta.11', 'draft': False}])['tag_name'] == 'v0.2.1-beta.11'
+    try:
+        site.latest([{'tag_name': 'v0.2.1-beta.9', 'draft': False}])
+        raise AssertionError('latest accepted an unsupported beta')
+    except ValueError:
+        pass
+    older_api = {'/git/matching-refs/tags/' + tag: []}
+    for older in ('v0.2.1-beta.9', 'v0.1.0'):
+        with patch.object(site, 'api', side_effect=older_api.__getitem__), \
+                patch.object(site, 'releases', return_value=[dict(tag_name=older, draft=False)]):
+            report = inspect(commit, version)
+            assert report['state'] == 'UNTAGGED' and report['latest_public'] is None
+    print('beta-status: five states, fourteen publication mutations, and older-release latest_public regressions passed')
 
 
 if __name__ == '__main__':
