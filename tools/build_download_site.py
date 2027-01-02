@@ -19,7 +19,7 @@ def api(endpoint):
     return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + REPO + endpoint]))
 
 
-def latest(releases):
+def _eligible_releases(releases):
     eligible = {}
     for rel in releases:
         if rel.get('draft') is not False:
@@ -29,9 +29,24 @@ def latest(releases):
             number = tuple(map(int, match.groups()))
             if number >= (2, 1, 10):
                 eligible[number] = rel
-    if not eligible:
+    return eligible
+
+
+def latest_opt(releases):
+    """Newest supported public release, or None when none is eligible.
+
+    Single source of the supported-release predicate so callers that merely
+    report the latest public tag never diverge from `latest`'s filter.
+    """
+    eligible = _eligible_releases(releases)
+    return eligible[max(eligible)] if eligible else None
+
+
+def latest(releases):
+    rel = latest_opt(releases)
+    if rel is None:
         raise ValueError('no supported public release')
-    return eligible[max(eligible)]
+    return rel
 
 
 def releases():
