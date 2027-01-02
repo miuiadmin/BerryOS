@@ -9,4 +9,4 @@
 - x86-desktop = **UNREADY**（`MISSING_REQUIRED_DEV` target=vblk：storage:block 必需设备缺席；有 READY_DIAG 生产者，按真实合同记录，不冒充 GUI READY）。
 - r11s-phone = **NOT_RUN**（L1 声明，无真机/厂商固件）。
 
-**边界与已知限制**：真机、R11s 厂商 HAL、真实桌面输入、GUI 验收均 `NOT_PROVEN`。另观察到**同镜像源码多次重建 image_sha256 不一致**（mkcpio/mkfat/mkimage 均定值确定性，非确定性来自 Rust 内核/用户件构建）——状态可复现、镜像哈希为当次构建证据；可复现构建加固另立切片。本批只重生成矩阵块，不改形态合同/装配/内核。
+**边界与已知限制**：真机、R11s 厂商 HAL、真实桌面输入、GUI 验收均 `NOT_PROVEN`。重生成曾在三个不同提交（28d4591f/25a658d0/7f21bce3）各跑一遍，`image_sha256` 随之不同——这是 `kernel/build.rs` 把 `BERRY_GIT_IDENT`（HEAD 短哈希+dirty 位）经 `env!` 烙进内核版本面（`sysver.rs`）所致，属**版本归因设计**而非构建非确定性；定提交下 mkcpio/mkfat/mkimage 全定值、同输入同字节。最终块以最终头 `7f21bce3` 为准。本批只重生成矩阵块，不改形态合同/装配/内核。
